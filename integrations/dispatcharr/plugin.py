@@ -1,3 +1,4 @@
+import importlib
 import sys
 import logging
 import time
@@ -530,7 +531,7 @@ def provider_capacity_view(request):
 
 class Plugin:
     name = "Skimmarr"
-    version = "1.0.0"
+    version = "1.0.1"
     description = "Intercepts Xtream Codes (XC) VOD playback requests and redirects players to Skimmarr using canonical Dispatcharr playback URLs."
     author = "bruor"
     help_url = "https://github.com/bruor/Skimmarr"
@@ -642,24 +643,20 @@ class Plugin:
         logger.info("[Skimmarr] Plugin initialized and registered as active instance.")
 
     @staticmethod
-    def _get_vod_views_module():
-        vod_views = sys.modules.get("apps.proxy.vod_proxy.views")
-        if vod_views is None:
-            try:
-                import apps.proxy.vod_proxy.views as vod_views
-            except ImportError:
-                return None
-        return vod_views
+    def _import_module(module_path: str):
+        """Import a module via importlib so Python's import lock waits for in-flight initialization."""
+        try:
+            return importlib.import_module(module_path)
+        except ImportError:
+            return None
 
-    @staticmethod
-    def _get_proxy_utils_module():
-        proxy_utils = sys.modules.get("apps.proxy.utils")
-        if proxy_utils is None:
-            try:
-                import apps.proxy.utils as proxy_utils
-            except ImportError:
-                return None
-        return proxy_utils
+    @classmethod
+    def _get_vod_views_module(cls):
+        return cls._import_module("apps.proxy.vod_proxy.views")
+
+    @classmethod
+    def _get_proxy_utils_module(cls):
+        return cls._import_module("apps.proxy.utils")
 
     def resolve_username(self, user_id):
         """Resolves username for a given user or user_id."""
@@ -1212,7 +1209,9 @@ class Plugin:
             proxy_utils.get_user_active_connections = patched_get_user_active_connections
 
             for mod_name in ("apps.output.views", "apps.timeshift.views"):
-                mod = sys.modules.get(mod_name)
+                if mod_name not in sys.modules:
+                    continue
+                mod = self._import_module(mod_name)
                 if mod is not None and hasattr(mod, "get_user_active_connections"):
                     if not hasattr(mod, "_skimmarr_orig_get_user_active_connections"):
                         mod._skimmarr_orig_get_user_active_connections = mod.get_user_active_connections
@@ -1222,12 +1221,7 @@ class Plugin:
 
         # Dynamically inject /plugins/skimmarr/provider-capacity route into dispatcharr.urls
         try:
-            urls_mod = sys.modules.get("dispatcharr.urls")
-            if urls_mod is None:
-                try:
-                    import dispatcharr.urls as urls_mod
-                except ImportError:
-                    pass
+            urls_mod = self._import_module("dispatcharr.urls")
             if urls_mod is not None and hasattr(urls_mod, "urlpatterns"):
                 route_name = "skimmarr_provider_capacity"
                 already_installed = any(
@@ -1242,7 +1236,7 @@ class Plugin:
                     )
                     logger.info("[Skimmarr] Successfully inserted /plugins/skimmarr/provider-capacity into dispatcharr.urls.")
         except Exception as e:
-            logger.debug(f"[Skimmarr] Could not inject provider-capacity route into dispatcharr.urls: {e}")
+            logger.warning(f"[Skimmarr] Could not inject provider-capacity route into dispatcharr.urls: {e}")
 
     def stop(self, context=None):
         """

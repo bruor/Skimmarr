@@ -11,6 +11,8 @@ Skimmarr is a Go VOD caching proxy (`skimmarr` module) paired with an embedded P
 - Read and keep `.antigravity.md` up to date when modifying core proxy behavior (single-upstream-connection coordination, sparse/continuous range caching, debounced scheduling, async writeback/LiveBuffer, Linux `SyncFileRange`/`Fadvise`, prehydration).
 - Consult `S3_STORAGE_BACKEND_PLAN.md` when working on S3 chunking, access index, or tiered storage behavior.
 - Maintain independent versioning between the Go app and `integrations/dispatcharr/` (`plugin.json` and `plugin.py` must stay in sync).
+- **Manifest-driven plugin releases:** `.github/workflows/dispatcharr-plugin-release.yml` only creates a new `plugin-v<version>` GitHub Release and `Skimmarr-<version>.zip` when `plugin-v<version>` does not already exist on `origin`. Always bump `version` (`X.Y.Z`) in both `integrations/dispatcharr/plugin.json` and `integrations/dispatcharr/plugin.py` when shipping plugin changes for release.
+- Import Dispatcharr internal modules via `importlib.import_module(...)` (not `sys.modules.get(...)` before importing) to avoid partial-module races during concurrent worker/leader startup.
 
 ## Verification Commands
 - **Go proxy tests**: `go test ./...`
