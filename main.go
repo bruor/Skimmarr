@@ -5,7 +5,7 @@ import (
 )
 
 func main() {
-	log.Println("[Main] Initializing Streamcache VOD Caching Proxy...")
+	log.Println("[Main] Initializing Skimmarr VOD Caching Proxy...")
 
 	// 1. Load configuration from environment variables
 	LoadConfig()

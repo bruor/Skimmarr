@@ -68,7 +68,7 @@ func probeNextReadableOffset(ctx context.Context, targetURL string, stallOffset 
 		if userAgent != "" {
 			req.Header.Set("User-Agent", userAgent)
 		} else {
-			req.Header.Set("User-Agent", "Streamcache/1.0")
+			req.Header.Set("User-Agent", "Skimmarr/1.0")
 		}
 
 		resp, err := client.Do(req)

@@ -1,6 +1,6 @@
-# streamcache - VOD Caching Proxy
+# Skimmarr - VOD Caching Proxy
 
-streamcache is a high-performance HTTP proxy written in Go, specifically designed to optimize Video On Demand (VOD) streaming (such as IPTV streams, large video assets, and static media files). 
+Skimmarr is a high-performance HTTP proxy written in Go, specifically designed to optimize Video On Demand (VOD) streaming (such as IPTV streams, large video assets, and static media files). 
 
 It dynamically proxies video requests, downloads and caches content on-demand using a high-precision **blockless continuous byte-range engine**, handles byte-range seeking requests with sub-20ms TTFB, and implements automated cache eviction, container metadata prefetching, and upstream revalidation.
 
@@ -9,7 +9,7 @@ It dynamically proxies video requests, downloads and caches content on-demand us
 ## 🚀 Key Features
 
 - **On-Demand Caching & Non-Blocking Commits**: Media files are cached on-demand when requested by a client. Once triggered, the proxy downloads the media in parallel to guarantee a complete local copy. Upon completion, file finalization (`.part` to final cache filename) occurs instantly via non-blocking atomic rename (<1ms) without hardware storage barriers (`fsync`), ensuring concurrent downloads run smoothly with zero freezes. Upstream CDN bandwidth is saved by deduplicating concurrent and subsequent requests for the same media file.
-- **Continuous Byte-Range Streaming & Sub-20ms TTFB**: Unlike legacy chunked proxies that force players to wait seconds for full 4MB blocks to buffer, streamcache streams upstream data to disk in 128KB network slices with instant client wakeups. Clients begin playing within milliseconds of the first byte arriving.
+- **Continuous Byte-Range Streaming & Sub-20ms TTFB**: Unlike legacy chunked proxies that force players to wait seconds for full 4MB blocks to buffer, Skimmarr streams upstream data to disk in 128KB network slices with instant client wakeups. Clients begin playing within milliseconds of the first byte arriving.
 - **Multi-Worker State Synchronization & Starvation Scheduling**: The proxy coordinates media downloads across multiple parallel workers (configured via `MAX_UPSTREAM_WORKERS`). If a player seeks to a different part of the video, the coordinator instantly shifts priority by spawning or pre-empting download workers to satisfy the starved offset first:
   - *Collision Leapfrogging & Gap Backfill*: Worker threads that reach already-cached data automatically leapfrog over completed intervals to the next un-downloaded gap. When downstream ranges finish, workers automatically backfill earlier skipped gaps until the media file is 100% complete.
   - *Client Hydration Wait*: If an active worker is already streaming toward a starved offset and its estimated time of arrival (ETA) is under `CLIENT_HYDRATION_WAIT` (default `2s`), the proxy suppresses spawning new connections, conserving valuable upstream network sessions.
@@ -42,7 +42,7 @@ It dynamically proxies video requests, downloads and caches content on-demand us
 
 ## ⚙️ Configuration Guide
 
-streamcache is configured using environment variables. Default fallback values are designed for local development.
+Skimmarr is configured using environment variables. Default fallback values are designed for local development.
 
 | Environment Variable | Default | Description |
 |---|---|---|
@@ -87,7 +87,7 @@ streamcache is configured using environment variables. Default fallback values a
 | `UPSTREAM_USER_AGENT` | `VLC/3.0.20 LibVLC/3.0.20` | Upstream User-Agent string sent to CDNs when spoofing or fallback is applied. |
 | `WRITEBACK_BUFFER_SIZE` | `64MB` | Size of the in-memory writeback ring buffer and LiveBuffer sliding window (bounds: `16MB` to `256MB`). Decouples upstream network ingestion from storage I/O, speeds up live-edge playback directly from RAM, and paces asynchronous kernel writebacks without stalling concurrent downloads. |
 | `LOG_VERBOSE` | `false` | Enable verbose per-packet scheduler trace logging for debugging. When `false`, suppresses routine in-flight check noise. |
-| `DISPATCHARR_URL` | *(empty)* | Base URL of Dispatcharr (e.g. `http://dispatcharr:9191`). Enables real-time capacity polling via Stasharr (`/plugins/stasharr/provider-capacity`). |
+| `DISPATCHARR_URL` | *(empty)* | Base URL of Dispatcharr (e.g. `http://dispatcharr:9191`). Enables real-time capacity polling via the Skimmarr Dispatcharr plugin (`/plugins/skimmarr/provider-capacity`). |
 | `PREHYDRATE_CAPACITY_RESERVATION` | `1` | Number of free provider stream slots to reserve strictly for live human viewers. Background prehydration will not start unless `available >= reservation + 1`, and will yield if `available < reservation`. |
 | `PREHYDRATE_YIELD_BACKOFF` | `30s` | Stabilization cooldown duration applied when prehydration yields to protect providers from rapid socket churn. |
 | `EVICT_YIELDED_PARTS` | `false` | Whether to delete `.part` files when a prehydration task yields. When `false` (default), partial downloads are preserved so prehydration resumes right where it left off. |
@@ -107,11 +107,11 @@ streamcache is configured using environment variables. Default fallback values a
    ```
 3. Build the binary:
    ```bash
-   go build -o streamcache
+   go build -o skimmarr
    ```
 4. Run the proxy:
    ```bash
-   ./streamcache
+   ./skimmarr
    ```
    *The server will start listening on port `8080` by default. You can access the real-time SSE Web Dashboard at `http://localhost:8080/`.*
 
@@ -134,13 +134,13 @@ If you have Docker installed, the easiest way to start the service is via Docker
    docker compose down
    ```
 
-*Notes: Keep `./tmp:/var/cache/streamcache/tmp` explicitly mounted on a native hole-punching host SSD/NVMe filesystem so scratch I/O never fills Docker container layers. If `./cache` is backed by a network share (NFS or SMB/CIFS), configure the host mount with `soft` timeout options (e.g., `soft,timeo=30` on NFS) so transient NAS outages fail cleanly instead of stalling in kernel D-state. Docker Compose pulls and builds directly from the public GitHub repository (`https://github.com/bruor/streamcache.git#main`); change `context:` to `.` in `docker-compose.yml` to build locally.*
+*Notes: Keep `./tmp:/var/cache/skimmarr/tmp` explicitly mounted on a native hole-punching host SSD/NVMe filesystem so scratch I/O never fills Docker container layers. If `./cache` is backed by a network share (NFS or SMB/CIFS), configure the host mount with `soft` timeout options (e.g., `soft,timeo=30` on NFS) so transient NAS outages fail cleanly instead of stalling in kernel D-state. Docker Compose pulls and builds directly from the public GitHub repository (`https://github.com/bruor/Skimmarr.git#main`); change `context:` to `.` in `docker-compose.yml` to build locally.*
 
 ---
 
 ## 📺 How to Use the Proxy
 
-Once streamcache is running, you can stream media by pointing your video players (e.g. VLC, MPV, Kodi, TiviMate, or HTML5 player) to the proxy using either of the routing methods:
+Once Skimmarr is running, you can stream media by pointing your video players (e.g. VLC, MPV, Kodi, TiviMate, or HTML5 player) to the proxy using either of the routing methods:
 
 ### Method A: Query Parameter Routing
 Append the full, URL-encoded video URL to the `/stream` endpoint:

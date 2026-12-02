@@ -17,7 +17,7 @@ ACTIVE_PLUGIN = None
 DEFAULT_SETTINGS = {
     "enabled": True,
     "delivery_mode": "proxy",
-    "streamcache_base_url": "http://streamcache:8080",
+    "skimmarr_base_url": "http://skimmarr:8080",
     "dispatcharr_stream_url": "http://dispatcharr:9191",
     "prehydrate_count": 1,
     "prefetch_count": 1,
@@ -43,7 +43,7 @@ def _active_log_level() -> str:
     return "standard"
 
 
-def _stasharr_log(
+def _skimmarr_log(
     tier: str,
     level: int,
     message: str,
@@ -52,10 +52,10 @@ def _stasharr_log(
     exc_info: bool = False,
 ) -> None:
     """
-    Emit a `[Stasharr]` log message governed by the plugin's `log_level` setting.
+    Emit a `[Skimmarr]` log message governed by the plugin's `log_level` setting.
 
     When `log_level` is `"verbose"`, diagnostic `"verbose"` events are emitted at
-    `INFO` with `[Stasharr][verbose]` so users can inspect them in Dispatcharr's
+    `INFO` with `[Skimmarr][verbose]` so users can inspect them in Dispatcharr's
     Log Viewer without raising Dispatcharr's global LOG_LEVEL to DEBUG.
     """
     target = context_logger or logger
@@ -67,14 +67,14 @@ def _stasharr_log(
     if level < logging.WARNING:
         if configured_rank < tier_rank:
             if tier == "verbose" and configured == "standard":
-                target.debug(f"[Stasharr] {message}")
+                target.debug(f"[Skimmarr] {message}")
             return
 
     if tier == "verbose" and configured == "verbose" and level < logging.WARNING:
-        target.info(f"[Stasharr][verbose] {message}", exc_info=exc_info)
+        target.info(f"[Skimmarr][verbose] {message}", exc_info=exc_info)
         return
 
-    target.log(level, f"[Stasharr] {message}", exc_info=exc_info)
+    target.log(level, f"[Skimmarr] {message}", exc_info=exc_info)
 
 try:
     from django.http import HttpResponseRedirect, StreamingHttpResponse, JsonResponse
@@ -283,7 +283,7 @@ def get_provider_capacity(content_type: str = None, content_id: str = None) -> d
         from core.utils import RedisClient
         redis_client = RedisClient.get_client()
     except Exception as e:
-        logger.warning(f"[Stasharr] Failed to import Dispatcharr models for provider capacity: {e}")
+        logger.warning(f"[Skimmarr] Failed to import Dispatcharr models for provider capacity: {e}")
         result["status"] = "unavailable"
         result["error"] = str(e)
         result["message"] = f"Provider capacity unavailable: {e}"
@@ -373,7 +373,7 @@ def get_provider_capacity(content_type: str = None, content_id: str = None) -> d
                             except Exception:
                                 pass
             except Exception as le:
-                logger.debug(f"[Stasharr] Error scanning live/VOD clients: {le}")
+                logger.debug(f"[Skimmarr] Error scanning live/VOD clients: {le}")
 
         total_max = 0
         total_active = 0
@@ -494,12 +494,12 @@ def get_provider_capacity(content_type: str = None, content_id: str = None) -> d
                     else:
                         result["target_available_streams"] = 0
             except Exception as ce:
-                _stasharr_log("verbose", logging.DEBUG, f"Could not resolve candidate accounts for {content_type}/{content_id}: {ce}")
+                _skimmarr_log("verbose", logging.DEBUG, f"Could not resolve candidate accounts for {content_type}/{content_id}: {ce}")
 
         scope_suffix = ""
         if content_type and content_id:
             scope_suffix = f", target={content_type}/{content_id} target_avail={result['target_available_streams']}"
-        _stasharr_log(
+        _skimmarr_log(
             "verbose",
             logging.INFO,
             f"Provider capacity: avail={avail_display}/{max_display}, active={total_active}, "
@@ -509,7 +509,7 @@ def get_provider_capacity(content_type: str = None, content_id: str = None) -> d
         )
 
     except Exception as e:
-        _stasharr_log("minimal", logging.ERROR, f"Error computing provider capacity: {e}", exc_info=True)
+        _skimmarr_log("minimal", logging.ERROR, f"Error computing provider capacity: {e}", exc_info=True)
         result["status"] = "error"
         result["error"] = str(e)
         result["message"] = f"Error computing provider capacity: {e}"
@@ -529,26 +529,27 @@ def provider_capacity_view(request):
 
 
 class Plugin:
-    name = "Stasharr"
-    version = "1.2.6"
-    description = "Intercepts Xtream Codes (XC) VOD playback requests and redirects players to Streamcache using canonical Dispatcharr playback URLs."
+    name = "Skimmarr"
+    version = "1.0.0"
+    description = "Intercepts Xtream Codes (XC) VOD playback requests and redirects players to Skimmarr using canonical Dispatcharr playback URLs."
     author = "bruor"
+    help_url = "https://github.com/bruor/Skimmarr"
 
     fields = [
         {
             "id": "enabled",
-            "label": "Enable Stasharr Interceptor",
+            "label": "Enable Skimmarr Interceptor",
             "type": "boolean",
             "default": True,
-            "help_text": "Master switch to enable or disable XC VOD redirection to Streamcache.",
-            "description": "Master switch to enable or disable XC VOD redirection to Streamcache.",
+            "help_text": "Master switch to enable or disable XC VOD redirection to Skimmarr.",
+            "description": "Master switch to enable or disable XC VOD redirection to Skimmarr.",
         },
         {
             "id": "delivery_mode",
             "type": "select",
             "label": "Delivery Mode",
-            "description": "Choose delivery mode: 'Proxy' (Default) in-line streams through Dispatcharr with native stream termination and zero Nginx buffering; 'Redirect' offloads to Streamcache with HTTP 429 gate rejection.",
-            "help_text": "In Proxy mode, Dispatcharr manages the connection, supporting native 'Terminate on Limit Exceeded' to kill victim streams. In Redirect mode, streams are offloaded to Streamcache; Dispatcharr cannot terminate external connections, so limit enforcement acts as an admission gate that rejects new streams with HTTP 429.",
+            "description": "Choose delivery mode: 'Proxy' (Default) in-line streams through Dispatcharr with native stream termination and zero Nginx buffering; 'Redirect' offloads to Skimmarr with HTTP 429 gate rejection.",
+            "help_text": "In Proxy mode, Dispatcharr manages the connection, supporting native 'Terminate on Limit Exceeded' to kill victim streams. In Redirect mode, streams are offloaded to Skimmarr; Dispatcharr cannot terminate external connections, so limit enforcement acts as an admission gate that rejects new streams with HTTP 429.",
             "default": "proxy",
             "options": [
                 {
@@ -556,19 +557,19 @@ class Plugin:
                     "value": "proxy",
                 },
                 {
-                    "label": "Redirect (Direct Streamcache Offload & HTTP 429 Abuse Gate)",
+                    "label": "Redirect (Direct Skimmarr Offload & HTTP 429 Abuse Gate)",
                     "value": "redirect",
                 },
             ],
         },
         {
-            "id": "streamcache_base_url",
-            "label": "Streamcache Base URL",
+            "id": "skimmarr_base_url",
+            "label": "Skimmarr Base URL",
             "type": "string",
-            "default": "http://streamcache:8080",
-            "placeholder": "http://streamcache:8080 or https://streamcache.yourdomain.ca",
-            "help_text": "In Proxy mode (Default), enter the address this container needs to use to connect to Streamcache (e.g., http://streamcache:8080). In Redirect mode, enter the address the player needs to use to connect to Streamcache directly (e.g., https://streamcache.yourdomain.ca). Note that in Redirect mode, this container must also be able to reach that address for session queries.",
-            "description": "In Proxy mode, enter the address this container uses to connect to Streamcache (e.g., http://streamcache:8080). In Redirect mode, enter the address the player uses to connect to Streamcache (e.g., https://streamcache.yourdomain.ca).",
+            "default": "http://skimmarr:8080",
+            "placeholder": "http://skimmarr:8080 or https://skimmarr.yourdomain.ca",
+            "help_text": "In Proxy mode (Default), enter the address this container needs to use to connect to Skimmarr (e.g., http://skimmarr:8080). In Redirect mode, enter the address the player needs to use to connect to Skimmarr directly (e.g., https://skimmarr.yourdomain.ca). Note that in Redirect mode, this container must also be able to reach that address for session queries.",
+            "description": "In Proxy mode, enter the address this container uses to connect to Skimmarr (e.g., http://skimmarr:8080). In Redirect mode, enter the address the player uses to connect to Skimmarr (e.g., https://skimmarr.yourdomain.ca).",
         },
         {
             "id": "dispatcharr_stream_url",
@@ -576,15 +577,15 @@ class Plugin:
             "type": "string",
             "default": "http://dispatcharr:9191",
             "placeholder": "https://dispatcharr.yourdomain.ca",
-            "help_text": "The canonical Dispatcharr base URL passed inside the target ?url= parameter that Streamcache uses to fetch media via /proxy/vod/... on cache misses. Setting this explicitly to match dp2strm ensures all requests use identical pathing and produce identical MD5 cache keys regardless of how a client connected.",
-            "description": "The canonical Dispatcharr base URL passed inside the target ?url= parameter that Streamcache uses to fetch media via /proxy/vod/... on cache misses. Setting this explicitly to match dp2strm ensures all requests use identical pathing and produce identical MD5 cache keys regardless of how a client connected.",
+            "help_text": "The canonical Dispatcharr base URL passed inside the target ?url= parameter that Skimmarr uses to fetch media via /proxy/vod/... on cache misses. Setting this explicitly to match dp2strm ensures all requests use identical pathing and produce identical MD5 cache keys regardless of how a client connected.",
+            "description": "The canonical Dispatcharr base URL passed inside the target ?url= parameter that Skimmarr uses to fetch media via /proxy/vod/... on cache misses. Setting this explicitly to match dp2strm ensures all requests use identical pathing and produce identical MD5 cache keys regardless of how a client connected.",
         },
         {
             "id": "prehydrate_count",
             "type": "number",
             "label": "Next Episode Prehydration Count",
-            "description": "Number of upcoming sequential episodes to pass via &next_url= to Streamcache for prehydration.",
-            "help_text": "Number of upcoming sequential episodes to pass via &next_url= to Streamcache for prehydration.",
+            "description": "Number of upcoming sequential episodes to pass via &next_url= to Skimmarr for prehydration.",
+            "help_text": "Number of upcoming sequential episodes to pass via &next_url= to Skimmarr for prehydration.",
             "default": 1,
             "min": 0,
             "step": 1,
@@ -593,7 +594,7 @@ class Plugin:
             "id": "log_level",
             "type": "select",
             "label": "Plugin Log Level",
-            "description": "Controls Stasharr logging verbosity in Dispatcharr logs without changing Dispatcharr's global log level.",
+            "description": "Controls Skimmarr logging verbosity in Dispatcharr logs without changing Dispatcharr's global log level.",
             "help_text": "Minimal: errors, fallbacks, 429 rejections, stop-key kills, and startup/stop. Standard (Default): adds XC stream interceptions, next-episode prehydration, and admin actions. Verbose: logs passthrough reasons, Redis session tracking, limit-hook merges, and capacity polls at INFO level.",
             "default": "standard",
             "options": [
@@ -622,10 +623,10 @@ class Plugin:
             "button_color": "blue",
         },
         {
-            "id": "ping_streamcache",
-            "label": "Ping Streamcache",
-            "description": "Test HTTP connectivity from Dispatcharr to the configured Streamcache URL.",
-            "button_label": "Ping Streamcache",
+            "id": "ping_skimmarr",
+            "label": "Ping Skimmarr",
+            "description": "Test HTTP connectivity from Dispatcharr to the configured Skimmarr URL.",
+            "button_label": "Ping Skimmarr",
             "button_variant": "outline",
             "button_color": "green",
         },
@@ -638,7 +639,7 @@ class Plugin:
         self._user_cache = {}
         self._sessions_cache = {}
         self._inject_hooks()
-        logger.info("[Stasharr] Plugin initialized and registered as active instance.")
+        logger.info("[Skimmarr] Plugin initialized and registered as active instance.")
 
     @staticmethod
     def _get_vod_views_module():
@@ -683,9 +684,9 @@ class Plugin:
             return user_id
         return str(user_id)
 
-    def get_streamcache_sessions(self, username: str) -> list:
+    def get_skimmarr_sessions(self, username: str) -> list:
         """
-        Queries Streamcache GET /api/sessions?user={username} with a 2-second in-memory cache.
+        Queries Skimmarr GET /api/sessions?user={username} with a 2-second in-memory cache.
         """
         if not username:
             return []
@@ -697,8 +698,8 @@ class Plugin:
                 return data
 
         sc_base = str(
-            self.get_setting("streamcache_base_url", "http://streamcache:8080")
-            or "http://streamcache:8080"
+            self.get_setting("skimmarr_base_url", "http://skimmarr:8080")
+            or "http://skimmarr:8080"
         ).strip().rstrip("/")
         url = f"{sc_base}/api/sessions?user={quote(str(username))}"
         try:
@@ -717,12 +718,12 @@ class Plugin:
                 return data
             else:
                 logger.warning(
-                    f"[Stasharr] Streamcache /api/sessions returned HTTP {resp.status_code} for user {username}"
+                    f"[Skimmarr] Skimmarr /api/sessions returned HTTP {resp.status_code} for user {username}"
                 )
                 return []
         except Exception as e:
             logger.warning(
-                f"[Stasharr] Error querying Streamcache sessions for user {username}: {e}"
+                f"[Skimmarr] Error querying Skimmarr sessions for user {username}: {e}"
             )
             if cached is not None:
                 return cached[1]
@@ -732,7 +733,7 @@ class Plugin:
         """
         Look up the persisted PluginConfig row from Dispatcharr's database.
         Matches by module key (if loaded as `_dispatcharr_plugin_<key>.plugin` or `plugins.<key>`),
-        `key='stasharr'`, or `name='Stasharr'`.
+        `key='skimmarr'`, or `name='Skimmarr'`.
         """
         try:
             from apps.plugins.models import PluginConfig
@@ -749,11 +750,11 @@ class Plugin:
                 if config is not None:
                     return config
 
-            config = PluginConfig.objects.filter(key__iexact="stasharr").first()
+            config = PluginConfig.objects.filter(key__iexact="skimmarr").first()
             if config is not None:
                 return config
 
-            return PluginConfig.objects.filter(name__iexact="stasharr").first()
+            return PluginConfig.objects.filter(name__iexact="skimmarr").first()
         except Exception:
             return None
 
@@ -764,16 +765,16 @@ class Plugin:
         vod_views = self._get_vod_views_module()
         if vod_views is not None:
             # Store the original unwrapped stream_vod function once
-            if not hasattr(vod_views, "_stasharr_orig_stream_vod"):
-                vod_views._stasharr_orig_stream_vod = vod_views.stream_vod
+            if not hasattr(vod_views, "_skimmarr_orig_stream_vod"):
+                vod_views._skimmarr_orig_stream_vod = vod_views.stream_vod
 
-            orig_stream_vod = vod_views._stasharr_orig_stream_vod
+            orig_stream_vod = vod_views._skimmarr_orig_stream_vod
 
             @wraps(orig_stream_vod)
             def patched_stream_vod(request, content_type, content_id, *args, **kwargs):
                 # Check if active plugin instance is enabled
                 if not ACTIVE_PLUGIN or not ACTIVE_PLUGIN.is_enabled():
-                    _stasharr_log(
+                    _skimmarr_log(
                         "verbose",
                         logging.INFO,
                         f"Passthrough to Dispatcharr default stream_vod for {content_type}/{content_id} (reason=plugin disabled)",
@@ -791,7 +792,7 @@ class Plugin:
                         if req_path.startswith("/proxy/vod/")
                         else "non-XC route"
                     )
-                    _stasharr_log(
+                    _skimmarr_log(
                         "verbose",
                         logging.INFO,
                         f"Passthrough to Dispatcharr default stream_vod for {content_type}/{content_id} (reason={route_reason})",
@@ -842,7 +843,7 @@ class Plugin:
                 req_method = getattr(request, "method", "GET") or "GET"
                 if content_type == "episode":
                     if req_method.upper() == "HEAD":
-                        _stasharr_log(
+                        _skimmarr_log(
                             "verbose",
                             logging.INFO,
                             f"Skipped episode prehydration for episode/{content_id} (method=HEAD probe)",
@@ -850,7 +851,7 @@ class Plugin:
                     else:
                         prehydrate_cnt = int(ACTIVE_PLUGIN.get_setting("prehydrate_count", 1) or 1)
                         if prehydrate_cnt <= 0:
-                            _stasharr_log(
+                            _skimmarr_log(
                                 "verbose",
                                 logging.INFO,
                                 f"Skipped episode prehydration for episode/{content_id} (prehydrate_count={prehydrate_cnt})",
@@ -859,13 +860,13 @@ class Plugin:
                             next_urls = ACTIVE_PLUGIN.get_next_episode_urls(str(content_id), count=prehydrate_cnt)
                             if next_urls:
                                 next_ids = ", ".join(u.rsplit("/", 1)[-1] for u in next_urls)
-                                _stasharr_log(
+                                _skimmarr_log(
                                     "standard",
                                     logging.INFO,
                                     f"Queued {len(next_urls)} upcoming episode(s) for prehydration after episode/{content_id}: {next_ids}",
                                 )
                             else:
-                                _stasharr_log(
+                                _skimmarr_log(
                                     "verbose",
                                     logging.INFO,
                                     f"No upcoming episodes found for prehydration after episode/{content_id}",
@@ -892,7 +893,7 @@ class Plugin:
                             else:
                                 active_conns = []
                                 if username:
-                                    sc_sessions = ACTIVE_PLUGIN.get_streamcache_sessions(username)
+                                    sc_sessions = ACTIVE_PLUGIN.get_skimmarr_sessions(username)
                                     for s in sc_sessions:
                                         active_conns.append({
                                             "media_id": s["key"],
@@ -902,7 +903,7 @@ class Plugin:
                                         })
 
                             if len(active_conns) >= stream_limit:
-                                _stasharr_log(
+                                _skimmarr_log(
                                     "minimal",
                                     logging.WARNING,
                                     f"User {username} exceeded stream limit ({stream_limit} allowed, {len(active_conns)} active). Returning 429.",
@@ -913,16 +914,16 @@ class Plugin:
                                     },
                                     status=429,
                                 )
-                            _stasharr_log(
+                            _skimmarr_log(
                                 "verbose",
                                 logging.INFO,
                                 f"Redirect stream-limit check passed for user={username} ({len(active_conns)}/{stream_limit} active) on {content_type}/{content_id}",
                             )
 
-                        redirect_url = ACTIVE_PLUGIN.build_streamcache_redirect_url(
+                        redirect_url = ACTIVE_PLUGIN.build_skimmarr_redirect_url(
                             content_type, str(content_id), username=username, next_urls=next_urls
                         )
-                        _stasharr_log(
+                        _skimmarr_log(
                             "standard",
                             logging.INFO,
                             f"Intercepted XC {content_type} ({content_id}, user={username or 'anonymous'}, mode=redirect, next_urls={len(next_urls)}) -> {redirect_url}",
@@ -930,10 +931,10 @@ class Plugin:
                         close_old_connections()
                         return HttpResponseRedirect(redirect_url, status=302)
                     except Exception as e:
-                        _stasharr_log(
+                        _skimmarr_log(
                             "minimal",
                             logging.ERROR,
-                            f"Error generating Streamcache redirect: {e}. Falling back to default stream.",
+                            f"Error generating Skimmarr redirect: {e}. Falling back to default stream.",
                             exc_info=True,
                         )
                         return orig_stream_vod(request, content_type, content_id, *args, **kwargs)
@@ -979,7 +980,7 @@ class Plugin:
                         if check_limits_func is not None:
                             allowed = check_limits_func(user, session_id, media_id=str(content_id))
                             if not allowed:
-                                _stasharr_log(
+                                _skimmarr_log(
                                     "minimal",
                                     logging.WARNING,
                                     f"User {username} exceeded stream limit via check_user_stream_limits. Returning 429.",
@@ -998,7 +999,7 @@ class Plugin:
                             )
                             active_conns = get_conns_func(user_id or username) if get_conns_func else []
                             if len(active_conns) >= stream_limit:
-                                _stasharr_log(
+                                _skimmarr_log(
                                     "minimal",
                                     logging.WARNING,
                                     f"User {username} exceeded stream limit ({len(active_conns)}/{stream_limit} active). Returning 429.",
@@ -1009,7 +1010,7 @@ class Plugin:
                                     },
                                     status=429,
                                 )
-                        _stasharr_log(
+                        _skimmarr_log(
                             "verbose",
                             logging.INFO,
                             f"Proxy stream-limit check passed for user={username} (limit={stream_limit}, session={session_id}) on {content_type}/{content_id}",
@@ -1025,11 +1026,11 @@ class Plugin:
                         if val:
                             forward_headers[hdr_name] = str(val)
 
-                    upstream_url = ACTIVE_PLUGIN.build_streamcache_redirect_url(
+                    upstream_url = ACTIVE_PLUGIN.build_skimmarr_redirect_url(
                         content_type, str(content_id), username=username, next_urls=next_urls
                     )
                     range_desc = forward_headers.get("Range", "full")
-                    _stasharr_log(
+                    _skimmarr_log(
                         "standard",
                         logging.INFO,
                         f"Intercepted XC {content_type} ({content_id}, user={username or 'anonymous'}, mode=proxy, session={session_id}, range={range_desc}, next_urls={len(next_urls)}) -> {upstream_url}",
@@ -1047,16 +1048,16 @@ class Plugin:
                     resp_range = resp_headers.get("Content-Range", "")
                     resp_len = resp_headers.get("Content-Length", "")
                     if isinstance(resp_status, int) and resp_status >= 400:
-                        _stasharr_log(
+                        _skimmarr_log(
                             "minimal",
                             logging.WARNING,
-                            f"Streamcache returned HTTP {resp_status} for {content_type}/{content_id} (session={session_id}, range={range_desc})",
+                            f"Skimmarr returned HTTP {resp_status} for {content_type}/{content_id} (session={session_id}, range={range_desc})",
                         )
                     else:
-                        _stasharr_log(
+                        _skimmarr_log(
                             "verbose",
                             logging.INFO,
-                            f"Streamcache upstream response HTTP {resp_status} for {content_type}/{content_id} (session={session_id}, content_range={resp_range or 'none'}, content_length={resp_len or 'chunked'})",
+                            f"Skimmarr upstream response HTTP {resp_status} for {content_type}/{content_id} (session={session_id}, content_range={resp_range or 'none'}, content_length={resp_len or 'chunked'})",
                         )
 
                     # Connect to Redis to register VOD session state for connection tracking
@@ -1092,13 +1093,13 @@ class Plugin:
                                 redis_client.hmset(conn_key, conn_data)
                             if hasattr(redis_client, "expire"):
                                 redis_client.expire(conn_key, 60)
-                            _stasharr_log(
+                            _skimmarr_log(
                                 "verbose",
                                 logging.INFO,
                                 f"Registered Redis VOD session {conn_key} (active_streams=1, user={username}, m3u_profile_id=none)",
                             )
                         except Exception as e:
-                            _stasharr_log("minimal", logging.WARNING, f"Error registering Redis VOD connection {conn_key}: {e}")
+                            _skimmarr_log("minimal", logging.WARNING, f"Error registering Redis VOD connection {conn_key}: {e}")
 
                     def stream_iterator():
                         stream_started = time.time()
@@ -1115,7 +1116,7 @@ class Plugin:
                                     try:
                                         if hasattr(redis_client, "exists") and any(redis_client.exists(sk) for sk in stop_keys):
                                             terminated_by_stop_key = True
-                                            _stasharr_log("minimal", logging.INFO, f"Terminating VOD stream for {session_id} per stop key.")
+                                            _skimmarr_log("minimal", logging.INFO, f"Terminating VOD stream for {session_id} per stop key.")
                                             break
                                         if hasattr(redis_client, "expire"):
                                             redis_client.expire(conn_key, 60)
@@ -1136,7 +1137,7 @@ class Plugin:
                                             redis_client.delete(sk)
                                 except Exception:
                                     pass
-                            _stasharr_log(
+                            _skimmarr_log(
                                 "verbose",
                                 logging.INFO,
                                 f"Closed proxy stream {session_id} ({content_type}/{content_id}, user={username or 'anonymous'}, "
@@ -1161,21 +1162,21 @@ class Plugin:
                     return response
                 except Exception as e:
                     logger.error(
-                        f"[Stasharr] Error proxying stream from Streamcache: {e}. Falling back to default stream.",
+                        f"[Skimmarr] Error proxying stream from Skimmarr: {e}. Falling back to default stream.",
                         exc_info=True,
                     )
                     return orig_stream_vod(request, content_type, content_id, *args, **kwargs)
 
-            patched_stream_vod._is_stasharr_patched = True
+            patched_stream_vod._is_skimmarr_patched = True
             vod_views.stream_vod = patched_stream_vod
-            logger.info("[Stasharr] stream_vod successfully wrapped for XC VOD interception.")
+            logger.info("[Skimmarr] stream_vod successfully wrapped for XC VOD interception.")
 
         proxy_utils = self._get_proxy_utils_module()
         if proxy_utils is not None:
-            if not hasattr(proxy_utils, "_stasharr_orig_get_user_active_connections"):
-                proxy_utils._stasharr_orig_get_user_active_connections = proxy_utils.get_user_active_connections
+            if not hasattr(proxy_utils, "_skimmarr_orig_get_user_active_connections"):
+                proxy_utils._skimmarr_orig_get_user_active_connections = proxy_utils.get_user_active_connections
 
-            orig_get_conns = proxy_utils._stasharr_orig_get_user_active_connections
+            orig_get_conns = proxy_utils._skimmarr_orig_get_user_active_connections
 
             @wraps(orig_get_conns)
             def patched_get_user_active_connections(user_id=None, *args, **kwargs):
@@ -1189,7 +1190,7 @@ class Plugin:
                 if delivery_mode == "redirect" and user_id:
                     username = ACTIVE_PLUGIN.resolve_username(user_id)
                     if username:
-                        sc_sessions = ACTIVE_PLUGIN.get_streamcache_sessions(username)
+                        sc_sessions = ACTIVE_PLUGIN.get_skimmarr_sessions(username)
                         for s in sc_sessions:
                             connections.append({
                                 "media_id": s["key"],
@@ -1198,28 +1199,28 @@ class Plugin:
                                 "type": "vod",
                             })
                         if sc_sessions:
-                            _stasharr_log(
+                            _skimmarr_log(
                                 "verbose",
                                 logging.INFO,
                                 f"Augmented get_user_active_connections for user={username} (user_id={user_id}): "
-                                f"+{len(sc_sessions)} Streamcache session(s) (total={len(connections)})",
+                                f"+{len(sc_sessions)} Skimmarr session(s) (total={len(connections)})",
                             )
 
                 return connections
 
-            patched_get_user_active_connections._is_stasharr_patched = True
+            patched_get_user_active_connections._is_skimmarr_patched = True
             proxy_utils.get_user_active_connections = patched_get_user_active_connections
 
             for mod_name in ("apps.output.views", "apps.timeshift.views"):
                 mod = sys.modules.get(mod_name)
                 if mod is not None and hasattr(mod, "get_user_active_connections"):
-                    if not hasattr(mod, "_stasharr_orig_get_user_active_connections"):
-                        mod._stasharr_orig_get_user_active_connections = mod.get_user_active_connections
+                    if not hasattr(mod, "_skimmarr_orig_get_user_active_connections"):
+                        mod._skimmarr_orig_get_user_active_connections = mod.get_user_active_connections
                     mod.get_user_active_connections = patched_get_user_active_connections
 
-            logger.info("[Stasharr] get_user_active_connections successfully wrapped.")
+            logger.info("[Skimmarr] get_user_active_connections successfully wrapped.")
 
-        # Dynamically inject /plugins/stasharr/provider-capacity route into dispatcharr.urls
+        # Dynamically inject /plugins/skimmarr/provider-capacity route into dispatcharr.urls
         try:
             urls_mod = sys.modules.get("dispatcharr.urls")
             if urls_mod is None:
@@ -1228,20 +1229,20 @@ class Plugin:
                 except ImportError:
                     pass
             if urls_mod is not None and hasattr(urls_mod, "urlpatterns"):
-                route_name = "stasharr_provider_capacity"
+                route_name = "skimmarr_provider_capacity"
                 already_installed = any(
                     getattr(p, "name", None) == route_name
-                    or (hasattr(p, "pattern") and "plugins/stasharr/provider-capacity" in str(p.pattern))
+                    or (hasattr(p, "pattern") and "plugins/skimmarr/provider-capacity" in str(p.pattern))
                     for p in urls_mod.urlpatterns
                 )
                 if not already_installed:
                     urls_mod.urlpatterns.insert(
                         0,
-                        path("plugins/stasharr/provider-capacity", provider_capacity_view, name=route_name),
+                        path("plugins/skimmarr/provider-capacity", provider_capacity_view, name=route_name),
                     )
-                    logger.info("[Stasharr] Successfully inserted /plugins/stasharr/provider-capacity into dispatcharr.urls.")
+                    logger.info("[Skimmarr] Successfully inserted /plugins/skimmarr/provider-capacity into dispatcharr.urls.")
         except Exception as e:
-            logger.debug(f"[Stasharr] Could not inject provider-capacity route into dispatcharr.urls: {e}")
+            logger.debug(f"[Skimmarr] Could not inject provider-capacity route into dispatcharr.urls: {e}")
 
     def stop(self, context=None):
         """
@@ -1251,26 +1252,26 @@ class Plugin:
         global ACTIVE_PLUGIN
         ctx_logger = context.get("logger") if isinstance(context, dict) else None
         vod_views = self._get_vod_views_module()
-        if vod_views is not None and hasattr(vod_views, "_stasharr_orig_stream_vod"):
-            vod_views.stream_vod = vod_views._stasharr_orig_stream_vod
-            delattr(vod_views, "_stasharr_orig_stream_vod")
-            _stasharr_log("minimal", logging.INFO, "Restored original stream_vod function.", context_logger=ctx_logger)
+        if vod_views is not None and hasattr(vod_views, "_skimmarr_orig_stream_vod"):
+            vod_views.stream_vod = vod_views._skimmarr_orig_stream_vod
+            delattr(vod_views, "_skimmarr_orig_stream_vod")
+            _skimmarr_log("minimal", logging.INFO, "Restored original stream_vod function.", context_logger=ctx_logger)
 
         proxy_utils = self._get_proxy_utils_module()
         orig_conns = None
-        if proxy_utils is not None and hasattr(proxy_utils, "_stasharr_orig_get_user_active_connections"):
-            orig_conns = proxy_utils._stasharr_orig_get_user_active_connections
+        if proxy_utils is not None and hasattr(proxy_utils, "_skimmarr_orig_get_user_active_connections"):
+            orig_conns = proxy_utils._skimmarr_orig_get_user_active_connections
             proxy_utils.get_user_active_connections = orig_conns
-            delattr(proxy_utils, "_stasharr_orig_get_user_active_connections")
-            _stasharr_log("minimal", logging.INFO, "Restored original get_user_active_connections function.", context_logger=ctx_logger)
+            delattr(proxy_utils, "_skimmarr_orig_get_user_active_connections")
+            _skimmarr_log("minimal", logging.INFO, "Restored original get_user_active_connections function.", context_logger=ctx_logger)
 
         for mod_name in ("apps.output.views", "apps.timeshift.views"):
             mod = sys.modules.get(mod_name)
             if mod is not None:
-                if hasattr(mod, "_stasharr_orig_get_user_active_connections"):
-                    mod.get_user_active_connections = mod._stasharr_orig_get_user_active_connections
-                    delattr(mod, "_stasharr_orig_get_user_active_connections")
-                elif orig_conns is not None and getattr(getattr(mod, "get_user_active_connections", None), "_is_stasharr_patched", False):
+                if hasattr(mod, "_skimmarr_orig_get_user_active_connections"):
+                    mod.get_user_active_connections = mod._skimmarr_orig_get_user_active_connections
+                    delattr(mod, "_skimmarr_orig_get_user_active_connections")
+                elif orig_conns is not None and getattr(getattr(mod, "get_user_active_connections", None), "_is_skimmarr_patched", False):
                     mod.get_user_active_connections = orig_conns
 
         # Clean up injected provider-capacity route in place so cached URLResolver lists see the removal
@@ -1279,15 +1280,15 @@ class Plugin:
             if urls_mod is not None and hasattr(urls_mod, "urlpatterns"):
                 urls_mod.urlpatterns[:] = [
                     p for p in urls_mod.urlpatterns
-                    if getattr(p, "name", None) != "stasharr_provider_capacity"
-                    and not (hasattr(p, "pattern") and "plugins/stasharr/provider-capacity" in str(p.pattern))
+                    if getattr(p, "name", None) != "skimmarr_provider_capacity"
+                    and not (hasattr(p, "pattern") and "plugins/skimmarr/provider-capacity" in str(p.pattern))
                 ]
-                _stasharr_log("minimal", logging.INFO, "Removed provider-capacity route from dispatcharr.urls.", context_logger=ctx_logger)
+                _skimmarr_log("minimal", logging.INFO, "Removed provider-capacity route from dispatcharr.urls.", context_logger=ctx_logger)
         except Exception:
             pass
 
         reason = context.get("reason") if isinstance(context, dict) else None
-        _stasharr_log("minimal", logging.INFO, f"Plugin stopped (reason={reason or 'manual'}).", context_logger=ctx_logger)
+        _skimmarr_log("minimal", logging.INFO, f"Plugin stopped (reason={reason or 'manual'}).", context_logger=ctx_logger)
         if ACTIVE_PLUGIN is self:
             ACTIVE_PLUGIN = None
 
@@ -1376,10 +1377,10 @@ class Plugin:
             for ep in next_eps:
                 urls.append(f"{dp_base}/proxy/vod/episode/{ep.uuid}")
         except Exception as e:
-            logger.debug(f"[Stasharr] Failed to resolve next episode URLs for {content_id}: {e}")
+            logger.debug(f"[Skimmarr] Failed to resolve next episode URLs for {content_id}: {e}")
         return urls
 
-    def build_streamcache_redirect_url(
+    def build_skimmarr_redirect_url(
         self,
         content_type: str,
         content_uuid: str,
@@ -1387,13 +1388,13 @@ class Plugin:
         next_urls: list = None,
     ) -> str:
         """
-        Constructs the Streamcache redirect URL:
-        http://{streamcache_base}/stream?url={encoded_dispatcharr_url}[&user={username}][&next_url={encoded_next_url}...]
-        matching the exact MD5 cache key format expected by dp2strm and Streamcache.
+        Constructs the Skimmarr redirect URL:
+        http://{skimmarr_base}/stream?url={encoded_dispatcharr_url}[&user={username}][&next_url={encoded_next_url}...]
+        matching the exact MD5 cache key format expected by dp2strm and Skimmarr.
         """
         sc_base = str(
-            self.get_setting("streamcache_base_url", "http://streamcache:8080")
-            or "http://streamcache:8080"
+            self.get_setting("skimmarr_base_url", "http://skimmarr:8080")
+            or "http://skimmarr:8080"
         ).strip().rstrip("/")
         dp_base = str(
             self.get_setting("dispatcharr_stream_url", "http://dispatcharr:9191")
@@ -1403,7 +1404,7 @@ class Plugin:
         # Build canonical Dispatcharr target URL
         target_url = f"{dp_base}/proxy/vod/{content_type}/{content_uuid}"
 
-        # URL-encode the target for Streamcache's ?url= query parameter
+        # URL-encode the target for Skimmarr's ?url= query parameter
         escaped_target = quote(target_url, safe="")
         url = f"{sc_base}/stream?url={escaped_target}"
         if username:
@@ -1427,7 +1428,7 @@ class Plugin:
             content_type = (params or {}).get("content_type") if params else None
             content_id = (params or {}).get("content_id") if params else None
             res = get_provider_capacity(content_type=content_type, content_id=content_id)
-            _stasharr_log(
+            _skimmarr_log(
                 "standard",
                 logging.INFO if res.get("status") == "ok" else logging.WARNING,
                 f"Action 'provider_capacity' completed (status={res.get('status')}): {res.get('message', '')}",
@@ -1439,25 +1440,25 @@ class Plugin:
             vod_views = self._get_vod_views_module()
             is_vod_hooked = bool(
                 vod_views is not None
-                and hasattr(vod_views, "_stasharr_orig_stream_vod")
-                and getattr(vod_views.stream_vod, "_is_stasharr_patched", False)
+                and hasattr(vod_views, "_skimmarr_orig_stream_vod")
+                and getattr(vod_views.stream_vod, "_is_skimmarr_patched", False)
             )
             proxy_utils = self._get_proxy_utils_module()
             is_utils_hooked = bool(
                 proxy_utils is not None
-                and hasattr(proxy_utils, "_stasharr_orig_get_user_active_connections")
+                and hasattr(proxy_utils, "_skimmarr_orig_get_user_active_connections")
                 and getattr(
-                    proxy_utils.get_user_active_connections, "_is_stasharr_patched", False
+                    proxy_utils.get_user_active_connections, "_is_skimmarr_patched", False
                 )
             )
 
-            sample_url = self.build_streamcache_redirect_url(
+            sample_url = self.build_skimmarr_redirect_url(
                 "movie", "00000000-0000-0000-0000-000000000000"
             )
             delivery_mode = self.get_setting("delivery_mode", "proxy")
             log_level = _active_log_level()
             enabled = self.is_enabled()
-            _stasharr_log(
+            _skimmarr_log(
                 "standard",
                 logging.INFO,
                 f"Action 'status_check': enabled={enabled}, vod_hooked={is_vod_hooked}, "
@@ -1474,15 +1475,15 @@ class Plugin:
                 "is_enabled": enabled,
                 "sample_redirect": sample_url,
                 "message": (
-                    f"Stasharr is {'active and hooked' if (enabled and is_vod_hooked) else 'DISABLED or unhooked'} "
+                    f"Skimmarr is {'active and hooked' if (enabled and is_vod_hooked) else 'DISABLED or unhooked'} "
                     f"in {delivery_mode} mode (log_level={log_level}). Sample redirect: {sample_url}"
                 ),
             }
 
-        if action == "ping_streamcache":
+        if action == "ping_skimmarr":
             sc_base = str(
-                self.get_setting("streamcache_base_url", "http://streamcache:8080")
-                or "http://streamcache:8080"
+                self.get_setting("skimmarr_base_url", "http://skimmarr:8080")
+                or "http://skimmarr:8080"
             ).strip().rstrip("/")
             ping_url = f"{sc_base}/"
             try:
@@ -1490,33 +1491,33 @@ class Plugin:
                 with urllib.request.urlopen(req, timeout=5) as resp:
                     code = resp.getcode()
             except urllib.error.HTTPError as e:
-                # Streamcache root returns 404/400 when no route matches /, which proves HTTP reachability
+                # Skimmarr root returns 404/400 when no route matches /, which proves HTTP reachability
                 code = e.code
             except Exception as e:
-                _stasharr_log(
+                _skimmarr_log(
                     "minimal",
                     logging.WARNING,
-                    f"Action 'ping_streamcache' failed for {ping_url}: {e}",
+                    f"Action 'ping_skimmarr' failed for {ping_url}: {e}",
                     context_logger=ctx_logger,
                 )
                 return {
                     "status": "error",
-                    "error": f"Streamcache unreachable at {ping_url}: {e}",
-                    "message": f"Streamcache unreachable at {ping_url}: {e}",
+                    "error": f"Skimmarr unreachable at {ping_url}: {e}",
+                    "message": f"Skimmarr unreachable at {ping_url}: {e}",
                 }
 
-            _stasharr_log(
+            _skimmarr_log(
                 "standard",
                 logging.INFO,
-                f"Action 'ping_streamcache' reached {sc_base} (HTTP {code}).",
+                f"Action 'ping_skimmarr' reached {sc_base} (HTTP {code}).",
                 context_logger=ctx_logger,
             )
             return {
                 "status": "ok",
-                "message": f"Successfully reached Streamcache at {sc_base} (HTTP {code}).",
+                "message": f"Successfully reached Skimmarr at {sc_base} (HTTP {code}).",
             }
 
-        _stasharr_log(
+        _skimmarr_log(
             "minimal",
             logging.WARNING,
             f"Action '{action}' is unknown.",

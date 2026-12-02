@@ -215,7 +215,7 @@ func probePunchHoleSupport(tmpDir string) bool {
 	if err := f.Truncate(probeSize); err != nil {
 		return false
 	}
-	if _, err := f.WriteAt([]byte("streamcache-probe"), 0); err != nil {
+	if _, err := f.WriteAt([]byte("skimmarr-probe"), 0); err != nil {
 		return false
 	}
 	return PunchHole(f.Fd(), 0, probeSize) == nil

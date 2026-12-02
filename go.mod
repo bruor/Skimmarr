@@ -1,4 +1,4 @@
-module streamcache
+module skimmarr
 
 go 1.24
 

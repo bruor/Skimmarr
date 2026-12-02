@@ -7,8 +7,15 @@ import json
 import time
 from urllib.parse import urlparse, unquote
 
+try:
+    import requests  # noqa: F401
+except ModuleNotFoundError:
+    _mock_requests = types.ModuleType("requests")
+    _mock_requests.get = MagicMock()
+    sys.modules["requests"] = _mock_requests
 
-class TestStasharrPlugin(unittest.TestCase):
+
+class TestSkimmarrPlugin(unittest.TestCase):
     def setUp(self):
         # Create mock apps.proxy.vod_proxy.views module if not present
         if "apps.proxy.vod_proxy.views" not in sys.modules:
@@ -20,8 +27,8 @@ class TestStasharrPlugin(unittest.TestCase):
             mock_vod_views = sys.modules["apps.proxy.vod_proxy.views"]
             self.orig_stream_vod_mock = MagicMock(return_value="ORIGINAL_STREAM_CALLED")
             mock_vod_views.stream_vod = self.orig_stream_vod_mock
-            if hasattr(mock_vod_views, "_stasharr_orig_stream_vod"):
-                delattr(mock_vod_views, "_stasharr_orig_stream_vod")
+            if hasattr(mock_vod_views, "_skimmarr_orig_stream_vod"):
+                delattr(mock_vod_views, "_skimmarr_orig_stream_vod")
 
         # Create mock apps.proxy.utils module if not present
         if "apps.proxy.utils" not in sys.modules:
@@ -33,8 +40,8 @@ class TestStasharrPlugin(unittest.TestCase):
             mock_proxy_utils = sys.modules["apps.proxy.utils"]
             self.orig_get_user_active_conns_mock = MagicMock(return_value=[])
             mock_proxy_utils.get_user_active_connections = self.orig_get_user_active_conns_mock
-            if hasattr(mock_proxy_utils, "_stasharr_orig_get_user_active_connections"):
-                delattr(mock_proxy_utils, "_stasharr_orig_get_user_active_connections")
+            if hasattr(mock_proxy_utils, "_skimmarr_orig_get_user_active_connections"):
+                delattr(mock_proxy_utils, "_skimmarr_orig_get_user_active_connections")
 
         # Clean up any mocked apps.plugins.models between tests
         sys.modules.pop("apps.plugins.models", None)
@@ -48,24 +55,24 @@ class TestStasharrPlugin(unittest.TestCase):
         # Restore original stream_vod in views module
         if "apps.proxy.vod_proxy.views" in sys.modules:
             mock_vod_views = sys.modules["apps.proxy.vod_proxy.views"]
-            if hasattr(mock_vod_views, "_stasharr_orig_stream_vod"):
-                mock_vod_views.stream_vod = mock_vod_views._stasharr_orig_stream_vod
-                delattr(mock_vod_views, "_stasharr_orig_stream_vod")
+            if hasattr(mock_vod_views, "_skimmarr_orig_stream_vod"):
+                mock_vod_views.stream_vod = mock_vod_views._skimmarr_orig_stream_vod
+                delattr(mock_vod_views, "_skimmarr_orig_stream_vod")
         # Restore original get_user_active_connections in utils module
         if "apps.proxy.utils" in sys.modules:
             mock_proxy_utils = sys.modules["apps.proxy.utils"]
-            if hasattr(mock_proxy_utils, "_stasharr_orig_get_user_active_connections"):
-                mock_proxy_utils.get_user_active_connections = mock_proxy_utils._stasharr_orig_get_user_active_connections
-                delattr(mock_proxy_utils, "_stasharr_orig_get_user_active_connections")
+            if hasattr(mock_proxy_utils, "_skimmarr_orig_get_user_active_connections"):
+                mock_proxy_utils.get_user_active_connections = mock_proxy_utils._skimmarr_orig_get_user_active_connections
+                delattr(mock_proxy_utils, "_skimmarr_orig_get_user_active_connections")
         sys.modules.pop("apps.plugins.models", None)
 
     def test_hook_injection(self):
         """Verify stream_vod and get_user_active_connections are wrapped and originals preserved."""
         vod_views = sys.modules["apps.proxy.vod_proxy.views"]
         proxy_utils = sys.modules["apps.proxy.utils"]
-        self.assertTrue(hasattr(vod_views, "_stasharr_orig_stream_vod"))
+        self.assertTrue(hasattr(vod_views, "_skimmarr_orig_stream_vod"))
         self.assertNotEqual(vod_views.stream_vod, self.orig_stream_vod_mock)
-        self.assertTrue(hasattr(proxy_utils, "_stasharr_orig_get_user_active_connections"))
+        self.assertTrue(hasattr(proxy_utils, "_skimmarr_orig_get_user_active_connections"))
         self.assertNotEqual(proxy_utils.get_user_active_connections, self.orig_get_user_active_conns_mock)
 
     def test_delivery_mode_default_is_proxy(self):
@@ -74,7 +81,7 @@ class TestStasharrPlugin(unittest.TestCase):
         self.assertEqual(self.plugin.get_setting("delivery_mode"), "proxy")
 
     def test_xc_movie_redirection(self):
-        """Verify XC movie requests are intercepted and redirected to Streamcache in redirect mode."""
+        """Verify XC movie requests are intercepted and redirected to Skimmarr in redirect mode."""
         vod_views = sys.modules["apps.proxy.vod_proxy.views"]
 
         req = MagicMock()
@@ -86,7 +93,7 @@ class TestStasharrPlugin(unittest.TestCase):
         self.plugin._cached_settings = {
             "enabled": True,
             "delivery_mode": "redirect",
-            "streamcache_base_url": "https://streamcache.domain.ca",
+            "skimmarr_base_url": "https://skimmarr.domain.ca",
             "dispatcharr_stream_url": "https://dp.domain.ca",
         }
 
@@ -99,13 +106,13 @@ class TestStasharrPlugin(unittest.TestCase):
         self.assertEqual(resp.status_code, 302)
         location = resp["Location"]
 
-        # Expected target URL embedded in Streamcache ?url= query parameter
-        self.assertTrue(location.startswith("https://streamcache.domain.ca/stream?url="))
+        # Expected target URL embedded in Skimmarr ?url= query parameter
+        self.assertTrue(location.startswith("https://skimmarr.domain.ca/stream?url="))
         extracted_url = unquote(location.split("url=")[1])
         self.assertEqual(extracted_url, "https://dp.domain.ca/proxy/vod/movie/movie-uuid-999")
 
     def test_xc_series_episode_redirection(self):
-        """Verify XC episode requests are intercepted and redirected to Streamcache in redirect mode."""
+        """Verify XC episode requests are intercepted and redirected to Skimmarr in redirect mode."""
         vod_views = sys.modules["apps.proxy.vod_proxy.views"]
 
         req = MagicMock()
@@ -117,7 +124,7 @@ class TestStasharrPlugin(unittest.TestCase):
         self.plugin._cached_settings = {
             "enabled": True,
             "delivery_mode": "redirect",
-            "streamcache_base_url": "https://streamcache.domain.ca",
+            "skimmarr_base_url": "https://skimmarr.domain.ca",
             "dispatcharr_stream_url": "https://dp.domain.ca",
         }
 
@@ -143,7 +150,7 @@ class TestStasharrPlugin(unittest.TestCase):
 
         self.plugin._cached_settings = {
             "delivery_mode": "redirect",
-            "streamcache_base_url": "https://streamcache.domain.ca",
+            "skimmarr_base_url": "https://skimmarr.domain.ca",
             "dispatcharr_stream_url": "https://dp.domain.ca",
             "prehydrate_count": 2,
         }
@@ -174,7 +181,7 @@ class TestStasharrPlugin(unittest.TestCase):
         self.plugin._cached_settings = {
             "enabled": True,
             "delivery_mode": "proxy",
-            "streamcache_base_url": "http://streamcache:8080",
+            "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "http://dispatcharr:9191",
         }
 
@@ -197,7 +204,7 @@ class TestStasharrPlugin(unittest.TestCase):
             call_kwargs = mock_get.call_args[1]
 
             # Upstream URL check
-            self.assertTrue(call_url.startswith("http://streamcache:8080/stream?url="))
+            self.assertTrue(call_url.startswith("http://skimmarr:8080/stream?url="))
             extracted_url = unquote(call_url.split("url=")[1])
             self.assertEqual(extracted_url, "http://dispatcharr:9191/proxy/vod/movie/movie-uuid-999")
 
@@ -241,7 +248,7 @@ class TestStasharrPlugin(unittest.TestCase):
         self.plugin._cached_settings = {
             "enabled": True,
             "delivery_mode": "proxy",
-            "streamcache_base_url": "http://streamcache:8080",
+            "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "http://dispatcharr:9191",
         }
 
@@ -304,7 +311,7 @@ class TestStasharrPlugin(unittest.TestCase):
         self.plugin._cached_settings = {
             "enabled": True,
             "delivery_mode": "proxy",
-            "streamcache_base_url": "http://streamcache:8080",
+            "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "http://dispatcharr:9191",
         }
 
@@ -326,7 +333,7 @@ class TestStasharrPlugin(unittest.TestCase):
 
         self.plugin._cached_settings = {
             "enabled": True,
-            "streamcache_base_url": "http://streamcache:8080",
+            "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "http://dispatcharr:9191",
             # delivery_mode omitted to test default fallback
         }
@@ -361,7 +368,7 @@ class TestStasharrPlugin(unittest.TestCase):
         self.plugin._cached_settings = {
             "enabled": True,
             "delivery_mode": "redirect",
-            "streamcache_base_url": "http://streamcache:8080",
+            "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "http://dispatcharr:9191",
         }
 
@@ -390,7 +397,7 @@ class TestStasharrPlugin(unittest.TestCase):
         self.plugin._cached_settings = {
             "enabled": True,
             "delivery_mode": "redirect",
-            "streamcache_base_url": "http://streamcache:8080",
+            "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "http://dispatcharr:9191",
         }
 
@@ -428,7 +435,7 @@ class TestStasharrPlugin(unittest.TestCase):
         self.plugin._cached_settings = {
             "enabled": True,
             "delivery_mode": "redirect",
-            "streamcache_base_url": "http://streamcache:8080",
+            "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "http://dispatcharr:9191",
         }
 
@@ -437,7 +444,7 @@ class TestStasharrPlugin(unittest.TestCase):
             {"media_id": "live-channel-1", "client_id": "c1", "connected_at": time.time(), "type": "live"}
         ]
 
-        # 0 sessions in Streamcache
+        # 0 sessions in Skimmarr
         mock_resp = MagicMock()
         mock_resp.status_code = 200
         mock_resp.json.return_value = []
@@ -448,9 +455,9 @@ class TestStasharrPlugin(unittest.TestCase):
             self.assertEqual(resp.status_code, 302)
             self.assertTrue(resp["Location"].endswith("&user=alice"))
 
-    def test_get_user_active_connections_merges_streamcache_sessions(self):
+    def test_get_user_active_connections_merges_skimmarr_sessions(self):
         """
-        Verify get_user_active_connections merges active sessions from Streamcache
+        Verify get_user_active_connections merges active sessions from Skimmarr
         when delivery_mode is 'redirect', with 2-second caching.
         """
         proxy_utils = sys.modules["apps.proxy.utils"]
@@ -458,7 +465,7 @@ class TestStasharrPlugin(unittest.TestCase):
         self.plugin._cached_settings = {
             "enabled": True,
             "delivery_mode": "redirect",
-            "streamcache_base_url": "http://streamcache:8080",
+            "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "http://dispatcharr:9191",
         }
 
@@ -483,7 +490,7 @@ class TestStasharrPlugin(unittest.TestCase):
 
             # Check HTTP call was made
             mock_get.assert_called_once_with(
-                "http://streamcache:8080/api/sessions?user=charlie",
+                "http://skimmarr:8080/api/sessions?user=charlie",
                 timeout=2,
             )
 
@@ -501,14 +508,14 @@ class TestStasharrPlugin(unittest.TestCase):
             mock_get.assert_not_called()
             self.assertEqual(len(conns_cached), 2)
 
-    def test_get_user_active_connections_in_proxy_mode_does_not_query_streamcache(self):
-        """Verify get_user_active_connections does NOT query Streamcache in proxy mode."""
+    def test_get_user_active_connections_in_proxy_mode_does_not_query_skimmarr(self):
+        """Verify get_user_active_connections does NOT query Skimmarr in proxy mode."""
         proxy_utils = sys.modules["apps.proxy.utils"]
 
         self.plugin._cached_settings = {
             "enabled": True,
             "delivery_mode": "proxy",
-            "streamcache_base_url": "http://streamcache:8080",
+            "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "http://dispatcharr:9191",
         }
 
@@ -523,25 +530,25 @@ class TestStasharrPlugin(unittest.TestCase):
             self.assertEqual(len(conns), 1)
             self.assertEqual(conns[0]["media_id"], "chan-99")
 
-    def test_streamcache_md5_cache_key_compatibility(self):
+    def test_skimmarr_md5_cache_key_compatibility(self):
         """
-        Verify that Streamcache's MD5 algorithm yields the exact same cache key
-        for URLs generated by Stasharr (without ?api_key=) as it does for dp2strm (with ?api_key=).
+        Verify that Skimmarr's MD5 algorithm yields the exact same cache key
+        for URLs generated by Skimmarr (without ?api_key=) as it does for dp2strm (with ?api_key=).
         """
         self.plugin._cached_settings = {
-            "streamcache_base_url": "https://streamcache.domain.ca",
+            "skimmarr_base_url": "https://skimmarr.domain.ca",
             "dispatcharr_stream_url": "https://dp.domain.ca",
         }
 
-        redirect_url = self.plugin.build_streamcache_redirect_url("movie", "uuid-777")
+        redirect_url = self.plugin.build_skimmarr_redirect_url("movie", "uuid-777")
         extracted_target = unquote(redirect_url.split("url=")[1])
 
-        # Simulate Streamcache's getCacheKeyAndExt logic:
+        # Simulate Skimmarr's getCacheKeyAndExt logic:
         # cleanURL := parsed.Scheme + "://" + parsed.Host + parsed.Path
         # key := md5(cleanURL)
-        parsed_stasharr = urlparse(extracted_target)
-        clean_stasharr_url = f"{parsed_stasharr.scheme}://{parsed_stasharr.netloc}{parsed_stasharr.path}"
-        stasharr_md5 = hashlib.md5(clean_stasharr_url.encode("utf-8")).hexdigest()
+        parsed_skimmarr = urlparse(extracted_target)
+        clean_skimmarr_url = f"{parsed_skimmarr.scheme}://{parsed_skimmarr.netloc}{parsed_skimmarr.path}"
+        skimmarr_md5 = hashlib.md5(clean_skimmarr_url.encode("utf-8")).hexdigest()
 
         # Simulate dp2strm target URL (which includes ?api_key=...)
         dp2strm_target = "https://dp.domain.ca/proxy/vod/movie/uuid-777?api_key=some-secret-key"
@@ -549,12 +556,12 @@ class TestStasharrPlugin(unittest.TestCase):
         clean_dp2strm_url = f"{parsed_dp2strm.scheme}://{parsed_dp2strm.netloc}{parsed_dp2strm.path}"
         dp2strm_md5 = hashlib.md5(clean_dp2strm_url.encode("utf-8")).hexdigest()
 
-        self.assertEqual(stasharr_md5, dp2strm_md5)
+        self.assertEqual(skimmarr_md5, dp2strm_md5)
 
     def test_internal_playback_route_not_redirected(self):
         """
         Verify internal routes (/proxy/vod/...) are NEVER redirected.
-        This ensures Streamcache can pull from Dispatcharr on a cache miss without looping.
+        This ensures Skimmarr can pull from Dispatcharr on a cache miss without looping.
         """
         vod_views = sys.modules["apps.proxy.vod_proxy.views"]
 
@@ -597,7 +604,7 @@ class TestStasharrPlugin(unittest.TestCase):
         mock_config.settings = {
             "enabled": True,
             "delivery_mode": "redirect",
-            "streamcache_base_url": "http://old-cache:8080",
+            "skimmarr_base_url": "http://old-cache:8080",
             "dispatcharr_stream_url": "http://old-dp:9191",
         }
 
@@ -620,7 +627,7 @@ class TestStasharrPlugin(unittest.TestCase):
         mock_config.settings = {
             "enabled": True,
             "delivery_mode": "redirect",
-            "streamcache_base_url": "http://new-cache:8080",
+            "skimmarr_base_url": "http://new-cache:8080",
             "dispatcharr_stream_url": "http://new-dp:9191",
         }
 
@@ -643,7 +650,7 @@ class TestStasharrPlugin(unittest.TestCase):
         self.assertIsNone(self.plugin_mod.ACTIVE_PLUGIN)
 
     def test_proxy_mode_upstream_error_fallback(self):
-        """Verify proxy mode falls back to orig_stream_vod if Streamcache connection fails."""
+        """Verify proxy mode falls back to orig_stream_vod if Skimmarr connection fails."""
         vod_views = sys.modules["apps.proxy.vod_proxy.views"]
 
         req = MagicMock()
@@ -655,11 +662,11 @@ class TestStasharrPlugin(unittest.TestCase):
         self.plugin._cached_settings = {
             "enabled": True,
             "delivery_mode": "proxy",
-            "streamcache_base_url": "http://streamcache:8080",
+            "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "http://dispatcharr:9191",
         }
 
-        with patch("requests.get", side_effect=Exception("Streamcache connection failed")):
+        with patch("requests.get", side_effect=Exception("Skimmarr connection failed")):
             res = vod_views.stream_vod(req, "movie", "movie-uuid-999")
             self.orig_stream_vod_mock.assert_called_once()
             self.assertEqual(res, "ORIGINAL_STREAM_CALLED")
@@ -682,7 +689,7 @@ class TestStasharrPlugin(unittest.TestCase):
         self.plugin._cached_settings = {
             "enabled": True,
             "delivery_mode": "redirect",
-            "streamcache_base_url": "http://streamcache:8080",
+            "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "http://dispatcharr:9191",
         }
 
@@ -692,8 +699,8 @@ class TestStasharrPlugin(unittest.TestCase):
         self.assertTrue(resp["Location"].endswith("&user=david"))
         self.assertEqual(self.plugin._user_cache.get(99), "david")
 
-    def test_redirect_mode_limit_exceeded_via_streamcache_sessions(self):
-        """Verify redirect mode detects stream limit exceeded when active session is in Streamcache."""
+    def test_redirect_mode_limit_exceeded_via_skimmarr_sessions(self):
+        """Verify redirect mode detects stream limit exceeded when active session is in Skimmarr."""
         vod_views = sys.modules["apps.proxy.vod_proxy.views"]
 
         req = MagicMock()
@@ -710,14 +717,14 @@ class TestStasharrPlugin(unittest.TestCase):
         self.plugin._cached_settings = {
             "enabled": True,
             "delivery_mode": "redirect",
-            "streamcache_base_url": "http://streamcache:8080",
+            "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "http://dispatcharr:9191",
         }
 
         # Dispatcharr has 0 active connections
         self.orig_get_user_active_conns_mock.return_value = []
 
-        # Streamcache has 1 active session
+        # Skimmarr has 1 active session
         mock_resp = MagicMock()
         mock_resp.status_code = 200
         mock_resp.json.return_value = {
@@ -743,9 +750,9 @@ class TestStasharrPlugin(unittest.TestCase):
         self.assertEqual(result["delivery_mode"], "proxy")
         self.assertIn("active and hooked", result["message"])
 
-    def test_build_streamcache_redirect_url_with_next_urls(self):
-        """Verify build_streamcache_redirect_url correctly appends &next_url= parameters."""
-        url = self.plugin.build_streamcache_redirect_url(
+    def test_build_skimmarr_redirect_url_with_next_urls(self):
+        """Verify build_skimmarr_redirect_url correctly appends &next_url= parameters."""
+        url = self.plugin.build_skimmarr_redirect_url(
             "episode",
             "ep-uuid-1",
             username="alice",
@@ -1128,14 +1135,14 @@ class TestStasharrPlugin(unittest.TestCase):
         with patch.dict(sys.modules, {"dispatcharr.urls": mock_urls_mod}):
             self.plugin._inject_hooks()
             route_names = [getattr(p, "name", None) for p in mock_urls_mod.urlpatterns]
-            self.assertIn("stasharr_provider_capacity", route_names)
+            self.assertIn("skimmarr_provider_capacity", route_names)
 
             # Test stop cleans it up in place without rebinding urlpatterns
             urlpatterns_id = id(mock_urls_mod.urlpatterns)
             self.plugin.stop()
             self.assertEqual(id(mock_urls_mod.urlpatterns), urlpatterns_id)
             route_names_after = [getattr(p, "name", None) for p in mock_urls_mod.urlpatterns]
-            self.assertNotIn("stasharr_provider_capacity", route_names_after)
+            self.assertNotIn("skimmarr_provider_capacity", route_names_after)
 
     def test_plugin_manifest_v2_and_version_sync(self):
         """Verify plugin.json declares manifest_version=2, required capabilities, and matches Plugin.version."""
@@ -1146,7 +1153,10 @@ class TestStasharrPlugin(unittest.TestCase):
             manifest = json.load(f)
 
         self.assertEqual(manifest.get("manifest_version"), 2)
+        self.assertEqual(manifest.get("name"), "Skimmarr")
+        self.assertEqual(manifest.get("name"), self.plugin.name)
         self.assertEqual(manifest.get("version"), self.plugin.version)
+        self.assertEqual(manifest.get("help_url"), self.plugin.help_url)
         caps = set(manifest.get("capabilities", []))
         self.assertTrue({"outbound_network", "proxy_internals", "user_data"}.issubset(caps))
 
@@ -1165,7 +1175,7 @@ class TestStasharrPlugin(unittest.TestCase):
         self.plugin._cached_settings = {
             "enabled": True,
             "delivery_mode": "proxy",
-            "streamcache_base_url": "http://streamcache:8080",
+            "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "http://dispatcharr:9191",
         }
 
@@ -1214,7 +1224,7 @@ class TestStasharrPlugin(unittest.TestCase):
         self.plugin._cached_settings = {
             "enabled": True,
             "delivery_mode": "proxy",
-            "streamcache_base_url": "http://streamcache:8080",
+            "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "http://dispatcharr:9191",
         }
 
@@ -1238,7 +1248,7 @@ class TestStasharrPlugin(unittest.TestCase):
         self.assertEqual(mock_redis.hset.call_args[0][0], "vod_persistent_connection:pos_sess_99")
 
     def test_get_provider_capacity_skips_idle_vod_sessions(self):
-        """Verify idle Redis hashes with active_streams=0 are skipped while active=1 Stasharr sessions count."""
+        """Verify idle Redis hashes with active_streams=0 are skipped while active=1 Skimmarr sessions count."""
         mock_m3u_mod = types.ModuleType("apps.m3u.models")
         mock_account_cls = MagicMock()
         mock_m3u_mod.M3UAccount = mock_account_cls
@@ -1252,7 +1262,7 @@ class TestStasharrPlugin(unittest.TestCase):
         mock_redis_client.get.return_value = b"1"
         mock_redis_client.scan_iter.side_effect = lambda match=None, count=None: iter(
             [
-                "vod_persistent_connection:stasharr_active",
+                "vod_persistent_connection:skimmarr_active",
                 "vod_persistent_connection:dispatcharr_idle",
                 "vod_persistent_connection:dispatcharr_active",
             ]
@@ -1260,7 +1270,7 @@ class TestStasharrPlugin(unittest.TestCase):
         )
 
         hashes = {
-            "vod_persistent_connection:stasharr_active": {"active_streams": b"1"},
+            "vod_persistent_connection:skimmarr_active": {"active_streams": b"1"},
             "vod_persistent_connection:dispatcharr_idle": {"active_streams": b"0", "m3u_profile_id": b"10"},
             "vod_persistent_connection:dispatcharr_active": {"active_streams": b"1", "m3u_profile_id": b"10"},
         }
@@ -1309,7 +1319,7 @@ class TestStasharrPlugin(unittest.TestCase):
             "enabled": True,
             "delivery_mode": "redirect",
             "log_level": "minimal",
-            "streamcache_base_url": "http://streamcache:8080",
+            "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "http://dispatcharr:9191",
         }
         with self.assertLogs(self.plugin_mod.logger, level="DEBUG") as cm_min:
@@ -1347,10 +1357,10 @@ class TestStasharrPlugin(unittest.TestCase):
         with self.assertLogs(self.plugin_mod.logger, level="INFO") as cm_verb:
             vod_views.stream_vod(req_internal, "movie", "movie-uuid-999")
             vod_views.stream_vod(req_head, "episode", "ep-uuid-2")
-            with patch.object(self.plugin, "get_streamcache_sessions", return_value=[{"key": "k1", "id": "c1"}]):
+            with patch.object(self.plugin, "get_skimmarr_sessions", return_value=[{"key": "k1", "id": "c1"}]):
                 proxy_utils.get_user_active_connections(5)
         verb_text = "\n".join(cm_verb.output)
-        self.assertIn("[Stasharr][verbose] Passthrough to Dispatcharr default stream_vod", verb_text)
+        self.assertIn("[Skimmarr][verbose] Passthrough to Dispatcharr default stream_vod", verb_text)
         self.assertIn("loop avoidance", verb_text)
         self.assertIn("Skipped episode prehydration for episode/ep-uuid-2 (method=HEAD probe)", verb_text)
         self.assertIn("Augmented get_user_active_connections for user=alice", verb_text)
@@ -1364,7 +1374,7 @@ class TestStasharrPlugin(unittest.TestCase):
         self.assertEqual(res["status"], "ok")
         ctx_logger.log.assert_called_once()
         logged_msg = ctx_logger.log.call_args[0][1]
-        self.assertIn("[Stasharr]", logged_msg)
+        self.assertIn("[Skimmarr]", logged_msg)
         self.assertIn("Action 'status_check'", logged_msg)
 
 

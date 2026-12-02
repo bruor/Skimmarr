@@ -133,11 +133,11 @@ func TestPhase1ConfigAndTopologyAutoDetection(t *testing.T) {
 
 	// Custom STATE_DIR, CACHE_MAX_ITEM_PCT bounds, NAS_SEQUENTIAL_STAGE validation
 	clearPhase0ConfigEnv(t)
-	t.Setenv("STATE_DIR", "/var/lib/streamcache")
+	t.Setenv("STATE_DIR", "/var/lib/skimmarr")
 	t.Setenv("CACHE_MAX_ITEM_PCT", "0")
 	t.Setenv("NAS_SEQUENTIAL_STAGE", "bogus")
 	cfg = parseConfigFromEnv()
-	if cfg.GetStateDir() != "/var/lib/streamcache" {
+	if cfg.GetStateDir() != "/var/lib/skimmarr" {
 		t.Errorf("Expected explicit STATE_DIR, got %q", cfg.GetStateDir())
 	}
 	if cfg.GetCacheMaxItemPct() != 0 {

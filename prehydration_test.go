@@ -80,7 +80,7 @@ func TestPrehydrationCapacityThresholds(t *testing.T) {
 		t.Fatalf("Expected ShouldYieldPrehydration=true when available=0 < reservation=1")
 	}
 
-	// 4. Stasharr capacity unavailable / unconfigured fallback mode:
+	// 4. Skimmarr capacity unavailable / unconfigured fallback mode:
 	pm.latestCapacity = &ProviderCapacityReport{
 		Status: "unavailable",
 	}
@@ -288,10 +288,10 @@ func TestCompletionGatedChaining(t *testing.T) {
 	}
 }
 
-func TestStasharrCapacityPollIntegration(t *testing.T) {
-	// Create mock Stasharr HTTP server
-	mockStasharr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/plugins/stasharr/provider-capacity" {
+func TestSkimmarrCapacityPollIntegration(t *testing.T) {
+	// Create mock Skimmarr HTTP server
+	mockSkimmarr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/plugins/skimmarr/provider-capacity" {
 			http.NotFound(w, r)
 			return
 		}
@@ -314,10 +314,10 @@ func TestStasharrCapacityPollIntegration(t *testing.T) {
 			]
 		}`, time.Now().Unix())
 	}))
-	defer mockStasharr.Close()
+	defer mockSkimmarr.Close()
 
 	oldURL := GlobalConfig.GetDispatcharrURL()
-	GlobalConfig.SetDispatcharrURL(mockStasharr.URL)
+	GlobalConfig.SetDispatcharrURL(mockSkimmarr.URL)
 	defer GlobalConfig.SetDispatcharrURL(oldURL)
 
 	pm := &PrehydrationManager{
@@ -2009,7 +2009,7 @@ func TestYieldOnlyForActivePlayback(t *testing.T) {
 	fsPre.WriterActive = true
 	fsPre.Lock.Unlock()
 
-	// Scenario 3: Available=0, LiveStreams=0, but an active VOD playback client is connected in Streamcache.
+	// Scenario 3: Available=0, LiveStreams=0, but an active VOD playback client is connected in Skimmarr.
 	// Prehydration MUST yield to protect active VOD client!
 	fsVOD := &FileCacheState{
 		Key:            "vod_live.mkv",
@@ -2756,7 +2756,7 @@ func TestDashboardPayloadUpstreamAndCapacityAccounting(t *testing.T) {
 		t.Fatalf("Expected active_vod_upstream == 2 (1 worker + 1 probe), got %v", dataWithProbe["active_vod_upstream"])
 	}
 
-	// 3. With Stasharr capacity report
+	// 3. With Skimmarr capacity report
 	vodStreams := 0
 	vodClients := 3
 	liveStreams := 1

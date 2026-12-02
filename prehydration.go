@@ -162,7 +162,7 @@ func (pm *PrehydrationManager) pollCapacityOnce() {
 		return
 	}
 
-	pollURL := fmt.Sprintf("%s/plugins/stasharr/provider-capacity", baseURL)
+	pollURL := fmt.Sprintf("%s/plugins/skimmarr/provider-capacity", baseURL)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
@@ -189,7 +189,7 @@ func (pm *PrehydrationManager) pollCapacityOnce() {
 		pm.latestCapacity = &ProviderCapacityReport{
 			Status:    "unavailable",
 			Timestamp: time.Now().Unix(),
-			Error:     fmt.Sprintf("HTTP %d from Stasharr", resp.StatusCode),
+			Error:     fmt.Sprintf("HTTP %d from Skimmarr", resp.StatusCode),
 		}
 		pm.mu.Unlock()
 		return
@@ -452,7 +452,7 @@ func (pm *PrehydrationManager) CanStartPrehydration(targetURL string) bool {
 	startedSincePoll := pm.prehydrationsStartedSinceLastPoll
 	pm.mu.RUnlock()
 
-	// If Stasharr capacity is unavailable or unconfigured, fallback to reactive mode:
+	// If Skimmarr capacity is unavailable or unconfigured, fallback to reactive mode:
 	// allow 1 prehydration concurrently, yielding on 503
 	if report == nil || report.Status != "ok" {
 		pm.mu.RLock()
@@ -502,7 +502,7 @@ func (pm *PrehydrationManager) ShouldYieldPrehydration(targetURL string) bool {
 		return false
 	}
 
-	// Check if active playback sessions exist (Live TV/Timeshift in Dispatcharr or active VOD clients in Streamcache)
+	// Check if active playback sessions exist (Live TV/Timeshift in Dispatcharr or active VOD clients in Skimmarr)
 	hasActivePlayback := false
 	if report.LiveStreams == nil {
 		// Legacy / mock report where live stream breakdown was not provided
@@ -577,7 +577,7 @@ func (pm *PrehydrationManager) checkYieldConditions() {
 	}
 
 	// Only yield if real human playback is competing for capacity:
-	// If live streams/clients are active, or an active VOD client is playing in Streamcache,
+	// If live streams/clients are active, or an active VOD client is playing in Skimmarr,
 	// or if the capacity report does not specify live breakdown (legacy/fallback).
 	hasActivePlayback := (!hasExplicitLiveStreams) || liveStreams > 0 || liveClients > 0 || hasActiveVODPlayback
 	if !hasActivePlayback {

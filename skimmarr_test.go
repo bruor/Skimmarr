@@ -4838,7 +4838,7 @@ func TestClientAddrForwardedHeaders(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, "http://streamcache.local/stream", nil)
+			req := httptest.NewRequest(http.MethodGet, "http://skimmarr.local/stream", nil)
 			req.RemoteAddr = tc.remoteAddr
 			if tc.xff != "" {
 				req.Header.Set("X-Forwarded-For", tc.xff)
@@ -4873,7 +4873,7 @@ func TestClientAddrForwardedHeaders(t *testing.T) {
 	}()
 
 	state := NewFileCacheState("forwarded_test.mkv", "http://origin/forwarded_test.mkv", "/tmp/x", "/tmp/x.part", "/tmp/x.json", "video/x-matroska", "", "", 1024*1024)
-	req := httptest.NewRequest(http.MethodGet, "http://streamcache.local/stream", nil)
+	req := httptest.NewRequest(http.MethodGet, "http://skimmarr.local/stream", nil)
 	req.RemoteAddr = "172.20.0.2:37616"
 	req.Header.Set("X-Forwarded-For", "192.168.1.50")
 	req.Header.Set("User-Agent", "Lavf/59.27.100")

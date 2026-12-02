@@ -1,7 +1,7 @@
 # Compiled binaries & build output
-streamcache
-streamcache.exe
-streamcache.test
+skimmarr
+skimmarr.exe
+skimmarr.test
 *.exe
 *.exe~
 *.dll

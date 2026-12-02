@@ -1,7 +1,7 @@
 # Cloned reference repositories (for local dev & analysis)
 /dispatcharr/
 /dp2strm/
-/streamcache/
+/skimmarr/
 
 # Python artifacts
 __pycache__/

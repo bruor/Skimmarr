@@ -1,18 +1,18 @@
 services:
-  streamcache:
+  skimmarr:
     build:
-      context: https://github.com/bruor/streamcache.git#main
-    container_name: streamcache
+      context: https://github.com/bruor/Skimmarr.git#main
+    container_name: skimmarr
     restart: unless-stopped
     ports:
       - "8080:8080"
     volumes:
       # Persistent L1 cache storage (`CACHE_DIR`): mount your local disk or NAS share here for `disk` / `hybrid` mode.
       # TIP: When backing CACHE_DIR with an NFS or SMB/CIFS NAS share, mount with `soft` (e.g. `soft,timeo=30` for NFS) so unreachable mounts recover instead of hanging processes in D-state.
-      - ./cache:/var/cache/streamcache/files
+      - ./cache:/var/cache/skimmarr/files
       # Active scratch storage (`TMP_DIR`): DO NOT disable or remove this mount!
       # Keeping TMP_DIR on a native host SSD/NVMe filesystem ensures fast random writes and `fallocate(FALLOC_FL_PUNCH_HOLE)` support, preventing scratch I/O from bloating Docker container layers (`/var/lib/docker`/`docker.img`).
-      - ./tmp:/var/cache/streamcache/tmp
+      - ./tmp:/var/cache/skimmarr/tmp
     environment:
       # --- Server & Access ---
       - PORT=8080
@@ -21,9 +21,9 @@ services:
 
       # --- Storage Topology & Directories ---
       - STORAGE_BACKEND=disk # Valid options: tmp, disk, s3, hybrid
-      - CACHE_DIR=/var/cache/streamcache/files
-      - TMP_DIR=/var/cache/streamcache/tmp
-      # - STATE_DIR=/var/cache/streamcache/tmp/state
+      - CACHE_DIR=/var/cache/skimmarr/files
+      - TMP_DIR=/var/cache/skimmarr/tmp
+      # - STATE_DIR=/var/cache/skimmarr/tmp/state
       # - NAS_SEQUENTIAL_STAGE=auto # Valid options: auto, true, false
 
       # --- Scratch Budget & In-Memory Writeback ---
@@ -48,7 +48,7 @@ services:
 
       # --- S3 Storage Backend (`STORAGE_BACKEND=s3` or `hybrid`) ---
       # - S3_ENDPOINT=https://s3.us-east-1.amazonaws.com
-      # - S3_BUCKET=streamcache
+      # - S3_BUCKET=skimmarr
       # - S3_REGION=us-east-1
       # - S3_ACCESS_KEY=your-access-key
       # - S3_SECRET_KEY=your-secret-key

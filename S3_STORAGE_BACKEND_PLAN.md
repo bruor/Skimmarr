@@ -1,14 +1,14 @@
-# Streamcache S3 Storage Backend - Architecture & Implementation Plan
+# Skimmarr S3 Storage Backend - Architecture & Implementation Plan
 
 > **Status**: Future Potential Feature / Design Proposal  
 > **Target Backends**: OVHcloud Object Storage, AWS S3, Cloudflare R2, MinIO, Ceph, Backblaze B2  
-> **Author**: Streamcache Engineering & Architecture Speculation
+> **Author**: Skimmarr Engineering & Architecture Speculation
 
 ---
 
 ## 1. Executive Summary
 
-Streamcache's primary deployment model currently persists fully cached VOD files to local POSIX disk storage. However, high-bitrate Video-on-Demand (such as **4K/UHD remuxes ranging from 40 GB to 80+ GB**) presents a major challenge when running on lightweight VPS instances or appliances with limited NVMe/SSD space (e.g., 20–40 GB total free space).
+Skimmarr's primary deployment model currently persists fully cached VOD files to local POSIX disk storage. However, high-bitrate Video-on-Demand (such as **4K/UHD remuxes ranging from 40 GB to 80+ GB**) presents a major challenge when running on lightweight VPS instances or appliances with limited NVMe/SSD space (e.g., 20–40 GB total free space).
 
 This document outlines the architectural plan to introduce a **pluggable S3-compatible storage backend** that:
 1. **Caps local scratch disk consumption to 2–4 GB**, regardless of whether the media file is 2 GB or 100 GB.
@@ -25,7 +25,7 @@ This document outlines the architectural plan to introduce a **pluggable S3-comp
 flowchart TD
     Origin["Upstream Origin CDN (IPTV Provider)"]
 
-    subgraph Proxy ["Streamcache Proxy Node"]
+    subgraph Proxy ["Skimmarr Proxy Node"]
         Coordinator["Upstream Multi-Worker Coordinator"]
         Scratch["Local Scratch Window (Capped at 2-4 GB)"]
         Reader["Multi-Tier CacheReader"]
@@ -71,7 +71,7 @@ flowchart TD
 
 ## 3. Multi-Viewer & Starvation Dynamics
 
-A core requirement of Streamcache is preventing redundant upstream connections to the IPTV provider. The S3 backend must handle multiple concurrent viewers at disparate playback offsets without breaking this guarantee:
+A core requirement of Skimmarr is preventing redundant upstream connections to the IPTV provider. The S3 backend must handle multiple concurrent viewers at disparate playback offsets without breaking this guarantee:
 
 ### Case Study: Viewer 1 at 80%, Viewer 2 at 0%
 1. **Viewer 1 (Leading Player at 80%)**:
@@ -86,7 +86,7 @@ A core requirement of Streamcache is preventing redundant upstream connections t
    - **Zero Local Disk Usage**: The proxy streams `chunk_0000.bin` directly from OVH S3 through a small in-memory buffer (e.g. 4–8 MB in RAM) straight into Viewer 2's HTTP response.
 3. **Viewer 3 (Seeking Ahead to 95%)**:
    - If Viewer 3 seeks beyond Viewer 1, they starve for un-downloaded bytes.
-   - Streamcache's existing Starvation Scheduler ([coordinator.go](coordinator.go)) detects starvation and leapfrogs upstream download workers to fetch the 95% range immediately into local scratch.
+   - Skimmarr's existing Starvation Scheduler ([coordinator.go](coordinator.go)) detects starvation and leapfrogs upstream download workers to fetch the 95% range immediately into local scratch.
 
 ---
 
@@ -97,7 +97,7 @@ When the last byte of the 60+ GB file finishes downloading:
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Coord as Streamcache Coordinator
+    participant Coord as Skimmarr Coordinator
     participant S3 as OVH S3 Storage Cluster
 
     Note over Coord,S3: All 938 chunks (60 GB) are uploaded to S3
@@ -138,7 +138,7 @@ Revalidation follows the principle that **the upstream IPTV provider is the sour
    - To avoid adding 15–30 ms of S3 `HeadObject` latency on every player request, metadata is cached in RAM.
    - While `time.Since(LastValidated) < CACHE_REVALIDATE_INTERVAL`, hits are served immediately from S3.
 3. **Expired Probe Flow**:
-   - When the validation interval expires, Streamcache probes the **upstream origin** (`If-None-Match: <etag>`, `If-Modified-Since: <last_mod>`, or `Range: bytes=0-0`).
+   - When the validation interval expires, Skimmarr probes the **upstream origin** (`If-None-Match: <etag>`, `If-Modified-Since: <last_mod>`, or `Range: bytes=0-0`).
    - **304 Not Modified**: S3 object is fresh. Update `LastValidated` in S3 metadata via `CopyObject` (metadata replace). Zero media bytes transferred.
    - **Media Changed (200 / 206 with new ETag or Size)**: Evict/delete the stale S3 object, allocate local scratch, and re-hydrate the new stream.
    - **Origin Deleted (404 / 410)**: Delete the S3 object to reclaim bucket storage, and cache a failure tombstone.

@@ -11,7 +11,7 @@ RUN go mod download
 COPY . .
 
 # Compile static binary for Linux
-RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -o streamcache .
+RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -o skimmarr .
 
 # Stage 2: Final minimal runtime image
 FROM alpine:latest
@@ -20,7 +20,7 @@ RUN apk --no-cache add ca-certificates tzdata
 WORKDIR /app
 
 # Copy binary from builder
-COPY --from=builder /app/streamcache .
+COPY --from=builder /app/skimmarr .
 
 # Copy static assets (HTML dashboard)
 COPY --from=builder /app/web ./web
@@ -30,7 +30,7 @@ EXPOSE 8080
 
 # Set standard environment variables (can be overridden in docker-compose)
 ENV PORT=8080
-ENV CACHE_DIR=/var/cache/streamcache/files
-ENV TMP_DIR=/var/cache/streamcache/tmp
+ENV CACHE_DIR=/var/cache/skimmarr/files
+ENV TMP_DIR=/var/cache/skimmarr/tmp
 
-CMD ["./streamcache"]
+CMD ["./skimmarr"]
