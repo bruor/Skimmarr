@@ -1,0 +1,25 @@
+# Cloned reference repositories (for local dev & analysis)
+/dispatcharr/
+/dp2strm/
+/streamcache/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+.venv/
+
+# Testing & coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Release archives
+*.zip
+*.zip.sha256
+dist/
+build/

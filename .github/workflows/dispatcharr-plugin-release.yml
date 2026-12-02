@@ -1,0 +1,82 @@
+name: Dispatcharr Plugin Release
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'integrations/dispatcharr/**'
+      - '.github/workflows/dispatcharr-plugin-release.yml'
+    tags:
+      - 'plugin-v*'
+  pull_request:
+    paths:
+      - 'integrations/dispatcharr/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: integrations/dispatcharr
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install test dependencies
+        run: python3 -m pip install requests
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+  build-and-release:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/plugin-v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: integrations/dispatcharr
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify code version matches tag
+        if: startsWith(github.ref, 'refs/tags/plugin-v')
+        run: |
+          python3 - <<'EOF'
+          import json, os, re
+          tag_ver = os.environ["GITHUB_REF_NAME"].removeprefix("plugin-v")
+          manifest_ver = json.load(open("plugin.json", encoding="utf-8"))["version"]
+          with open("plugin.py", encoding="utf-8") as f:
+              m = re.search(r'^\s*version\s*=\s*"([^"]+)"', f.read(), re.M)
+          py_ver = m.group(1) if m else ""
+          assert manifest_ver == tag_ver and py_ver == tag_ver, (
+              f"Version mismatch: tag={tag_ver}, plugin.json={manifest_ver}, plugin.py={py_ver}"
+          )
+          print(f"Verified version {tag_ver} across tag, plugin.json, and plugin.py")
+          EOF
+
+      - name: Package plugin zip
+        run: |
+          mkdir -p build/stasharr
+          cp plugin.json plugin.py README.md build/stasharr/
+          cd build && zip -r ../stasharr.zip stasharr/
+          cd ..
+          sha256sum stasharr.zip > stasharr.zip.sha256
+
+      - name: Upload Release Asset
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            integrations/dispatcharr/stasharr.zip
+            integrations/dispatcharr/stasharr.zip.sha256
+          generate_release_notes: true

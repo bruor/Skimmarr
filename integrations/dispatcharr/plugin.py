@@ -1,0 +1,1529 @@
+import sys
+import logging
+import time
+import random
+import urllib.request
+import urllib.error
+from urllib.parse import quote
+from functools import wraps
+import requests
+
+logger = logging.getLogger(__name__)
+
+# Module-level pointer to the active plugin instance
+ACTIVE_PLUGIN = None
+
+# Default settings fallback
+DEFAULT_SETTINGS = {
+    "enabled": True,
+    "delivery_mode": "proxy",
+    "streamcache_base_url": "http://streamcache:8080",
+    "dispatcharr_stream_url": "http://dispatcharr:9191",
+    "prehydrate_count": 1,
+    "prefetch_count": 1,
+    "log_level": "standard",
+}
+
+LOG_LEVEL_TIERS = {
+    "minimal": 0,
+    "standard": 1,
+    "verbose": 2,
+}
+
+
+def _active_log_level() -> str:
+    if ACTIVE_PLUGIN is not None:
+        try:
+            raw = ACTIVE_PLUGIN.get_setting("log_level", "standard")
+            lvl = str(raw or "standard").strip().lower()
+            if lvl in LOG_LEVEL_TIERS:
+                return lvl
+        except Exception:
+            pass
+    return "standard"
+
+
+def _stasharr_log(
+    tier: str,
+    level: int,
+    message: str,
+    *,
+    context_logger=None,
+    exc_info: bool = False,
+) -> None:
+    """
+    Emit a `[Stasharr]` log message governed by the plugin's `log_level` setting.
+
+    When `log_level` is `"verbose"`, diagnostic `"verbose"` events are emitted at
+    `INFO` with `[Stasharr][verbose]` so users can inspect them in Dispatcharr's
+    Log Viewer without raising Dispatcharr's global LOG_LEVEL to DEBUG.
+    """
+    target = context_logger or logger
+    configured = _active_log_level()
+    configured_rank = LOG_LEVEL_TIERS.get(configured, 1)
+    tier_rank = LOG_LEVEL_TIERS.get(tier, 1)
+
+    # Always emit WARNING/ERROR regardless of tier filter
+    if level < logging.WARNING:
+        if configured_rank < tier_rank:
+            if tier == "verbose" and configured == "standard":
+                target.debug(f"[Stasharr] {message}")
+            return
+
+    if tier == "verbose" and configured == "verbose" and level < logging.WARNING:
+        target.info(f"[Stasharr][verbose] {message}", exc_info=exc_info)
+        return
+
+    target.log(level, f"[Stasharr] {message}", exc_info=exc_info)
+
+try:
+    from django.http import HttpResponseRedirect, StreamingHttpResponse, JsonResponse
+except ImportError:
+    class _HeaderDict(dict):
+        def __getitem__(self, key):
+            for k, v in self.items():
+                if k.lower() == key.lower():
+                    return v
+            raise KeyError(key)
+
+        def __setitem__(self, key, value):
+            for k in list(self.keys()):
+                if k.lower() == key.lower():
+                    super().__delitem__(k)
+                    break
+            super().__setitem__(key, str(value))
+
+        def __delitem__(self, key):
+            for k in list(self.keys()):
+                if k.lower() == key.lower():
+                    super().__delitem__(k)
+                    return
+            raise KeyError(key)
+
+        def get(self, key, default=None):
+            for k, v in self.items():
+                if k.lower() == key.lower():
+                    return v
+            return default
+
+        def __contains__(self, key):
+            return any(k.lower() == key.lower() for k in self.keys())
+
+    class HttpResponseRedirect:
+        def __init__(self, redirect_url, status=302):
+            self.status_code = status
+            self.url = redirect_url
+            self.headers = _HeaderDict({"Location": redirect_url})
+
+        def __getitem__(self, item):
+            return self.headers[item]
+
+        def __setitem__(self, item, value):
+            self.headers[item] = value
+
+        def get(self, item, default=None):
+            return self.headers.get(item, default)
+
+        def __contains__(self, item):
+            return item in self.headers
+
+    class StreamingHttpResponse:
+        def __init__(self, streaming_content=(), status=200, content_type=None):
+            self.streaming_content = streaming_content
+            self.status_code = status
+            self.headers = _HeaderDict()
+            if content_type:
+                self.headers["Content-Type"] = content_type
+
+        def __getitem__(self, item):
+            return self.headers[item]
+
+        def __setitem__(self, item, value):
+            self.headers[item] = value
+
+        def get(self, item, default=None):
+            return self.headers.get(item, default)
+
+        def __contains__(self, item):
+            return item in self.headers
+
+    class JsonResponse:
+        def __init__(self, data, status=200):
+            import json
+            self.status_code = status
+            self.content = json.dumps(data)
+            self._data = data
+            self.headers = _HeaderDict({"Content-Type": "application/json"})
+
+        def __getitem__(self, item):
+            return self.headers[item]
+
+        def __setitem__(self, item, value):
+            self.headers[item] = value
+
+        def get(self, item, default=None):
+            return self.headers.get(item, default)
+
+        def __contains__(self, item):
+            return item in self.headers
+
+        def json(self):
+            return self._data
+
+try:
+    from django.urls import path
+except ImportError:
+    def path(route, view, name=None):
+        class _Pattern:
+            def __init__(self, r, v, n):
+                self.pattern = r
+                self.callback = v
+                self.name = n
+        return _Pattern(route, view, name)
+
+try:
+    from django.db.models import Q
+except ImportError:
+    class Q:
+        def __init__(self, *args, **kwargs):
+            self.args = args
+            self.kwargs = kwargs
+
+        def __or__(self, other):
+            return self
+
+        def __and__(self, other):
+            return self
+
+try:
+    from django.db import close_old_connections
+except ImportError:
+    def close_old_connections():
+        pass
+
+
+def _extract_req_header(req, header_name: str, meta_name: str):
+    if hasattr(req, "headers") and req.headers is not None:
+        if hasattr(req.headers, "get"):
+            v = req.headers.get(header_name) or req.headers.get(header_name.lower())
+            if v:
+                return v
+        if isinstance(req.headers, dict):
+            for k, v in req.headers.items():
+                if k.lower() == header_name.lower():
+                    return v
+    if hasattr(req, "META") and req.META is not None:
+        if meta_name in req.META:
+            return req.META[meta_name]
+        alt_meta = "HTTP_" + header_name.upper().replace("-", "_")
+        if alt_meta in req.META:
+            return req.META[alt_meta]
+    return None
+
+
+def _scan_redis_keys(redis_client, pattern: str) -> list:
+    """List Redis keys matching `pattern` using scan_iter when available, falling back to keys()."""
+    if hasattr(redis_client, "scan_iter"):
+        return list(redis_client.scan_iter(match=pattern, count=1000))
+    if hasattr(redis_client, "keys"):
+        return list(redis_client.keys(pattern) or [])
+    return []
+
+
+def _is_vod_connection_active(redis_client, key) -> bool:
+    """Return True unless Redis explicitly records `active_streams <= 0` (idle settle/TTL hash)."""
+    if not hasattr(redis_client, "hget"):
+        return True
+    try:
+        raw_active = redis_client.hget(key, "active_streams")
+    except Exception:
+        return True
+    if raw_active is None or type(raw_active).__name__.startswith("MagicMock"):
+        return True
+    if isinstance(raw_active, bytes):
+        raw_active = raw_active.decode("utf-8", errors="replace")
+    try:
+        return int(str(raw_active).strip() or 0) > 0
+    except (ValueError, TypeError):
+        return False
+
+
+def _get_vod_stop_keys(session_id: str) -> tuple:
+    """Resolve Dispatcharr's canonical VOD client stop key plus legacy fallback."""
+    canonical = f"vod_proxy:client:{session_id}:stop"
+    try:
+        from apps.proxy.vod_proxy.multi_worker_connection_manager import get_vod_client_stop_key
+        resolved = get_vod_client_stop_key(session_id)
+        if isinstance(resolved, str) and resolved:
+            canonical = resolved
+    except Exception:
+        pass
+    legacy = f"vod_client_stop_key:{session_id}"
+    return (canonical, legacy) if legacy != canonical else (canonical,)
+
+
+def get_provider_capacity(content_type: str = None, content_id: str = None) -> dict:
+    """
+    Computes provider connection capacity across all active M3UAccountProfiles.
+    Optionally scopes to providers capable of serving content_type/content_id.
+    """
+    now = int(time.time())
+    result = {
+        "status": "ok",
+        "timestamp": now,
+        "total_max_streams": 0,
+        "total_active_streams": 0,
+        "total_available_streams": 0,
+        "target_available_streams": 0,
+        "providers": [],
+    }
+
+    try:
+        from apps.m3u.models import M3UAccount, M3UAccountProfile
+        from core.utils import RedisClient
+        redis_client = RedisClient.get_client()
+    except Exception as e:
+        logger.warning(f"[Stasharr] Failed to import Dispatcharr models for provider capacity: {e}")
+        result["status"] = "unavailable"
+        result["error"] = str(e)
+        result["message"] = f"Provider capacity unavailable: {e}"
+        return result
+
+    try:
+        from apps.m3u.connection_pool import profile_connections_key
+    except ImportError:
+        def profile_connections_key(pid):
+            return f"profile_connections:{pid}"
+
+    try:
+        raw_accounts = M3UAccount.objects.filter(is_active=True).prefetch_related("profiles")
+
+        def is_acc_locked(a):
+            val = getattr(a, "locked", False)
+            if type(val).__name__.startswith("MagicMock"):
+                return False
+            return bool(val)
+
+        # Exclude Dispatcharr's internal locked custom account (used for custom local channels)
+        active_accounts = [
+            acc for acc in raw_accounts
+            if not is_acc_locked(acc)
+            and getattr(acc, "name", "").strip().lower() != "custom"
+        ]
+        # If user ONLY has custom accounts and no external providers, fall back to raw accounts
+        if not active_accounts and raw_accounts:
+            active_accounts = list(raw_accounts)
+
+        # Count active live, timeshift (catch-up), and VOD client connections in Dispatcharr
+        live_clients = 0
+        live_channels = set()
+        vod_streams = 0
+        vod_clients = 0
+        skipped_idle_vod = 0
+        profile_channel_counts = {}
+        if redis_client:
+            try:
+                for pattern in ("live:channel:*:clients:*", "timeshift:channel:*:clients:*"):
+                    for k in _scan_redis_keys(redis_client, pattern):
+                        live_clients += 1
+                        k_str = k.decode("utf-8", errors="replace") if isinstance(k, bytes) else str(k)
+                        marker_idx = k_str.find(":clients:")
+                        if marker_idx != -1:
+                            live_channels.add(k_str[:marker_idx])
+
+                skipped_idle_vod = 0
+                for k in _scan_redis_keys(redis_client, "vod_persistent_connection:*"):
+                    if not _is_vod_connection_active(redis_client, k):
+                        skipped_idle_vod += 1
+                        continue
+                    vod_clients += 1
+                    m3u_prof = None
+                    if hasattr(redis_client, "hget"):
+                        try:
+                            m3u_prof = redis_client.hget(k, "m3u_profile_id")
+                        except Exception:
+                            pass
+                    if m3u_prof:
+                        if isinstance(m3u_prof, bytes):
+                            m3u_prof = m3u_prof.decode("utf-8", errors="replace")
+                        if str(m3u_prof).strip():
+                            vod_streams += 1
+
+                # Attribute active timeshift (catch-up) streams to M3U profiles
+                timeshift_uncounted = {}
+                if hasattr(redis_client, "hget"):
+                    for chan in live_channels:
+                        if chan.startswith("timeshift:channel:"):
+                            try:
+                                prof_val = redis_client.hget(f"{chan}:metadata", "m3u_profile")
+                                if prof_val:
+                                    if isinstance(prof_val, bytes):
+                                        prof_val = prof_val.decode("utf-8", errors="replace")
+                                    p_id_int = int(str(prof_val).strip())
+
+                                    # Check if timeshift pool currently holds a profile connection reservation
+                                    stats_chan = chan[len("timeshift:channel:"):]
+                                    sess_id = stats_chan.split("_", 1)[1] if "_" in stats_chan else stats_chan
+                                    busy_val = redis_client.hget(f"timeshift:pool:{sess_id}", "busy")
+                                    if isinstance(busy_val, bytes):
+                                        busy_val = busy_val.decode("utf-8", errors="replace")
+                                    # If busy != "1", the profile slot was released between chunks or unreserved
+                                    if str(busy_val).strip() != "1":
+                                        timeshift_uncounted[p_id_int] = timeshift_uncounted.get(p_id_int, 0) + 1
+                            except Exception:
+                                pass
+            except Exception as le:
+                logger.debug(f"[Stasharr] Error scanning live/VOD clients: {le}")
+
+        total_max = 0
+        total_active = 0
+        total_available = 0
+        has_unlimited = False
+
+        provider_list = []
+        account_map = {}
+
+        for acc in active_accounts:
+            acc_profiles = []
+            acc_max = 0
+            acc_active = 0
+            acc_available = 0
+            acc_has_unlimited = False
+
+            profiles = acc.profiles.filter(is_active=True) if hasattr(acc.profiles, "filter") else acc.profiles
+            for prof in profiles:
+                pid = prof.id
+                p_max = prof.max_streams  # 0 means unlimited
+                p_active = 0
+                if redis_client:
+                    try:
+                        raw_cnt = redis_client.get(profile_connections_key(pid))
+                        if raw_cnt:
+                            p_active = int(raw_cnt)
+                    except Exception:
+                        pass
+                # Incorporate active unreserved timeshift (catch-up) streams so provider connection totals match live streams
+                p_active += timeshift_uncounted.get(pid, 0)
+
+                if p_max == 0:
+                    p_avail = 999
+                    acc_has_unlimited = True
+                    has_unlimited = True
+                else:
+                    p_avail = max(0, p_max - p_active)
+                    acc_max += p_max
+
+                acc_active += p_active
+                acc_available += p_avail
+
+                acc_profiles.append({
+                    "profile_id": pid,
+                    "name": prof.name,
+                    "max_streams": p_max,
+                    "active_streams": p_active,
+                    "available_streams": p_avail,
+                })
+
+            if acc_has_unlimited:
+                acc_max = 999
+
+            acc_entry = {
+                "account_id": acc.id,
+                "account_name": acc.name,
+                "max_streams": acc_max,
+                "active_streams": acc_active,
+                "available_streams": acc_available,
+                "profiles": acc_profiles,
+            }
+            provider_list.append(acc_entry)
+            account_map[acc.id] = acc_entry
+
+            total_active += acc_active
+            total_available += acc_available
+            if not acc_has_unlimited:
+                total_max += acc_max
+
+        if has_unlimited:
+            total_max = 999
+
+        result["live_clients"] = live_clients
+        result["live_streams"] = len(live_channels)
+        result["vod_streams"] = vod_streams
+        result["vod_clients"] = vod_clients
+        result["total_max_streams"] = total_max
+        result["total_active_streams"] = total_active
+        result["total_available_streams"] = total_available
+        result["target_available_streams"] = total_available
+        result["providers"] = provider_list
+
+        prov_parts = []
+        for p in provider_list:
+            acc_str = f"{p['account_name']}: {p['available_streams']}/{p['max_streams'] if p['max_streams'] != 999 else '∞'} free"
+            if len(p.get("profiles", [])) > 1:
+                prof_str = ", ".join(
+                    f"{prof['name']}: {prof['available_streams']}/{prof['max_streams'] if prof['max_streams'] != 0 else '∞'}"
+                    for prof in p.get("profiles", [])
+                )
+                acc_str += f" [{prof_str}]"
+            prov_parts.append(acc_str)
+
+        prov_summary = ", ".join(prov_parts) if prov_parts else "No active M3U providers"
+
+        max_display = "∞" if total_max >= 999 else str(total_max)
+        avail_display = "∞" if total_available >= 999 else str(total_available)
+
+        result["message"] = (
+            f"Provider Capacity: {avail_display}/{max_display} streams available "
+            f"({total_active} active). {prov_summary}."
+        )
+
+        # If content_type and content_id are supplied, resolve candidate accounts for this item
+        if content_type and content_id:
+            try:
+                from apps.proxy.vod_proxy.views import _get_content_and_relation
+                _obj, _rel, candidates = _get_content_and_relation(content_type, content_id)
+                if candidates:
+                    target_account_ids = {c.m3u_account_id for c in candidates if c.m3u_account_id}
+                    cand_avails = [
+                        account_map[aid]["available_streams"]
+                        for aid in target_account_ids
+                        if aid in account_map
+                    ]
+                    if cand_avails:
+                        result["target_available_streams"] = max(cand_avails)
+                    else:
+                        result["target_available_streams"] = 0
+            except Exception as ce:
+                _stasharr_log("verbose", logging.DEBUG, f"Could not resolve candidate accounts for {content_type}/{content_id}: {ce}")
+
+        scope_suffix = ""
+        if content_type and content_id:
+            scope_suffix = f", target={content_type}/{content_id} target_avail={result['target_available_streams']}"
+        _stasharr_log(
+            "verbose",
+            logging.INFO,
+            f"Provider capacity: avail={avail_display}/{max_display}, active={total_active}, "
+            f"live_clients={live_clients}, live_streams={len(live_channels)}, "
+            f"vod_clients={vod_clients}, vod_streams={vod_streams}, idle_vod_skipped={skipped_idle_vod}"
+            f"{scope_suffix}",
+        )
+
+    except Exception as e:
+        _stasharr_log("minimal", logging.ERROR, f"Error computing provider capacity: {e}", exc_info=True)
+        result["status"] = "error"
+        result["error"] = str(e)
+        result["message"] = f"Error computing provider capacity: {e}"
+
+    return result
+
+
+def provider_capacity_view(request):
+    """Django view returning real-time provider capacity metrics."""
+    content_type = None
+    content_id = None
+    if hasattr(request, "GET"):
+        content_type = request.GET.get("content_type")
+        content_id = request.GET.get("content_id")
+    data = get_provider_capacity(content_type=content_type, content_id=content_id)
+    return JsonResponse(data, status=200)
+
+
+class Plugin:
+    name = "Stasharr"
+    version = "1.2.6"
+    description = "Intercepts Xtream Codes (XC) VOD playback requests and redirects players to Streamcache using canonical Dispatcharr playback URLs."
+    author = "bruor"
+
+    fields = [
+        {
+            "id": "enabled",
+            "label": "Enable Stasharr Interceptor",
+            "type": "boolean",
+            "default": True,
+            "help_text": "Master switch to enable or disable XC VOD redirection to Streamcache.",
+            "description": "Master switch to enable or disable XC VOD redirection to Streamcache.",
+        },
+        {
+            "id": "delivery_mode",
+            "type": "select",
+            "label": "Delivery Mode",
+            "description": "Choose delivery mode: 'Proxy' (Default) in-line streams through Dispatcharr with native stream termination and zero Nginx buffering; 'Redirect' offloads to Streamcache with HTTP 429 gate rejection.",
+            "help_text": "In Proxy mode, Dispatcharr manages the connection, supporting native 'Terminate on Limit Exceeded' to kill victim streams. In Redirect mode, streams are offloaded to Streamcache; Dispatcharr cannot terminate external connections, so limit enforcement acts as an admission gate that rejects new streams with HTTP 429.",
+            "default": "proxy",
+            "options": [
+                {
+                    "label": "Proxy (Default - Native Connection Limits, Stream Termination & Zero Nginx Buffering)",
+                    "value": "proxy",
+                },
+                {
+                    "label": "Redirect (Direct Streamcache Offload & HTTP 429 Abuse Gate)",
+                    "value": "redirect",
+                },
+            ],
+        },
+        {
+            "id": "streamcache_base_url",
+            "label": "Streamcache Base URL",
+            "type": "string",
+            "default": "http://streamcache:8080",
+            "placeholder": "http://streamcache:8080 or https://streamcache.yourdomain.ca",
+            "help_text": "In Proxy mode (Default), enter the address this container needs to use to connect to Streamcache (e.g., http://streamcache:8080). In Redirect mode, enter the address the player needs to use to connect to Streamcache directly (e.g., https://streamcache.yourdomain.ca). Note that in Redirect mode, this container must also be able to reach that address for session queries.",
+            "description": "In Proxy mode, enter the address this container uses to connect to Streamcache (e.g., http://streamcache:8080). In Redirect mode, enter the address the player uses to connect to Streamcache (e.g., https://streamcache.yourdomain.ca).",
+        },
+        {
+            "id": "dispatcharr_stream_url",
+            "label": "Dispatcharr Base URL",
+            "type": "string",
+            "default": "http://dispatcharr:9191",
+            "placeholder": "https://dispatcharr.yourdomain.ca",
+            "help_text": "The canonical Dispatcharr base URL passed inside the target ?url= parameter that Streamcache uses to fetch media via /proxy/vod/... on cache misses. Setting this explicitly to match dp2strm ensures all requests use identical pathing and produce identical MD5 cache keys regardless of how a client connected.",
+            "description": "The canonical Dispatcharr base URL passed inside the target ?url= parameter that Streamcache uses to fetch media via /proxy/vod/... on cache misses. Setting this explicitly to match dp2strm ensures all requests use identical pathing and produce identical MD5 cache keys regardless of how a client connected.",
+        },
+        {
+            "id": "prehydrate_count",
+            "type": "number",
+            "label": "Next Episode Prehydration Count",
+            "description": "Number of upcoming sequential episodes to pass via &next_url= to Streamcache for prehydration.",
+            "help_text": "Number of upcoming sequential episodes to pass via &next_url= to Streamcache for prehydration.",
+            "default": 1,
+            "min": 0,
+            "step": 1,
+        },
+        {
+            "id": "log_level",
+            "type": "select",
+            "label": "Plugin Log Level",
+            "description": "Controls Stasharr logging verbosity in Dispatcharr logs without changing Dispatcharr's global log level.",
+            "help_text": "Minimal: errors, fallbacks, 429 rejections, stop-key kills, and startup/stop. Standard (Default): adds XC stream interceptions, next-episode prehydration, and admin actions. Verbose: logs passthrough reasons, Redis session tracking, limit-hook merges, and capacity polls at INFO level.",
+            "default": "standard",
+            "options": [
+                {"label": "Minimal (Errors, Rejections & Lifecycle)", "value": "minimal"},
+                {"label": "Standard (Default - Interceptions, Prehydration & Actions)", "value": "standard"},
+                {"label": "Verbose (Passthroughs, Redis State & Capacity Polls)", "value": "verbose"},
+            ],
+        },
+    ]
+
+    actions = [
+        {
+            "id": "provider_capacity",
+            "label": "Query Provider Capacity",
+            "description": "Report current Dispatcharr M3U provider connection capacity metrics.",
+            "button_label": "Check Capacity",
+            "button_variant": "outline",
+            "button_color": "blue",
+        },
+        {
+            "id": "status_check",
+            "label": "Check Hook Status",
+            "description": "Verify interceptor status, active settings, and runtime method wrapping state.",
+            "button_label": "Check Status",
+            "button_variant": "filled",
+            "button_color": "blue",
+        },
+        {
+            "id": "ping_streamcache",
+            "label": "Ping Streamcache",
+            "description": "Test HTTP connectivity from Dispatcharr to the configured Streamcache URL.",
+            "button_label": "Ping Streamcache",
+            "button_variant": "outline",
+            "button_color": "green",
+        },
+    ]
+
+    def __init__(self):
+        global ACTIVE_PLUGIN
+        ACTIVE_PLUGIN = self
+        self._cached_settings = {}
+        self._user_cache = {}
+        self._sessions_cache = {}
+        self._inject_hooks()
+        logger.info("[Stasharr] Plugin initialized and registered as active instance.")
+
+    @staticmethod
+    def _get_vod_views_module():
+        vod_views = sys.modules.get("apps.proxy.vod_proxy.views")
+        if vod_views is None:
+            try:
+                import apps.proxy.vod_proxy.views as vod_views
+            except ImportError:
+                return None
+        return vod_views
+
+    @staticmethod
+    def _get_proxy_utils_module():
+        proxy_utils = sys.modules.get("apps.proxy.utils")
+        if proxy_utils is None:
+            try:
+                import apps.proxy.utils as proxy_utils
+            except ImportError:
+                return None
+        return proxy_utils
+
+    def resolve_username(self, user_id):
+        """Resolves username for a given user or user_id."""
+        if user_id is None or type(user_id).__name__.startswith("MagicMock"):
+            return None
+        if hasattr(user_id, "username"):
+            raw = getattr(user_id, "username", None)
+            if raw and not type(raw).__name__.startswith("MagicMock"):
+                return str(raw)
+        if user_id in self._user_cache:
+            return self._user_cache[user_id]
+        try:
+            from apps.accounts.models import User
+            u = User.objects.filter(id=user_id).first()
+            if u and hasattr(u, "username"):
+                uname = str(u.username)
+                self._user_cache[user_id] = uname
+                return uname
+        except Exception:
+            pass
+        if isinstance(user_id, str):
+            return user_id
+        return str(user_id)
+
+    def get_streamcache_sessions(self, username: str) -> list:
+        """
+        Queries Streamcache GET /api/sessions?user={username} with a 2-second in-memory cache.
+        """
+        if not username:
+            return []
+        now = time.time()
+        cached = self._sessions_cache.get(username)
+        if cached is not None:
+            ts, data = cached
+            if now - ts < 2.0:
+                return data
+
+        sc_base = str(
+            self.get_setting("streamcache_base_url", "http://streamcache:8080")
+            or "http://streamcache:8080"
+        ).strip().rstrip("/")
+        url = f"{sc_base}/api/sessions?user={quote(str(username))}"
+        try:
+            resp = requests.get(url, timeout=2)
+            if resp.status_code == 200:
+                raw_data = resp.json()
+                if isinstance(raw_data, dict):
+                    data = raw_data.get("sessions", [])
+                    if not isinstance(data, list):
+                        data = []
+                elif isinstance(raw_data, list):
+                    data = raw_data
+                else:
+                    data = []
+                self._sessions_cache[username] = (now, data)
+                return data
+            else:
+                logger.warning(
+                    f"[Stasharr] Streamcache /api/sessions returned HTTP {resp.status_code} for user {username}"
+                )
+                return []
+        except Exception as e:
+            logger.warning(
+                f"[Stasharr] Error querying Streamcache sessions for user {username}: {e}"
+            )
+            if cached is not None:
+                return cached[1]
+            return []
+
+    def _get_plugin_config(self):
+        """
+        Look up the persisted PluginConfig row from Dispatcharr's database.
+        Matches by module key (if loaded as `_dispatcharr_plugin_<key>.plugin` or `plugins.<key>`),
+        `key='stasharr'`, or `name='Stasharr'`.
+        """
+        try:
+            from apps.plugins.models import PluginConfig
+
+            if __name__.startswith("_dispatcharr_plugin_"):
+                runtime_key = __name__[len("_dispatcharr_plugin_"):].split(".", 1)[0]
+                config = PluginConfig.objects.filter(key=runtime_key).first()
+                if config is not None:
+                    return config
+
+            if __name__.startswith("plugins."):
+                runtime_key = __name__.split(".", 1)[1]
+                config = PluginConfig.objects.filter(key=runtime_key).first()
+                if config is not None:
+                    return config
+
+            config = PluginConfig.objects.filter(key__iexact="stasharr").first()
+            if config is not None:
+                return config
+
+            return PluginConfig.objects.filter(name__iexact="stasharr").first()
+        except Exception:
+            return None
+
+    def _inject_hooks(self):
+        """
+        Dynamically wraps `stream_vod` and `get_user_active_connections`.
+        """
+        vod_views = self._get_vod_views_module()
+        if vod_views is not None:
+            # Store the original unwrapped stream_vod function once
+            if not hasattr(vod_views, "_stasharr_orig_stream_vod"):
+                vod_views._stasharr_orig_stream_vod = vod_views.stream_vod
+
+            orig_stream_vod = vod_views._stasharr_orig_stream_vod
+
+            @wraps(orig_stream_vod)
+            def patched_stream_vod(request, content_type, content_id, *args, **kwargs):
+                # Check if active plugin instance is enabled
+                if not ACTIVE_PLUGIN or not ACTIVE_PLUGIN.is_enabled():
+                    _stasharr_log(
+                        "verbose",
+                        logging.INFO,
+                        f"Passthrough to Dispatcharr default stream_vod for {content_type}/{content_id} (reason=plugin disabled)",
+                    )
+                    return orig_stream_vod(request, content_type, content_id, *args, **kwargs)
+
+                # Check if incoming request is from an XC client route (/movie/ or /series/)
+                req_path = getattr(request, "path", "") or ""
+                is_xc_route = req_path.startswith("/movie/") or req_path.startswith("/series/")
+
+                # Do not intercept internal Dispatcharr routes (/proxy/vod/...) or non-XC requests
+                if not is_xc_route:
+                    route_reason = (
+                        "internal /proxy/vod/ route (loop avoidance)"
+                        if req_path.startswith("/proxy/vod/")
+                        else "non-XC route"
+                    )
+                    _stasharr_log(
+                        "verbose",
+                        logging.INFO,
+                        f"Passthrough to Dispatcharr default stream_vod for {content_type}/{content_id} (reason={route_reason})",
+                    )
+                    return orig_stream_vod(request, content_type, content_id, *args, **kwargs)
+
+                # Resolve user object from kwargs.get('user'), args, or request
+                user = kwargs.get("user")
+                if user is None:
+                    if len(args) >= 3 and args[2] is not None:
+                        user = args[2]
+                    else:
+                        for a in args:
+                            if hasattr(a, "username") and not isinstance(a, type):
+                                user = a
+                                break
+                if user is None:
+                    if hasattr(request, "user") and request.user is not None:
+                        # If Django request, verify authenticated user or not MagicMock
+                        u = request.user
+                        if not isinstance(u, type(None)):
+                            user = u
+                    elif hasattr(request, "_request") and hasattr(request._request, "user"):
+                        user = request._request.user
+
+                username = None
+                if user is not None:
+                    raw_name = None
+                    if hasattr(user, "username"):
+                        raw_name = getattr(user, "username", None)
+                    elif isinstance(user, dict):
+                        raw_name = user.get("username")
+                    if raw_name is not None and not type(raw_name).__name__.startswith("MagicMock"):
+                        username = str(raw_name)
+
+                user_id = None
+                if user is not None:
+                    raw_id = getattr(user, "id", None) if not isinstance(user, dict) else user.get("id")
+                    if raw_id is not None and not type(raw_id).__name__.startswith("MagicMock"):
+                        user_id = raw_id
+
+                if user_id is not None and username:
+                    ACTIVE_PLUGIN._user_cache[user_id] = username
+
+                delivery_mode = ACTIVE_PLUGIN.get_setting("delivery_mode", "proxy")
+
+                next_urls = []
+                req_method = getattr(request, "method", "GET") or "GET"
+                if content_type == "episode":
+                    if req_method.upper() == "HEAD":
+                        _stasharr_log(
+                            "verbose",
+                            logging.INFO,
+                            f"Skipped episode prehydration for episode/{content_id} (method=HEAD probe)",
+                        )
+                    else:
+                        prehydrate_cnt = int(ACTIVE_PLUGIN.get_setting("prehydrate_count", 1) or 1)
+                        if prehydrate_cnt <= 0:
+                            _stasharr_log(
+                                "verbose",
+                                logging.INFO,
+                                f"Skipped episode prehydration for episode/{content_id} (prehydrate_count={prehydrate_cnt})",
+                            )
+                        else:
+                            next_urls = ACTIVE_PLUGIN.get_next_episode_urls(str(content_id), count=prehydrate_cnt)
+                            if next_urls:
+                                next_ids = ", ".join(u.rsplit("/", 1)[-1] for u in next_urls)
+                                _stasharr_log(
+                                    "standard",
+                                    logging.INFO,
+                                    f"Queued {len(next_urls)} upcoming episode(s) for prehydration after episode/{content_id}: {next_ids}",
+                                )
+                            else:
+                                _stasharr_log(
+                                    "verbose",
+                                    logging.INFO,
+                                    f"No upcoming episodes found for prehydration after episode/{content_id}",
+                                )
+
+                if delivery_mode == "redirect":
+                    try:
+                        raw_limit = getattr(user, "stream_limit", 0) if user else 0
+                        stream_limit = (
+                            int(raw_limit)
+                            if (isinstance(raw_limit, (int, float)) and not type(raw_limit).__name__.startswith("MagicMock"))
+                            else 0
+                        )
+                        if stream_limit > 0:
+                            proxy_utils = ACTIVE_PLUGIN._get_proxy_utils_module()
+                            get_conns_func = (
+                                getattr(proxy_utils, "get_user_active_connections", None)
+                                if proxy_utils
+                                else None
+                            )
+                            lookup_id = user_id or username
+                            if get_conns_func is not None:
+                                active_conns = get_conns_func(lookup_id)
+                            else:
+                                active_conns = []
+                                if username:
+                                    sc_sessions = ACTIVE_PLUGIN.get_streamcache_sessions(username)
+                                    for s in sc_sessions:
+                                        active_conns.append({
+                                            "media_id": s["key"],
+                                            "client_id": s["id"],
+                                            "connected_at": time.time(),
+                                            "type": "vod",
+                                        })
+
+                            if len(active_conns) >= stream_limit:
+                                _stasharr_log(
+                                    "minimal",
+                                    logging.WARNING,
+                                    f"User {username} exceeded stream limit ({stream_limit} allowed, {len(active_conns)} active). Returning 429.",
+                                )
+                                return JsonResponse(
+                                    {
+                                        "error": f"Stream limit exceeded ({stream_limit} concurrent streams allowed)"
+                                    },
+                                    status=429,
+                                )
+                            _stasharr_log(
+                                "verbose",
+                                logging.INFO,
+                                f"Redirect stream-limit check passed for user={username} ({len(active_conns)}/{stream_limit} active) on {content_type}/{content_id}",
+                            )
+
+                        redirect_url = ACTIVE_PLUGIN.build_streamcache_redirect_url(
+                            content_type, str(content_id), username=username, next_urls=next_urls
+                        )
+                        _stasharr_log(
+                            "standard",
+                            logging.INFO,
+                            f"Intercepted XC {content_type} ({content_id}, user={username or 'anonymous'}, mode=redirect, next_urls={len(next_urls)}) -> {redirect_url}",
+                        )
+                        close_old_connections()
+                        return HttpResponseRedirect(redirect_url, status=302)
+                    except Exception as e:
+                        _stasharr_log(
+                            "minimal",
+                            logging.ERROR,
+                            f"Error generating Streamcache redirect: {e}. Falling back to default stream.",
+                            exc_info=True,
+                        )
+                        return orig_stream_vod(request, content_type, content_id, *args, **kwargs)
+
+                # Default to Proxy mode
+                try:
+                    # Resolve or mint session_id
+                    session_id = None
+                    if hasattr(request, "GET") and not type(request.GET).__name__.startswith("MagicMock"):
+                        if hasattr(request.GET, "get"):
+                            raw_sess = request.GET.get("session_id")
+                            if raw_sess and not type(raw_sess).__name__.startswith("MagicMock"):
+                                session_id = str(raw_sess)
+                    if not session_id and kwargs.get("session_id"):
+                        raw_sess = kwargs.get("session_id")
+                        if raw_sess and not type(raw_sess).__name__.startswith("MagicMock"):
+                            session_id = str(raw_sess)
+                    if not session_id and len(args) >= 1 and args[0]:
+                        raw_sess = args[0]
+                        if (
+                            isinstance(raw_sess, (str, int))
+                            and not isinstance(raw_sess, bool)
+                            and not type(raw_sess).__name__.startswith("MagicMock")
+                        ):
+                            session_id = str(raw_sess)
+                    if not session_id:
+                        session_id = f"vod_{int(time.time() * 1000)}_{random.randint(1000, 9999)}"
+
+                    # Enforce user stream limits in Proxy mode
+                    raw_limit = getattr(user, "stream_limit", 0) if user else 0
+                    stream_limit = (
+                        int(raw_limit)
+                        if (isinstance(raw_limit, (int, float)) and not type(raw_limit).__name__.startswith("MagicMock"))
+                        else 0
+                    )
+                    if stream_limit > 0:
+                        proxy_utils = ACTIVE_PLUGIN._get_proxy_utils_module()
+                        check_limits_func = (
+                            getattr(proxy_utils, "check_user_stream_limits", None)
+                            if proxy_utils
+                            else None
+                        )
+                        if check_limits_func is not None:
+                            allowed = check_limits_func(user, session_id, media_id=str(content_id))
+                            if not allowed:
+                                _stasharr_log(
+                                    "minimal",
+                                    logging.WARNING,
+                                    f"User {username} exceeded stream limit via check_user_stream_limits. Returning 429.",
+                                )
+                                return JsonResponse(
+                                    {
+                                        "error": f"Stream limit exceeded ({stream_limit} concurrent streams allowed)"
+                                    },
+                                    status=429,
+                                )
+                        else:
+                            get_conns_func = (
+                                getattr(proxy_utils, "get_user_active_connections", None)
+                                if proxy_utils
+                                else None
+                            )
+                            active_conns = get_conns_func(user_id or username) if get_conns_func else []
+                            if len(active_conns) >= stream_limit:
+                                _stasharr_log(
+                                    "minimal",
+                                    logging.WARNING,
+                                    f"User {username} exceeded stream limit ({len(active_conns)}/{stream_limit} active). Returning 429.",
+                                )
+                                return JsonResponse(
+                                    {
+                                        "error": f"Stream limit exceeded ({stream_limit} concurrent streams allowed)"
+                                    },
+                                    status=429,
+                                )
+                        _stasharr_log(
+                            "verbose",
+                            logging.INFO,
+                            f"Proxy stream-limit check passed for user={username} (limit={stream_limit}, session={session_id}) on {content_type}/{content_id}",
+                        )
+
+                    forward_headers = {}
+                    for hdr_name, meta_name in [
+                        ("Range", "HTTP_RANGE"),
+                        ("If-Range", "HTTP_IF_RANGE"),
+                        ("User-Agent", "HTTP_USER_AGENT"),
+                    ]:
+                        val = _extract_req_header(request, hdr_name, meta_name)
+                        if val:
+                            forward_headers[hdr_name] = str(val)
+
+                    upstream_url = ACTIVE_PLUGIN.build_streamcache_redirect_url(
+                        content_type, str(content_id), username=username, next_urls=next_urls
+                    )
+                    range_desc = forward_headers.get("Range", "full")
+                    _stasharr_log(
+                        "standard",
+                        logging.INFO,
+                        f"Intercepted XC {content_type} ({content_id}, user={username or 'anonymous'}, mode=proxy, session={session_id}, range={range_desc}, next_urls={len(next_urls)}) -> {upstream_url}",
+                    )
+
+                    upstream_resp = requests.get(
+                        upstream_url,
+                        headers=forward_headers,
+                        stream=True,
+                        timeout=10,
+                    )
+
+                    resp_status = getattr(upstream_resp, "status_code", 200)
+                    resp_headers = getattr(upstream_resp, "headers", {}) or {}
+                    resp_range = resp_headers.get("Content-Range", "")
+                    resp_len = resp_headers.get("Content-Length", "")
+                    if isinstance(resp_status, int) and resp_status >= 400:
+                        _stasharr_log(
+                            "minimal",
+                            logging.WARNING,
+                            f"Streamcache returned HTTP {resp_status} for {content_type}/{content_id} (session={session_id}, range={range_desc})",
+                        )
+                    else:
+                        _stasharr_log(
+                            "verbose",
+                            logging.INFO,
+                            f"Streamcache upstream response HTTP {resp_status} for {content_type}/{content_id} (session={session_id}, content_range={resp_range or 'none'}, content_length={resp_len or 'chunked'})",
+                        )
+
+                    # Connect to Redis to register VOD session state for connection tracking
+                    redis_client = None
+                    try:
+                        from core.utils import RedisClient
+                        redis_client = RedisClient.get_client()
+                    except Exception:
+                        pass
+
+                    conn_key = f"vod_persistent_connection:{session_id}"
+                    stop_keys = _get_vod_stop_keys(session_id)
+                    client_ip = ""
+                    if hasattr(request, "META") and request.META:
+                        client_ip = request.META.get("REMOTE_ADDR", "") or request.META.get("HTTP_X_FORWARDED_FOR", "")
+
+                    if redis_client is not None and user_id is not None:
+                        conn_data = {
+                            "user_id": str(user_id),
+                            "username": str(username) if username else "",
+                            "content_uuid": str(content_id),
+                            "content_obj_type": str(content_type),
+                            "client_id": str(session_id),
+                            "client_ip": str(client_ip),
+                            "created_at": str(time.time()),
+                            "last_activity": str(time.time()),
+                            "active_streams": "1",
+                        }
+                        try:
+                            if hasattr(redis_client, "hset"):
+                                redis_client.hset(conn_key, mapping=conn_data)
+                            elif hasattr(redis_client, "hmset"):
+                                redis_client.hmset(conn_key, conn_data)
+                            if hasattr(redis_client, "expire"):
+                                redis_client.expire(conn_key, 60)
+                            _stasharr_log(
+                                "verbose",
+                                logging.INFO,
+                                f"Registered Redis VOD session {conn_key} (active_streams=1, user={username}, m3u_profile_id=none)",
+                            )
+                        except Exception as e:
+                            _stasharr_log("minimal", logging.WARNING, f"Error registering Redis VOD connection {conn_key}: {e}")
+
+                    def stream_iterator():
+                        stream_started = time.time()
+                        last_refresh = stream_started
+                        bytes_streamed = 0
+                        terminated_by_stop_key = False
+                        try:
+                            for chunk in upstream_resp.iter_content(chunk_size=65536):
+                                if not chunk:
+                                    continue
+                                now = time.time()
+                                if redis_client is not None and user_id is not None and now - last_refresh > 15:
+                                    last_refresh = now
+                                    try:
+                                        if hasattr(redis_client, "exists") and any(redis_client.exists(sk) for sk in stop_keys):
+                                            terminated_by_stop_key = True
+                                            _stasharr_log("minimal", logging.INFO, f"Terminating VOD stream for {session_id} per stop key.")
+                                            break
+                                        if hasattr(redis_client, "expire"):
+                                            redis_client.expire(conn_key, 60)
+                                    except Exception:
+                                        pass
+                                bytes_streamed += len(chunk)
+                                yield chunk
+                        finally:
+                            try:
+                                upstream_resp.close()
+                            except Exception:
+                                pass
+                            if redis_client is not None and user_id is not None:
+                                try:
+                                    if hasattr(redis_client, "delete"):
+                                        redis_client.delete(conn_key)
+                                        for sk in stop_keys:
+                                            redis_client.delete(sk)
+                                except Exception:
+                                    pass
+                            _stasharr_log(
+                                "verbose",
+                                logging.INFO,
+                                f"Closed proxy stream {session_id} ({content_type}/{content_id}, user={username or 'anonymous'}, "
+                                f"bytes={bytes_streamed}, elapsed={time.time() - stream_started:.1f}s, "
+                                f"reason={'stop_key' if terminated_by_stop_key else 'eof_or_client_close'}); cleaned up Redis state",
+                            )
+
+                    response = StreamingHttpResponse(
+                        stream_iterator(),
+                        status=upstream_resp.status_code,
+                    )
+                    response.status_code = upstream_resp.status_code
+                    response["X-Accel-Buffering"] = "no"
+
+                    for hdr in ("Content-Type", "Content-Range", "Content-Length", "Accept-Ranges"):
+                        if hdr in upstream_resp.headers:
+                            response[hdr] = upstream_resp.headers[hdr]
+
+                    response["Cache-Control"] = "no-cache"
+                    response["Connection"] = "keep-alive"
+                    close_old_connections()
+                    return response
+                except Exception as e:
+                    logger.error(
+                        f"[Stasharr] Error proxying stream from Streamcache: {e}. Falling back to default stream.",
+                        exc_info=True,
+                    )
+                    return orig_stream_vod(request, content_type, content_id, *args, **kwargs)
+
+            patched_stream_vod._is_stasharr_patched = True
+            vod_views.stream_vod = patched_stream_vod
+            logger.info("[Stasharr] stream_vod successfully wrapped for XC VOD interception.")
+
+        proxy_utils = self._get_proxy_utils_module()
+        if proxy_utils is not None:
+            if not hasattr(proxy_utils, "_stasharr_orig_get_user_active_connections"):
+                proxy_utils._stasharr_orig_get_user_active_connections = proxy_utils.get_user_active_connections
+
+            orig_get_conns = proxy_utils._stasharr_orig_get_user_active_connections
+
+            @wraps(orig_get_conns)
+            def patched_get_user_active_connections(user_id=None, *args, **kwargs):
+                conns = orig_get_conns(user_id, *args, **kwargs)
+                connections = list(conns) if conns is not None else []
+
+                if not ACTIVE_PLUGIN or not ACTIVE_PLUGIN.is_enabled():
+                    return connections
+
+                delivery_mode = ACTIVE_PLUGIN.get_setting("delivery_mode", "proxy")
+                if delivery_mode == "redirect" and user_id:
+                    username = ACTIVE_PLUGIN.resolve_username(user_id)
+                    if username:
+                        sc_sessions = ACTIVE_PLUGIN.get_streamcache_sessions(username)
+                        for s in sc_sessions:
+                            connections.append({
+                                "media_id": s["key"],
+                                "client_id": s["id"],
+                                "connected_at": time.time(),
+                                "type": "vod",
+                            })
+                        if sc_sessions:
+                            _stasharr_log(
+                                "verbose",
+                                logging.INFO,
+                                f"Augmented get_user_active_connections for user={username} (user_id={user_id}): "
+                                f"+{len(sc_sessions)} Streamcache session(s) (total={len(connections)})",
+                            )
+
+                return connections
+
+            patched_get_user_active_connections._is_stasharr_patched = True
+            proxy_utils.get_user_active_connections = patched_get_user_active_connections
+
+            for mod_name in ("apps.output.views", "apps.timeshift.views"):
+                mod = sys.modules.get(mod_name)
+                if mod is not None and hasattr(mod, "get_user_active_connections"):
+                    if not hasattr(mod, "_stasharr_orig_get_user_active_connections"):
+                        mod._stasharr_orig_get_user_active_connections = mod.get_user_active_connections
+                    mod.get_user_active_connections = patched_get_user_active_connections
+
+            logger.info("[Stasharr] get_user_active_connections successfully wrapped.")
+
+        # Dynamically inject /plugins/stasharr/provider-capacity route into dispatcharr.urls
+        try:
+            urls_mod = sys.modules.get("dispatcharr.urls")
+            if urls_mod is None:
+                try:
+                    import dispatcharr.urls as urls_mod
+                except ImportError:
+                    pass
+            if urls_mod is not None and hasattr(urls_mod, "urlpatterns"):
+                route_name = "stasharr_provider_capacity"
+                already_installed = any(
+                    getattr(p, "name", None) == route_name
+                    or (hasattr(p, "pattern") and "plugins/stasharr/provider-capacity" in str(p.pattern))
+                    for p in urls_mod.urlpatterns
+                )
+                if not already_installed:
+                    urls_mod.urlpatterns.insert(
+                        0,
+                        path("plugins/stasharr/provider-capacity", provider_capacity_view, name=route_name),
+                    )
+                    logger.info("[Stasharr] Successfully inserted /plugins/stasharr/provider-capacity into dispatcharr.urls.")
+        except Exception as e:
+            logger.debug(f"[Stasharr] Could not inject provider-capacity route into dispatcharr.urls: {e}")
+
+    def stop(self, context=None):
+        """
+        Called by Dispatcharr's PluginManager when the plugin is disabled, reloaded, or deleted.
+        Restores original functions and clears the active plugin reference.
+        """
+        global ACTIVE_PLUGIN
+        ctx_logger = context.get("logger") if isinstance(context, dict) else None
+        vod_views = self._get_vod_views_module()
+        if vod_views is not None and hasattr(vod_views, "_stasharr_orig_stream_vod"):
+            vod_views.stream_vod = vod_views._stasharr_orig_stream_vod
+            delattr(vod_views, "_stasharr_orig_stream_vod")
+            _stasharr_log("minimal", logging.INFO, "Restored original stream_vod function.", context_logger=ctx_logger)
+
+        proxy_utils = self._get_proxy_utils_module()
+        orig_conns = None
+        if proxy_utils is not None and hasattr(proxy_utils, "_stasharr_orig_get_user_active_connections"):
+            orig_conns = proxy_utils._stasharr_orig_get_user_active_connections
+            proxy_utils.get_user_active_connections = orig_conns
+            delattr(proxy_utils, "_stasharr_orig_get_user_active_connections")
+            _stasharr_log("minimal", logging.INFO, "Restored original get_user_active_connections function.", context_logger=ctx_logger)
+
+        for mod_name in ("apps.output.views", "apps.timeshift.views"):
+            mod = sys.modules.get(mod_name)
+            if mod is not None:
+                if hasattr(mod, "_stasharr_orig_get_user_active_connections"):
+                    mod.get_user_active_connections = mod._stasharr_orig_get_user_active_connections
+                    delattr(mod, "_stasharr_orig_get_user_active_connections")
+                elif orig_conns is not None and getattr(getattr(mod, "get_user_active_connections", None), "_is_stasharr_patched", False):
+                    mod.get_user_active_connections = orig_conns
+
+        # Clean up injected provider-capacity route in place so cached URLResolver lists see the removal
+        try:
+            urls_mod = sys.modules.get("dispatcharr.urls")
+            if urls_mod is not None and hasattr(urls_mod, "urlpatterns"):
+                urls_mod.urlpatterns[:] = [
+                    p for p in urls_mod.urlpatterns
+                    if getattr(p, "name", None) != "stasharr_provider_capacity"
+                    and not (hasattr(p, "pattern") and "plugins/stasharr/provider-capacity" in str(p.pattern))
+                ]
+                _stasharr_log("minimal", logging.INFO, "Removed provider-capacity route from dispatcharr.urls.", context_logger=ctx_logger)
+        except Exception:
+            pass
+
+        reason = context.get("reason") if isinstance(context, dict) else None
+        _stasharr_log("minimal", logging.INFO, f"Plugin stopped (reason={reason or 'manual'}).", context_logger=ctx_logger)
+        if ACTIVE_PLUGIN is self:
+            ACTIVE_PLUGIN = None
+
+    def get_setting(self, key: str, default=None):
+        """
+        Retrieves a plugin setting.
+        Always queries Dispatcharr's persisted PluginConfig first so settings updates
+        made in the UI take effect immediately across all uWSGI worker processes.
+        Falls back to in-memory `_cached_settings` (for standalone tests/overrides)
+        and then `DEFAULT_SETTINGS`.
+        """
+        config = self._get_plugin_config()
+        if config is not None and isinstance(config.settings, dict):
+            val = config.settings.get(key)
+            if val is not None:
+                return val
+            if key == "prehydrate_count":
+                legacy = config.settings.get("prefetch_count")
+                if legacy is not None:
+                    return legacy
+
+        if key in self._cached_settings:
+            return self._cached_settings[key]
+        if key == "prehydrate_count" and "prefetch_count" in self._cached_settings:
+            return self._cached_settings["prefetch_count"]
+
+        return DEFAULT_SETTINGS.get(key, default)
+
+    def is_enabled(self) -> bool:
+        """
+        Returns True if the plugin is active both in Dispatcharr's DB model and in plugin settings.
+        """
+        config = self._get_plugin_config()
+        if config is not None and not config.enabled:
+            return False
+
+        val = self.get_setting("enabled", True)
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            return val.lower() in ("true", "1", "yes")
+        return bool(val)
+
+    def get_next_episode_urls(self, content_id: str, count: int = 1) -> list:
+        """
+        Looks up upcoming sequential episodes in the same series for prehydration.
+        content_id can be episode UUID, numeric PK, or stream_id.
+        """
+        if count <= 0:
+            return []
+        urls = []
+        try:
+            from apps.vod.models import Episode, M3UEpisodeRelation
+
+            cur_ep = Episode.objects.filter(uuid=content_id).first()
+            if not cur_ep and str(content_id).isdigit():
+                cur_ep = Episode.objects.filter(id=int(content_id)).first()
+            if not cur_ep:
+                rel = M3UEpisodeRelation.objects.filter(
+                    stream_id=str(content_id), m3u_account__is_active=True
+                ).select_related("episode").first()
+                if rel:
+                    cur_ep = rel.episode
+
+            if not cur_ep:
+                return []
+
+            dp_base = str(
+                self.get_setting("dispatcharr_stream_url", "http://dispatcharr:9191")
+                or "http://dispatcharr:9191"
+            ).strip().rstrip("/")
+
+            season_num = cur_ep.season_number or 0
+            ep_num = cur_ep.episode_number or 0
+
+            next_eps = (
+                Episode.objects.filter(series_id=cur_ep.series_id)
+                .exclude(id=cur_ep.id)
+                .filter(
+                    Q(season_number=season_num, episode_number__gt=ep_num)
+                    | Q(season_number__gt=season_num)
+                )
+                .order_by("season_number", "episode_number")[:count]
+            )
+
+            for ep in next_eps:
+                urls.append(f"{dp_base}/proxy/vod/episode/{ep.uuid}")
+        except Exception as e:
+            logger.debug(f"[Stasharr] Failed to resolve next episode URLs for {content_id}: {e}")
+        return urls
+
+    def build_streamcache_redirect_url(
+        self,
+        content_type: str,
+        content_uuid: str,
+        username: str = None,
+        next_urls: list = None,
+    ) -> str:
+        """
+        Constructs the Streamcache redirect URL:
+        http://{streamcache_base}/stream?url={encoded_dispatcharr_url}[&user={username}][&next_url={encoded_next_url}...]
+        matching the exact MD5 cache key format expected by dp2strm and Streamcache.
+        """
+        sc_base = str(
+            self.get_setting("streamcache_base_url", "http://streamcache:8080")
+            or "http://streamcache:8080"
+        ).strip().rstrip("/")
+        dp_base = str(
+            self.get_setting("dispatcharr_stream_url", "http://dispatcharr:9191")
+            or "http://dispatcharr:9191"
+        ).strip().rstrip("/")
+
+        # Build canonical Dispatcharr target URL
+        target_url = f"{dp_base}/proxy/vod/{content_type}/{content_uuid}"
+
+        # URL-encode the target for Streamcache's ?url= query parameter
+        escaped_target = quote(target_url, safe="")
+        url = f"{sc_base}/stream?url={escaped_target}"
+        if username:
+            url += f"&user={quote(str(username))}"
+        if next_urls:
+            for nu in next_urls:
+                if nu:
+                    url += f"&next_url={quote(str(nu), safe='')}"
+        return url
+
+    def run(self, action: str, params: dict = None, context: dict = None) -> dict:
+        """
+        Handles synchronous administrative actions triggered from the Dispatcharr UI.
+        """
+        if context and isinstance(context.get("settings"), dict):
+            self._cached_settings.update(context["settings"])
+
+        ctx_logger = context.get("logger") if isinstance(context, dict) else None
+
+        if action == "provider_capacity":
+            content_type = (params or {}).get("content_type") if params else None
+            content_id = (params or {}).get("content_id") if params else None
+            res = get_provider_capacity(content_type=content_type, content_id=content_id)
+            _stasharr_log(
+                "standard",
+                logging.INFO if res.get("status") == "ok" else logging.WARNING,
+                f"Action 'provider_capacity' completed (status={res.get('status')}): {res.get('message', '')}",
+                context_logger=ctx_logger,
+            )
+            return res
+
+        if action == "status_check":
+            vod_views = self._get_vod_views_module()
+            is_vod_hooked = bool(
+                vod_views is not None
+                and hasattr(vod_views, "_stasharr_orig_stream_vod")
+                and getattr(vod_views.stream_vod, "_is_stasharr_patched", False)
+            )
+            proxy_utils = self._get_proxy_utils_module()
+            is_utils_hooked = bool(
+                proxy_utils is not None
+                and hasattr(proxy_utils, "_stasharr_orig_get_user_active_connections")
+                and getattr(
+                    proxy_utils.get_user_active_connections, "_is_stasharr_patched", False
+                )
+            )
+
+            sample_url = self.build_streamcache_redirect_url(
+                "movie", "00000000-0000-0000-0000-000000000000"
+            )
+            delivery_mode = self.get_setting("delivery_mode", "proxy")
+            log_level = _active_log_level()
+            enabled = self.is_enabled()
+            _stasharr_log(
+                "standard",
+                logging.INFO,
+                f"Action 'status_check': enabled={enabled}, vod_hooked={is_vod_hooked}, "
+                f"connections_hooked={is_utils_hooked}, mode={delivery_mode}, log_level={log_level}",
+                context_logger=ctx_logger,
+            )
+            return {
+                "status": "ok",
+                "is_hooked": is_vod_hooked,
+                "hook_installed": is_vod_hooked,
+                "connections_hooked": is_utils_hooked,
+                "delivery_mode": delivery_mode,
+                "log_level": log_level,
+                "is_enabled": enabled,
+                "sample_redirect": sample_url,
+                "message": (
+                    f"Stasharr is {'active and hooked' if (enabled and is_vod_hooked) else 'DISABLED or unhooked'} "
+                    f"in {delivery_mode} mode (log_level={log_level}). Sample redirect: {sample_url}"
+                ),
+            }
+
+        if action == "ping_streamcache":
+            sc_base = str(
+                self.get_setting("streamcache_base_url", "http://streamcache:8080")
+                or "http://streamcache:8080"
+            ).strip().rstrip("/")
+            ping_url = f"{sc_base}/"
+            try:
+                req = urllib.request.Request(ping_url, method="GET")
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    code = resp.getcode()
+            except urllib.error.HTTPError as e:
+                # Streamcache root returns 404/400 when no route matches /, which proves HTTP reachability
+                code = e.code
+            except Exception as e:
+                _stasharr_log(
+                    "minimal",
+                    logging.WARNING,
+                    f"Action 'ping_streamcache' failed for {ping_url}: {e}",
+                    context_logger=ctx_logger,
+                )
+                return {
+                    "status": "error",
+                    "error": f"Streamcache unreachable at {ping_url}: {e}",
+                    "message": f"Streamcache unreachable at {ping_url}: {e}",
+                }
+
+            _stasharr_log(
+                "standard",
+                logging.INFO,
+                f"Action 'ping_streamcache' reached {sc_base} (HTTP {code}).",
+                context_logger=ctx_logger,
+            )
+            return {
+                "status": "ok",
+                "message": f"Successfully reached Streamcache at {sc_base} (HTTP {code}).",
+            }
+
+        _stasharr_log(
+            "minimal",
+            logging.WARNING,
+            f"Action '{action}' is unknown.",
+            context_logger=ctx_logger,
+        )
+        return {
+            "status": "error",
+            "error": f"Unknown action: {action}",
+            "message": f"Unknown action: {action}",
+        }
