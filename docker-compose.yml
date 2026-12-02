@@ -18,6 +18,7 @@ services:
       - PORT=8080
       # - ALLOWED_HOSTS=cdn.example.com
       # - LOG_VERBOSE=false
+      # - LOG_MAX_BYTES=10MB # Capped persistent log in STATE_DIR/skimmarr.log (+ .1); 0/off disables
 
       # --- Storage Topology & Directories ---
       - STORAGE_BACKEND=disk # Valid options: tmp, disk, s3, hybrid
@@ -61,6 +62,7 @@ services:
 
       # --- Upstream Coordinator & Resiliency ---
       - MAX_UPSTREAM_WORKERS=2
+      # - ENABLE_TAIL_PREFETCH=false # Speculatively spawn a parallel worker for MP4 moov / MKV Cues tail when MAX_UPSTREAM_WORKERS >= 2
       # - MAX_UPSTREAM_RETRIES=0 # 0 = unlimited retries; set e.g. 8 to cap
       # - UPSTREAM_READ_TIMEOUT=0s # 0s = unlimited; set e.g. 30s or 90s to bound stalled reads
       # - STARVATION_STALL_TIMEOUT=35s
@@ -84,3 +86,4 @@ services:
       # - PREHYDRATE_CAPACITY_RESERVATION=1
       # - PREHYDRATE_YIELD_BACKOFF=30s
       # - EVICT_YIELDED_PARTS=false
+      # - LIVE_SESSION_GRACE=5m # Hold live hydration priority for bursty/paused sessions before downshifting to prehydration; 0s disables

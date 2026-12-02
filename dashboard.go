@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,37 +27,270 @@ type LogBroker struct {
 	stdout           io.Writer
 	broadcasting     atomic.Int32
 	broadcastPending atomic.Int32
+
+	history      []string
+	maxHistory   int
+	logPath      string
+	maxFileBytes int64
+	fileCh       chan string
+	stopCh       chan struct{}
+	stopOnce     sync.Once
+	writerWg     sync.WaitGroup
 }
 
 var GlobalLogBroker *LogBroker
 var ServerInstanceID = fmt.Sprintf("%d", time.Now().UnixNano())
 
-func InitLogBroker() {
-	GlobalLogBroker = &LogBroker{
-		listeners: make(map[chan SSEEvent]bool),
-		stdout:    os.Stderr, // Duplicate logs to Stderr
+// NewLogBroker initializes a LogBroker with an in-memory tail ring buffer and optional
+// 2-file size-capped disk persistence (logPath + logPath+".1").
+func NewLogBroker(stdout io.Writer, logPath string, maxBytes int64, maxHistory int) *LogBroker {
+	if stdout == nil {
+		stdout = io.Discard
 	}
+	if maxHistory <= 0 {
+		maxHistory = 500
+	}
+	var rollBytes int64
+	if logPath != "" && maxBytes > 0 {
+		rollBytes = maxBytes / 2
+		if rollBytes <= 0 {
+			rollBytes = 1
+		}
+	}
+
+	lb := &LogBroker{
+		listeners:    make(map[chan SSEEvent]bool),
+		stdout:       stdout,
+		maxHistory:   maxHistory,
+		logPath:      logPath,
+		maxFileBytes: rollBytes,
+		stopCh:       make(chan struct{}),
+	}
+
+	if lb.logPath != "" && lb.maxFileBytes > 0 {
+		lb.history = readTailLinesFromFiles([]string{lb.logPath + ".1", lb.logPath}, lb.maxHistory)
+		lb.fileCh = make(chan string, 1024)
+		lb.writerWg.Add(1)
+		go lb.fileWriterLoop()
+	}
+
+	return lb
+}
+
+func InitLogBroker() {
+	if old := GlobalLogBroker; old != nil {
+		old.Stop()
+	}
+	var logPath string
+	var maxBytes int64
+	if GlobalConfig != nil {
+		maxBytes = GlobalConfig.GetLogMaxBytes()
+		if stateDir := GlobalConfig.GetStateDir(); stateDir != "" && maxBytes > 0 {
+			logPath = filepath.Join(stateDir, "skimmarr.log")
+		}
+	}
+	GlobalLogBroker = NewLogBroker(os.Stderr, logPath, maxBytes, 500)
 	// Direct all Go log output to our broker
 	log.SetOutput(GlobalLogBroker)
+}
+
+// Stop flushes queued log lines to disk and stops the background file writer.
+func (lb *LogBroker) Stop() {
+	if lb == nil {
+		return
+	}
+	lb.stopOnce.Do(func() {
+		if lb.stopCh != nil {
+			close(lb.stopCh)
+		}
+	})
+	lb.writerWg.Wait()
+}
+
+// SnapshotHistory returns a copy of the retained recent log lines.
+func (lb *LogBroker) SnapshotHistory() []string {
+	if lb == nil {
+		return nil
+	}
+	lb.lock.Lock()
+	defer lb.lock.Unlock()
+	if len(lb.history) == 0 {
+		return nil
+	}
+	out := make([]string, len(lb.history))
+	copy(out, lb.history)
+	return out
+}
+
+func readTailLinesFromFiles(paths []string, maxLines int) []string {
+	if maxLines <= 0 {
+		return nil
+	}
+	ring := make([]string, 0, maxLines)
+	for _, p := range paths {
+		f, err := os.Open(p)
+		if err != nil {
+			continue
+		}
+		scanner := bufio.NewScanner(f)
+		scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+		for scanner.Scan() {
+			line := strings.TrimRight(scanner.Text(), "\r")
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			if len(ring) < maxLines {
+				ring = append(ring, line)
+			} else {
+				copy(ring, ring[1:])
+				ring[len(ring)-1] = line
+			}
+		}
+		_ = f.Close()
+	}
+	return ring
+}
+
+func (lb *LogBroker) openLogFileForAppend() (*os.File, int64, error) {
+	if dir := filepath.Dir(lb.logPath); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return nil, 0, err
+		}
+	}
+	f, err := os.OpenFile(lb.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return nil, 0, err
+	}
+	var curSize int64
+	if st, err := f.Stat(); err == nil {
+		curSize = st.Size()
+	}
+	return f, curSize, nil
+}
+
+func (lb *LogBroker) fileWriterLoop() {
+	defer lb.writerWg.Done()
+
+	var f *os.File
+	var curSize int64
+	var warnOnce sync.Once
+	defer func() {
+		if f != nil {
+			_ = f.Close()
+		}
+	}()
+
+	writeLine := func(line string) {
+		lineBytes := []byte(line + "\n")
+		if f == nil {
+			opened, sz, err := lb.openLogFileForAppend()
+			if err != nil {
+				warnOnce.Do(func() {
+					_, _ = fmt.Fprintf(lb.stdout, "[LogBroker] Failed to open persistent log %s: %v\n", lb.logPath, err)
+				})
+				return
+			}
+			f = opened
+			curSize = sz
+		}
+
+		if curSize > 0 && curSize+int64(len(lineBytes)) > lb.maxFileBytes {
+			_ = f.Close()
+			f = nil
+			backupPath := lb.logPath + ".1"
+			_ = os.Remove(backupPath)
+			_ = os.Rename(lb.logPath, backupPath)
+			opened, sz, err := lb.openLogFileForAppend()
+			if err != nil {
+				warnOnce.Do(func() {
+					_, _ = fmt.Fprintf(lb.stdout, "[LogBroker] Failed to rotate persistent log %s: %v\n", lb.logPath, err)
+				})
+				return
+			}
+			f = opened
+			curSize = sz
+		}
+
+		if _, err := f.Write(lineBytes); err != nil {
+			_ = f.Close()
+			f = nil
+			warnOnce.Do(func() {
+				_, _ = fmt.Fprintf(lb.stdout, "[LogBroker] Failed writing persistent log %s: %v\n", lb.logPath, err)
+			})
+			return
+		}
+		curSize += int64(len(lineBytes))
+	}
+
+	for {
+		select {
+		case line := <-lb.fileCh:
+			writeLine(line)
+		case <-lb.stopCh:
+			for {
+				select {
+				case line := <-lb.fileCh:
+					writeLine(line)
+				default:
+					return
+				}
+			}
+		}
+	}
 }
 
 func (lb *LogBroker) Write(p []byte) (n int, err error) {
 	// Write to console
 	n, err = lb.stdout.Write(p)
 
-	// Broadcast to active SSE listeners
+	rawLines := strings.Split(string(p), "\n")
+	lines := make([]string, 0, len(rawLines))
+	for _, raw := range rawLines {
+		line := strings.TrimRight(raw, "\r")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		lines = append(lines, line)
+	}
+	if len(lines) == 0 {
+		return n, err
+	}
+
+	// Record history, enqueue disk persistence, and broadcast to active SSE listeners
 	lb.lock.Lock()
 	defer lb.lock.Unlock()
-	evt := SSEEvent{
-		Type: "log",
-		Data: string(p),
+	maxHist := lb.maxHistory
+	if maxHist <= 0 {
+		maxHist = 500
 	}
-	for listener := range lb.listeners {
-		select {
-		case listener <- evt:
-		default:
-			// Client channel full, skip to avoid blocking
+	for _, line := range lines {
+		lb.history = append(lb.history, line)
+		if lb.fileCh != nil {
+			select {
+			case <-lb.stopCh:
+			default:
+				select {
+				case lb.fileCh <- line:
+				default:
+				}
+			}
 		}
+		evt := SSEEvent{
+			Type: "log",
+			Data: line,
+		}
+		for listener := range lb.listeners {
+			select {
+			case listener <- evt:
+			default:
+				// Client channel full, skip to avoid blocking
+			}
+		}
+	}
+	if len(lb.history) > maxHist {
+		trimmed := make([]string, maxHist)
+		copy(trimmed, lb.history[len(lb.history)-maxHist:])
+		lb.history = trimmed
 	}
 	return n, err
 }
@@ -88,6 +324,14 @@ func handleSSE(w http.ResponseWriter, r *http.Request) {
 	if GlobalLogBroker != nil {
 		GlobalLogBroker.Register(eventChan)
 		defer GlobalLogBroker.Unregister(eventChan)
+		if hist := GlobalLogBroker.SnapshotHistory(); len(hist) > 0 {
+			if histBytes, err := json.Marshal(hist); err == nil {
+				if _, werr := fmt.Fprintf(w, "event: log_history\ndata: %s\n\n", string(histBytes)); werr != nil {
+					return
+				}
+				flusher.Flush()
+			}
+		}
 	}
 
 	// Send initial state
@@ -114,7 +358,13 @@ func handleSSE(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			interval := 3 * time.Second
-			if GlobalRegistry != nil && GlobalRegistry.HasActiveActivity() {
+			hasActivity := GlobalRegistry != nil && GlobalRegistry.HasActiveActivity()
+			if !hasActivity {
+				if d := getGlobalHybridDemoter(); d != nil && d.HasActiveTransfers() {
+					hasActivity = true
+				}
+			}
+			if hasActivity {
 				interval = 250 * time.Millisecond
 			}
 			timer.Reset(interval)
@@ -185,32 +435,52 @@ type dashboardClientPos struct {
 	IsStarving bool   `json:"is_starving"`
 }
 
+type dashboardWorker struct {
+	ID              int    `json:"id"`
+	CurrentOffset   int64  `json:"current_offset"`
+	TargetEndOffset int64  `json:"target_end_offset"`
+	Speed           int64  `json:"speed"`
+	Status          string `json:"status"`
+}
+
 type dashboardFile struct {
-	Key                 string               `json:"key"`
-	URL                 string               `json:"url"`
-	TotalSize           int64                `json:"total_size"`
-	Ranges              [][]int64            `json:"ranges"`
-	DownloadedBytes     int64                `json:"downloaded_bytes"`
-	ActiveWriter        bool                 `json:"active_writer"`
-	ActiveClients       int                  `json:"active_clients"`
-	ActiveWorkers       int                  `json:"active_workers"`
-	MaxWorkers          int                  `json:"max_workers"`
-	StarvingQueue       []int64              `json:"starving_queue"`
-	StarvingList        map[string]int64     `json:"starving_clients"`
-	DownloadSpeed       int64                `json:"download_speed"`
-	AvgDownloadSpeed    int64                `json:"avg_download_speed"`
-	UpstreamStatus      string               `json:"upstream_status"`
-	IsStalled           bool                 `json:"is_stalled"`
-	StalledSeconds      int                  `json:"stalled_seconds"`
-	ClientPositions     []dashboardClientPos `json:"client_positions"`
-	ConnectionsLast30s  int                  `json:"connections_last_30s"`
-	ObservedCooldown    float64              `json:"observed_cooldown"`
-	UpstreamUserAgent   string               `json:"upstream_user_agent"`
-	IsPrehydrating      bool                 `json:"is_prehydrating"`
-	IsYielding          bool                 `json:"is_yielding"`
-	QueuedPrehydrations int                  `json:"queued_prehydrations"`
-	NextURLs            []string             `json:"next_urls,omitempty"`
-	CommitProgress      *CommitProgress      `json:"commit_progress,omitempty"`
+	Key                  string               `json:"key"`
+	URL                  string               `json:"url"`
+	TotalSize            int64                `json:"total_size"`
+	Ranges               [][]int64            `json:"ranges"`
+	DownloadedBytes      int64                `json:"downloaded_bytes"`
+	ActiveWriter         bool                 `json:"active_writer"`
+	ActiveClients        int                  `json:"active_clients"`
+	ActiveWorkers        int                  `json:"active_workers"`
+	MaxWorkers           int                  `json:"max_workers"`
+	StarvingQueue        []int64              `json:"starving_queue"`
+	StarvingList         map[string]int64     `json:"starving_clients"`
+	DownloadSpeed        int64                `json:"download_speed"`
+	AvgDownloadSpeed     int64                `json:"avg_download_speed"`
+	UpstreamStatus       string               `json:"upstream_status"`
+	IsStalled            bool                 `json:"is_stalled"`
+	StalledSeconds       int                  `json:"stalled_seconds"`
+	ClientPositions      []dashboardClientPos `json:"client_positions"`
+	ConnectionsLast30s   int                  `json:"connections_last_30s"`
+	ObservedCooldown     float64              `json:"observed_cooldown"`
+	UpstreamUserAgent    string               `json:"upstream_user_agent"`
+	IsPrehydrating       bool                 `json:"is_prehydrating"`
+	IsYielding           bool                 `json:"is_yielding"`
+	QueuedPrehydrations  int                  `json:"queued_prehydrations"`
+	NextURLs             []string             `json:"next_urls,omitempty"`
+	CommitProgress       *CommitProgress      `json:"commit_progress,omitempty"`
+	TargetTier           string               `json:"target_tier,omitempty"`
+	StagingTarget        string               `json:"staging_target,omitempty"`
+	StagedRanges         [][]int64            `json:"staged_ranges,omitempty"`
+	StagedChunks         int                  `json:"staged_chunks,omitempty"`
+	TotalChunks          int                  `json:"total_chunks,omitempty"`
+	RAMBufferBytes       int64                `json:"ram_buffer_bytes,omitempty"`
+	TmpScratchBytes      int64                `json:"tmp_scratch_bytes,omitempty"`
+	TmpScratchMaxBytes   int64                `json:"tmp_scratch_max_bytes,omitempty"`
+	DiskWrittenBytes     int64                `json:"disk_written_bytes,omitempty"`
+	LiveHoldRemainingSec int                  `json:"live_hold_remaining_sec,omitempty"`
+	TransferKind         string               `json:"transfer_kind,omitempty"`
+	Workers              []dashboardWorker    `json:"workers,omitempty"`
 }
 
 type dashboardProbeBuffer struct {
@@ -332,6 +602,7 @@ func collectDashboardSnapshot() dashboardSnapshot {
 	}
 
 	var activeFiles []dashboardFile
+	seenActiveKeys := make(map[string]bool)
 	var probeBuffers []dashboardProbeBuffer
 	activeVODUpstream := 0
 	activeVODProbes := 0
@@ -339,10 +610,38 @@ func collectDashboardSnapshot() dashboardSnapshot {
 	var tmpObjects int
 	var inFlightDiskBytes int64
 	var unsyncedDL, unsyncedSV int64
+	stallTimeout := 35 * time.Second
+	if GlobalConfig != nil {
+		stallTimeout = GlobalConfig.GetStarvationStallTimeout()
+	}
 	for _, fileState := range files {
 		fileDL, fileSV := fileState.UnsyncedTransferBytes()
 		unsyncedDL += fileDL
 		unsyncedSV += fileSV
+
+		// Snapshot live workers under WorkersLock BEFORE acquiring fileState.Lock (lock ordering).
+		var workerInfos []dashboardWorker
+		fileState.WorkersLock.Lock()
+		if len(fileState.ActiveWorkers) > 0 {
+			workerInfos = make([]dashboardWorker, 0, len(fileState.ActiveWorkers))
+			for _, w := range fileState.ActiveWorkers {
+				if w == nil {
+					continue
+				}
+				workerInfos = append(workerInfos, dashboardWorker{
+					ID:              w.id,
+					CurrentOffset:   atomic.LoadInt64(&w.currentOffset),
+					TargetEndOffset: atomic.LoadInt64(&w.targetEndOffset),
+					Speed:           atomic.LoadInt64(&w.speed),
+					Status:          w.StatusString(stallTimeout),
+				})
+			}
+			sort.Slice(workerInfos, func(i, j int) bool {
+				return workerInfos[i].ID < workerInfos[j].ID
+			})
+		}
+		fileState.WorkersLock.Unlock()
+
 		fileState.Lock.Lock()
 		if fileState.ChunkManager != nil {
 			tmpUsedBytes += fileState.ChunkManager.GetInFlightBytes()
@@ -485,34 +784,142 @@ func collectDashboardSnapshot() dashboardSnapshot {
 			commitProgress = fileState.ChunkManager.GetCommitProgress()
 		}
 
+		targetTier := string(fileState.targetTierLocked())
+		ramBufferBytes := int64(0)
+		if fileState.LiveBuffer != nil {
+			ramBufferBytes = fileState.LiveBuffer.GetCurBytes()
+		}
+
+		var (
+			stagingTarget      string
+			stagedRanges       [][]int64
+			stagedChunks       int
+			totalChunks        int
+			tmpScratchBytes    int64
+			tmpScratchMaxBytes int64
+			diskWrittenBytes   int64
+		)
+		if fileState.ChunkManager != nil {
+			stagingTarget = fileState.ChunkManager.TargetName()
+			stagedRanges = fileState.ChunkManager.GetUploadedRanges()
+			stagedChunks = fileState.ChunkManager.GetUploadedChunkCount()
+			totalChunks = fileState.ChunkManager.TotalParts()
+			tmpScratchBytes = fileState.ChunkManager.GetInFlightBytes()
+			tmpScratchMaxBytes = fileState.ChunkManager.GetMaxInFlightBytes()
+			if stagingTarget == "nas" {
+				for _, r := range stagedRanges {
+					if len(r) == 2 && r[1] > r[0] {
+						diskWrittenBytes += r[1] - r[0]
+					}
+				}
+			}
+		} else {
+			var flushedBytes int64
+			if fileState.DiskRangeSet != nil {
+				flushedBytes = fileState.DiskRangeSet.TotalBytes()
+			}
+			if targetTier == string(TierDisk) {
+				diskWrittenBytes = flushedBytes
+			} else if targetTier == string(TierTmp) {
+				tmpScratchBytes = flushedBytes
+				if GlobalConfig != nil {
+					tmpScratchMaxBytes = GlobalConfig.GetTmpFileMaxBytes()
+				}
+			}
+		}
+
+		liveHoldRemainingSec := 0
+		if !fileState.LiveHoldUntil.IsZero() {
+			if rem := time.Until(fileState.LiveHoldUntil); rem > 0 {
+				liveHoldRemainingSec = int((rem + time.Second - 1) / time.Second)
+			}
+		}
+
+		seenActiveKeys[k] = true
 		activeFiles = append(activeFiles, dashboardFile{
-			Key:                 k,
-			URL:                 fileState.URL,
-			TotalSize:           fileState.TotalSize,
-			Ranges:              ranges,
-			DownloadedBytes:     downloaded,
-			ActiveWriter:        fileState.WriterActive,
-			ActiveClients:       len(fileState.Clients),
-			ActiveWorkers:       activeCount,
-			MaxWorkers:          GlobalConfig.GetMaxUpstreamWorkers(),
-			StarvingQueue:       starveQueue,
-			StarvingList:        starvingCopy,
-			DownloadSpeed:       fileState.DownloadSpeed,
-			AvgDownloadSpeed:    fileState.AvgDownloadSpeed,
-			UpstreamStatus:      status,
-			IsStalled:           fileState.ZeroSpeedSec >= 3,
-			StalledSeconds:      fileState.ZeroSpeedSec,
-			ClientPositions:     clientPositions,
-			ConnectionsLast30s:  activeCount + closedInLast30sCount,
-			ObservedCooldown:    fileState.ObservedCooldown,
-			UpstreamUserAgent:   effectiveUA,
-			IsPrehydrating:      fileState.IsPrehydrating,
-			IsYielding:          fileState.IsYielding,
-			QueuedPrehydrations: len(fileState.NextURLs),
-			NextURLs:            append([]string(nil), fileState.NextURLs...),
-			CommitProgress:      commitProgress,
+			Key:                  k,
+			URL:                  fileState.URL,
+			TotalSize:            fileState.TotalSize,
+			Ranges:               ranges,
+			DownloadedBytes:      downloaded,
+			ActiveWriter:         fileState.WriterActive,
+			ActiveClients:        len(fileState.Clients),
+			ActiveWorkers:        activeCount,
+			MaxWorkers:           GlobalConfig.GetMaxUpstreamWorkers(),
+			StarvingQueue:        starveQueue,
+			StarvingList:         starvingCopy,
+			DownloadSpeed:        fileState.DownloadSpeed,
+			AvgDownloadSpeed:     fileState.AvgDownloadSpeed,
+			UpstreamStatus:       status,
+			IsStalled:            fileState.ZeroSpeedSec >= 3,
+			StalledSeconds:       fileState.ZeroSpeedSec,
+			ClientPositions:      clientPositions,
+			ConnectionsLast30s:   activeCount + closedInLast30sCount,
+			ObservedCooldown:     fileState.ObservedCooldown,
+			UpstreamUserAgent:    effectiveUA,
+			IsPrehydrating:       fileState.IsPrehydrating,
+			IsYielding:           fileState.IsYielding,
+			QueuedPrehydrations:  len(fileState.NextURLs),
+			NextURLs:             append([]string(nil), fileState.NextURLs...),
+			CommitProgress:       commitProgress,
+			TargetTier:           targetTier,
+			StagingTarget:        stagingTarget,
+			StagedRanges:         stagedRanges,
+			StagedChunks:         stagedChunks,
+			TotalChunks:          totalChunks,
+			RAMBufferBytes:       ramBufferBytes,
+			TmpScratchBytes:      tmpScratchBytes,
+			TmpScratchMaxBytes:   tmpScratchMaxBytes,
+			DiskWrittenBytes:     diskWrittenBytes,
+			LiveHoldRemainingSec: liveHoldRemainingSec,
+			Workers:              workerInfos,
 		})
 		fileState.Lock.Unlock()
+	}
+
+	if demoter := getGlobalHybridDemoter(); demoter != nil {
+		for _, tr := range demoter.SnapshotActiveTransfers() {
+			if seenActiveKeys[tr.Key] {
+				continue
+			}
+			stage := tr.Stage
+			if stage == "" {
+				stage = "uploading"
+			}
+			totalParts := tr.Total
+			if totalParts <= 0 {
+				totalParts = 1
+			}
+			var ranges [][]int64
+			if tr.TotalSize > 0 {
+				ranges = [][]int64{{0, tr.TotalSize}}
+			}
+			transferURL := tr.URL
+			if transferURL == "" {
+				transferURL = tr.Key
+			}
+			activeFiles = append(activeFiles, dashboardFile{
+				Key:              tr.Key,
+				URL:              transferURL,
+				TotalSize:        tr.TotalSize,
+				Ranges:           ranges,
+				DownloadedBytes:  tr.TotalSize,
+				DownloadSpeed:    tr.Speed,
+				AvgDownloadSpeed: tr.Speed,
+				UpstreamStatus:   "Committing",
+				TargetTier:       string(TierS3),
+				StagingTarget:    "s3",
+				StagedChunks:     tr.Completed,
+				TotalChunks:      totalParts,
+				DiskWrittenBytes: tr.TotalSize,
+				TransferKind:     tr.Kind,
+				CommitProgress: &CommitProgress{
+					Stage:     stage,
+					Completed: tr.Completed,
+					Total:     totalParts,
+				},
+			})
+		}
 	}
 
 	// Sort active files from most complete to least complete (descending)

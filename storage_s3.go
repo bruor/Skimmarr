@@ -1220,6 +1220,9 @@ func (b *S3StorageBackend) recomposeWithProgressInner(ctx context.Context, key s
 
 // CommitLocalFile streams localPartPath into vod/<key> (using concurrent multipart UploadPart for > chunkSize files).
 func (b *S3StorageBackend) CommitLocalFile(ctx context.Context, key string, localPartPath string, meta FileMeta) error {
+	if s3TransferLabelFromContext(ctx) == "Upload" {
+		ctx = WithS3TransferLabel(ctx, "Commit")
+	}
 	return b.UploadFromFile(ctx, key, localPartPath, meta)
 }
 
@@ -1259,6 +1262,7 @@ func (b *S3StorageBackend) uploadFileWithProgressInner(ctx context.Context, key 
 		meta.LastValidated = time.Now().Unix()
 	}
 
+	label := s3TransferLabelFromContext(ctx)
 	partSize, isMultipart := CalculateDynamicChunkConfig(fileSize, b.chunkSize)
 	totalParts := 1
 	if isMultipart && partSize > 0 {
@@ -1266,6 +1270,7 @@ func (b *S3StorageBackend) uploadFileWithProgressInner(ctx context.Context, key 
 	}
 	if !isMultipart || fileSize == 0 || partSize <= 0 || totalParts <= 1 {
 		report("uploading", 0, 1)
+		log.Printf("[S3/%s] Uploading single-object %s (%.2f MB)...", label, targetKey, float64(fileSize)/(1024*1024))
 		putCtx, putCancel := withBoundedTimeout(ctx, b.dataTransferTimeout())
 		_, err := b.client.PutObject(putCtx, &s3.PutObjectInput{
 			Bucket:        aws.String(b.bucket),
@@ -1281,6 +1286,7 @@ func (b *S3StorageBackend) uploadFileWithProgressInner(ctx context.Context, key 
 		}
 		b.clearCachedMeta(key)
 		report("finalizing", 1, 1)
+		log.Printf("[S3/%s] Uploaded single-object %s (%.2f MB)", label, targetKey, float64(fileSize)/(1024*1024))
 		return nil
 	}
 
@@ -1316,6 +1322,8 @@ func (b *S3StorageBackend) uploadFileWithProgressInner(ctx context.Context, key 
 	if workers > totalParts {
 		workers = totalParts
 	}
+	log.Printf("[S3/%s] Starting multipart upload for %s (%.2f MB, %d parts x %.2f MB, concurrency=%d)",
+		label, targetKey, float64(fileSize)/(1024*1024), totalParts, float64(partSize)/(1024*1024), workers)
 
 	if ctx == nil {
 		ctx = context.Background()
@@ -1380,6 +1388,8 @@ func (b *S3StorageBackend) uploadFileWithProgressInner(ctx context.Context, key 
 					}
 
 					if attempt < 3 && uploadCtx.Err() == nil {
+						log.Printf("[S3/%s] UploadPart %d/%d for %s failed (attempt %d/3): %v; retrying...",
+							label, partNumber, totalParts, key, attempt, partErr)
 						jitter := time.Duration((time.Now().UnixNano()+int64(i*37+workerID*13))%50) * time.Millisecond
 						backoff := time.Duration(75*attempt)*time.Millisecond + jitter
 						timer := time.NewTimer(backoff)
@@ -1412,6 +1422,8 @@ func (b *S3StorageBackend) uploadFileWithProgressInner(ctx context.Context, key 
 				done := completedCount
 				report("uploading", done, totalParts)
 				progressMu.Unlock()
+				log.Printf("[S3/%s] Uploaded part %d/%d (%.2f MB) for %s (%d/%d complete)",
+					label, partNumber, totalParts, float64(partLen)/(1024*1024), key, done, totalParts)
 			}
 		}(w)
 	}
@@ -1443,6 +1455,8 @@ func (b *S3StorageBackend) uploadFileWithProgressInner(ctx context.Context, key 
 	b.clearCachedMeta(key)
 	FadviseDontNeed(f.Fd(), 0, 0)
 	report("finalizing", 1, 1)
+	log.Printf("[S3/%s] Completed multipart upload for %s (%d parts, %.2f MB)",
+		label, targetKey, totalParts, float64(fileSize)/(1024*1024))
 	return nil
 }
 

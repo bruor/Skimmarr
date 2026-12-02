@@ -1821,15 +1821,22 @@ func TestSequentialLastBlockPrefetch(t *testing.T) {
 }
 
 func TestMp4NonFastStartOpportunisticPrefetch(t *testing.T) {
+	GlobalConfig.Lock()
 	oldCacheDir := GlobalConfig.CacheDir
 	oldTmpDir := GlobalConfig.TmpDir
 	GlobalConfig.CacheDir = t.TempDir()
 	GlobalConfig.TmpDir = t.TempDir()
 	GlobalConfig.EvictYieldedParts = true
+	GlobalConfig.Unlock()
+	oldEnableTailPrefetch := GlobalConfig.GetEnableTailPrefetch()
+	GlobalConfig.SetEnableTailPrefetch(true)
 	defer func() {
+		GlobalConfig.Lock()
 		GlobalConfig.EvictYieldedParts = false
 		GlobalConfig.CacheDir = oldCacheDir
 		GlobalConfig.TmpDir = oldTmpDir
+		GlobalConfig.Unlock()
+		GlobalConfig.SetEnableTailPrefetch(oldEnableTailPrefetch)
 	}()
 
 	totalSize := int64(1000016)
@@ -2466,62 +2473,76 @@ func TestSingleWorkerTailPrefetch(t *testing.T) {
 	oldCacheDir := GlobalConfig.CacheDir
 	oldTmpDir := GlobalConfig.TmpDir
 	oldMaxWorkers := GlobalConfig.MaxUpstreamWorkers
+	oldSchedulerMinTime := GlobalConfig.SchedulerMinTime
+	oldHydrationWait := GlobalConfig.ClientHydrationWait
 
 	GlobalConfig.CacheDir = t.TempDir()
 	GlobalConfig.TmpDir = t.TempDir()
 	GlobalConfig.MaxUpstreamWorkers = 1
+	GlobalConfig.SchedulerMinTime = 50 * time.Millisecond
+	GlobalConfig.ClientHydrationWait = 0
 	GlobalConfig.Unlock()
+	oldEnableTailPrefetch := GlobalConfig.GetEnableTailPrefetch()
+	GlobalConfig.SetEnableTailPrefetch(true)
 
 	defer func() {
 		GlobalConfig.Lock()
 		GlobalConfig.CacheDir = oldCacheDir
 		GlobalConfig.TmpDir = oldTmpDir
 		GlobalConfig.MaxUpstreamWorkers = oldMaxWorkers
+		GlobalConfig.SchedulerMinTime = oldSchedulerMinTime
+		GlobalConfig.ClientHydrationWait = oldHydrationWait
 		GlobalConfig.Unlock()
+		GlobalConfig.SetEnableTailPrefetch(oldEnableTailPrefetch)
 	}()
 
-	totalSize := int64(1000000)
-	cuesOffset := int64(800000)
-
-	ebmlHeader := makeEbmlElement(ID_EBML, []byte{0x42, 0x86, 0x81, 0x01})
-	seekID := makeEbmlElement(ID_SEEKID, []byte{0x1C, 0x53, 0xBB, 0x6B})
-	seekPosVal := []byte{0x0C, 0x35, 0x00} // 800000 in uint24 big endian
-	seekPos := makeEbmlElement(ID_SEEKPOS, seekPosVal)
-	seekPayload := append(seekID, seekPos...)
-	seek := makeEbmlElement(ID_SEEK, seekPayload)
-	seekHead := makeEbmlElement(ID_SEEKHEAD, seek)
-	segmentID := makeVintID(ID_SEGMENT)
-	segmentSize := makeVint(2000000)
-	segmentHeader := append(segmentID, segmentSize...)
-	headerBytes := append(ebmlHeader, segmentHeader...)
-	headerBytes = append(headerBytes, seekHead...)
+	const totalSize = int64(2 * 1024 * 1024)
+	const cuesRelOffset = int64(1500000)
+	headerData, cuesAbsOffset := buildTestNonFaststartMkvHeader(totalSize, cuesRelOffset, 256*1024)
 
 	responseBytes := make([]byte, totalSize)
-	copy(responseBytes, headerBytes)
-
-	cuesHeader := []byte{0x1C, 0x53, 0xBB, 0x6B}
-	copy(responseBytes[cuesOffset:], cuesHeader)
+	copy(responseBytes, headerData)
+	cuesHeader := []byte{0x1C, 0x53, 0xBB, 0x6B, 0xAA, 0xBB, 0xCC, 0xDD}
+	copy(responseBytes[cuesAbsOffset:], cuesHeader)
 
 	var requestedRanges []string
 	var lock sync.Mutex
+	releaseFirst := make(chan struct{})
+	var releaseOnce sync.Once
+	closeFirst := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rangeHdr := r.Header.Get("Range")
 		lock.Lock()
-		requestedRanges = append(requestedRanges, r.Header.Get("Range"))
-		reqNum := len(requestedRanges)
+		requestedRanges = append(requestedRanges, rangeHdr)
 		lock.Unlock()
 
-		if reqNum == 1 {
-			// First request: stream header, then delay to allow sniffing & prefetch trigger
-			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", totalSize-1, totalSize))
-			w.WriteHeader(http.StatusPartialContent)
-			_, _ = w.Write(responseBytes[:1000])
-			time.Sleep(200 * time.Millisecond)
-		} else {
-			http.ServeContent(w, r, "test_single_prefetch.mkv", time.Time{}, bytes.NewReader(responseBytes))
+		var start int64
+		_, _ = fmt.Sscanf(rangeHdr, "bytes=%d-", &start)
+		if start < 0 || start >= totalSize {
+			start = 0
+		}
+		sendLen := int64(256 * 1024)
+		if start > 0 {
+			sendLen = 64 * 1024
+		}
+		if start+sendLen > totalSize {
+			sendLen = totalSize - start
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, totalSize-1, totalSize))
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", totalSize-start))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(responseBytes[start : start+sendLen])
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		select {
+		case <-releaseFirst:
+		case <-r.Context().Done():
 		}
 	}))
 	defer server.Close()
+	defer closeFirst()
 
 	key := "test_single_prefetch.mkv"
 	state := NewFileCacheState(
@@ -2540,25 +2561,75 @@ func TestSingleWorkerTailPrefetch(t *testing.T) {
 	GlobalRegistry.Files[key] = state
 	GlobalRegistry.Lock.Unlock()
 
+	defer func() {
+		CancelCoordinator(state)
+		cleanupAfterTest(t, state)
+		os.Remove(state.Path)
+		os.Remove(state.PartPath)
+		os.Remove(state.MetaPath)
+	}()
+
 	req := httptest.NewRequest("GET", "/stream", nil)
-	reader := NewCacheReader(context.Background(), state, req)
+	readCtx, readCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer readCancel()
+	reader := NewCacheReader(readCtx, state, req)
 	defer reader.Close()
 
 	StartCoordinator(state, nil)
-	defer CancelCoordinator(state)
 
 	buf := make([]byte, 100)
-	_, _ = reader.Read(buf)
+	if _, err := io.ReadFull(io.NewSectionReader(reader, 0, int64(len(buf))), buf); err != nil {
+		t.Fatalf("Initial ReadFull failed: %v", err)
+	}
 
-	time.Sleep(300 * time.Millisecond)
+	// Wait for container sniff to finish, then confirm no speculative inline tail request is fired in 1-worker mode.
+	sniffDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(sniffDeadline) {
+		state.Lock.Lock()
+		sniffed := state.Sniffed
+		state.Lock.Unlock()
+		if sniffed {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(150 * time.Millisecond)
 
 	lock.Lock()
-	ranges := make([]string, len(requestedRanges))
-	copy(ranges, requestedRanges)
+	beforeSeekCount := len(requestedRanges)
+	beforeRanges := append([]string(nil), requestedRanges...)
 	lock.Unlock()
+	if beforeSeekCount != 1 {
+		t.Fatalf("Expected only 1 initial upstream request when MaxUpstreamWorkers=1 (no speculative inline tail prefetch), got %d: %v", beforeSeekCount, beforeRanges)
+	}
+	if state.RangeSet.Contains(cuesAbsOffset) {
+		t.Fatalf("Expected Cues tail offset %d NOT to be speculatively prefetched in single-worker mode", cuesAbsOffset)
+	}
 
-	if len(ranges) < 2 {
-		t.Fatalf("Expected at least 2 requests (1 initial/sequential, 1 inline tail prefetch), got %d. Ranges: %v", len(ranges), ranges)
+	// Now simulate player seeking to Cues tail: demand-driven starvation must preempt Worker 1 and fetch tail cleanly.
+	tailBuf := make([]byte, len(cuesHeader))
+	n, err := io.ReadFull(io.NewSectionReader(reader, cuesAbsOffset, int64(len(tailBuf))), tailBuf)
+	if err != nil || n != len(tailBuf) {
+		t.Fatalf("Demand-driven tail seek failed: n=%d err=%v", n, err)
+	}
+	if !bytes.Equal(tailBuf, cuesHeader) {
+		t.Fatalf("Tail seek returned mismatched bytes: got %x want %x", tailBuf, cuesHeader)
+	}
+
+	lock.Lock()
+	afterSeekCount := len(requestedRanges)
+	afterRanges := append([]string(nil), requestedRanges...)
+	lock.Unlock()
+	expectedPrefix := fmt.Sprintf("bytes=%d-", cuesAbsOffset)
+	foundSeekReq := false
+	for _, rng := range afterRanges {
+		if strings.HasPrefix(rng, expectedPrefix) {
+			foundSeekReq = true
+			break
+		}
+	}
+	if afterSeekCount < 2 || !foundSeekReq {
+		t.Fatalf("Expected starvation seek request starting with %s, got %v", expectedPrefix, afterRanges)
 	}
 }
 
@@ -4404,9 +4475,18 @@ func buildTestNonFaststartMkvHeader(totalSize, cuesRelOffset int64, padSize int)
 }
 
 func TestProbeThenMidFileSeekSpawnsWorkersAndTailProbe(t *testing.T) {
+	GlobalConfig.Lock()
 	oldMaxWorkers := GlobalConfig.MaxUpstreamWorkers
 	GlobalConfig.MaxUpstreamWorkers = 2
-	defer func() { GlobalConfig.MaxUpstreamWorkers = oldMaxWorkers }()
+	GlobalConfig.Unlock()
+	oldEnableTailPrefetch := GlobalConfig.GetEnableTailPrefetch()
+	GlobalConfig.SetEnableTailPrefetch(true)
+	defer func() {
+		GlobalConfig.Lock()
+		GlobalConfig.MaxUpstreamWorkers = oldMaxWorkers
+		GlobalConfig.Unlock()
+		GlobalConfig.SetEnableTailPrefetch(oldEnableTailPrefetch)
+	}()
 
 	const totalSize = int64(24 * 1024 * 1024)
 	const cuesRelOffset = int64(23 * 1024 * 1024)
@@ -4561,9 +4641,18 @@ func TestProbeThenMidFileSeekSpawnsWorkersAndTailProbe(t *testing.T) {
 }
 
 func TestLivePlaybackDownshiftThenMidFileSeekSpawnsSecondWorkerAndTailProbe(t *testing.T) {
+	GlobalConfig.Lock()
 	oldMaxWorkers := GlobalConfig.MaxUpstreamWorkers
 	GlobalConfig.MaxUpstreamWorkers = 2
-	defer func() { GlobalConfig.MaxUpstreamWorkers = oldMaxWorkers }()
+	GlobalConfig.Unlock()
+	oldEnableTailPrefetch := GlobalConfig.GetEnableTailPrefetch()
+	GlobalConfig.SetEnableTailPrefetch(true)
+	defer func() {
+		GlobalConfig.Lock()
+		GlobalConfig.MaxUpstreamWorkers = oldMaxWorkers
+		GlobalConfig.Unlock()
+		GlobalConfig.SetEnableTailPrefetch(oldEnableTailPrefetch)
+	}()
 
 	const totalSize = int64(24 * 1024 * 1024)
 	const cuesRelOffset = int64(23 * 1024 * 1024)

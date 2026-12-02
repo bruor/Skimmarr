@@ -361,18 +361,22 @@
         .canvas-tooltip {
             position: absolute;
             bottom: 125%;
-            transform: translateX(-50%);
-            background: rgba(14, 12, 26, 0.95);
-            border: 1px solid var(--accent-secondary);
-            border-radius: 6px;
-            padding: 4px 8px;
+            left: 0;
+            background: rgba(14, 12, 26, 0.96);
+            border: 1px solid rgba(0, 240, 255, 0.55);
+            border-radius: 8px;
+            padding: 6px 10px;
             font-size: 0.72rem;
             font-family: var(--font-mono);
+            line-height: 1.45;
             color: #fff;
             pointer-events: none;
-            white-space: nowrap;
+            white-space: pre-line;
+            text-align: left;
+            min-width: 220px;
+            max-width: min(380px, 92vw);
             z-index: 100;
-            box-shadow: 0 4px 12px rgba(0,0,0,0.6);
+            box-shadow: 0 6px 20px rgba(0, 0, 0, 0.72);
             display: none;
         }
 
@@ -516,10 +520,12 @@
 
         .block-canvas {
             width: 100%;
-            height: 16px;
+            height: 18px;
             background: transparent;
             margin-top: 0.6rem;
             display: block;
+            cursor: crosshair;
+            touch-action: manipulation;
         }
 
         /* Scheduler panel */
@@ -1842,7 +1848,7 @@
         const focusBadge = document.getElementById('console-focus-badge');
         let isConsoleFocused = false;
         let autoScrollEnabled = true;
-        const maxLogLines = 200;
+        const maxLogLines = 500;
 
         function setConsoleFocus(focused) {
             isConsoleFocused = focused;
@@ -1914,6 +1920,35 @@
         const probesContainer = document.getElementById('probes-container');
         const probesCountEl = document.getElementById('probes-count');
 
+        function createLogLineElement(line) {
+            const div = document.createElement('div');
+            div.style.whiteSpace = 'pre-wrap';
+            div.style.minHeight = '1.2em';
+            div.textContent = line;
+            return div;
+        }
+
+        function setLogHistory(lines) {
+            if (!Array.isArray(lines)) return;
+            const filtered = [];
+            for (let i = 0; i < lines.length; i++) {
+                const line = String(lines[i] || '');
+                if (line.trim() === '') continue;
+                if (line.includes("Block ") && line.includes("completed")) continue;
+                filtered.push(line);
+            }
+            consoleEl.textContent = "";
+            const fragment = document.createDocumentFragment();
+            const startIdx = Math.max(0, filtered.length - maxLogLines);
+            for (let i = startIdx; i < filtered.length; i++) {
+                fragment.appendChild(createLogLineElement(filtered[i]));
+            }
+            consoleEl.appendChild(fragment);
+            if (autoScrollEnabled) {
+                consoleEl.scrollTop = consoleEl.scrollHeight;
+            }
+        }
+
         function appendLog(text) {
             if (consoleEl.childNodes.length === 1 && consoleEl.firstChild.nodeType === Node.TEXT_NODE && consoleEl.firstChild.textContent.startsWith("Initializing")) {
                 consoleEl.textContent = "";
@@ -1927,11 +1962,7 @@
                 if (line.trim() === '') return;
                 if (line.includes("Block ") && line.includes("completed")) return;
                 
-                const div = document.createElement('div');
-                div.style.whiteSpace = 'pre-wrap';
-                div.style.minHeight = '1.2em';
-                div.textContent = line;
-                fragment.appendChild(div);
+                fragment.appendChild(createLogLineElement(line));
                 addedCount++;
             });
             
@@ -2005,42 +2036,210 @@
         }
 
         let latestServerState = { max_observed_speed: 0 };
+        let pinnedCanvasKey = null;
+        const canvasPinRatios = {};
+
+        document.addEventListener('click', (e) => {
+            if (!pinnedCanvasKey) return;
+            const targetCanvas = e.target && e.target.closest ? e.target.closest('.block-canvas') : null;
+            if (targetCanvas && targetCanvas.id === `canvas-${pinnedCanvasKey}`) {
+                return;
+            }
+            const prevTooltip = document.getElementById(`tooltip-${pinnedCanvasKey}`);
+            if (prevTooltip) prevTooltip.style.display = 'none';
+            pinnedCanvasKey = null;
+        });
+
+        function formatDurationCompact(secs) {
+            if (!secs || secs <= 0) return '0s';
+            const total = Math.max(0, Math.floor(secs));
+            const h = Math.floor(total / 3600);
+            const m = Math.floor((total % 3600) / 60);
+            const s = total % 60;
+            if (h > 0) return `${h}h ${m}m`;
+            return m > 0 ? `${m}m ${s}s` : `${s}s`;
+        }
+
+        function isOffsetInRanges(off, ranges) {
+            if (!ranges || ranges.length === 0) return false;
+            for (let i = 0; i < ranges.length; i++) {
+                if (off >= ranges[i][0] && off < ranges[i][1]) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        function describeOffsetTier(fileData, off, total) {
+            const isTransfer = fileData.transfer_kind === 'demote' || fileData.transfer_kind === 'backup';
+            const cp = fileData.commit_progress;
+            const hasSweep = fileData.upstream_status === 'Committing' && cp && cp.total > 0;
+            const commitRatio = hasSweep ? Math.min(1, Math.max(0, (cp.completed || 0) / cp.total)) : 0;
+            const inSweep = total > 0 && off <= commitRatio * total;
+
+            if (isTransfer) {
+                if (cp && cp.stage === 'finalizing' && inSweep) return 'S3 (Monolithic + Local L1)';
+                if (inSweep) return 'S3 (Uploaded) + Local L1';
+                return 'Local Disk L1 (Pending S3 Upload)';
+            }
+
+            if (hasSweep && inSweep) {
+                if (cp.stage === 'recomposing' || (cp.stage === 'finalizing' && fileData.staging_target === 's3')) {
+                    return 'S3 (Recomposing Monolithic)';
+                }
+                if (cp.stage === 'finalizing' && fileData.staging_target === 'nas') {
+                    return 'NAS Disk (Finalizing)';
+                }
+                if (cp.stage === 'uploading' && (!fileData.staged_ranges || fileData.staged_ranges.length === 0)) {
+                    return 'S3 (Uploading Single Object)';
+                }
+            }
+
+            if (isOffsetInRanges(off, fileData.staged_ranges)) {
+                if (fileData.staging_target === 's3') return 'S3 Chunk (Staged)';
+                if (fileData.staging_target === 'nas') return 'NAS Chunk (Staged)';
+            }
+
+            if (!isOffsetInRanges(off, fileData.ranges)) {
+                return 'Missing (Uncached)';
+            }
+
+            if (fileData.staging_target === 's3') return 'TMP Scratch (Awaiting S3)';
+            if (fileData.staging_target === 'nas') return 'TMP Scratch (Awaiting NAS)';
+            if (fileData.target_tier === 'tmp') return 'TMP Ring Scratch';
+            return 'Disk (.part)';
+        }
+
+        function buildCanvasTooltipText(fileData, x, width) {
+            const total = fileData.total_size || 1;
+            const safeWidth = Math.max(1, width);
+            const ratio = Math.max(0, Math.min(1, x / safeWidth));
+            const hoveredOffset = total > 1
+                ? Math.min(total - 1, Math.floor(ratio * total))
+                : 0;
+            const pct = (ratio * 100).toFixed(1);
+            const tierDesc = describeOffsetTier(fileData, hoveredOffset, total);
+            const lines = [
+                `${formatBytes(hoveredOffset)} / ${formatBytes(total)} (${pct}%) — ${tierDesc}`
+            ];
+
+            if (fileData.client_positions && fileData.client_positions.length > 0) {
+                for (let i = 0; i < fileData.client_positions.length; i++) {
+                    const cpos = fileData.client_positions[i];
+                    const cpX = (cpos.offset / total) * safeWidth;
+                    if (Math.abs(cpX - x) <= 10) {
+                        lines.push(`Reader: ${cpos.id} (${cpos.remote_addr})${cpos.username ? ` [${cpos.username}]` : ''}${cpos.is_starving ? ' [STARVING]' : ''}`);
+                    }
+                }
+            }
+
+            if (fileData.workers && fileData.workers.length > 0) {
+                for (let i = 0; i < fileData.workers.length; i++) {
+                    const wk = fileData.workers[i];
+                    const wkX = (wk.current_offset / total) * safeWidth;
+                    if (Math.abs(wkX - x) <= 10) {
+                        const speedStr = wk.speed > 0 ? ` (${formatBytes(wk.speed)}/s)` : '';
+                        lines.push(`Worker #${wk.id}: ${(wk.status || 'connecting').toUpperCase()} @ ${formatBytes(wk.current_offset)}${speedStr}`);
+                    }
+                }
+            }
+
+            const isTransfer = fileData.transfer_kind === 'demote' || fileData.transfer_kind === 'backup';
+            if (isTransfer) {
+                const modeLabel = fileData.transfer_kind === 'backup' ? 'Disk L1 → S3 Backup' : 'Disk L1 → S3 Demotion';
+                lines.push(`Target: ${modeLabel}`);
+                if (fileData.total_chunks > 0) {
+                    lines.push(`S3 Parts: ${fileData.staged_chunks || 0} / ${fileData.total_chunks}`);
+                }
+            } else {
+                let targetLabel = (fileData.target_tier || 'disk').toUpperCase();
+                if (fileData.staging_target === 'nas') targetLabel = 'DISK (NAS Staged)';
+                else if (fileData.staging_target === 's3') targetLabel = 'S3 (Direct Staged)';
+                lines.push(`Target: ${targetLabel}`);
+
+                const specParts = [`RAM: ${formatBytes(fileData.ram_buffer_bytes || 0)}`];
+                if (fileData.tmp_scratch_max_bytes > 0 || fileData.tmp_scratch_bytes > 0 || fileData.staging_target || fileData.target_tier === 'tmp') {
+                    const tmpLimit = fileData.tmp_scratch_max_bytes > 0 ? ` / ${formatBytes(fileData.tmp_scratch_max_bytes)}` : '';
+                    specParts.push(`TMP: ${formatBytes(fileData.tmp_scratch_bytes || 0)}${tmpLimit}`);
+                }
+                if (fileData.disk_written_bytes > 0 || fileData.target_tier === 'disk') {
+                    specParts.push(`Disk: ${formatBytes(fileData.disk_written_bytes || 0)}`);
+                }
+                lines.push(specParts.join(' | '));
+
+                if (fileData.total_chunks > 0) {
+                    const stageName = (fileData.staging_target || 'chunks').toUpperCase();
+                    lines.push(`Chunks (${stageName}): ${fileData.staged_chunks || 0} / ${fileData.total_chunks} staged`);
+                }
+
+                if (fileData.workers && fileData.workers.length > 0) {
+                    const wkSummary = fileData.workers.map(w => `#${w.id} ${w.status || 'connecting'} @ ${formatBytes(w.current_offset)}`).join(', ');
+                    lines.push(`Workers: ${wkSummary}`);
+                }
+
+                if (fileData.live_hold_remaining_sec > 0) {
+                    lines.push(`Session Grace: holding ${formatDurationCompact(fileData.live_hold_remaining_sec)}`);
+                }
+            }
+
+            return lines.join('\n');
+        }
+
+        function positionCanvasTooltip(canvas, tooltip, fileData, x) {
+            if (!canvas || !tooltip || !fileData) return;
+            const rect = canvas.getBoundingClientRect();
+            const width = rect.width || canvas.clientWidth || 300;
+            const clampedX = Math.max(0, Math.min(width, x));
+            tooltip.textContent = buildCanvasTooltipText(fileData, clampedX, width);
+            tooltip.style.display = 'block';
+            const tipWidth = tooltip.offsetWidth || 220;
+            const leftPx = Math.max(0, Math.min(Math.max(0, width - tipWidth), clampedX - tipWidth / 2));
+            tooltip.style.left = `${Math.round(leftPx)}px`;
+        }
 
         function renderCanvas(canvas, fileData) {
             if (!canvas || !fileData) return;
             const ctx = canvas.getContext('2d');
             const dpr = window.devicePixelRatio || 1;
             const rect = canvas.getBoundingClientRect();
-            
+
             const displayWidth = rect.width || canvas.clientWidth || 300;
-            const displayHeight = 16;
-            const trackY = 2;
+            const displayHeight = 18;
+            const trackY = 3;
             const trackHeight = 12;
             const total = fileData.total_size || 1;
-            
+            const isTransfer = fileData.transfer_kind === 'demote' || fileData.transfer_kind === 'backup';
+
             if (canvas.width !== Math.floor(displayWidth * dpr) || canvas.height !== Math.floor(displayHeight * dpr)) {
                 canvas.width = Math.floor(displayWidth * dpr);
                 canvas.height = Math.floor(displayHeight * dpr);
                 canvas.style.height = `${displayHeight}px`;
             }
-            
+
             ctx.save();
             ctx.scale(dpr, dpr);
             ctx.clearRect(0, 0, displayWidth, displayHeight);
-            
-            // Draw background track (sleek pill)
-            ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
+
+            ctx.save();
+            // Clip pill fills to rounded track bounds
             if (ctx.roundRect) {
                 ctx.beginPath();
                 ctx.roundRect(0, trackY, displayWidth, trackHeight, 3);
+                ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
                 ctx.fill();
+                ctx.clip();
             } else {
+                ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
                 ctx.fillRect(0, trackY, displayWidth, trackHeight);
             }
 
-            // Draw completed ranges (vibrant emerald green)
+            // Layer 1: Local written/downloaded ranges (TMP scratch = teal/mint, Same-FS Disk / Demotion L1 = emerald green)
             if (fileData.ranges && fileData.ranges.length > 0) {
-                ctx.fillStyle = '#00e676';
+                let baseColor = '#00e676';
+                if (!isTransfer && (fileData.staging_target === 's3' || fileData.staging_target === 'nas' || fileData.target_tier === 'tmp')) {
+                    baseColor = '#2dd4bf';
+                }
+                ctx.fillStyle = baseColor;
                 for (let i = 0; i < fileData.ranges.length; i++) {
                     const r = fileData.ranges[i];
                     const startX = (r[0] / total) * displayWidth;
@@ -2050,17 +2249,37 @@
                 }
             }
 
-            // Overlay S3 commit phase progress (purple) when committing/recomposing/finalizing
+            // Layer 2: Staged/committed chunk ranges (S3 chunks = light purple, Cross-FS NAS chunks = emerald green)
+            if (!isTransfer && fileData.staged_ranges && fileData.staged_ranges.length > 0) {
+                ctx.fillStyle = fileData.staging_target === 's3' ? '#d8a6ff' : '#00e676';
+                for (let i = 0; i < fileData.staged_ranges.length; i++) {
+                    const sr = fileData.staged_ranges[i];
+                    const startX = (sr[0] / total) * displayWidth;
+                    const endX = (sr[1] / total) * displayWidth;
+                    const w = Math.max(1.5, endX - startX);
+                    ctx.fillRect(startX, trackY, w, trackHeight);
+                }
+            }
+
+            // Layer 3: Commit / Recompose / Demotion sweep overlay
             if (fileData.upstream_status === 'Committing' && fileData.commit_progress && fileData.commit_progress.total > 0) {
                 const cp = fileData.commit_progress;
                 const commitRatio = Math.min(1, Math.max(0, (cp.completed || 0) / cp.total));
                 if (commitRatio > 0) {
-                    ctx.fillStyle = '#bd5eff';
+                    let overlayColor = '#bd5eff';
+                    if (isTransfer) {
+                        overlayColor = cp.stage === 'finalizing' ? '#bd5eff' : '#d8a6ff';
+                    } else if (cp.stage === 'uploading') {
+                        overlayColor = '#d8a6ff';
+                    } else if (cp.stage === 'staging' || (cp.stage === 'finalizing' && fileData.staging_target === 'nas')) {
+                        overlayColor = '#00e676';
+                    }
+                    ctx.fillStyle = overlayColor;
                     ctx.fillRect(0, trackY, commitRatio * displayWidth, trackHeight);
                 }
             }
 
-            // Draw starving markers (accent orange)
+            // Layer 4: Starving markers (accent orange)
             if (fileData.starving_queue && fileData.starving_queue.length > 0) {
                 ctx.fillStyle = '#ff9f1c';
                 for (let i = 0; i < fileData.starving_queue.length; i++) {
@@ -2069,8 +2288,43 @@
                     ctx.fillRect(Math.max(0, sx - 1.5), trackY, 3, trackHeight);
                 }
             }
+            ctx.restore();
 
-            // Draw active client playback position needles (sleek minimalist pill scrubber)
+            // Layer 5: Upstream worker position markers (color-coded by live worker state)
+            if (fileData.workers && fileData.workers.length > 0) {
+                for (let i = 0; i < fileData.workers.length; i++) {
+                    const wk = fileData.workers[i];
+                    const wx = Math.max(3, Math.min(displayWidth - 3, (wk.current_offset / total) * displayWidth));
+                    let wColor = '#39ff14';
+                    if (wk.status === 'stalled') {
+                        wColor = '#ff3b30';
+                    } else if (wk.status === 'connecting' || wk.status === 'retrying') {
+                        wColor = '#ff9f1c';
+                    }
+
+                    ctx.save();
+                    ctx.fillStyle = 'rgba(10, 12, 20, 0.92)';
+                    ctx.fillRect(wx - 1.5, trackY - 1, 3, trackHeight * 0.55 + 1);
+                    ctx.beginPath();
+                    ctx.moveTo(wx - 4.5, 0);
+                    ctx.lineTo(wx + 4.5, 0);
+                    ctx.lineTo(wx, 5.5);
+                    ctx.closePath();
+                    ctx.fill();
+
+                    ctx.fillStyle = wColor;
+                    ctx.fillRect(wx - 0.75, trackY, 1.5, trackHeight * 0.5);
+                    ctx.beginPath();
+                    ctx.moveTo(wx - 3.5, 0.5);
+                    ctx.lineTo(wx + 3.5, 0.5);
+                    ctx.lineTo(wx, 4.75);
+                    ctx.closePath();
+                    ctx.fill();
+                    ctx.restore();
+                }
+            }
+
+            // Layer 6: Active client playback position needles (sleek minimalist pill scrubber)
             if (fileData.client_positions && fileData.client_positions.length > 0) {
                 for (let i = 0; i < fileData.client_positions.length; i++) {
                     const cp = fileData.client_positions[i];
@@ -2115,48 +2369,42 @@
         function setupCanvasTooltip(canvas, fileKey) {
             if (canvas.dataset.hasTooltip) return;
             canvas.dataset.hasTooltip = "true";
-            const tooltip = document.getElementById(`tooltip-${fileKey}`);
-            
+
             canvas.addEventListener('mousemove', (e) => {
                 const fileData = fileStore[fileKey];
+                const tooltip = document.getElementById(`tooltip-${fileKey}`);
                 if (!fileData || !tooltip) return;
                 const rect = canvas.getBoundingClientRect();
                 const x = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
-                const total = fileData.total_size || 1;
-                const hoveredOffset = Math.floor((x / rect.width) * total);
-                const pct = ((hoveredOffset / total) * 100).toFixed(1);
-                
-                // Check if offset is cached
-                let isCached = false;
-                if (fileData.ranges) {
-                    for (let i = 0; i < fileData.ranges.length; i++) {
-                        if (hoveredOffset >= fileData.ranges[i][0] && hoveredOffset < fileData.ranges[i][1]) {
-                            isCached = true;
-                            break;
-                        }
-                    }
-                }
-                
-                let text = `${formatBytes(hoveredOffset)} / ${formatBytes(total)} (${pct}%) - ${isCached ? 'Cached' : 'Missing'}`;
-                
-                // Check if near any client needle (within 8px)
-                if (fileData.client_positions) {
-                    for (let i = 0; i < fileData.client_positions.length; i++) {
-                        const cp = fileData.client_positions[i];
-                        const cpX = (cp.offset / total) * rect.width;
-                        if (Math.abs(cpX - x) <= 8) {
-                            text += ` | Playback: ${cp.id} (${cp.remote_addr})${cp.username ? ` [${cp.username}]` : ''}${cp.is_starving ? ' [STARVING]' : ''}`;
-                            break;
-                        }
-                    }
-                }
-                
-                tooltip.innerText = text;
-                tooltip.style.left = `${x}px`;
-                tooltip.style.display = 'block';
+                positionCanvasTooltip(canvas, tooltip, fileData, x);
             });
-            
+
+            canvas.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const fileData = fileStore[fileKey];
+                const tooltip = document.getElementById(`tooltip-${fileKey}`);
+                if (!fileData || !tooltip) return;
+                const rect = canvas.getBoundingClientRect();
+                const width = rect.width || canvas.clientWidth || 300;
+                const x = Math.max(0, Math.min(width, e.clientX - rect.left));
+                const ratio = x / width;
+                if (pinnedCanvasKey === fileKey && Math.abs((canvasPinRatios[fileKey] ?? -1) - ratio) * width <= 18) {
+                    pinnedCanvasKey = null;
+                    tooltip.style.display = 'none';
+                    return;
+                }
+                if (pinnedCanvasKey && pinnedCanvasKey !== fileKey) {
+                    const prevTip = document.getElementById(`tooltip-${pinnedCanvasKey}`);
+                    if (prevTip) prevTip.style.display = 'none';
+                }
+                pinnedCanvasKey = fileKey;
+                canvasPinRatios[fileKey] = ratio;
+                positionCanvasTooltip(canvas, tooltip, fileData, x);
+            });
+
             canvas.addEventListener('mouseleave', () => {
+                if (pinnedCanvasKey === fileKey) return;
+                const tooltip = document.getElementById(`tooltip-${fileKey}`);
                 if (tooltip) tooltip.style.display = 'none';
             });
         }
@@ -2177,14 +2425,33 @@
             const downloaded = fileData.downloaded_bytes || 0;
             const total = fileData.total_size || 1;
             const percent = ((downloaded / total) * 100).toFixed(1);
-            let rawStatus = fileData.upstream_status || 'Downloading';
+            const rawStatus = fileData.upstream_status || 'Downloading';
+            const transferKind = fileData.transfer_kind || '';
 
-            if (rawStatus === 'Committing') {
+            if (rawStatus === 'Committing' || transferKind === 'demote' || transferKind === 'backup') {
                 const cp = fileData.commit_progress;
+                if (transferKind === 'demote' || transferKind === 'backup') {
+                    const verb = transferKind === 'backup' ? 'S3 Backup' : 'S3 Demote';
+                    if (cp && cp.total > 0) {
+                        const phaseDone = cp.completed || 0;
+                        const phasePct = ((phaseDone / cp.total) * 100).toFixed(1);
+                        if (cp.stage === 'finalizing') {
+                            return { text: `${verb} Finalize ${phasePct}%`, statusLower: 'committing' };
+                        }
+                        const countStr = cp.total > 1 ? ` (${phaseDone}/${cp.total})` : '';
+                        return { text: `${verb} ${phasePct}%${countStr}`, statusLower: 'committing' };
+                    }
+                    return { text: `${verb} 0.0%`, statusLower: 'committing' };
+                }
                 if (cp && cp.stage) {
                     const phaseTotal = cp.total || 0;
                     const phaseDone = cp.completed || 0;
                     const phasePct = phaseTotal > 0 ? ((phaseDone / phaseTotal) * 100).toFixed(1) : '0.0';
+                    const isNAS = fileData.staging_target === 'nas';
+                    if (cp.stage === 'staging') {
+                        const countStr = phaseTotal > 0 ? ` (${phaseDone}/${phaseTotal})` : '';
+                        return { text: `NAS Stage ${phasePct}%${countStr}`, statusLower: 'committing' };
+                    }
                     if (cp.stage === 'uploading') {
                         const countStr = phaseTotal > 0 ? ` (${phaseDone}/${phaseTotal})` : '';
                         return { text: `S3 Upload ${phasePct}%${countStr}`, statusLower: 'committing' };
@@ -2194,24 +2461,25 @@
                         return { text: `S3 Recompose ${phasePct}%${countStr}`, statusLower: 'committing' };
                     }
                     if (cp.stage === 'finalizing') {
-                        return { text: `S3 Finalize ${phasePct}%`, statusLower: 'committing' };
+                        return { text: `${isNAS ? 'NAS Finalize' : 'S3 Finalize'} ${phasePct}%`, statusLower: 'committing' };
                     }
                 }
                 return { text: `Committing ${percent}%`, statusLower: 'committing' };
             }
 
+            if (rawStatus === 'Pending Recompose') {
+                return { text: 'Pending Recompose', statusLower: 'retrying' };
+            }
+
             if (fileData.is_yielding || rawStatus === 'Yielding') {
-                rawStatus = 'Yielding';
-            } else if (fileData.is_prehydrating || rawStatus === 'Prehydrating') {
-                rawStatus = 'Prehydrating';
-            } else if (rawStatus === 'Connecting' && downloaded > 0) {
-                rawStatus = 'Reconnecting';
-            } else if (rawStatus === 'Downloading' && fileData.is_stalled) {
-                rawStatus = 'Stalled';
+                return { text: `Yielding ${percent}%`, statusLower: 'yielding' };
+            }
+            if (fileData.is_prehydrating || rawStatus === 'Prehydrating') {
+                return { text: `Prehydrating ${percent}%`, statusLower: 'prehydrating' };
             }
             return {
-                text: `${rawStatus} ${percent}%`,
-                statusLower: rawStatus.toLowerCase(),
+                text: `Hydrating ${percent}%`,
+                statusLower: 'downloading',
             };
         }
 
@@ -2220,6 +2488,7 @@
             if (!fileData) return;
 
             const downloaded = fileData.downloaded_bytes || 0;
+            const isTransfer = fileData.transfer_kind === 'demote' || fileData.transfer_kind === 'backup';
             const badgeState = formatHydrationStatus(fileData);
 
             const badgeEl = document.getElementById(`badge-${key}`);
@@ -2233,12 +2502,12 @@
                 let currentSpeed = fileData.download_speed || 0;
                 let currentStr = currentSpeed > 0 ? `${formatBytes(currentSpeed)}/s` : '0 B/s';
                 let avgVal = fileData.avg_download_speed || 0;
-                let avgStr = avgVal > 0 ? ` (Avg: ${formatBytes(avgVal)}/s)` : '';
-                speedEl.innerText = `Speed: ${currentStr}${avgStr}`;
+                let avgStr = (!isTransfer && avgVal > 0) ? ` (Avg: ${formatBytes(avgVal)}/s)` : '';
+                speedEl.innerText = isTransfer ? `Upload: ${currentStr}` : `Speed: ${currentStr}${avgStr}`;
 
                 // Dynamic background gradient scaled from 0 to max_observed_speed
                 const maxObserved = latestServerState.max_observed_speed || 0;
-                if (maxObserved > 0 && currentSpeed > 0) {
+                if (!isTransfer && maxObserved > 0 && currentSpeed > 0) {
                     const fillPct = Math.min(100, Math.max(3, (currentSpeed / maxObserved) * 100)).toFixed(1);
                     speedEl.style.background = `linear-gradient(90deg, rgba(0, 240, 255, 0.28) 0%, rgba(0, 240, 255, 0.28) ${fillPct}%, rgba(0, 240, 255, 0.05) ${fillPct}%, rgba(0, 240, 255, 0.05) 100%)`;
                 } else {
@@ -2246,13 +2515,13 @@
                 }
 
                 // Orange stall halo alert
-                if (fileData.is_stalled) {
+                if (!isTransfer && fileData.is_stalled) {
                     speedEl.classList.add('stalled');
                 } else {
                     speedEl.classList.remove('stalled');
                 }
             }
-            
+
             const addWorkerBtn = document.getElementById(`add-worker-btn-${key}`);
             if (addWorkerBtn) {
                 const maxWorkers = fileData.max_workers || 2;
@@ -2260,12 +2529,12 @@
                 const totalSize = fileData.total_size || 0;
                 const rawStatus = fileData.upstream_status || '';
                 const hasStarving = fileData.starving_queue && fileData.starving_queue.length > 0;
-                const nonDownloadable = !fileData.active_writer || fileData.is_yielding ||
+                const nonDownloadable = isTransfer || !fileData.active_writer || fileData.is_yielding ||
                     rawStatus === 'Committing' || rawStatus === 'Completed' || rawStatus === 'Error' ||
                     rawStatus === 'Pending Recompose' || rawStatus === 'Probed (Idle)' ||
                     (totalSize > 0 && downloaded >= totalSize);
 
-                if (maxWorkers <= 1) {
+                if (isTransfer || maxWorkers <= 1) {
                     addWorkerBtn.style.display = 'none';
                 } else {
                     addWorkerBtn.style.display = '';
@@ -2274,59 +2543,92 @@
                 }
             }
 
+            const cancelBtn = document.getElementById(`cancel-btn-${key}`);
+            if (cancelBtn) {
+                cancelBtn.style.display = isTransfer ? 'none' : '';
+            }
+
             const metaEl = document.getElementById(`meta-${key}`);
             if (metaEl) {
-                let upstreamUA = fileData.upstream_user_agent || "VLC/3.0.20 LibVLC/3.0.20";
-                let uaTrunc = upstreamUA;
-                if (uaTrunc.length > 25) {
-                    uaTrunc = uaTrunc.substring(0, 22) + "...";
+                if (isTransfer) {
+                    const cp = fileData.commit_progress || {};
+                    const transferLabel = fileData.transfer_kind === 'backup' ? 'Eager Backup' : 'L1 Demotion';
+                    const stageLabel = (cp.stage || 'uploading').toUpperCase();
+                    const partsLabel = `${cp.completed || 0} / ${cp.total || 1}`;
+                    metaEl.innerHTML = `
+                        <div class="download-meta-grid">
+                            <div class="download-meta-card">
+                                <span class="download-meta-label">Size</span>
+                                <span class="download-meta-value">${formatBytes(fileData.total_size)}</span>
+                            </div>
+                            <div class="download-meta-card">
+                                <span class="download-meta-label">Transfer</span>
+                                <span class="download-meta-value" style="color: #bd5eff; font-weight: 600;">${transferLabel}</span>
+                            </div>
+                            <div class="download-meta-card">
+                                <span class="download-meta-label">S3 Parts</span>
+                                <span class="download-meta-value">${partsLabel}</span>
+                            </div>
+                            <div class="download-meta-card">
+                                <span class="download-meta-label">Stage</span>
+                                <span class="download-meta-value">${stageLabel}</span>
+                            </div>
+                        </div>
+                    `;
+                } else {
+                    const clientsValue = (fileData.active_clients === 0 && fileData.live_hold_remaining_sec > 0)
+                        ? `0 (Grace ${formatDurationCompact(fileData.live_hold_remaining_sec)})`
+                        : `${fileData.active_clients}`;
+                    const clientsStyle = (fileData.starving_queue && fileData.starving_queue.length > 0)
+                        ? 'style="color: var(--accent-orange); font-weight: 600;"'
+                        : (fileData.live_hold_remaining_sec > 0 ? 'style="color: var(--accent-green); font-weight: 600;"' : '');
+                    metaEl.innerHTML = `
+                        <div class="download-meta-grid">
+                            <div class="download-meta-card">
+                                <span class="download-meta-label">Size</span>
+                                <span class="download-meta-value">${formatBytes(fileData.total_size)}</span>
+                            </div>
+                            <div class="download-meta-card">
+                                <span class="download-meta-label">Downloaded</span>
+                                <span class="download-meta-value">${formatBytes(downloaded)}</span>
+                            </div>
+                            ${(fileData.queued_prehydrations && fileData.queued_prehydrations > 0) ? `
+                            <div class="download-meta-card" title="${escapeHtmlStr((fileData.next_urls || []).join('\n'))}">
+                                <span class="download-meta-label">Prehydrations Queued</span>
+                                <span class="download-meta-value" style="color: var(--accent-secondary); font-weight: 600;">${fileData.queued_prehydrations}</span>
+                            </div>
+                            ` : ''}
+                            <div class="download-meta-card">
+                                <span class="download-meta-label">Upstream Workers</span>
+                                <span class="download-meta-value" style="color: var(--accent-cyan); font-weight: 600;">${fileData.active_workers ?? 0} / ${fileData.max_workers || 2}</span>
+                            </div>
+                            <div class="download-meta-card">
+                                <span class="download-meta-label">Active Clients</span>
+                                <span class="download-meta-value" ${clientsStyle}>${clientsValue}</span>
+                            </div>
+                            <div class="download-meta-card" title="Total connection handshakes opened/closed in the last 30 seconds">
+                                <span class="download-meta-label">Reconnects (30s)</span>
+                                <span class="download-meta-value">${fileData.connections_last_30s || 0}</span>
+                            </div>
+                            ${fileData.observed_cooldown > 0 ? `
+                            <div class="download-meta-card">
+                                <span class="download-meta-label">Cooldown</span>
+                                <span class="download-meta-value" style="color: var(--accent-orange);">${fileData.observed_cooldown.toFixed(1)}s</span>
+                            </div>` : ''}
+                        </div>
+                    `;
                 }
-
-                metaEl.innerHTML = `
-                    <div class="download-meta-grid">
-                        <div class="download-meta-card">
-                            <span class="download-meta-label">Size</span>
-                            <span class="download-meta-value">${formatBytes(fileData.total_size)}</span>
-                        </div>
-                        <div class="download-meta-card">
-                            <span class="download-meta-label">Downloaded</span>
-                            <span class="download-meta-value">${formatBytes(downloaded)}</span>
-                        </div>
-                        ${(fileData.queued_prehydrations && fileData.queued_prehydrations > 0) ? `
-                        <div class="download-meta-card" title="${(fileData.next_urls || []).join('\n')}">
-                            <span class="download-meta-label">Prehydrations Queued</span>
-                            <span class="download-meta-value" style="color: var(--accent-secondary); font-weight: 600;">${fileData.queued_prehydrations}</span>
-                        </div>
-                        ` : ''}
-                        <div class="download-meta-card">
-                            <span class="download-meta-label">Upstream Workers</span>
-                            <span class="download-meta-value" style="color: var(--accent-cyan); font-weight: 600;">${fileData.active_workers ?? 0} / ${fileData.max_workers || 2}</span>
-                        </div>
-                        <div class="download-meta-card">
-                            <span class="download-meta-label">Active Clients</span>
-                            <span class="download-meta-value" ${fileData.starving_queue && fileData.starving_queue.length > 0 ? 'style="color: var(--accent-orange); font-weight: 600;"' : ''}>${fileData.active_clients}</span>
-                        </div>
-                        <div class="download-meta-card" title="Total connection handshakes opened/closed in the last 30 seconds">
-                            <span class="download-meta-label">Reconnects (30s)</span>
-                            <span class="download-meta-value">${fileData.connections_last_30s || 0}</span>
-                        </div>
-                        ${fileData.observed_cooldown > 0 ? `
-                        <div class="download-meta-card">
-                            <span class="download-meta-label">Cooldown</span>
-                            <span class="download-meta-value" style="color: var(--accent-orange);">${fileData.observed_cooldown.toFixed(1)}s</span>
-                        </div>` : ''}
-                    </div>
-                `;
             }
         }
 
         // Targeted DOM Management for Download Cards
         function updateActiveDownloadsDOM(activeFiles) {
-            activeCountEl.innerText = `${activeFiles.length} Downloading`;
+            activeCountEl.innerText = `${activeFiles.length} Active`;
             
             if (activeFiles.length === 0) {
                 downloadsContainer.innerHTML = `<div class="empty-state">No VOD files are currently hydrating to cache. Streams served directly from disk HIT will not appear here.</div>`;
                 // Clear store
+                pinnedCanvasKey = null;
                 Object.keys(fileStore).forEach(k => delete fileStore[k]);
                 return;
             }
@@ -2341,6 +2643,8 @@
             // Clean up missing downloads
             Object.keys(fileStore).forEach(k => {
                 if (!activeKeys.has(k)) {
+                    if (pinnedCanvasKey === k) pinnedCanvasKey = null;
+                    delete canvasPinRatios[k];
                     delete fileStore[k];
                     const card = document.getElementById(`download-card-${k}`);
                     if (card) card.remove();
@@ -2350,58 +2654,45 @@
             activeFiles.forEach(file => {
                 let fileData = fileStore[file.key];
                 if (!fileData) {
-                    fileData = {
-                        key: file.key,
-                        url: file.url,
-                        total_size: file.total_size,
-                        ranges: file.ranges || [],
-                        downloaded_bytes: file.downloaded_bytes || 0,
-                        active_writer: Boolean(file.active_writer),
-                        active_clients: file.active_clients,
-                        active_workers: file.active_workers ?? 0,
-                        max_workers: file.max_workers || 2,
-                        starving_queue: file.starving_queue,
-                        client_positions: file.client_positions || [],
-                        download_speed: file.download_speed,
-                        avg_download_speed: file.avg_download_speed,
-                        upstream_status: file.upstream_status,
-                        is_stalled: file.is_stalled,
-                        stalled_seconds: file.stalled_seconds,
-                        connections_last_30s: file.connections_last_30s,
-                        observed_cooldown: file.observed_cooldown,
-                        upstream_user_agent: file.upstream_user_agent,
-                        is_prehydrating: file.is_prehydrating,
-                        is_yielding: file.is_yielding,
-                        queued_prehydrations: file.queued_prehydrations || 0,
-                        next_urls: file.next_urls || [],
-                        commit_progress: file.commit_progress || null
-                    };
+                    fileData = {};
                     fileStore[file.key] = fileData;
-                } else {
-                    fileData.url = file.url;
-                    fileData.total_size = file.total_size;
-                    fileData.ranges = file.ranges || [];
-                    fileData.downloaded_bytes = file.downloaded_bytes || 0;
-                    fileData.active_writer = Boolean(file.active_writer);
-                    fileData.active_clients = file.active_clients;
-                    fileData.active_workers = file.active_workers ?? 0;
-                    fileData.max_workers = file.max_workers || 2;
-                    fileData.starving_queue = file.starving_queue;
-                    fileData.client_positions = file.client_positions || [];
-                    fileData.download_speed = file.download_speed;
-                    fileData.avg_download_speed = file.avg_download_speed;
-                    fileData.upstream_status = file.upstream_status;
-                    fileData.is_stalled = file.is_stalled;
-                    fileData.stalled_seconds = file.stalled_seconds;
-                    fileData.connections_last_30s = file.connections_last_30s;
-                    fileData.observed_cooldown = file.observed_cooldown;
-                    fileData.upstream_user_agent = file.upstream_user_agent;
-                    fileData.is_prehydrating = file.is_prehydrating;
-                    fileData.is_yielding = file.is_yielding;
-                    fileData.queued_prehydrations = file.queued_prehydrations || 0;
-                    fileData.next_urls = file.next_urls || [];
-                    fileData.commit_progress = file.commit_progress || null;
                 }
+                fileData.key = file.key;
+                fileData.url = file.url;
+                fileData.total_size = file.total_size;
+                fileData.ranges = file.ranges || [];
+                fileData.downloaded_bytes = file.downloaded_bytes || 0;
+                fileData.active_writer = Boolean(file.active_writer);
+                fileData.active_clients = file.active_clients || 0;
+                fileData.active_workers = file.active_workers ?? 0;
+                fileData.max_workers = file.max_workers || 2;
+                fileData.starving_queue = file.starving_queue;
+                fileData.client_positions = file.client_positions || [];
+                fileData.download_speed = file.download_speed || 0;
+                fileData.avg_download_speed = file.avg_download_speed || 0;
+                fileData.upstream_status = file.upstream_status;
+                fileData.is_stalled = file.is_stalled;
+                fileData.stalled_seconds = file.stalled_seconds;
+                fileData.connections_last_30s = file.connections_last_30s;
+                fileData.observed_cooldown = file.observed_cooldown;
+                fileData.upstream_user_agent = file.upstream_user_agent;
+                fileData.is_prehydrating = file.is_prehydrating;
+                fileData.is_yielding = file.is_yielding;
+                fileData.queued_prehydrations = file.queued_prehydrations || 0;
+                fileData.next_urls = file.next_urls || [];
+                fileData.commit_progress = file.commit_progress || null;
+                fileData.target_tier = file.target_tier || '';
+                fileData.staging_target = file.staging_target || '';
+                fileData.staged_ranges = file.staged_ranges || [];
+                fileData.staged_chunks = file.staged_chunks || 0;
+                fileData.total_chunks = file.total_chunks || 0;
+                fileData.ram_buffer_bytes = file.ram_buffer_bytes || 0;
+                fileData.tmp_scratch_bytes = file.tmp_scratch_bytes || 0;
+                fileData.tmp_scratch_max_bytes = file.tmp_scratch_max_bytes || 0;
+                fileData.disk_written_bytes = file.disk_written_bytes || 0;
+                fileData.live_hold_remaining_sec = file.live_hold_remaining_sec || 0;
+                fileData.transfer_kind = file.transfer_kind || '';
+                fileData.workers = file.workers || [];
                 
                 let card = document.getElementById(`download-card-${file.key}`);
                 if (!card) {
@@ -2415,7 +2706,7 @@
                                 <div class="download-badge" id="badge-${file.key}">0.0%</div>
                                 <div class="download-speed-badge" id="speed-badge-${file.key}">0 B/s</div>
                                 <button class="add-worker-btn" id="add-worker-btn-${file.key}" onclick="addHydrationWorker('${file.key}')" title="Spawn an extra worker at the midpoint of the largest remaining gap">+ Worker</button>
-                                <button class="cancel-hydration-btn" onclick="cancelHydration('${file.key}')" title="Cancel this in-progress hydration">Cancel Hydration</button>
+                                <button class="cancel-hydration-btn" id="cancel-btn-${file.key}" onclick="cancelHydration('${file.key}')" title="Cancel this in-progress hydration">Cancel Hydration</button>
                             </div>
                         </div>
                         <div class="canvas-container">
@@ -2432,6 +2723,13 @@
                 if (canvas) {
                     renderCanvas(canvas, fileData);
                     setupCanvasTooltip(canvas, file.key);
+                    if (pinnedCanvasKey === file.key) {
+                        const tooltip = document.getElementById(`tooltip-${file.key}`);
+                        const rect = canvas.getBoundingClientRect();
+                        const width = rect.width || canvas.clientWidth || 300;
+                        const pinX = (canvasPinRatios[file.key] || 0) * width;
+                        positionCanvasTooltip(canvas, tooltip, fileData, pinX);
+                    }
                 }
             });
         }
@@ -2828,7 +3126,15 @@
                 }, 3000);
             };
 
-            // 1. Live log stream
+            // 1. Historical log replay + live log stream
+            es.addEventListener('log_history', function(event) {
+                try {
+                    const lines = JSON.parse(event.data);
+                    if (Array.isArray(lines)) {
+                        setLogHistory(lines);
+                    }
+                } catch (e) {}
+            });
             es.addEventListener('log', function(event) {
                 appendLog(event.data);
             });

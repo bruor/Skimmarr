@@ -117,6 +117,7 @@ type FileCacheState struct {
 	IsPrehydrating       bool
 	IsYielding           bool
 	IsProbe              bool
+	LiveHoldUntil        time.Time
 	YieldCooldownUntil   time.Time
 	YieldCount           int
 	LastYieldTime        time.Time
@@ -731,6 +732,72 @@ func (s *FileCacheState) SetUpstreamStatus(status string) {
 			go GlobalLogBroker.BroadcastStateUpdate()
 		}
 	}
+}
+
+// PromoteToLivePlayback transitions an active prehydration, yielded, or idle-probe
+// FileCacheState into live playback priority, or clears any pending LiveHoldUntil.
+// Returns true if the state actually upgraded from prehydration, yielding, or probe mode.
+func (s *FileCacheState) PromoteToLivePlayback(materialize bool) bool {
+	if s == nil {
+		return false
+	}
+
+	s.Lock.Lock()
+	wasPrehydrating := s.IsPrehydrating || s.IsYielding
+	wasYielding := s.IsYielding
+	wasProbe := s.IsProbe
+	hadHold := !s.LiveHoldUntil.IsZero()
+	s.LiveHoldUntil = time.Time{}
+
+	if !wasPrehydrating && !wasProbe {
+		s.Lock.Unlock()
+		if hadHold && GlobalLogBroker != nil {
+			go GlobalLogBroker.BroadcastStateUpdate()
+		}
+		return false
+	}
+
+	s.IsPrehydrating = false
+	s.IsYielding = false
+	s.IsProbe = false
+	key := s.Key
+	isWriterActive := s.WriterActive
+	totalSize := s.TotalSize
+	isDiskMat := s.DiskMaterialized
+	tier := s.targetTierLocked()
+	cm := s.ChunkManager
+	prevStatus := s.UpstreamStatus
+	s.Lock.Unlock()
+
+	if wasProbe && GlobalRegistry != nil {
+		GlobalRegistry.UnregisterProbeBuffer(key)
+	}
+	if materialize && !isDiskMat && !s.RangeSet.IsComplete(totalSize) && (cm == nil || !cm.IsRecomposed()) {
+		if GlobalRegistry != nil && totalSize > 0 && tier == TierDisk {
+			GlobalRegistry.PreEvict(totalSize)
+		}
+		_ = s.MaterializeDiskFile()
+	}
+
+	log.Printf("[Server] Priority Upgrade: File %s upgraded from prehydration/yielding to Live Playback!", key)
+	if GlobalPrehydrationManager != nil {
+		GlobalPrehydrationManager.OnPriorityUpgrade(key)
+	}
+	if wasYielding && cm != nil {
+		cm.ResumeUploads()
+	}
+
+	if !isWriterActive && !s.RangeSet.IsComplete(totalSize) {
+		s.SetUpstreamStatus("Connecting")
+		StartCoordinator(s, nil)
+	} else if isWriterActive {
+		s.SetUpstreamStatus("Downloading")
+	}
+
+	if prevStatus == "Downloading" && GlobalLogBroker != nil {
+		go GlobalLogBroker.BroadcastStateUpdate()
+	}
+	return true
 }
 
 func (s *FileCacheState) RecordConnStart(connID string) {
@@ -1750,17 +1817,31 @@ func (r *CacheRegistry) GetActiveSessions() []ClientSession {
 			session.ActiveConns = nonProbeCount
 		}
 
+		sessionIdleTTL := 120 * time.Second
+		if GlobalConfig != nil {
+			if g := GlobalConfig.GetLiveSessionGrace(); g > 0 {
+				sessionIdleTTL = g
+			}
+		}
+
 		for id, session := range r.Sessions {
-			if session.ActiveConns == 0 && now.Sub(session.LastActive) > 120*time.Second {
+			if session.ActiveConns == 0 && now.Sub(session.LastActive) > sessionIdleTTL {
 				delete(r.Sessions, id)
 			}
+		}
+	}
+
+	sessionIdleTTL := 120 * time.Second
+	if GlobalConfig != nil {
+		if g := GlobalConfig.GetLiveSessionGrace(); g > 0 {
+			sessionIdleTTL = g
 		}
 	}
 
 	var list []ClientSession
 	if r.Sessions != nil {
 		for _, session := range r.Sessions {
-			if session.ActiveConns > 0 || (now.Sub(session.LastActive) < 120*time.Second && session.MaxOffset > 0) {
+			if session.ActiveConns > 0 || (now.Sub(session.LastActive) < sessionIdleTTL && session.MaxOffset > 0) {
 				list = append(list, *session)
 			}
 		}
@@ -2090,6 +2171,7 @@ func (r *CacheRegistry) AdmitToHybridL1(totalSize int64) (bool, string) {
 	}
 	if !admit && shouldNudge {
 		if demoter := getGlobalHybridDemoter(); demoter != nil && (demoter.registry == nil || demoter.registry == r) {
+			log.Printf("[Admission] Nudging HybridDemoter for %.2f MB L1 headroom (%s)", float64(totalSize)/(1024*1024), reason)
 			demoter.RequestHeadroom(totalSize)
 		}
 	}
@@ -2208,6 +2290,7 @@ func (r *CacheRegistry) tryAdmitHybridL1Locked(totalSize int64, idx *CacheIndex)
 			idx.RecordDemotionDiskToS3(1, cand.Size)
 			reclaimed += cand.Size
 			reclaimedCount++
+			log.Printf("[Admission] Instant Tier=both reclaim of %s (%.2f MB)", cand.Name, float64(cand.Size)/(1024*1024))
 		}
 		if reclaimed >= bytesNeeded {
 			diskOK := true

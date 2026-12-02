@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -558,6 +559,14 @@ func (m *ScratchChunkManager) GetInFlightBytes() int64 {
 	return val
 }
 
+// GetMaxInFlightBytes returns the configured scratch disk budget for this manager.
+func (m *ScratchChunkManager) GetMaxInFlightBytes() int64 {
+	if m == nil {
+		return 0
+	}
+	return m.maxInFlightBytes
+}
+
 // TotalParts returns the total calculated chunk count.
 func (m *ScratchChunkManager) TotalParts() int {
 	return m.totalParts
@@ -576,6 +585,56 @@ func (m *ScratchChunkManager) IsChunkUploaded(chunkIndex int) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.uploaded[chunkIndex]
+}
+
+// GetUploadedChunkCount returns the number of chunks currently committed to the staging target.
+func (m *ScratchChunkManager) GetUploadedChunkCount() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.uploaded)
+}
+
+// GetUploadedRanges returns sorted, merged [start, end) intervals for chunks committed to the staging target.
+func (m *ScratchChunkManager) GetUploadedRanges() [][]int64 {
+	if m == nil || m.chunkSize <= 0 {
+		return nil
+	}
+	m.mu.RLock()
+	if len(m.uploaded) == 0 {
+		m.mu.RUnlock()
+		return nil
+	}
+	indices := make([]int, 0, len(m.uploaded))
+	for idx, done := range m.uploaded {
+		if done {
+			indices = append(indices, idx)
+		}
+	}
+	m.mu.RUnlock()
+
+	if len(indices) == 0 {
+		return nil
+	}
+	sort.Ints(indices)
+
+	merged := make([][]int64, 0, len(indices))
+	for _, idx := range indices {
+		start, end := m.chunkBounds(idx)
+		if end <= start {
+			continue
+		}
+		if n := len(merged); n > 0 && merged[n-1][1] >= start {
+			if end > merged[n-1][1] {
+				merged[n-1][1] = end
+			}
+			continue
+		}
+		merged = append(merged, []int64{start, end})
+	}
+	return merged
 }
 
 // AllChunksUploaded returns true when all expected multipart chunks have been pushed to the target.

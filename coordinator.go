@@ -18,6 +18,12 @@ import (
 	"time"
 )
 
+const (
+	workerStateConnecting  int32 = 0
+	workerStateDownloading int32 = 1
+	workerStateRetrying    int32 = 2
+)
+
 var (
 	coordinatorSleepMu sync.RWMutex
 	coordinatorSleepFn func(time.Duration)
@@ -228,8 +234,32 @@ type Worker struct {
 	connStartTimeNano int64 // Unix nano timestamp of connection start, guarded atomically
 	connBytesWritten  int64 // bytes read on this connection, guarded atomically
 	lastByteTimeNano  int64 // Unix nano timestamp of last byte received from upstream, guarded atomically
-	isPrefetching     int32 // 1 if prefetching tail metadata, 0 otherwise, guarded atomically
-	isPrefetchHelper  bool
+	state             int32 // workerState* guarded atomically
+}
+
+// StatusString returns the worker's live state: connecting, downloading, retrying, or stalled.
+func (w *Worker) StatusString(stallTimeout time.Duration) string {
+	if w == nil {
+		return "connecting"
+	}
+	switch atomic.LoadInt32(&w.state) {
+	case workerStateRetrying:
+		return "retrying"
+	case workerStateDownloading:
+		lastByteNano := atomic.LoadInt64(&w.lastByteTimeNano)
+		var stallDuration time.Duration
+		if lastByteNano > 0 {
+			stallDuration = time.Since(time.Unix(0, lastByteNano))
+		} else if w.spawnTimeNano > 0 {
+			stallDuration = time.Since(time.Unix(0, w.spawnTimeNano))
+		}
+		if stallTimeout > 0 && stallDuration >= stallTimeout {
+			return "stalled"
+		}
+		return "downloading"
+	default:
+		return "connecting"
+	}
 }
 
 func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint64) {
@@ -433,6 +463,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			targetEndOffset:  state.TotalSize,
 			spawnTimeNano:    time.Now().UnixNano(),
 			lastByteTimeNano: time.Now().UnixNano(),
+			state:            workerStateConnecting,
 		}
 
 		// Find next downstream boundary (next cached chunk or downstream worker)
@@ -472,50 +503,6 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 
 	spawnWorker := func(startOffset int64) {
 		spawnWorkerAt(startOffset, false)
-	}
-
-	spawnTailPrefetchWorker := func(startOffset int64) {
-		state.Lock.Lock()
-		if state.IsPrehydrating {
-			state.Lock.Unlock()
-			return
-		}
-		state.Lock.Unlock()
-
-		state.WorkersLock.Lock()
-		defer state.WorkersLock.Unlock()
-		workerIdGen++
-		wCtx, wCancel := context.WithCancel(parentCtx)
-		w := &Worker{
-			id:               workerIdGen,
-			startOffset:      startOffset,
-			cancel:           wCancel,
-			currentOffset:    startOffset,
-			targetEndOffset:  state.TotalSize,
-			isPrefetchHelper: true,
-			spawnTimeNano:    time.Now().UnixNano(),
-			lastByteTimeNano: time.Now().UnixNano(),
-		}
-		atomic.StoreInt32(&w.isPrefetching, 1)
-
-		// Immediately clamp any trailing active workers running behind startOffset
-		for _, other := range state.ActiveWorkers {
-			otherCur := atomic.LoadInt64(&other.currentOffset)
-			if otherCur < startOffset {
-				otherTarget := atomic.LoadInt64(&other.targetEndOffset)
-				if otherTarget <= 0 || otherTarget > startOffset {
-					atomic.StoreInt64(&other.targetEndOffset, startOffset)
-					log.Printf("[Coord] Immediately clamped Worker %d target boundary to %d (metadata tail Worker %d)", other.id, startOffset, w.id)
-				}
-			}
-		}
-
-		state.ActiveWorkers = append(state.ActiveWorkers, w)
-		workersWg.Add(1)
-		go func() {
-			defer workersWg.Done()
-			runDownloadWorker(wCtx, w, state, initialHeader, file, pipeline, removeWorker, parentCancel)
-		}()
 	}
 
 	// Initial scan to start worker(s)
@@ -623,15 +610,27 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 		state.Lock.Lock()
 		pendingTail := state.PendingTailPrefetchOffset
 		isPrehydrating = state.IsPrehydrating
-		if pendingTail > 0 && GlobalConfig.GetMaxUpstreamWorkers() > 1 && !isPrehydrating {
+		if pendingTail > 0 && (!GlobalConfig.GetEnableTailPrefetch() || GlobalConfig.GetMaxUpstreamWorkers() <= 1) {
 			state.PendingTailPrefetchOffset = -1
-			alreadyCached := state.RangeSet.Contains(pendingTail)
+			pendingTail = -1
+		}
+		if pendingTail > 0 && !isPrehydrating {
 			state.Lock.Unlock()
-			if !alreadyCached {
-				log.Printf("[Coord] Sniffed non-optimized container. Spawning parallel helper worker to pre-fetch metadata starting at offset %d", pendingTail)
-				spawnTailPrefetchWorker(pendingTail)
-			}
+			state.WorkersLock.Lock()
+			slotAvailable := len(state.ActiveWorkers) < GlobalConfig.GetMaxUpstreamWorkers()
+			state.WorkersLock.Unlock()
+
 			state.Lock.Lock()
+			if slotAvailable && state.PendingTailPrefetchOffset == pendingTail && !state.IsPrehydrating && GlobalConfig.GetEnableTailPrefetch() && GlobalConfig.GetMaxUpstreamWorkers() > 1 {
+				state.PendingTailPrefetchOffset = -1
+				alreadyCached := state.RangeSet.Contains(pendingTail)
+				state.Lock.Unlock()
+				if !alreadyCached {
+					log.Printf("[Coord] Sniffed non-optimized container. Spawning parallel worker for metadata starting at offset %d", pendingTail)
+					spawnWorker(pendingTail)
+				}
+				state.Lock.Lock()
+			}
 		}
 
 		// Find all starving offsets that are not covered
@@ -691,11 +690,6 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 
 					// a) Proximity window (live cursor within 512KB)
 					if wCurrent <= sb && sb-wCurrent <= 512*1024 {
-						covers = true
-					}
-
-					// b) Prefetching metadata
-					if !covers && atomic.LoadInt32(&w.isPrefetching) == 1 && sb >= wCurrent {
 						covers = true
 					}
 
@@ -856,9 +850,6 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 				// Priority 1: Pick any worker in ActiveWorkers that is stalled
 				var workerToPreempt *Worker
 				for _, w := range state.ActiveWorkers {
-					if atomic.LoadInt32(&w.isPrefetching) != 0 {
-						continue
-					}
 					lastByteNano := atomic.LoadInt64(&w.lastByteTimeNano)
 					var wStall time.Duration
 					if lastByteNano > 0 {
@@ -877,9 +868,6 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 					maxDistance := int64(-1)
 					minTime := GlobalConfig.GetSchedulerMinTime()
 					for _, w := range state.ActiveWorkers {
-						if atomic.LoadInt32(&w.isPrefetching) != 0 {
-							continue
-						}
 						wCurrent := atomic.LoadInt64(&w.currentOffset)
 						connStartNano := atomic.LoadInt64(&w.connStartTimeNano)
 						var elapsed time.Duration
@@ -1132,6 +1120,7 @@ func runDownloadWorker(
 			log.Printf("[Worker-%d] Retry %d (unlimited retries). Sleeping %s before retrying...", w.id, consecutiveFailures, backoff)
 		}
 
+		atomic.StoreInt32(&w.state, workerStateRetrying)
 		state.SetUpstreamStatus("Retrying")
 
 		coordinatorSleepMu.RLock()
@@ -1181,7 +1170,9 @@ func runDownloadWorker(
 	hadFailure := false
 
 	var activeRespBody io.ReadCloser
+	var skipPrefix int64
 	closeConnection := func() {
+		skipPrefix = 0
 		if activeRespBody != nil {
 			_ = activeRespBody.Close()
 			activeRespBody = nil
@@ -1195,7 +1186,7 @@ func runDownloadWorker(
 	defer closeConnection()
 
 	// Pre-flight check: if the assigned start offset is already satisfied on disk, find next unclaimed gap
-	if state.RangeSet.Contains(currentOffset) && !w.isPrefetchHelper {
+	if state.RangeSet.Contains(currentOffset) {
 		gapStart, gapEnd, found := state.FindNextUnclaimedGap(w.id, currentOffset)
 		if !found {
 			log.Printf("[Worker-%d] Start offset %d already satisfied and no unclaimed gaps remain. Exiting.", w.id, currentOffset)
@@ -1215,25 +1206,9 @@ func runDownloadWorker(
 		default:
 		}
 
-		// Single-worker inline tail prefetch check
-		state.Lock.Lock()
-		pendingTail := state.PendingTailPrefetchOffset
-		if pendingTail > 0 && GlobalConfig.GetMaxUpstreamWorkers() == 1 {
-			state.PendingTailPrefetchOffset = -1
-		} else {
-			pendingTail = -1
-		}
-		state.Lock.Unlock()
-
-		if pendingTail > 0 {
-			closeConnection()
-			runInlineTailPrefetch(ctx, w, state, initialHeader, file, pipeline, pendingTail)
-			continue
-		}
-
 		// Check if current offset is already covered or past target end
 		targetEnd := atomic.LoadInt64(&w.targetEndOffset)
-		if !w.isPrefetchHelper && (targetEnd <= currentOffset || state.RangeSet.Contains(currentOffset)) {
+		if targetEnd <= currentOffset || state.RangeSet.Contains(currentOffset) {
 			gapStart, gapEnd, found := state.FindNextUnclaimedGap(w.id, currentOffset)
 			if !found {
 				log.Printf("[Worker-%d] All remaining gaps completed or in-flight. Worker coalescing and exiting.", w.id)
@@ -1277,6 +1252,7 @@ func runDownloadWorker(
 				state.Lock.Unlock()
 			}
 
+			atomic.StoreInt32(&w.state, workerStateConnecting)
 			state.SetUpstreamStatus("Connecting")
 
 			log.Printf("[Worker-%d] Connecting upstream for offset %d (Range: %s)", w.id, currentOffset, rangeHeader)
@@ -1309,9 +1285,30 @@ func runDownloadWorker(
 				continue
 			}
 
+			skipPrefix = 0
+			if resp.StatusCode == http.StatusOK && currentOffset > 0 {
+				otherWorkersActive := false
+				state.WorkersLock.Lock()
+				for _, other := range state.ActiveWorkers {
+					if other.id != w.id {
+						otherWorkersActive = true
+						break
+					}
+				}
+				state.WorkersLock.Unlock()
+				if otherWorkersActive {
+					_ = resp.Body.Close()
+					log.Printf("[Worker-%d] Upstream ignored Range request at offset %d (HTTP 200) while another worker is active; aborting redundant worker cleanly.", w.id, currentOffset)
+					return
+				}
+				log.Printf("[Worker-%d] Upstream returned HTTP 200 for Range offset %d (ignoring Range); discarding %d prefix bytes to align stream.", w.id, currentOffset, currentOffset)
+				skipPrefix = currentOffset
+			}
+
 			// Pre-flight check after connection: did another worker finish this range while we handshook?
-			if state.RangeSet.Contains(currentOffset) && !w.isPrefetchHelper {
+			if state.RangeSet.Contains(currentOffset) {
 				log.Printf("[Worker-%d] Offset %d satisfied during connect handshake. Cleanly aborting connection.", w.id, currentOffset)
+				skipPrefix = 0
 				_ = resp.Body.Close()
 				gapStart, gapEnd, found := state.FindNextUnclaimedGap(w.id, currentOffset)
 				if !found {
@@ -1326,6 +1323,7 @@ func runDownloadWorker(
 			}
 
 			activeRespBody = resp.Body
+			atomic.StoreInt32(&w.state, workerStateDownloading)
 			state.SetUpstreamStatus("Downloading")
 
 			consecutiveFailures = 0
@@ -1370,97 +1368,118 @@ func runDownloadWorker(
 		readStartTime := time.Now()
 		n, err := activeRespBody.Read(buf)
 		if n > 0 {
-			// Materialize to disk BEFORE WriteChunk if buffered bytes or LiveBuffer capacity exceed threshold
-			// so LiveBuffer eviction never discards unpersisted chunks while wp.file == nil.
-			matThreshold := int64(32 * 1024 * 1024)
-			if cm != nil && cm.maxInFlightBytes > 0 && cm.maxInFlightBytes/2 < matThreshold {
-				matThreshold = cm.maxInFlightBytes / 2
-			}
-			liveBufFull := state.LiveBuffer != nil && state.LiveBuffer.maxBytes > 0 && state.LiveBuffer.GetCurBytes()+int64(n) > state.LiveBuffer.maxBytes
-			if !state.IsDiskMaterialized() && (state.RangeSet.TotalBytes()+int64(n) >= matThreshold || liveBufFull) {
-				if GlobalRegistry != nil && state.TotalSize > 0 && state.GetTargetTier() == TierDisk {
-					GlobalRegistry.PreEvict(state.TotalSize)
-				}
-				_ = state.MaterializeDiskFile()
-				state.Lock.Lock()
-				if state.File != nil {
-					file = state.File
-				}
-				state.Lock.Unlock()
-			}
-
-			var werr error
-			if pipeline != nil {
-				werr = pipeline.WriteChunk(currentOffset, buf[:n])
-			} else if file != nil {
-				state.partIOMu.RLock()
-				_, werr = file.WriteAt(buf[:n], currentOffset)
-				if werr == nil && state.DiskRangeSet != nil {
-					state.DiskRangeSet.Add(currentOffset, currentOffset+int64(n))
-				}
-				state.partIOMu.RUnlock()
-			}
-			if werr != nil {
-				log.Printf("[Worker-%d] File write error at %d: %v", w.id, currentOffset, werr)
-				closeConnection()
-				isPermanent := ctx.Err() != nil || errors.Is(werr, os.ErrClosed)
-				if handleFailure(isPermanent, "[Worker-%d] File write error at %d: %v", w.id, currentOffset, werr) {
-					return
-				}
-				continue
-			}
-
-			// Add to RangeSet and wake waiting readers immediately!
-			newMediaBytes := state.RangeSet.AddAndCount(currentOffset, currentOffset+int64(n))
-			if newMediaBytes > 0 {
-				atomic.StoreInt64(&state.LastProgressTimeNano, time.Now().UnixNano())
-			}
-			if cm != nil {
-				if newMediaBytes > 0 {
-					cm.AddInFlightBytes(newMediaBytes)
-				}
-				cm.CheckAndTriggerUploads()
-			}
-
-			state.Lock.Lock()
-			for _, ch := range state.Clients {
-				safeSignal(ch)
-			}
-			sniffed := state.Sniffed
-			state.Lock.Unlock()
-
-			if !sniffed {
-				sniffAndSchedulePrefetch(state, file)
-			}
-
-			currentOffset += int64(n)
-			atomic.StoreInt64(&w.currentOffset, currentOffset)
-			atomic.AddInt64(&w.connBytesWritten, int64(n))
-			atomic.StoreInt64(&w.lastByteTimeNano, time.Now().UnixNano())
-
-			recordDownloadedBytes(state, int64(n))
-
-			readElapsed := time.Since(readStartTime).Seconds()
-			if readElapsed > 0 {
-				instantSpeed := int64(float64(n) / readElapsed)
-				atomic.StoreInt64(&w.speed, instantSpeed)
-			}
-
-			// In-flight collision & boundary check: check if worker reached target end or cached range
-			targetEnd := atomic.LoadInt64(&w.targetEndOffset)
-			if !w.isPrefetchHelper && (currentOffset >= targetEnd || state.RangeSet.Contains(currentOffset)) {
-				log.Printf("[Worker-%d] Reached target boundary %d at offset %d. Leapfrogging to next unclaimed gap...", w.id, targetEnd, currentOffset)
-				closeConnection()
-				gapStart, gapEnd, found := state.FindNextUnclaimedGap(w.id, currentOffset)
-				if !found {
-					log.Printf("[Worker-%d] All remaining gaps completed or in-flight. Worker coalescing and exiting.", w.id)
-					return
-				}
-				currentOffset = gapStart
-				atomic.StoreInt64(&w.currentOffset, currentOffset)
-				atomic.StoreInt64(&w.targetEndOffset, gapEnd)
+			chunk := buf[:n]
+			if skipPrefix > 0 {
 				atomic.StoreInt64(&w.lastByteTimeNano, time.Now().UnixNano())
-				continue
+				if int64(len(chunk)) <= skipPrefix {
+					skipPrefix -= int64(len(chunk))
+					chunk = nil
+				} else {
+					chunk = chunk[skipPrefix:]
+					skipPrefix = 0
+				}
+			}
+
+			if len(chunk) > 0 {
+				// Materialize to disk BEFORE WriteChunk if buffered bytes or LiveBuffer capacity exceed threshold
+				// so LiveBuffer eviction never discards unpersisted chunks while wp.file == nil.
+				if !state.IsDiskMaterialized() {
+					matThreshold := int64(32 * 1024 * 1024)
+					if cm != nil && cm.maxInFlightBytes > 0 && cm.maxInFlightBytes/2 < matThreshold {
+						matThreshold = cm.maxInFlightBytes / 2
+					}
+					state.Lock.Lock()
+					lb := state.LiveBuffer
+					state.Lock.Unlock()
+					liveBufFull := lb != nil && lb.maxBytes > 0 && lb.GetCurBytes()+int64(len(chunk)) > lb.maxBytes
+					if state.RangeSet.TotalBytes()+int64(len(chunk)) >= matThreshold || liveBufFull {
+						if GlobalRegistry != nil && state.TotalSize > 0 && state.GetTargetTier() == TierDisk {
+							GlobalRegistry.PreEvict(state.TotalSize)
+						}
+						_ = state.MaterializeDiskFile()
+						state.Lock.Lock()
+						if state.File != nil {
+							file = state.File
+						}
+						state.Lock.Unlock()
+					}
+				}
+
+				var werr error
+				if pipeline != nil {
+					werr = pipeline.WriteChunk(currentOffset, chunk)
+				} else if file != nil {
+					state.partIOMu.RLock()
+					_, werr = file.WriteAt(chunk, currentOffset)
+					if werr == nil && state.DiskRangeSet != nil {
+						state.DiskRangeSet.Add(currentOffset, currentOffset+int64(len(chunk)))
+					}
+					state.partIOMu.RUnlock()
+				}
+				if werr != nil {
+					log.Printf("[Worker-%d] File write error at %d: %v", w.id, currentOffset, werr)
+					closeConnection()
+					isPermanent := ctx.Err() != nil || errors.Is(werr, os.ErrClosed)
+					if handleFailure(isPermanent, "[Worker-%d] File write error at %d: %v", w.id, currentOffset, werr) {
+						return
+					}
+					continue
+				}
+
+				// Add to RangeSet and wake waiting readers immediately!
+				newMediaBytes := state.RangeSet.AddAndCount(currentOffset, currentOffset+int64(len(chunk)))
+				if newMediaBytes > 0 {
+					atomic.StoreInt64(&state.LastProgressTimeNano, time.Now().UnixNano())
+				}
+				if cm != nil {
+					if newMediaBytes > 0 {
+						cm.AddInFlightBytes(newMediaBytes)
+					}
+					cm.CheckAndTriggerUploads()
+				}
+
+				state.Lock.Lock()
+				for _, ch := range state.Clients {
+					safeSignal(ch)
+				}
+				sniffed := state.Sniffed
+				state.Lock.Unlock()
+
+				if !sniffed {
+					sniffAndSchedulePrefetch(state, file)
+				}
+
+				chunkLen := int64(len(chunk))
+				currentOffset += chunkLen
+				atomic.StoreInt64(&w.currentOffset, currentOffset)
+				atomic.AddInt64(&w.connBytesWritten, chunkLen)
+				atomic.StoreInt64(&w.lastByteTimeNano, time.Now().UnixNano())
+				atomic.StoreInt32(&w.state, workerStateDownloading)
+
+				recordDownloadedBytes(state, chunkLen)
+
+				readElapsed := time.Since(readStartTime).Seconds()
+				if readElapsed > 0 {
+					instantSpeed := int64(float64(chunkLen) / readElapsed)
+					atomic.StoreInt64(&w.speed, instantSpeed)
+				}
+
+				// In-flight collision & boundary check: check if worker reached target end or cached range
+				targetEnd := atomic.LoadInt64(&w.targetEndOffset)
+				if currentOffset >= targetEnd || state.RangeSet.Contains(currentOffset) {
+					log.Printf("[Worker-%d] Reached target boundary %d at offset %d. Leapfrogging to next unclaimed gap...", w.id, targetEnd, currentOffset)
+					closeConnection()
+					gapStart, gapEnd, found := state.FindNextUnclaimedGap(w.id, currentOffset)
+					if !found {
+						log.Printf("[Worker-%d] All remaining gaps completed or in-flight. Worker coalescing and exiting.", w.id)
+						return
+					}
+					currentOffset = gapStart
+					atomic.StoreInt64(&w.currentOffset, currentOffset)
+					atomic.StoreInt64(&w.targetEndOffset, gapEnd)
+					atomic.StoreInt64(&w.lastByteTimeNano, time.Now().UnixNano())
+					continue
+				}
 			}
 		}
 
@@ -1472,11 +1491,6 @@ func runDownloadWorker(
 
 			if currentOffset >= state.TotalSize || state.RangeSet.IsComplete(state.TotalSize) {
 				log.Printf("[Worker-%d] Completed full download to EOF (%d bytes). Exiting.", w.id, currentOffset)
-				return
-			}
-
-			if w.isPrefetchHelper {
-				log.Printf("[Worker-%d] Prefetch helper completed read up to %d.", w.id, currentOffset)
 				return
 			}
 
@@ -1609,120 +1623,6 @@ func safeSignal(ch chan struct{}) {
 	}
 }
 
-func runInlineTailPrefetch(
-	ctx context.Context,
-	w *Worker,
-	state *FileCacheState,
-	initialHeader http.Header,
-	file *os.File,
-	pipeline StorageSink,
-	tailStartOffset int64,
-) {
-	prefetchLength := state.TotalSize - tailStartOffset
-	if prefetchLength <= 0 {
-		return
-	}
-
-	atomic.StoreInt32(&w.isPrefetching, 1)
-	atomic.StoreInt64(&w.currentOffset, tailStartOffset)
-	defer atomic.StoreInt32(&w.isPrefetching, 0)
-
-	state.Lock.Lock()
-	cm := state.ChunkManager
-	state.Lock.Unlock()
-
-	log.Printf("[Worker-%d] MaxUpstreamWorkers=1: Executing inline tail pre-fetch (%d bytes) starting at offset %d", w.id, prefetchLength, tailStartOffset)
-
-	req, err := http.NewRequestWithContext(ctx, "GET", state.URL, nil)
-	if err != nil {
-		log.Printf("[Worker-%d] Inline tail pre-fetch request creation failed: %v", w.id, err)
-		return
-	}
-
-	rangeHeader := fmt.Sprintf("bytes=%d-%d", tailStartOffset, state.TotalSize-1)
-	req.Header.Set("Range", rangeHeader)
-	CopySafeHeaders(initialHeader, req.Header)
-
-	state.SetUpstreamStatus("Connecting")
-
-	resp, rerr := UpstreamHTTPClient.Do(req)
-	if rerr != nil || (resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent) {
-		if rerr == nil {
-			_ = resp.Body.Close()
-		}
-		log.Printf("[Worker-%d] Inline tail pre-fetch request failed. Status: %v, err: %v", w.id, resp, rerr)
-		return
-	}
-	defer resp.Body.Close()
-
-	state.SetUpstreamStatus("Downloading")
-	buf := make([]byte, 128*1024)
-	currentOffset := tailStartOffset
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-		}
-
-		n, err := resp.Body.Read(buf)
-		if n > 0 {
-			if !state.IsDiskMaterialized() && state.LiveBuffer != nil && state.LiveBuffer.maxBytes > 0 && state.LiveBuffer.GetCurBytes()+int64(n) > state.LiveBuffer.maxBytes {
-				if GlobalRegistry != nil && state.TotalSize > 0 && state.GetTargetTier() == TierDisk {
-					GlobalRegistry.PreEvict(state.TotalSize)
-				}
-				_ = state.MaterializeDiskFile()
-				state.Lock.Lock()
-				if state.File != nil {
-					file = state.File
-				}
-				state.Lock.Unlock()
-			}
-
-			var werr error
-			if pipeline != nil {
-				werr = pipeline.WriteChunk(currentOffset, buf[:n])
-			} else if file != nil {
-				state.partIOMu.RLock()
-				_, werr = file.WriteAt(buf[:n], currentOffset)
-				if werr == nil && state.DiskRangeSet != nil {
-					state.DiskRangeSet.Add(currentOffset, currentOffset+int64(n))
-				}
-				state.partIOMu.RUnlock()
-			}
-			if werr != nil {
-				log.Printf("[Worker-%d] Inline tail pre-fetch write error at %d: %v", w.id, currentOffset, werr)
-				break
-			}
-
-			newMediaBytes := state.RangeSet.AddAndCount(currentOffset, currentOffset+int64(n))
-			if newMediaBytes > 0 {
-				atomic.StoreInt64(&state.LastProgressTimeNano, time.Now().UnixNano())
-			}
-			if cm != nil {
-				cm.CheckAndTriggerUploads()
-			}
-			state.Lock.Lock()
-			for _, ch := range state.Clients {
-				safeSignal(ch)
-			}
-			state.Lock.Unlock()
-
-			currentOffset += int64(n)
-			atomic.StoreInt64(&w.currentOffset, currentOffset)
-
-			recordDownloadedBytes(state, int64(n))
-		}
-
-		if err != nil {
-			break
-		}
-	}
-
-	log.Printf("[Worker-%d] Inline tail pre-fetch finished. Resuming sequential stream.", w.id)
-}
-
 func sniffAndSchedulePrefetch(state *FileCacheState, file *os.File) {
 	state.Lock.Lock()
 	if state.Sniffed || state.IsPrehydrating {
@@ -1802,6 +1702,9 @@ func sniffAndSchedulePrefetch(state *FileCacheState, file *os.File) {
 		}
 
 		if tailStartOffset > 0 && tailStartOffset < state.TotalSize && tailStartOffset > avail {
+			if !GlobalConfig.GetEnableTailPrefetch() || GlobalConfig.GetMaxUpstreamWorkers() < 2 {
+				return
+			}
 			tailBytes := state.TotalSize - tailStartOffset
 			if tailBytes > 0 {
 				if !state.RangeSet.Contains(tailStartOffset) {

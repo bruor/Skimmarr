@@ -27,6 +27,7 @@ type Config struct {
 	SchedulerMinTime              time.Duration
 	UpstreamReadTimeout           time.Duration
 	MaxUpstreamWorkers            int
+	EnableTailPrefetch            bool
 	ClientHydrationWait           time.Duration
 	ProbeFailureCooldown          time.Duration
 	ProbeTransientCooldown        time.Duration
@@ -52,6 +53,8 @@ type Config struct {
 	EnableEpisodePrehydration     bool
 	MinReadThresholdBytes         int64
 	MaxProbeBuffers               int
+	LiveSessionGrace              time.Duration
+	LogMaxBytes                   int64
 }
 
 func (c *Config) Lock() {
@@ -278,6 +281,24 @@ func (c *Config) GetMaxUpstreamWorkers() int {
 		return 2
 	}
 	return c.MaxUpstreamWorkers
+}
+
+func (c *Config) GetEnableTailPrefetch() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.EnableTailPrefetch
+}
+
+func (c *Config) SetEnableTailPrefetch(val bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.EnableTailPrefetch = val
 }
 
 func (c *Config) GetSchedulerMinTime() time.Duration {
@@ -816,6 +837,48 @@ func (c *Config) SetMaxProbeBuffers(val int) {
 	c.MaxProbeBuffers = val
 }
 
+func (c *Config) GetLiveSessionGrace() time.Duration {
+	if c == nil {
+		return 5 * time.Minute
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.LiveSessionGrace < 0 {
+		return 0
+	}
+	return c.LiveSessionGrace
+}
+
+func (c *Config) SetLiveSessionGrace(val time.Duration) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.LiveSessionGrace = val
+}
+
+func (c *Config) GetLogMaxBytes() int64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.LogMaxBytes <= 0 {
+		return 0
+	}
+	return c.LogMaxBytes
+}
+
+func (c *Config) SetLogMaxBytes(val int64) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.LogMaxBytes = val
+}
+
 var GlobalConfig *Config
 
 func parseConfigFromEnv() *Config {
@@ -836,6 +899,7 @@ func parseConfigFromEnv() *Config {
 		SchedulerMinTime:        getEnvDuration("SCHEDULER_MIN_TIME", 2*time.Second),
 		UpstreamReadTimeout:     getEnvDuration("UPSTREAM_READ_TIMEOUT", 0),
 		MaxUpstreamWorkers:      getEnvInt("MAX_UPSTREAM_WORKERS", 2),
+		EnableTailPrefetch:      getEnvBool("ENABLE_TAIL_PREFETCH", false),
 		ClientHydrationWait:     getEnvDuration("CLIENT_HYDRATION_WAIT", 2*time.Second),
 		ProbeFailureCooldown:    getEnvDuration("PROBE_FAILURE_COOLDOWN", 10*time.Minute),
 		ProbeTransientCooldown:  getEnvDuration("PROBE_TRANSIENT_COOLDOWN", 30*time.Second),
@@ -876,6 +940,8 @@ func parseConfigFromEnv() *Config {
 		EnableEpisodePrehydration:     getEnvBool("ENABLE_EPISODE_PREHYDRATION", true),
 		MinReadThresholdBytes:         getEnvSize("MIN_READ_THRESHOLD_BYTES", 5*1024*1024), // 5MB
 		MaxProbeBuffers:               getEnvInt("MAX_PROBE_BUFFERS", 128),
+		LiveSessionGrace:              getEnvDuration("LIVE_SESSION_GRACE", 5*time.Minute),
+		LogMaxBytes:                   getEnvSize("LOG_MAX_BYTES", 10*1024*1024), // 10MB
 	}
 
 	// Format port if missing colon
@@ -963,6 +1029,17 @@ func formatS3MaxBytesLog(maxBytes int64) string {
 	return fmt.Sprintf("%.2fGB", float64(maxBytes)/gb)
 }
 
+func formatLogMaxBytesLog(maxBytes int64) string {
+	if maxBytes <= 0 {
+		return "disabled"
+	}
+	const mb = float64(1024 * 1024)
+	if float64(maxBytes) >= mb {
+		return fmt.Sprintf("%.2fMB", float64(maxBytes)/mb)
+	}
+	return fmt.Sprintf("%dB", maxBytes)
+}
+
 func LoadConfig() {
 	for _, w := range detectLegacyConfigWarnings() {
 		log.Printf("[Config] WARNING: %s", w)
@@ -970,7 +1047,7 @@ func LoadConfig() {
 	cfg := parseConfigFromEnv()
 	GlobalConfig = cfg
 	s3Cfg := cfg.GetS3Config()
-	log.Printf("[Config] Loaded configuration: Port=%s, CacheDir=%s, TmpDir=%s, StateDir=%s, StorageBackend=%s (Effective=%s), NASSequentialStage=%s, HybridDemoteThreshold=%d%%, HybridEagerS3Backup=%v, DispatcharrURL=%s, MaxCache=%dGB, CacheMaxItemPct=%d%%, CacheMinDiskFree=%dGB, TmpFileMax=%dMB, TmpMinDiskFree=%dMB, CacheMaxIdleAge=%s, CacheEvictInterval=%s, S3MaxBytes=%s, S3UploadConcurrency=%d, S3RecomposeConcurrency=%d, UpstreamReadTimeout=%s, MaxUpstreamRetries=%d, MaxUpstreamWorkers=%d, ClientHydrationWait=%s, ProbeFailureCooldown=%s, ProbeTransientCooldown=%s, SchedulerMinTime=%s, UpstreamUserAgent=%q, UpstreamUserAgentMode=%s, MinReadThreshold=%dMB, MaxProbeBuffers=%d",
+	log.Printf("[Config] Loaded configuration: Port=%s, CacheDir=%s, TmpDir=%s, StateDir=%s, StorageBackend=%s (Effective=%s), NASSequentialStage=%s, HybridDemoteThreshold=%d%%, HybridEagerS3Backup=%v, DispatcharrURL=%s, MaxCache=%dGB, CacheMaxItemPct=%d%%, CacheMinDiskFree=%dGB, TmpFileMax=%dMB, TmpMinDiskFree=%dMB, CacheMaxIdleAge=%s, CacheEvictInterval=%s, S3MaxBytes=%s, S3UploadConcurrency=%d, S3RecomposeConcurrency=%d, UpstreamReadTimeout=%s, MaxUpstreamRetries=%d, MaxUpstreamWorkers=%d, EnableTailPrefetch=%v, ClientHydrationWait=%s, ProbeFailureCooldown=%s, ProbeTransientCooldown=%s, SchedulerMinTime=%s, UpstreamUserAgent=%q, UpstreamUserAgentMode=%s, MinReadThreshold=%dMB, MaxProbeBuffers=%d, LiveSessionGrace=%s, LogMaxBytes=%s",
 		cfg.Port,
 		cfg.CacheDir,
 		cfg.TmpDir,
@@ -994,6 +1071,7 @@ func LoadConfig() {
 		cfg.UpstreamReadTimeout,
 		cfg.MaxUpstreamRetries,
 		cfg.MaxUpstreamWorkers,
+		cfg.GetEnableTailPrefetch(),
 		cfg.ClientHydrationWait,
 		cfg.ProbeFailureCooldown,
 		cfg.ProbeTransientCooldown,
@@ -1002,6 +1080,8 @@ func LoadConfig() {
 		cfg.GetUpstreamUserAgentMode(),
 		cfg.GetMinReadThresholdBytes()/(1024*1024),
 		cfg.GetMaxProbeBuffers(),
+		cfg.GetLiveSessionGrace(),
+		formatLogMaxBytesLog(cfg.GetLogMaxBytes()),
 	)
 	if w := detectHybridThresholdWarning(cfg); w != "" {
 		log.Printf("[Config] WARNING: %s", w)

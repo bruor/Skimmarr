@@ -565,13 +565,20 @@ func (pm *PrehydrationManager) checkYieldConditions() {
 	GlobalRegistry.Lock.RUnlock()
 
 	hasActiveVODPlayback := false
+	type graceHeldCandidate struct {
+		fs        *FileCacheState
+		holdUntil time.Time
+	}
 	var prehydratingFiles []*FileCacheState
+	var graceHeldFiles []graceHeldCandidate
 	for _, fs := range files {
 		fs.Lock.Lock()
 		if len(fs.Clients) > 0 {
 			hasActiveVODPlayback = true
 		} else if fs.IsPrehydrating && len(fs.Clients) == 0 && !fs.IsYielding && !fs.IsCommitting && fs.WriterActive {
 			prehydratingFiles = append(prehydratingFiles, fs)
+		} else if !fs.IsPrehydrating && !fs.IsProbe && len(fs.Clients) == 0 && !fs.IsYielding && !fs.IsCommitting && fs.WriterActive && !fs.LiveHoldUntil.IsZero() {
+			graceHeldFiles = append(graceHeldFiles, graceHeldCandidate{fs: fs, holdUntil: fs.LiveHoldUntil})
 		}
 		fs.Lock.Unlock()
 	}
@@ -587,8 +594,7 @@ func (pm *PrehydrationManager) checkYieldConditions() {
 	}
 
 	// Yield Prioritization:
-	// 1. Files that haven't received bytes in the longest time yield first (LastProgressTimeNano ASC)
-	// 2. Tie-breaker: lowest completion % yields first
+	// Tier 1: Regular active prehydrations (oldest progress first, then lowest completion %)
 	sort.Slice(prehydratingFiles, func(i, j int) bool {
 		progI := atomic.LoadInt64(&prehydratingFiles[i].LastProgressTimeNano)
 		progJ := atomic.LoadInt64(&prehydratingFiles[j].LastProgressTimeNano)
@@ -621,6 +627,62 @@ func (pm *PrehydrationManager) checkYieldConditions() {
 			available, reservation, liveStreams, hasActiveVODPlayback, fs.Key)
 		pm.YieldState(fs, "Live stream capacity reservation")
 		yieldedCount++
+	}
+
+	// Tier 2 fallback: If provider slots are still tight after yielding regular prehydrations,
+	// yield 0-socket grace-held live hydrations (earliest-expiring / oldest-idle first).
+	if yieldedCount < neededToYield && len(graceHeldFiles) > 0 {
+		sort.Slice(graceHeldFiles, func(i, j int) bool {
+			if !graceHeldFiles[i].holdUntil.Equal(graceHeldFiles[j].holdUntil) {
+				return graceHeldFiles[i].holdUntil.Before(graceHeldFiles[j].holdUntil)
+			}
+			return graceHeldFiles[i].fs.Key < graceHeldFiles[j].fs.Key
+		})
+		for _, cand := range graceHeldFiles {
+			if yieldedCount >= neededToYield {
+				break
+			}
+			log.Printf("[Prehydration] Provider capacity tight (Available: %d, Reserved: %d, LiveStreams: %d, ActiveVOD: %v). Yielding idle grace-held hydration (tier-2 fallback): %s",
+				available, reservation, liveStreams, hasActiveVODPlayback, cand.fs.Key)
+			pm.YieldState(cand.fs, "Live stream capacity reservation (idle session grace fallback)")
+			yieldedCount++
+		}
+	}
+}
+
+// checkExpiredLiveHolds inspects 0-socket live hydrations whose LIVE_SESSION_GRACE timer has expired
+// and downshifts them into regular prehydration mode.
+func (pm *PrehydrationManager) checkExpiredLiveHolds() {
+	if pm == nil || GlobalRegistry == nil {
+		return
+	}
+
+	GlobalRegistry.Lock.RLock()
+	files := make([]*FileCacheState, 0, len(GlobalRegistry.Files))
+	for _, fs := range GlobalRegistry.Files {
+		files = append(files, fs)
+	}
+	GlobalRegistry.Lock.RUnlock()
+
+	now := time.Now()
+	for _, fs := range files {
+		if fs == nil {
+			continue
+		}
+		fs.Lock.Lock()
+		expired := len(fs.Clients) == 0 && !fs.IsPrehydrating && !fs.IsYielding && !fs.IsCommitting && !fs.IsProbe &&
+			!fs.LiveHoldUntil.IsZero() && !now.Before(fs.LiveHoldUntil) &&
+			fs.targetTierLocked() != TierTmp && !fs.RangeSet.IsComplete(fs.TotalSize)
+		key := fs.Key
+		if expired {
+			fs.LiveHoldUntil = time.Time{}
+		}
+		fs.Lock.Unlock()
+
+		if expired {
+			log.Printf("[Prehydration] Live session grace expired for %s. Downshifting to prehydration mode.", key)
+			pm.OnDownshift(fs)
+		}
 	}
 }
 
@@ -750,6 +812,8 @@ func (pm *PrehydrationManager) YieldState(state *FileCacheState, reason string) 
 	cancel := state.Cancel
 	state.Cancel = nil
 	state.IsYielding = true
+	state.IsPrehydrating = true
+	state.LiveHoldUntil = time.Time{}
 	backoff := 30 * time.Second
 	if GlobalConfig != nil {
 		backoff = GlobalConfig.GetPrehydrateYieldBackoff()
@@ -977,6 +1041,7 @@ func (pm *PrehydrationManager) OnDownshift(state *FileCacheState) {
 
 	state.Lock.Lock()
 	state.IsPrehydrating = true
+	state.LiveHoldUntil = time.Time{}
 	key := state.Key
 	targetURL := state.URL
 	state.Lock.Unlock()
@@ -1100,7 +1165,10 @@ func (pm *PrehydrationManager) schedulerLoop() {
 }
 
 func (pm *PrehydrationManager) processNextTask() {
-	// 0. Check if any active prehydration file has stalled for 15 minutes without net-new bytes
+	// 0a. Expire any 0-socket live session grace holds into prehydration mode
+	pm.checkExpiredLiveHolds()
+
+	// 0b. Check if any active prehydration file has stalled for 15 minutes without net-new bytes
 	pm.checkZeroProgressSuspension()
 
 	// 1. First, check if any yielded states are ready to resume

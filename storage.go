@@ -140,6 +140,30 @@ func commitProgressFromContext(ctx context.Context) CommitProgressFunc {
 	return nil
 }
 
+type s3TransferLabelCtxKey struct{}
+
+// WithS3TransferLabel tags ctx with an operational label (e.g. "Demote", "EagerBackup", "Commit")
+// for unified S3 transfer logging.
+func WithS3TransferLabel(ctx context.Context, label string) context.Context {
+	if label == "" {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, s3TransferLabelCtxKey{}, label)
+}
+
+func s3TransferLabelFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return "Upload"
+	}
+	if label, ok := ctx.Value(s3TransferLabelCtxKey{}).(string); ok && label != "" {
+		return label
+	}
+	return "Upload"
+}
+
 // GlobalStorage holds the active singleton storage backend
 var GlobalStorage StorageBackend
 
