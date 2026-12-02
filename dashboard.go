@@ -890,6 +890,12 @@ func collectDashboardSnapshot() dashboardSnapshot {
 			if totalParts <= 0 {
 				totalParts = 1
 			}
+			stagedChunks := tr.Completed
+			cardTotalChunks := totalParts
+			if tr.TotalParts > 0 {
+				stagedChunks = tr.UploadedParts
+				cardTotalChunks = tr.TotalParts
+			}
 			var ranges [][]int64
 			if tr.TotalSize > 0 {
 				ranges = [][]int64{{0, tr.TotalSize}}
@@ -909,8 +915,8 @@ func collectDashboardSnapshot() dashboardSnapshot {
 				UpstreamStatus:   "Committing",
 				TargetTier:       string(TierS3),
 				StagingTarget:    "s3",
-				StagedChunks:     tr.Completed,
-				TotalChunks:      totalParts,
+				StagedChunks:     stagedChunks,
+				TotalChunks:      cardTotalChunks,
 				DiskWrittenBytes: tr.TotalSize,
 				TransferKind:     tr.Kind,
 				CommitProgress: &CommitProgress{

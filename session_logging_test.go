@@ -1613,8 +1613,40 @@ func TestDashboardSnapshotMultiTierWorkersAndDemotionCards(t *testing.T) {
 	if demoteEntry.CommitProgress == nil || demoteEntry.CommitProgress.Stage != "uploading" || demoteEntry.CommitProgress.Completed != 2 || demoteEntry.CommitProgress.Total != 4 {
 		t.Fatalf("Unexpected demotion CommitProgress: %+v", demoteEntry.CommitProgress)
 	}
+	if demoteEntry.StagedChunks != 2 || demoteEntry.TotalChunks != 4 {
+		t.Fatalf("Expected demotion staged_chunks=2 total_chunks=4, got %d/%d", demoteEntry.StagedChunks, demoteEntry.TotalChunks)
+	}
 	if len(demoteEntry.Ranges) != 1 || demoteEntry.Ranges[0][0] != 0 || demoteEntry.Ranges[0][1] != 204800 || demoteEntry.DiskWrittenBytes != 204800 {
 		t.Fatalf("Unexpected demotion ranges/disk_written_bytes: ranges=%v disk=%d", demoteEntry.Ranges, demoteEntry.DiskWrittenBytes)
+	}
+
+	demoter.updateActiveTransfer(demoteKey, "uploading", 4, 4)
+	demoter.updateActiveTransfer(demoteKey, "finalizing", 0, 1)
+
+	activeTransfers := demoter.SnapshotActiveTransfers()
+	if len(activeTransfers) != 1 {
+		t.Fatalf("Expected 1 active transfer during finalizing, got %d", len(activeTransfers))
+	}
+	if activeTransfers[0].Stage != "finalizing" || activeTransfers[0].BytesUploaded != 200*1024 || activeTransfers[0].UploadedParts != 4 || activeTransfers[0].TotalParts != 4 {
+		t.Fatalf("Expected finalizing transfer to preserve uploaded bytes/parts, got %+v", activeTransfers[0])
+	}
+
+	snapFinal := collectDashboardSnapshot()
+	var finalDemoteEntry *dashboardFile
+	for i := range snapFinal.ActiveFiles {
+		if snapFinal.ActiveFiles[i].Key == demoteKey {
+			finalDemoteEntry = &snapFinal.ActiveFiles[i]
+			break
+		}
+	}
+	if finalDemoteEntry == nil {
+		t.Fatalf("Expected projected demotion card %s during finalizing", demoteKey)
+	}
+	if finalDemoteEntry.CommitProgress == nil || finalDemoteEntry.CommitProgress.Stage != "finalizing" || finalDemoteEntry.CommitProgress.Completed != 0 || finalDemoteEntry.CommitProgress.Total != 1 {
+		t.Fatalf("Unexpected finalizing CommitProgress: %+v", finalDemoteEntry.CommitProgress)
+	}
+	if finalDemoteEntry.StagedChunks != 4 || finalDemoteEntry.TotalChunks != 4 {
+		t.Fatalf("Expected finalizing demotion card to preserve staged_chunks=4 total_chunks=4 (no reset to 0/1), got %d/%d", finalDemoteEntry.StagedChunks, finalDemoteEntry.TotalChunks)
 	}
 
 	GlobalRegistry.Lock.RLock()

@@ -2078,13 +2078,23 @@
             const inSweep = total > 0 && off <= commitRatio * total;
 
             if (isTransfer) {
-                if (cp && cp.stage === 'finalizing' && inSweep) return 'S3 (Monolithic + Local L1)';
-                if (inSweep) return 'S3 (Uploaded) + Local L1';
+                if (cp && cp.stage === 'finalizing') return 'S3 (Finalizing Monolithic) + Local L1';
+                if (inSweep) return 'S3 (Monolithic Part Uploaded) + Local L1';
                 return 'Local Disk L1 (Pending S3 Upload)';
             }
 
+            const hasMultipartProgress = (fileData.total_chunks || 0) > 1 || (fileData.staged_chunks || 0) > 0 || (cp && (cp.completed || 0) > 0);
+            if (hasSweep && cp.stage === 'finalizing' && fileData.staging_target === 's3' && hasMultipartProgress) {
+                return 'S3 (Finalizing Monolithic)';
+            }
+            if (hasSweep && cp.stage === 'finalizing' && fileData.staging_target === 'nas' && (inSweep || hasMultipartProgress)) {
+                return 'NAS Disk (Finalizing)';
+            }
             if (hasSweep && inSweep) {
-                if (cp.stage === 'recomposing' || (cp.stage === 'finalizing' && fileData.staging_target === 's3')) {
+                if (cp.stage === 'recomposing') {
+                    return 'S3 (Recomposing Monolithic)';
+                }
+                if (cp.stage === 'finalizing' && fileData.staging_target === 's3') {
                     return 'S3 (Recomposing Monolithic)';
                 }
                 if (cp.stage === 'finalizing' && fileData.staging_target === 'nas') {
@@ -2264,16 +2274,31 @@
             // Layer 3: Commit / Recompose / Demotion sweep overlay
             if (fileData.upstream_status === 'Committing' && fileData.commit_progress && fileData.commit_progress.total > 0) {
                 const cp = fileData.commit_progress;
-                const commitRatio = Math.min(1, Math.max(0, (cp.completed || 0) / cp.total));
-                if (commitRatio > 0) {
-                    let overlayColor = '#bd5eff';
-                    if (isTransfer) {
-                        overlayColor = cp.stage === 'finalizing' ? '#bd5eff' : '#d8a6ff';
-                    } else if (cp.stage === 'uploading') {
-                        overlayColor = '#d8a6ff';
-                    } else if (cp.stage === 'staging' || (cp.stage === 'finalizing' && fileData.staging_target === 'nas')) {
-                        overlayColor = '#00e676';
+                const hasMultipartProgress = (fileData.total_chunks || 0) > 1 || (fileData.staged_chunks || 0) > 0;
+                let commitRatio = Math.min(1, Math.max(0, (cp.completed || 0) / cp.total));
+                let overlayColor = '#bd5eff';
+                if (isTransfer) {
+                    // Disk L1 -> S3 uploads directly into the final monolithic object (no Recompose stage)
+                    overlayColor = '#bd5eff';
+                    if (cp.stage === 'finalizing') {
+                        commitRatio = 1;
                     }
+                } else if (cp.stage === 'uploading') {
+                    overlayColor = '#d8a6ff';
+                } else if (cp.stage === 'staging') {
+                    overlayColor = '#00e676';
+                } else if (cp.stage === 'finalizing' && fileData.staging_target === 'nas') {
+                    overlayColor = '#00e676';
+                    if (hasMultipartProgress) {
+                        commitRatio = 1;
+                    }
+                } else if (cp.stage === 'finalizing' && fileData.staging_target === 's3') {
+                    overlayColor = '#bd5eff';
+                    if (hasMultipartProgress) {
+                        commitRatio = 1;
+                    }
+                }
+                if (commitRatio > 0) {
                     ctx.fillStyle = overlayColor;
                     ctx.fillRect(0, trackY, commitRatio * displayWidth, trackHeight);
                 }
@@ -2432,12 +2457,12 @@
                 const cp = fileData.commit_progress;
                 if (transferKind === 'demote' || transferKind === 'backup') {
                     const verb = transferKind === 'backup' ? 'S3 Backup' : 'S3 Demote';
+                    if (cp && cp.stage === 'finalizing') {
+                        return { text: `${verb} Finalizing`, statusLower: 'committing' };
+                    }
                     if (cp && cp.total > 0) {
                         const phaseDone = cp.completed || 0;
                         const phasePct = ((phaseDone / cp.total) * 100).toFixed(1);
-                        if (cp.stage === 'finalizing') {
-                            return { text: `${verb} Finalize ${phasePct}%`, statusLower: 'committing' };
-                        }
                         const countStr = cp.total > 1 ? ` (${phaseDone}/${cp.total})` : '';
                         return { text: `${verb} ${phasePct}%${countStr}`, statusLower: 'committing' };
                     }
@@ -2461,6 +2486,9 @@
                         return { text: `S3 Recompose ${phasePct}%${countStr}`, statusLower: 'committing' };
                     }
                     if (cp.stage === 'finalizing') {
+                        if (phaseDone === 0 && (phaseTotal <= 1 || (!isNAS && ((fileData.total_chunks || 0) > 1 || (fileData.staged_chunks || 0) > 0)))) {
+                            return { text: isNAS ? 'NAS Finalizing' : 'S3 Finalizing', statusLower: 'committing' };
+                        }
                         return { text: `${isNAS ? 'NAS Finalize' : 'S3 Finalize'} ${phasePct}%`, statusLower: 'committing' };
                     }
                 }

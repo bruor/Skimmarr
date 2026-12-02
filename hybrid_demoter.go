@@ -38,6 +38,8 @@ type ActiveDemotionTransfer struct {
 	Stage         string // "uploading" or "finalizing"
 	Completed     int
 	Total         int
+	UploadedParts int
+	TotalParts    int
 	StartedAt     time.Time
 	BytesUploaded int64
 	Speed         int64
@@ -120,14 +122,36 @@ func (d *HybridDemoter) updateActiveTransfer(key, stage string, completed, total
 		}
 		tr.Completed = completed
 		tr.Total = total
-		if total > 0 && tr.TotalSize > 0 {
-			uploaded := int64(float64(completed) / float64(total) * float64(tr.TotalSize))
-			if uploaded < 0 {
-				uploaded = 0
-			} else if uploaded > tr.TotalSize {
-				uploaded = tr.TotalSize
+		effectiveStage := stage
+		if effectiveStage == "" {
+			effectiveStage = tr.Stage
+		}
+		if effectiveStage == "finalizing" {
+			if tr.TotalSize > 0 {
+				tr.BytesUploaded = tr.TotalSize
 			}
-			tr.BytesUploaded = uploaded
+			if tr.TotalParts > 0 {
+				tr.UploadedParts = tr.TotalParts
+			} else if total > 0 {
+				tr.TotalParts = total
+				if completed >= total {
+					tr.UploadedParts = total
+				} else {
+					tr.UploadedParts = completed
+				}
+			}
+		} else {
+			tr.UploadedParts = completed
+			tr.TotalParts = total
+			if total > 0 && tr.TotalSize > 0 {
+				uploaded := int64(float64(completed) / float64(total) * float64(tr.TotalSize))
+				if uploaded < 0 {
+					uploaded = 0
+				} else if uploaded > tr.TotalSize {
+					uploaded = tr.TotalSize
+				}
+				tr.BytesUploaded = uploaded
+			}
 		}
 		if elapsed := time.Since(tr.StartedAt).Seconds(); elapsed >= 0.05 && tr.BytesUploaded > 0 {
 			tr.Speed = int64(float64(tr.BytesUploaded) / elapsed)
