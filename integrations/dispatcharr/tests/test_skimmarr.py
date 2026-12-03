@@ -1453,6 +1453,80 @@ class TestSkimmarrPlugin(unittest.TestCase):
                 if hasattr(sys, "_skimmarr_race_started"):
                     delattr(sys, "_skimmarr_race_started")
 
+    def test_proxy_mode_uses_dispatcharr_get_client_ip(self):
+        """Verify proxy mode resolves client_ip via dispatcharr.utils.get_client_ip when available."""
+        vod_views = sys.modules["apps.proxy.vod_proxy.views"]
+
+        req = MagicMock()
+        req.path = "/series/katie/testpass/303.mkv"
+        req.headers = {}
+        req.GET = {}
+        req.META = {
+            "REMOTE_ADDR": "172.20.0.5",
+            "HTTP_X_FORWARDED_FOR": "203.0.113.42",
+        }
+        user_mock = MagicMock(id=12, username="katie", stream_limit=0)
+        req.user = user_mock
+
+        self.plugin._cached_settings = {
+            "enabled": True,
+            "delivery_mode": "proxy",
+            "skimmarr_base_url": "http://skimmarr:8080",
+            "dispatcharr_stream_url": "http://dispatcharr:9191",
+        }
+
+        mock_upstream = MagicMock()
+        mock_upstream.status_code = 200
+        mock_upstream.headers = {"Content-Type": "video/x-matroska"}
+        mock_upstream.iter_content.return_value = [b"data"]
+
+        mock_redis = MagicMock()
+        mock_core_utils = types.ModuleType("core.utils")
+        mock_redis_cls = MagicMock()
+        mock_redis_cls.get_client.return_value = mock_redis
+        mock_core_utils.RedisClient = mock_redis_cls
+
+        mock_dispatcharr_utils = types.ModuleType("dispatcharr.utils")
+        mock_dispatcharr_utils.get_client_ip = MagicMock(return_value="203.0.113.42")
+
+        with patch.dict(
+            sys.modules,
+            {"core.utils": mock_core_utils, "dispatcharr.utils": mock_dispatcharr_utils},
+        ), patch("requests.get", return_value=mock_upstream):
+            resp = vod_views.stream_vod(
+                req, "episode", "ep-uuid-303", session_id="xff_sess_1", user=user_mock
+            )
+            list(resp.streaming_content)
+
+        mock_dispatcharr_utils.get_client_ip.assert_called_once_with(req)
+        call_mapping = mock_redis.hset.call_args[1]["mapping"]
+        self.assertEqual(call_mapping["client_ip"], "203.0.113.42")
+
+    def test_resolve_client_ip_header_fallback(self):
+        """Verify _resolve_client_ip falls back to X-Forwarded-For, X-Real-IP, then REMOTE_ADDR."""
+        resolve = self.plugin_mod._resolve_client_ip
+
+        # Hide dispatcharr.utils to exercise header fallback
+        with patch.dict(sys.modules, {"dispatcharr.utils": None}):
+            req_xff = MagicMock()
+            req_xff.headers = {}
+            req_xff.META = {
+                "REMOTE_ADDR": "172.20.0.5",
+                "HTTP_X_FORWARDED_FOR": "198.51.100.7, 172.20.0.5",
+                "HTTP_X_REAL_IP": "198.51.100.8",
+            }
+            self.assertEqual(resolve(req_xff), "198.51.100.7")
+
+            req_real = MagicMock()
+            req_real.headers = {"X-Real-IP": "192.168.1.55"}
+            req_real.META = {"REMOTE_ADDR": "172.20.0.5"}
+            self.assertEqual(resolve(req_real), "192.168.1.55")
+
+            req_remote = MagicMock()
+            req_remote.headers = {}
+            req_remote.META = {"REMOTE_ADDR": "192.168.1.100"}
+            self.assertEqual(resolve(req_remote), "192.168.1.100")
+
 
 if __name__ == "__main__":
     unittest.main()

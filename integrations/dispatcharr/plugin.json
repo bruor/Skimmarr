@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Skimmarr",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Intercepts Xtream Codes (XC) VOD playback requests and redirects players to Skimmarr using canonical Dispatcharr playback URLs.",
   "author": "bruor",
   "help_url": "https://github.com/bruor/Skimmarr",

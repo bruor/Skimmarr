@@ -222,6 +222,37 @@ def _extract_req_header(req, header_name: str, meta_name: str):
     return None
 
 
+def _resolve_client_ip(request) -> str:
+    """Resolve client IP using Dispatcharr's get_client_ip(), with header fallback."""
+    try:
+        dispatcharr_utils = importlib.import_module("dispatcharr.utils")
+        get_client_ip_fn = getattr(dispatcharr_utils, "get_client_ip", None)
+        if callable(get_client_ip_fn):
+            resolved = get_client_ip_fn(request)
+            if resolved and not type(resolved).__name__.startswith("MagicMock"):
+                return str(resolved).strip()
+    except Exception:
+        pass
+
+    xff = _extract_req_header(request, "X-Forwarded-For", "HTTP_X_FORWARDED_FOR")
+    if isinstance(xff, str) and xff.strip():
+        first_hop = xff.split(",")[0].strip()
+        if first_hop:
+            return first_hop
+
+    real_ip = _extract_req_header(request, "X-Real-IP", "HTTP_X_REAL_IP")
+    if isinstance(real_ip, str) and real_ip.strip():
+        return real_ip.strip()
+
+    meta = getattr(request, "META", None)
+    if meta is not None and not type(meta).__name__.startswith("MagicMock") and hasattr(meta, "get"):
+        remote = meta.get("REMOTE_ADDR", "")
+        if remote and not type(remote).__name__.startswith("MagicMock"):
+            return str(remote).strip()
+
+    return ""
+
+
 def _scan_redis_keys(redis_client, pattern: str) -> list:
     """List Redis keys matching `pattern` using scan_iter when available, falling back to keys()."""
     if hasattr(redis_client, "scan_iter"):
@@ -531,7 +562,7 @@ def provider_capacity_view(request):
 
 class Plugin:
     name = "Skimmarr"
-    version = "1.0.1"
+    version = "1.0.2"
     description = "Intercepts Xtream Codes (XC) VOD playback requests and redirects players to Skimmarr using canonical Dispatcharr playback URLs."
     author = "bruor"
     help_url = "https://github.com/bruor/Skimmarr"
@@ -1067,9 +1098,7 @@ class Plugin:
 
                     conn_key = f"vod_persistent_connection:{session_id}"
                     stop_keys = _get_vod_stop_keys(session_id)
-                    client_ip = ""
-                    if hasattr(request, "META") and request.META:
-                        client_ip = request.META.get("REMOTE_ADDR", "") or request.META.get("HTTP_X_FORWARDED_FOR", "")
+                    client_ip = _resolve_client_ip(request)
 
                     if redis_client is not None and user_id is not None:
                         conn_data = {
