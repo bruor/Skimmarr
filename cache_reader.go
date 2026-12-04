@@ -85,6 +85,7 @@ func NewCacheReader(ctx context.Context, state *FileCacheState, req *http.Reques
 	totalSize := state.TotalSize
 	key := state.Key
 	url := state.URL
+	tailMetaOffset := state.GetTailMetaOffset()
 	state.Lock.Unlock()
 
 	cacheSource := ""
@@ -111,6 +112,7 @@ func NewCacheReader(ctx context.Context, state *FileCacheState, req *http.Reques
 		CacheSource:    cacheSource,
 		StarvingOffset: -1,
 		PendingProbe:   pendingProbe,
+		TailMetaOffset: tailMetaOffset,
 	}
 	GlobalRegistry.RegisterConnection(clientID, conn)
 
@@ -288,7 +290,7 @@ func (r *CacheReader) recordRead(off int64, n int) {
 	}
 
 	totalRead := atomic.LoadInt64(&r.totalBytesRead)
-	isTailSeek := r.state != nil && r.state.TotalSize > 0 && off >= (r.state.TotalSize-2*1024*1024)
+	isTailSeek := r.state != nil && isInTailZone(off, r.state.TotalSize, r.state.GetTailMetaOffset())
 	isWholeFile := r.state != nil && r.state.TotalSize > 0 && totalRead >= r.state.TotalSize
 	if totalRead >= minThreshold || (off >= minThreshold && !isTailSeek) || isWholeFile {
 		r.graduatedOnce.Do(func() {
@@ -374,10 +376,9 @@ func (r *CacheReader) Close() error {
 		minThreshold = GlobalConfig.GetMinReadThresholdBytes()
 	}
 	totalRead := atomic.LoadInt64(&r.totalBytesRead)
-	maxOffset := atomic.LoadInt64(&r.maxReadOffset)
 	isPrehydrating := r.state.IsPrehydrating || r.state.IsYielding
 	isDiskMat := r.state.DiskMaterialized || FileExists(r.state.PartPath)
-	isProbe := !isCompleted && !isDiskMat && totalRead < minThreshold && maxOffset < minThreshold
+	isProbe := !isCompleted && !isDiskMat && !r.graduated.Load() && totalRead < minThreshold
 
 	tier := r.state.targetTierLocked()
 	cm := r.state.ChunkManager
@@ -437,8 +438,7 @@ func (r *CacheReader) Close() error {
 	r.state.Lock.Unlock()
 
 	GlobalRegistry.UpdateConnectionStarvation(r.clientID, -1)
-	isProbeSession := isProbe || (!isCompleted && !isDiskMat && totalRead < minThreshold && !r.graduated.Load())
-	GlobalRegistry.UnregisterConnectionWithProbe(r.clientID, isProbeSession)
+	GlobalRegistry.UnregisterConnectionWithProbe(r.clientID, isProbe)
 
 	if isProbe && remainingClients == 0 {
 		log.Printf("[Reader] Client %s closed probe (%d bytes read). Retaining in-memory probe buffer for %s (status: Probed (Idle))", r.clientID, totalRead, r.state.Key)
@@ -597,8 +597,8 @@ func (r *CacheReader) ReadAt(p []byte, off int64) (int, error) {
 				}
 				r.state.SetClientOffset(r.clientID, off+int64(res.n))
 				if !res.synthetic {
-					r.recordRead(off, res.n)
 					GlobalRegistry.UpdateConnectionOffset(r.clientID, off+int64(res.n))
+					r.recordRead(off, res.n)
 					if res.readSource != "" {
 						GlobalRegistry.UpdateConnectionReadSource(r.clientID, res.readSource)
 					}
@@ -619,6 +619,11 @@ func (r *CacheReader) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
+	if r.ctx != nil {
+		if cerr := r.ctx.Err(); cerr != nil {
+			return readAttemptResult{err: cerr}
+		}
+	}
 	r.state.Lock.Lock()
 	_, registered := r.state.Clients[r.clientID]
 	r.state.Lock.Unlock()
@@ -686,7 +691,7 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 		}
 		r.state.ClientOffsets[r.clientID] = off
 
-		isTailSeek := r.state.TotalSize > 0 && off >= (r.state.TotalSize-2*1024*1024)
+		isTailSeek := isInTailZone(off, r.state.TotalSize, r.state.GetTailMetaOffset())
 		isMidSeek := off >= minThreshold && !isTailSeek
 		needsResuscitation := !r.state.WriterActive
 		shouldUpgrade := (needsResuscitation || isMidSeek) && (r.state.IsYielding || r.state.IsPrehydrating || r.state.IsProbe)

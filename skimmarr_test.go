@@ -362,7 +362,8 @@ func TestParseSizeString(t *testing.T) {
 		{"50gb", 50 * 1024 * 1024 * 1024, false},
 		{"2MB", 2 * 1024 * 1024, false},
 		{"10g", 10 * 1024 * 1024 * 1024, false},
-		{"1.5g", 0, true},
+		{"1.5g", int64(1.5 * 1024 * 1024 * 1024), false},
+		{"1.5.2g", 0, true},
 		{"0", 0, false},
 		{"none", 0, false},
 		{"disabled", 0, false},
@@ -2147,7 +2148,7 @@ func TestClientSessionMapping(t *testing.T) {
 
 	GlobalRegistry.Lock.Lock()
 	sess5 := GlobalRegistry.Sessions["conn5"]
-	sess5.LastActive = time.Now().Add(-61 * time.Second)
+	sess5.LastActive = time.Now().Add(-6 * time.Minute)
 	GlobalRegistry.Lock.Unlock()
 
 	sessions = GlobalRegistry.GetActiveSessions()
@@ -2179,8 +2180,8 @@ func TestClientSessionMapping(t *testing.T) {
 		URL:         url,
 		RemoteAddr:  "192.168.1.100:55555",
 		UserAgent:   ua,
-		Offset:      95000000,
-		StartOffset: 95000000,
+		Offset:      94000000,
+		StartOffset: 94000000,
 		TotalSize:   100000000,
 		StartTime:   time.Now().Unix(),
 	}
@@ -2199,13 +2200,22 @@ func TestClientSessionMapping(t *testing.T) {
 		t.Errorf("Expected session offset to remain 1000, got %d", session.Offset)
 	}
 
-	conn7.Offset = 98000000
-	GlobalRegistry.UpdateConnectionOffset("conn7", 98000000)
+	conn7.Offset = 97000000
+	GlobalRegistry.UpdateConnectionOffset("conn7", 97000000)
+
+	sessions = GlobalRegistry.GetActiveSessions()
+	session = sessions[0]
+	if session.ActiveConns != 1 {
+		t.Errorf("Expected active_conns to stay 1 after conn7 read 3MB (<5MB tail threshold), got %d", session.ActiveConns)
+	}
+
+	conn7.Offset = 99500000
+	GlobalRegistry.UpdateConnectionOffset("conn7", 99500000)
 
 	sessions = GlobalRegistry.GetActiveSessions()
 	session = sessions[0]
 	if session.ActiveConns != 2 {
-		t.Errorf("Expected active_conns to be 2 after conn7 read > 2MB, got %d", session.ActiveConns)
+		t.Errorf("Expected active_conns to be 2 after conn7 read >=5MB, got %d", session.ActiveConns)
 	}
 }
 
@@ -2283,7 +2293,6 @@ func TestCancelHydrationAPI(t *testing.T) {
 	key := "test_cancel_api.mkv"
 	partPath := filepath.Join(GlobalConfig.TmpDir, key+".part")
 	metaPath := filepath.Join(GlobalConfig.CacheDir, key+".json")
-	_ = os.WriteFile(partPath, []byte("partial data"), 0644)
 	_ = os.WriteFile(metaPath, []byte("{}"), 0644)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -2298,6 +2307,7 @@ func TestCancelHydrationAPI(t *testing.T) {
 		"",
 		1000,
 	)
+	_ = os.WriteFile(state.PartPath, []byte("partial data"), 0644)
 	state.WriterActive = true
 	state.Cancel = cancel
 
@@ -2327,8 +2337,8 @@ func TestCancelHydrationAPI(t *testing.T) {
 		t.Errorf("Expected file state to be removed from registry after cancellation with 0 clients")
 	}
 
-	if FileExists(partPath) {
-		t.Errorf("Expected part file %s to be deleted from disk on cancellation", partPath)
+	if FileExists(state.PartPath) {
+		t.Errorf("Expected part file %s to be deleted from disk on cancellation", state.PartPath)
 	}
 	if FileExists(metaPath) {
 		t.Errorf("Expected meta file %s to be deleted from disk on cancellation", metaPath)
@@ -2851,8 +2861,6 @@ func TestNonBlockingCommit(t *testing.T) {
 	partPath := filepath.Join(t.TempDir(), key+".part")
 	finalPath := filepath.Join(t.TempDir(), key)
 
-	_ = os.WriteFile(partPath, []byte("dummy stream content"), 0644)
-
 	state := NewFileCacheState(
 		key,
 		"http://dummy",
@@ -2864,6 +2872,7 @@ func TestNonBlockingCommit(t *testing.T) {
 		"",
 		20,
 	)
+	_ = os.WriteFile(state.PartPath, []byte("dummy stream content"), 0644)
 	state.RangeSet.Add(0, 20)
 	state.UpstreamStatus = "Downloading"
 	state.WriterActive = true
@@ -4773,6 +4782,8 @@ func TestLivePlaybackDownshiftThenMidFileSeekSpawnsSecondWorkerAndTailProbe(t *t
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
+		state.coordMu.Lock()
+		state.coordMu.Unlock()
 		ts.Close()
 		GlobalPrehydrationManager = oldPM
 	}()
@@ -4962,6 +4973,8 @@ func TestClientAddrForwardedHeaders(t *testing.T) {
 	}()
 
 	state := NewFileCacheState("forwarded_test.mkv", "http://origin/forwarded_test.mkv", "/tmp/x", "/tmp/x.part", "/tmp/x.json", "video/x-matroska", "", "", 1024*1024)
+	state.DiskMaterialized = true
+	state.IsPrehydrating = true
 	req := httptest.NewRequest(http.MethodGet, "http://skimmarr.local/stream", nil)
 	req.RemoteAddr = "172.20.0.2:37616"
 	req.Header.Set("X-Forwarded-For", "192.168.1.50")

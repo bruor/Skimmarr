@@ -552,6 +552,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 
 	consecutiveStallBreakouts := 0
 	lastTotalBytesDownloaded := atomic.LoadInt64(&state.TotalBytesDownloaded)
+	prehydrateTailChecked := false
 
 	// Main Coordinator Orchestration Loop
 	for {
@@ -560,13 +561,24 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			consecutiveStallBreakouts = 0
 			lastTotalBytesDownloaded = currentTotalBytes
 		}
-		// Sniff check for container optimization (skip during prehydration)
+		// Sniff check for container optimization (skip PendingTailPrefetch scheduling during prehydration)
 		state.Lock.Lock()
 		isPrehydrating := state.IsPrehydrating
 		state.Lock.Unlock()
 
 		if !isPrehydrating {
 			sniffAndSchedulePrefetch(state, file)
+		} else if !prehydrateTailChecked && state.GetTailMetaOffset() == 0 {
+			avail := state.RangeSet.AvailableFrom(0)
+			if avail >= 128*1024 || (state.TotalSize > 0 && avail >= state.TotalSize) {
+				prehydrateTailChecked = true
+				if off := sniffStateTailMetaOffset(state, file); off > 0 {
+					state.SetTailMetaOffset(off)
+					if GlobalRegistry != nil {
+						GlobalRegistry.SetKeyTailMetaOffset(state.Key, off)
+					}
+				}
+			}
 		}
 
 		// Check if fully completed (or all ranges from ringFloorOffset to TotalSize completed in ring-buffer mode)
@@ -1718,19 +1730,39 @@ func safeSignal(ch chan struct{}) {
 	}
 }
 
-func sniffAndSchedulePrefetch(state *FileCacheState, file *os.File) {
-	state.Lock.Lock()
-	if state.Sniffed || state.IsPrehydrating {
-		state.Lock.Unlock()
-		return
+func parseContainerHeader(data []byte) (contentType string, tailStartOffset int64, isFastStart bool) {
+	n := len(data)
+	tailStartOffset = -1
+	if n >= 4 && binary.BigEndian.Uint32(data[0:4]) == 0x1A45DFA3 {
+		hasCues, cuesOffset := GetMkvCuesOffset(data)
+		if hasCues && cuesOffset > 0 {
+			tailStartOffset = cuesOffset
+		}
+		return "video/x-matroska", tailStartOffset, false
 	}
+	if n >= 8 {
+		firstBoxType := string(data[4:8])
+		if firstBoxType == "ftyp" || firstBoxType == "free" || firstBoxType == "wide" || firstBoxType == "skip" || firstBoxType == "moov" || firstBoxType == "mdat" {
+			fastStart, moovOffset, hasMdatSize := IsMp4FastStart(data)
+			if !fastStart && hasMdatSize && moovOffset > 0 {
+				tailStartOffset = moovOffset
+			}
+			return "video/mp4", tailStartOffset, fastStart || moovOffset == 0
+		}
+	}
+	return "", -1, false
+}
 
+func readHeaderPrefix(state *FileCacheState, file *os.File) []byte {
+	if state == nil {
+		return nil
+	}
 	avail := state.RangeSet.AvailableFrom(0)
 	isHeaderReady := avail >= 128*1024 || (state.TotalSize > 0 && avail >= state.TotalSize)
 	if !isHeaderReady {
-		state.Lock.Unlock()
-		return
+		return nil
 	}
+	state.Lock.Lock()
 	lb := state.LiveBuffer
 	partPath := state.PartPath
 	finalPath := state.Path
@@ -1758,42 +1790,59 @@ func sniffAndSchedulePrefetch(state *FileCacheState, file *os.File) {
 			}
 		}
 	}
-	if n > 0 {
+	if n <= 0 {
+		return nil
+	}
+	return buf[:n]
+}
+
+func sniffStateTailMetaOffset(state *FileCacheState, file *os.File) int64 {
+	if state == nil {
+		return 0
+	}
+	data := readHeaderPrefix(state, file)
+	if len(data) == 0 {
+		return 0
+	}
+	contentType, tailStartOffset, _ := parseContainerHeader(data)
+	if contentType != "" {
+		state.Lock.Lock()
+		if state.ContentType == "" || state.ContentType == "application/octet-stream" {
+			state.ContentType = contentType
+		}
+		state.Lock.Unlock()
+	}
+	return validTailMetaOffset(state.TotalSize, tailStartOffset)
+}
+
+func sniffAndSchedulePrefetch(state *FileCacheState, file *os.File) {
+	state.Lock.Lock()
+	if state.Sniffed || state.IsPrehydrating {
+		state.Lock.Unlock()
+		return
+	}
+	state.Lock.Unlock()
+
+	avail := state.RangeSet.AvailableFrom(0)
+	data := readHeaderPrefix(state, file)
+	if len(data) > 0 {
 		state.Lock.Lock()
 		state.Sniffed = true
 		state.Lock.Unlock()
 		log.Printf("[Coord] Initial header bytes available. Sniffing media container...")
-		data := buf[:n]
-		isFastStart := false
-		moovOffset := int64(0)
-		hasMdatSize := false
-		hasCues := false
-		cuesOffset := int64(0)
 
-		isMkv := n >= 4 && binary.BigEndian.Uint32(data[0:4]) == 0x1A45DFA3
-		isMp4 := false
-
-		if isMkv {
-			hasCues, cuesOffset = GetMkvCuesOffset(data)
+		contentType, tailStartOffset, isFastStart := parseContainerHeader(data)
+		if contentType != "" {
 			state.Lock.Lock()
-			state.ContentType = "video/x-matroska"
+			state.ContentType = contentType
 			state.Lock.Unlock()
-		} else if n >= 8 {
-			firstBoxType := string(data[4:8])
-			if firstBoxType == "ftyp" || firstBoxType == "free" || firstBoxType == "wide" || firstBoxType == "skip" || firstBoxType == "moov" || firstBoxType == "mdat" {
-				isMp4 = true
-				isFastStart, moovOffset, hasMdatSize = IsMp4FastStart(data)
-				state.Lock.Lock()
-				state.ContentType = "video/mp4"
-				state.Lock.Unlock()
-			}
 		}
 
-		var tailStartOffset int64 = -1
-		if isMp4 && !isFastStart && hasMdatSize && moovOffset > 0 {
-			tailStartOffset = moovOffset
-		} else if isMkv && hasCues && cuesOffset > 0 {
-			tailStartOffset = cuesOffset
+		if validTail := validTailMetaOffset(state.TotalSize, tailStartOffset); validTail > 0 {
+			state.SetTailMetaOffset(validTail)
+			if GlobalRegistry != nil {
+				GlobalRegistry.SetKeyTailMetaOffset(state.Key, validTail)
+			}
 		}
 
 		if tailStartOffset > 0 && tailStartOffset < state.TotalSize && tailStartOffset > avail {
@@ -1812,7 +1861,7 @@ func sniffAndSchedulePrefetch(state *FileCacheState, file *os.File) {
 					log.Printf("[Coord] Metadata tail bytes already cached. Skipping pre-fetch.")
 				}
 			}
-		} else if isFastStart || (isMp4 && moovOffset == 0) {
+		} else if isFastStart {
 			log.Printf("[Coord] Fast-start container detected. Metadata localized in header.")
 		}
 	}
@@ -1886,6 +1935,15 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 		state.Lock.Unlock()
 	}()
 
+	if state.GetTailMetaOffset() == 0 {
+		if off := sniffStateTailMetaOffset(state, fileToClose); off > 0 {
+			state.SetTailMetaOffset(off)
+			if GlobalRegistry != nil {
+				GlobalRegistry.SetKeyTailMetaOffset(state.Key, off)
+			}
+		}
+	}
+
 	state.Lock.Lock()
 	if fileToClose == nil && state.File != nil {
 		fileToClose = state.File
@@ -1915,13 +1973,14 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 	}
 
 	meta := FileMeta{
-		URL:           state.URL,
-		TotalSize:     state.TotalSize,
-		ContentType:   state.ContentType,
-		ETag:          state.ETag,
-		LastModified:  state.LastModified,
-		LastValidated: time.Now().Unix(),
-		Completed:     true,
+		URL:            state.URL,
+		TotalSize:      state.TotalSize,
+		ContentType:    state.ContentType,
+		ETag:           state.ETag,
+		LastModified:   state.LastModified,
+		LastValidated:  time.Now().Unix(),
+		Completed:      true,
+		TailMetaOffset: state.GetTailMetaOffset(),
 	}
 
 	tier := state.GetTargetTier()

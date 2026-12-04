@@ -1279,14 +1279,24 @@ func (m *ScratchChunkManager) AttemptRecompose() {
 	go func() {
 		defer m.recomposeWg.Done()
 
+		if m.state.GetTailMetaOffset() == 0 {
+			if off := sniffStateTailMetaOffset(m.state, nil); off > 0 {
+				m.state.SetTailMetaOffset(off)
+				if GlobalRegistry != nil {
+					GlobalRegistry.SetKeyTailMetaOffset(m.state.Key, off)
+				}
+			}
+		}
+
 		meta := FileMeta{
-			URL:           m.state.URL,
-			TotalSize:     m.state.TotalSize,
-			ContentType:   m.state.ContentType,
-			ETag:          m.state.ETag,
-			LastModified:  m.state.LastModified,
-			LastValidated: m.state.LastValidated,
-			Completed:     true,
+			URL:            m.state.URL,
+			TotalSize:      m.state.TotalSize,
+			ContentType:    m.state.ContentType,
+			ETag:           m.state.ETag,
+			LastModified:   m.state.LastModified,
+			LastValidated:  m.state.LastValidated,
+			Completed:      true,
+			TailMetaOffset: m.state.GetTailMetaOffset(),
 		}
 
 		targetName := m.target.Name()

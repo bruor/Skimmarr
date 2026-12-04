@@ -269,6 +269,9 @@ func (b *S3StorageBackend) metaToMap(meta FileMeta) map[string]string {
 	if meta.LastValidated > 0 {
 		m["last-validated"] = strconv.FormatInt(meta.LastValidated, 10)
 	}
+	if meta.TailMetaOffset > 0 {
+		m["tail-meta-offset"] = strconv.FormatInt(meta.TailMetaOffset, 10)
+	}
 	return m
 }
 
@@ -295,6 +298,10 @@ func (b *S3StorageBackend) mapToMeta(m map[string]string) FileMeta {
 		case strings.HasSuffix(kLower, "last-validated"):
 			if ts, err := strconv.ParseInt(v, 10, 64); err == nil {
 				meta.LastValidated = ts
+			}
+		case strings.HasSuffix(kLower, "tail-meta-offset"):
+			if off, err := strconv.ParseInt(v, 10, 64); err == nil && off > 0 {
+				meta.TailMetaOffset = off
 			}
 		}
 	}
@@ -412,6 +419,9 @@ func (b *S3StorageBackend) StatWithTier(ctx context.Context, key string) (*FileM
 			b.mu.RUnlock()
 			if mc.TotalSize <= 0 && meta.TotalSize > 0 {
 				mc.TotalSize = meta.TotalSize
+			}
+			if mc.TailMetaOffset <= 0 && meta.TailMetaOffset > 0 {
+				mc.TailMetaOffset = meta.TailMetaOffset
 			}
 			mc.Completed = true
 			return &mc, TierS3, true, nil

@@ -17,13 +17,14 @@ import (
 )
 
 type FileMeta struct {
-	URL           string `json:"url"`
-	TotalSize     int64  `json:"total_size"`
-	ContentType   string `json:"content_type,omitempty"`
-	ETag          string `json:"etag"`
-	LastModified  string `json:"last_modified"`
-	LastValidated int64  `json:"last_validated"` // Unix timestamp
-	Completed     bool   `json:"completed"`
+	URL            string `json:"url"`
+	TotalSize      int64  `json:"total_size"`
+	ContentType    string `json:"content_type,omitempty"`
+	ETag           string `json:"etag"`
+	LastModified   string `json:"last_modified"`
+	LastValidated  int64  `json:"last_validated"` // Unix timestamp
+	Completed      bool   `json:"completed"`
+	TailMetaOffset int64  `json:"tail_meta_offset,omitempty"`
 }
 
 type ClientConnection struct {
@@ -42,6 +43,7 @@ type ClientConnection struct {
 	ReadSource     string `json:"read_source,omitempty"`
 	StarvingOffset int64  `json:"starving_offset"` // -1 if not starving
 	PendingProbe   bool   `json:"-"`
+	TailMetaOffset int64  `json:"-"`
 }
 
 type ClientSession struct {
@@ -62,6 +64,7 @@ type ClientSession struct {
 	StarvingOffset int64                       `json:"starving_offset"` // -1 if not starving
 	ActiveConns    int                         `json:"active_conns"`
 	PendingProbe   bool                        `json:"-"`
+	TailMetaOffset int64                       `json:"-"`
 	Conns          map[string]*SessionConnInfo `json:"-"`
 }
 
@@ -114,7 +117,8 @@ type FileCacheState struct {
 	ActiveWorkers        []*Worker
 	WorkersLock          sync.Mutex
 	PendingTailPrefetchOffset int64 // -1 if none
-	Sniffed              bool
+	TailMetaOffset            int64 // Sniffed trailing container metadata offset (atomic)
+	Sniffed                   bool
 	LiveBuffer           *LiveBuffer
 	Pipeline             StorageSink
 	ChunkManager         *ScratchChunkManager
@@ -141,6 +145,114 @@ type FileCacheState struct {
 	// (above Lock, WorkersLock, RangeSet, DiskRangeSet, LiveBuffer, cm.mu, and GlobalRegistry.Lock),
 	// and never held across network I/O or blocking waits.
 	partIOMu             sync.RWMutex
+}
+
+const (
+	tailProbeMaxZoneBytes    int64 = 10 * 1024 * 1024
+	tailProbeMinFileBytes    int64 = 15 * 1024 * 1024
+	completedDataEndMaxSlack int64 = 2 * 1024 * 1024
+)
+
+func (s *FileCacheState) GetTailMetaOffset() int64 {
+	if s == nil {
+		return 0
+	}
+	return atomic.LoadInt64(&s.TailMetaOffset)
+}
+
+func (s *FileCacheState) SetTailMetaOffset(off int64) {
+	if s == nil || off <= 0 {
+		return
+	}
+	atomic.StoreInt64(&s.TailMetaOffset, off)
+}
+
+func minReadThresholdBytes() int64 {
+	if GlobalConfig != nil {
+		return GlobalConfig.GetMinReadThresholdBytes()
+	}
+	return 5 * 1024 * 1024
+}
+
+func fallbackTailMargin(totalSize int64) int64 {
+	if totalSize <= tailProbeMinFileBytes {
+		return 0
+	}
+	margin := totalSize / 10
+	if margin > tailProbeMaxZoneBytes {
+		margin = tailProbeMaxZoneBytes
+	}
+	return margin
+}
+
+func validTailMetaOffset(totalSize, tailMetaOffset int64) int64 {
+	if totalSize <= 0 || tailMetaOffset <= 0 || tailMetaOffset >= totalSize {
+		return 0
+	}
+	if tailMetaOffset < totalSize-(totalSize/5) {
+		return 0
+	}
+	return tailMetaOffset
+}
+
+func tailZoneStart(totalSize, tailMetaOffset int64) int64 {
+	if totalSize <= 0 {
+		return 0
+	}
+	start := totalSize - fallbackTailMargin(totalSize)
+	if valid := validTailMetaOffset(totalSize, tailMetaOffset); valid > 0 && valid < start {
+		start = valid
+	}
+	return start
+}
+
+func isInTailZone(offset, totalSize, tailMetaOffset int64) bool {
+	if totalSize <= 0 {
+		return false
+	}
+	start := tailZoneStart(totalSize, tailMetaOffset)
+	return start < totalSize && offset >= start
+}
+
+func isSessionCompleted(offset, totalSize, tailMetaOffset int64) bool {
+	if totalSize <= 0 || offset <= 0 {
+		return false
+	}
+	if offset >= totalSize {
+		return true
+	}
+	if dataEnd := validTailMetaOffset(totalSize, tailMetaOffset); dataEnd > 0 {
+		slack := totalSize / 50
+		if slack > completedDataEndMaxSlack {
+			slack = completedDataEndMaxSlack
+		}
+		return offset >= dataEnd-slack
+	}
+	return isInTailZone(offset, totalSize, 0)
+}
+
+func effectiveConnTailMeta(conn *ClientConnection, session *ClientSession) int64 {
+	if conn != nil && conn.TailMetaOffset > 0 {
+		return conn.TailMetaOffset
+	}
+	if session != nil && session.TailMetaOffset > 0 {
+		return session.TailMetaOffset
+	}
+	return 0
+}
+
+func isTailProbeConn(conn *ClientConnection, session *ClientSession, currentOffset int64) bool {
+	if conn == nil {
+		return false
+	}
+	tailMeta := effectiveConnTailMeta(conn, session)
+	if !isInTailZone(currentOffset, conn.TotalSize, tailMeta) {
+		return false
+	}
+	if session != nil && isInTailZone(session.MaxOffset, conn.TotalSize, tailMeta) {
+		return false
+	}
+	return (currentOffset - conn.StartOffset) < minReadThresholdBytes()
 }
 
 // NewFileCacheState constructs a FileCacheState and evaluates L1 disk admission via GlobalRegistry.
@@ -901,13 +1013,14 @@ func (s *FileCacheState) MaterializeDiskFile() error {
 	// Save initial sparse metadata atomically only for healthy persistent TierDisk entries.
 	if s.targetTierLocked() == TierDisk && IsNASHealthy() && metaPath != "" && (GlobalConfig == nil || GlobalConfig.UsesCacheDir()) {
 		meta := FileMeta{
-			URL:           url,
-			TotalSize:     totalSize,
-			ContentType:   contentType,
-			ETag:          etag,
-			LastModified:  lastMod,
-			LastValidated: time.Now().Unix(),
-			Completed:     false,
+			URL:            url,
+			TotalSize:      totalSize,
+			ContentType:    contentType,
+			ETag:           etag,
+			LastModified:   lastMod,
+			LastValidated:  time.Now().Unix(),
+			Completed:      false,
+			TailMetaOffset: s.GetTailMetaOffset(),
 		}
 		if metaBytes, merr := json.Marshal(meta); merr == nil {
 			_ = writeMetaFileAtomic(metaPath, metaBytes)
@@ -1517,6 +1630,50 @@ func parseRangeStart(rangeHeader string) int64 {
 	return val
 }
 
+func (r *CacheRegistry) SetKeyTailMetaOffset(key string, offset int64) {
+	if r == nil || key == "" || offset <= 0 {
+		return
+	}
+	r.Lock.Lock()
+	defer r.Lock.Unlock()
+	for _, conn := range r.Connections {
+		if conn != nil && conn.Key == key && conn.TailMetaOffset <= 0 {
+			conn.TailMetaOffset = offset
+		}
+	}
+	for _, sess := range r.Sessions {
+		if sess != nil && sess.Key == key && sess.TailMetaOffset <= 0 {
+			sess.TailMetaOffset = offset
+		}
+	}
+}
+
+func (r *CacheRegistry) recomputeSessionActiveConnsLocked(session *ClientSession) (int, int64) {
+	if session == nil {
+		return 0, -1
+	}
+	var oldestNonProbeOffset int64 = -1
+	var oldestNonProbeTime time.Time
+	nonProbeCount := 0
+	for id, info := range session.Conns {
+		cc, ok := r.Connections[id]
+		if !ok {
+			continue
+		}
+		ccOffset := atomic.LoadInt64(&cc.Offset)
+		if cc.PendingProbe || isTailProbeConn(cc, session, ccOffset) {
+			continue
+		}
+		nonProbeCount++
+		if oldestNonProbeTime.IsZero() || info.Opened.Before(oldestNonProbeTime) {
+			oldestNonProbeTime = info.Opened
+			oldestNonProbeOffset = ccOffset
+		}
+	}
+	session.ActiveConns = nonProbeCount
+	return nonProbeCount, oldestNonProbeOffset
+}
+
 func (r *CacheRegistry) RegisterConnection(connID string, conn *ClientConnection) {
 	r.Lock.Lock()
 	defer r.Lock.Unlock()
@@ -1550,8 +1707,9 @@ func (r *CacheRegistry) RegisterConnection(connID string, conn *ClientConnection
 			}
 
 			// Check if connection is an initial startup probe (within 5s of session start, or tail probe before main stream)
-			isNearEOF := conn.TotalSize > 0 && conn.Offset >= conn.TotalSize-15*1024*1024
-			isStartupProbe := (now.Unix()-session.StartTime <= 5) || (isNearEOF && session.MaxOffset < conn.TotalSize-15*1024*1024)
+			tailMeta := effectiveConnTailMeta(conn, session)
+			isNearEOF := isInTailZone(conn.Offset, conn.TotalSize, tailMeta)
+			isStartupProbe := (now.Unix()-session.StartTime <= 5) || (isNearEOF && !isInTailZone(session.MaxOffset, conn.TotalSize, tailMeta))
 
 			diff := conn.Offset - session.Offset
 			if diff < 0 {
@@ -1574,47 +1732,48 @@ func (r *CacheRegistry) RegisterConnection(connID string, conn *ClientConnection
 			matchedSession.Conns = make(map[string]*SessionConnInfo)
 		}
 		matchedSession.Conns[connID] = &SessionConnInfo{
-			Opened: time.Now(),
+			Opened: now,
 		}
-		matchedSession.ActiveConns = len(matchedSession.Conns)
-		matchedSession.LastActive = time.Now()
-		matchedSession.Username = conn.Username
-		if !conn.PendingProbe {
+		if conn.TailMetaOffset > 0 && matchedSession.TailMetaOffset <= 0 {
+			matchedSession.TailMetaOffset = conn.TailMetaOffset
+		}
+
+		isProbe := isTailProbeConn(conn, matchedSession, conn.Offset)
+		if !conn.PendingProbe && !isProbe {
 			matchedSession.PendingProbe = false
-		}
-		if conn.ReadSource != "" {
-			matchedSession.ReadSource = conn.ReadSource
-		}
-
-		isNearEOF := conn.TotalSize > 15*1024*1024 && conn.Offset >= conn.TotalSize-10*1024*1024
-		wasNotPreceded := matchedSession.MaxOffset < conn.TotalSize-15*1024*1024
-		readLimitNotExceeded := (conn.Offset - conn.StartOffset) <= 2*1024*1024
-		isProbe := isNearEOF && wasNotPreceded && readLimitNotExceeded
-
-		if !isProbe {
+			matchedSession.LastActive = now
+			matchedSession.Username = conn.Username
+			if conn.ReadSource != "" {
+				matchedSession.ReadSource = conn.ReadSource
+			}
 			matchedSession.Offset = conn.Offset
 			if conn.Offset > matchedSession.MaxOffset {
 				matchedSession.MaxOffset = conn.Offset
 			}
+			// Keep InCache = false if ANY connection in this session required CDN download
+			if !conn.InCache {
+				matchedSession.InCache = false
+			}
+			if conn.CacheSource != "" {
+				matchedSession.CacheSource = conn.CacheSource
+			}
+			matchedSession.StarvingOffset = conn.StarvingOffset
 		}
-		// Keep InCache = false if ANY connection in this session required CDN download
-		if !conn.InCache {
-			matchedSession.InCache = false
-		}
-		if conn.CacheSource != "" {
-			matchedSession.CacheSource = conn.CacheSource
-		}
-		matchedSession.StarvingOffset = conn.StarvingOffset
+		r.recomputeSessionActiveConnsLocked(matchedSession)
 	} else {
 		if r.Sessions == nil {
 			r.Sessions = make(map[string]*ClientSession)
 		}
-		isNearEOF := conn.TotalSize > 15*1024*1024 && conn.Offset >= conn.TotalSize-10*1024*1024
-		isProbe := isNearEOF && (conn.Offset-conn.StartOffset) <= 2*1024*1024
+		isProbe := isTailProbeConn(conn, nil, conn.Offset)
+		isPending := conn.PendingProbe || isProbe
 
 		var initialMaxOffset int64
 		if !isProbe {
 			initialMaxOffset = conn.Offset
+		}
+		activeConns := 0
+		if !isPending {
+			activeConns = 1
 		}
 
 		newSession := &ClientSession{
@@ -1627,16 +1786,17 @@ func (r *CacheRegistry) RegisterConnection(connID string, conn *ClientConnection
 			Offset:         conn.Offset,
 			MaxOffset:      initialMaxOffset,
 			TotalSize:      conn.TotalSize,
-			StartTime:      time.Now().Unix(),
-			LastActive:     time.Now(),
+			StartTime:      now.Unix(),
+			LastActive:     now,
 			InCache:        conn.InCache,
 			CacheSource:    conn.CacheSource,
 			ReadSource:     conn.ReadSource,
 			StarvingOffset: conn.StarvingOffset,
-			ActiveConns:    1,
-			PendingProbe:   conn.PendingProbe,
+			ActiveConns:    activeConns,
+			PendingProbe:   isPending,
+			TailMetaOffset: conn.TailMetaOffset,
 			Conns: map[string]*SessionConnInfo{
-				connID: {Opened: time.Now()},
+				connID: {Opened: now},
 			},
 		}
 		r.Sessions[connID] = newSession
@@ -1651,19 +1811,51 @@ func (r *CacheRegistry) MarkConnectionGraduated(connID string) {
 	}
 	changed := false
 	r.Lock.Lock()
+	var cc *ClientConnection
 	if r.Connections != nil {
-		if conn, ok := r.Connections[connID]; ok && conn.PendingProbe {
-			conn.PendingProbe = false
-			changed = true
+		if c, ok := r.Connections[connID]; ok {
+			cc = c
+			if c.PendingProbe {
+				c.PendingProbe = false
+				changed = true
+			}
 		}
 	}
 	if r.Sessions != nil {
+		now := time.Now()
 		for _, session := range r.Sessions {
 			if _, exists := session.Conns[connID]; exists {
 				if session.PendingProbe {
 					session.PendingProbe = false
 					changed = true
 				}
+				session.LastActive = now
+				if cc != nil {
+					if cc.TailMetaOffset > 0 && session.TailMetaOffset <= 0 {
+						session.TailMetaOffset = cc.TailMetaOffset
+					}
+					if cc.Username != "" {
+						session.Username = cc.Username
+					}
+					if cc.ReadSource != "" {
+						session.ReadSource = cc.ReadSource
+					}
+					if cc.CacheSource != "" {
+						session.CacheSource = cc.CacheSource
+					}
+					if !cc.InCache {
+						session.InCache = false
+					}
+					session.StarvingOffset = cc.StarvingOffset
+					ccOffset := atomic.LoadInt64(&cc.Offset)
+					if !isTailProbeConn(cc, session, ccOffset) {
+						session.Offset = ccOffset
+						if ccOffset > session.MaxOffset {
+							session.MaxOffset = ccOffset
+						}
+					}
+				}
+				r.recomputeSessionActiveConnsLocked(session)
 				break
 			}
 		}
@@ -1680,14 +1872,16 @@ func (r *CacheRegistry) UnregisterConnection(connID string) {
 }
 
 func (r *CacheRegistry) UnregisterConnectionWithProbe(connID string, isProbe bool) {
+	purgedCompleted := false
 	r.Lock.Lock()
-	defer r.Lock.Unlock()
+	var cc *ClientConnection
 	var finalOffset int64 = -1
 	var connTotalSize int64
 	if r.Connections != nil {
-		if cc, ok := r.Connections[connID]; ok {
-			finalOffset = atomic.LoadInt64(&cc.Offset)
-			connTotalSize = cc.TotalSize
+		if c, ok := r.Connections[connID]; ok {
+			cc = c
+			finalOffset = atomic.LoadInt64(&c.Offset)
+			connTotalSize = c.TotalSize
 		}
 		delete(r.Connections, connID)
 	}
@@ -1695,27 +1889,42 @@ func (r *CacheRegistry) UnregisterConnectionWithProbe(connID string, isProbe boo
 		for sessID, session := range r.Sessions {
 			if _, exists := session.Conns[connID]; exists {
 				delete(session.Conns, connID)
-				session.ActiveConns = len(session.Conns)
-				if isProbe {
-					if len(session.Conns) == 0 && session.PendingProbe {
+				r.recomputeSessionActiveConnsLocked(session)
+				tailMeta := effectiveConnTailMeta(cc, session)
+				effectiveProbe := isProbe || (cc != nil && isTailProbeConn(cc, session, finalOffset))
+				if effectiveProbe {
+					if len(session.Conns) == 0 && (session.PendingProbe || isSessionCompleted(session.Offset, session.TotalSize, tailMeta)) {
+						if !session.PendingProbe {
+							purgedCompleted = true
+						}
 						delete(r.Sessions, sessID)
 					}
 					break
 				}
 				if finalOffset >= 0 {
-					isNearEOF := connTotalSize > 15*1024*1024 && finalOffset >= connTotalSize-10*1024*1024
-					sessionIsNearEOF := session.TotalSize > 15*1024*1024 && session.Offset >= session.TotalSize-10*1024*1024
+					isNearEOF := isInTailZone(finalOffset, connTotalSize, tailMeta)
+					sessionIsNearEOF := isInTailZone(session.Offset, session.TotalSize, tailMeta)
 					if len(session.Conns) == 0 || !isNearEOF || sessionIsNearEOF {
 						session.Offset = finalOffset
-						if !isNearEOF && finalOffset > session.MaxOffset {
+						if (!isNearEOF || sessionIsNearEOF) && finalOffset > session.MaxOffset {
 							session.MaxOffset = finalOffset
 						}
 					}
 				}
-				session.LastActive = time.Now()
+				if len(session.Conns) == 0 && isSessionCompleted(session.Offset, session.TotalSize, tailMeta) {
+					delete(r.Sessions, sessID)
+					purgedCompleted = true
+				} else {
+					session.LastActive = time.Now()
+				}
 				break
 			}
 		}
+	}
+	r.Lock.Unlock()
+
+	if purgedCompleted && GlobalLogBroker != nil {
+		go GlobalLogBroker.BroadcastStateUpdate()
 	}
 }
 
@@ -1764,13 +1973,15 @@ func (r *CacheRegistry) SetConnectionInCache(connID string, inCache bool) {
 			if r.Sessions != nil {
 				for _, session := range r.Sessions {
 					if _, exists := session.Conns[connID]; exists {
-						if !inCache {
-							session.InCache = false
+						if !conn.PendingProbe && !isTailProbeConn(conn, session, atomic.LoadInt64(&conn.Offset)) {
+							if !inCache {
+								session.InCache = false
+							}
+							if conn.CacheSource != "" {
+								session.CacheSource = conn.CacheSource
+							}
+							session.LastActive = time.Now()
 						}
-						if conn.CacheSource != "" {
-							session.CacheSource = conn.CacheSource
-						}
-						session.LastActive = time.Now()
 						break
 					}
 				}
@@ -1788,8 +1999,10 @@ func (r *CacheRegistry) UpdateConnectionStarvation(connID string, starvingOffset
 			if r.Sessions != nil {
 				for _, session := range r.Sessions {
 					if _, exists := session.Conns[connID]; exists {
-						session.StarvingOffset = starvingOffset
-						session.LastActive = time.Now()
+						if !conn.PendingProbe && !isTailProbeConn(conn, session, atomic.LoadInt64(&conn.Offset)) {
+							session.StarvingOffset = starvingOffset
+							session.LastActive = time.Now()
+						}
 						break
 					}
 				}
@@ -1822,8 +2035,10 @@ func (r *CacheRegistry) UpdateConnectionReadSource(connID, source string) {
 			if r.Sessions != nil {
 				for _, session := range r.Sessions {
 					if _, exists := session.Conns[connID]; exists {
-						session.ReadSource = source
-						session.LastActive = time.Now()
+						if !conn.PendingProbe && !isTailProbeConn(conn, session, atomic.LoadInt64(&conn.Offset)) {
+							session.ReadSource = source
+							session.LastActive = time.Now()
+						}
 						break
 					}
 				}
@@ -1844,6 +2059,13 @@ func (r *CacheRegistry) GetActiveSessions() []ClientSession {
 
 	now := time.Now()
 
+	sessionIdleTTL := 120 * time.Second
+	if GlobalConfig != nil {
+		if g := GlobalConfig.GetLiveSessionGrace(); g > 0 {
+			sessionIdleTTL = g
+		}
+	}
+
 	if r.Sessions != nil {
 		for _, session := range r.Sessions {
 			if len(session.Conns) > 1 {
@@ -1863,11 +2085,15 @@ func (r *CacheRegistry) GetActiveSessions() []ClientSession {
 					if now.Sub(info.Opened) > 2*time.Second {
 						if cc, ok := r.Connections[id]; ok {
 							ccOffset := atomic.LoadInt64(&cc.Offset)
-							isNearEOF := cc.TotalSize > 0 && ccOffset >= cc.TotalSize-10*1024*1024
-							isProbe := isNearEOF && (ccOffset-cc.StartOffset) <= 2*1024*1024
+							isProbe := isTailProbeConn(cc, nil, ccOffset)
+							isPending := cc.PendingProbe || isProbe
 							var initialMaxOffset int64
 							if !isProbe {
 								initialMaxOffset = ccOffset
+							}
+							activeConns := 0
+							if !isPending {
+								activeConns = 1
 							}
 
 							newSession := &ClientSession{
@@ -1884,9 +2110,11 @@ func (r *CacheRegistry) GetActiveSessions() []ClientSession {
 								LastActive:     now,
 								InCache:        cc.InCache,
 								CacheSource:    cc.CacheSource,
+								ReadSource:     cc.ReadSource,
 								StarvingOffset: cc.StarvingOffset,
-								ActiveConns:    1,
-								PendingProbe:   cc.PendingProbe || isProbe,
+								ActiveConns:    activeConns,
+								PendingProbe:   isPending,
+								TailMetaOffset: cc.TailMetaOffset,
 								Conns: map[string]*SessionConnInfo{
 									id: info,
 								},
@@ -1901,64 +2129,29 @@ func (r *CacheRegistry) GetActiveSessions() []ClientSession {
 
 		// Calculate non-probe active connections count and set session offset/active conns
 		for _, session := range r.Sessions {
-			var oldestNonProbeOffset int64 = -1
-			var oldestNonProbeTime time.Time
-			nonProbeCount := 0
-
-			for id, info := range session.Conns {
-				cc, ok := r.Connections[id]
-				if !ok {
-					continue
-				}
-				ccOffset := atomic.LoadInt64(&cc.Offset)
-				isNearEOF := cc.TotalSize > 15*1024*1024 && ccOffset >= cc.TotalSize-10*1024*1024
-				wasNotPreceded := session.MaxOffset < cc.TotalSize-15*1024*1024
-				readLimitNotExceeded := (ccOffset - cc.StartOffset) <= 2*1024*1024
-				isProbe := isNearEOF && wasNotPreceded && readLimitNotExceeded
-
-				if !isProbe {
-					nonProbeCount++
-					if oldestNonProbeTime.IsZero() || info.Opened.Before(oldestNonProbeTime) {
-						oldestNonProbeTime = info.Opened
-						oldestNonProbeOffset = ccOffset
-					}
-				}
-			}
-
+			nonProbeCount, oldestNonProbeOffset := r.recomputeSessionActiveConnsLocked(session)
 			if oldestNonProbeOffset != -1 {
 				session.Offset = oldestNonProbeOffset
 				if oldestNonProbeOffset > session.MaxOffset {
 					session.MaxOffset = oldestNonProbeOffset
 				}
 			}
-			session.ActiveConns = nonProbeCount
-		}
-
-		sessionIdleTTL := 120 * time.Second
-		if GlobalConfig != nil {
-			if g := GlobalConfig.GetLiveSessionGrace(); g > 0 {
-				sessionIdleTTL = g
+			if nonProbeCount > 0 && session.PendingProbe {
+				session.PendingProbe = false
 			}
 		}
 
 		for id, session := range r.Sessions {
-			if session.ActiveConns == 0 && (session.PendingProbe || now.Sub(session.LastActive) > sessionIdleTTL) {
+			if len(session.Conns) == 0 && (session.PendingProbe || isSessionCompleted(session.Offset, session.TotalSize, session.TailMetaOffset) || now.Sub(session.LastActive) > sessionIdleTTL) {
 				delete(r.Sessions, id)
 			}
-		}
-	}
-
-	sessionIdleTTL := 120 * time.Second
-	if GlobalConfig != nil {
-		if g := GlobalConfig.GetLiveSessionGrace(); g > 0 {
-			sessionIdleTTL = g
 		}
 	}
 
 	var list []ClientSession
 	if r.Sessions != nil {
 		for _, session := range r.Sessions {
-			if session.ActiveConns > 0 || (!session.PendingProbe && now.Sub(session.LastActive) < sessionIdleTTL && session.MaxOffset > 0) {
+			if !session.PendingProbe && (session.ActiveConns > 0 || (!isSessionCompleted(session.Offset, session.TotalSize, session.TailMetaOffset) && now.Sub(session.LastActive) < sessionIdleTTL && session.MaxOffset > 0)) {
 				list = append(list, *session)
 			}
 		}

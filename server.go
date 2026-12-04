@@ -303,6 +303,10 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 
 				var hitGraduated atomic.Bool
 				var hitGraduateOnce sync.Once
+				var tailMetaOffset int64
+				if cacheMeta != nil {
+					tailMetaOffset = cacheMeta.TailMetaOffset
+				}
 				if !skipSessionReg {
 					conn := &ClientConnection{
 						ID:             connID,
@@ -320,6 +324,7 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 						ReadSource:     cacheSource,
 						StarvingOffset: -1,
 						PendingProbe:   totalSize > minThreshold,
+						TailMetaOffset: tailMetaOffset,
 					}
 					GlobalRegistry.RegisterConnection(connID, conn)
 					defer func() {
