@@ -110,6 +110,7 @@ type NASStagingTarget struct {
 	mu          sync.RWMutex
 	stagingFile *os.File
 	closed      bool
+	readWg      sync.WaitGroup
 }
 
 // NewNASStagingTarget constructs a ChunkTarget writing chunks to CACHE_DIR/<key>.staging.
@@ -235,11 +236,14 @@ func (t *NASStagingTarget) Commit(ctx context.Context, key string, isMultipart b
 
 	t.mu.Lock()
 	t.closed = true
-	if t.stagingFile != nil {
-		_ = t.stagingFile.Close()
-		t.stagingFile = nil
-	}
+	f := t.stagingFile
+	t.stagingFile = nil
 	t.mu.Unlock()
+
+	t.readWg.Wait()
+	if f != nil {
+		_ = f.Close()
+	}
 
 	if !FileExists(t.finalPath) {
 		if FileExists(t.stagingPath) {
@@ -272,6 +276,25 @@ func (t *NASStagingTarget) Commit(ctx context.Context, key string, isMultipart b
 	return nil
 }
 
+type borrowedSectionReadCloser struct {
+	reader  *io.SectionReader
+	release func()
+	once    sync.Once
+}
+
+func (b *borrowedSectionReadCloser) Read(p []byte) (int, error) {
+	return b.reader.Read(p)
+}
+
+func (b *borrowedSectionReadCloser) Close() error {
+	b.once.Do(func() {
+		if b.release != nil {
+			b.release()
+		}
+	})
+	return nil
+}
+
 type nasRangeReadCloser struct {
 	file   *os.File
 	reader *io.SectionReader
@@ -292,6 +315,20 @@ func (t *NASStagingTarget) ReadCommittedChunk(ctx context.Context, key string, c
 		}
 	}
 
+	absOff := chunkStart + offsetInChunk
+
+	t.mu.RLock()
+	if !t.closed && t.stagingFile != nil {
+		f := t.stagingFile
+		t.readWg.Add(1)
+		t.mu.RUnlock()
+		return &borrowedSectionReadCloser{
+			reader:  io.NewSectionReader(f, absOff, length),
+			release: t.readWg.Done,
+		}, nil
+	}
+	t.mu.RUnlock()
+
 	f, err := os.Open(t.stagingPath)
 	if err != nil {
 		f, err = os.Open(t.finalPath)
@@ -300,7 +337,6 @@ func (t *NASStagingTarget) ReadCommittedChunk(ctx context.Context, key string, c
 		}
 	}
 
-	absOff := chunkStart + offsetInChunk
 	return &nasRangeReadCloser{
 		file:   f,
 		reader: io.NewSectionReader(f, absOff, length),
@@ -314,7 +350,11 @@ func (t *NASStagingTarget) Cleanup(ctx context.Context, key string) error {
 	t.stagingFile = nil
 	t.mu.Unlock()
 
+	t.readWg.Wait()
 	if !IsNASHealthy() {
+		if f != nil {
+			_ = f.Close()
+		}
 		return ErrStorageCircuitOpen
 	}
 	if f != nil {

@@ -644,11 +644,11 @@ func TestS3ViewerTransitionAcrossRecomposition(t *testing.T) {
 		t.Fatalf("Viewer 3 data mismatch while reading Chunk 0 from S3")
 	}
 
-	// Verify reader3 has chunkBuf populated
+	// Verify reader3 has s3ChunkBuf populated for chunk 0
 	reader3.chunkBufMu.Lock()
-	if reader3.chunkBuf == nil || reader3.chunkBufIdx != 0 {
+	if reader3.s3ChunkBuf == nil || !reader3.s3ChunkBuf.HasBufferedChunk(0, chunkSize) {
 		reader3.chunkBufMu.Unlock()
-		t.Fatalf("Expected reader3 to have chunkBuf populated for chunk 0")
+		t.Fatalf("Expected reader3 to have s3ChunkBuf populated for chunk 0")
 	}
 	reader3.chunkBufMu.Unlock()
 

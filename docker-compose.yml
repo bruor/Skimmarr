@@ -57,6 +57,9 @@ services:
       # - S3_DISABLE_SSL=false
       # - S3_CHUNK_SIZE=64MB
       # - S3_MAX_BYTES=0 # Optional S3 cache size cap (e.g. 500GB, 2TB, 3.5TB); 0/none/off disables (idle-age only)
+      # - S3_READ_BUFFER_SIZE=128MB # Per-client sliding S3 read buffer (lazy; default 32MB ahead + 96MB lookback)
+      # - S3_READ_AHEAD_SIZE=0 # Forward read-ahead slice (0 = auto 25% clamped [4MB, 32MB]; e.g. 32MB)
+      # - S3_READ_BUFFER_MAX_BYTES=2GB # Global RAM guardrail across all S3 client buffers; 0/none/off disables
       # - S3_UPLOAD_CONCURRENCY=4
       # - S3_RECOMPOSE_CONCURRENCY=6
 

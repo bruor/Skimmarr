@@ -528,6 +528,10 @@ type S3Config struct {
 	DisableSSL            bool
 	ChunkSize             int64
 	MaxBytes              int64
+	ReadBufferSize        int64
+	ReadAheadSize         int64
+	ReadBufferMaxBytes    int64
+	ReadBufferMaxBytesSet bool
 	UploadConcurrency     int
 	RecomposeConcurrency  int
 	RequestTimeout        time.Duration
@@ -597,10 +601,63 @@ func clampConcurrency(val, fallback int) int {
 	return val
 }
 
+const (
+	defaultS3ReadBufferSize     int64 = 128 * 1024 * 1024
+	defaultS3ReadBufferMaxBytes int64 = 2 * 1024 * 1024 * 1024
+)
+
+func effectiveS3ReadBufferConfig(cfg S3Config) (bufSize, aheadSize, lookbackSize, maxTotalBytes int64) {
+	bufSize = cfg.ReadBufferSize
+	if bufSize <= 0 {
+		bufSize = defaultS3ReadBufferSize
+	}
+
+	if cfg.ReadAheadSize > 0 {
+		aheadSize = cfg.ReadAheadSize
+		if aheadSize > bufSize {
+			aheadSize = bufSize
+		}
+	} else {
+		aheadSize = bufSize / 4
+		if bufSize >= 16*1024*1024 {
+			if aheadSize < 4*1024*1024 {
+				aheadSize = 4 * 1024 * 1024
+			}
+			if aheadSize > 32*1024*1024 {
+				aheadSize = 32 * 1024 * 1024
+			}
+		} else if aheadSize <= 0 {
+			aheadSize = bufSize
+		}
+	}
+
+	lookbackSize = bufSize - aheadSize
+	if lookbackSize < 0 {
+		lookbackSize = 0
+	}
+
+	switch {
+	case cfg.ReadBufferMaxBytesSet:
+		if cfg.ReadBufferMaxBytes > 0 {
+			maxTotalBytes = cfg.ReadBufferMaxBytes
+		}
+	case cfg.ReadBufferMaxBytes > 0:
+		maxTotalBytes = cfg.ReadBufferMaxBytes
+	case cfg.ReadBufferMaxBytes < 0:
+		maxTotalBytes = 0
+	default:
+		maxTotalBytes = defaultS3ReadBufferMaxBytes
+	}
+
+	return bufSize, aheadSize, lookbackSize, maxTotalBytes
+}
+
 func (c *Config) GetS3Config() S3Config {
 	if c == nil {
 		return S3Config{
 			ChunkSize:             64 * 1024 * 1024,
+			ReadBufferSize:        defaultS3ReadBufferSize,
+			ReadBufferMaxBytes:    defaultS3ReadBufferMaxBytes,
 			UploadConcurrency:     4,
 			RecomposeConcurrency:  6,
 			RequestTimeout:        120 * time.Second,
@@ -614,6 +671,9 @@ func (c *Config) GetS3Config() S3Config {
 	if cfg.ChunkSize <= 0 {
 		cfg.ChunkSize = 64 * 1024 * 1024
 	}
+	bufSize, _, _, maxTotal := effectiveS3ReadBufferConfig(cfg)
+	cfg.ReadBufferSize = bufSize
+	cfg.ReadBufferMaxBytes = maxTotal
 	cfg.UploadConcurrency = clampConcurrency(cfg.UploadConcurrency, 4)
 	cfg.RecomposeConcurrency = clampConcurrency(cfg.RecomposeConcurrency, 6)
 	if cfg.RequestTimeout <= 0 {
@@ -914,22 +974,30 @@ func parseConfigFromEnv() *Config {
 		NASSequentialStage:      getEnv("NAS_SEQUENTIAL_STAGE", "auto"),
 		HybridDemoteThreshold:   getEnvPercentClamped("HYBRID_DEMOTE_THRESHOLD", defaultDemoteThreshold, 1, 100),
 		HybridEagerS3Backup:       getEnvBool("HYBRID_EAGER_S3_BACKUP", false),
-		S3Config: S3Config{
-			Endpoint:              getEnv("S3_ENDPOINT", ""),
-			Bucket:                getEnv("S3_BUCKET", ""),
-			Region:                getEnv("S3_REGION", "us-east-1"),
-			AccessKey:             getEnv("S3_ACCESS_KEY", ""),
-			SecretKey:             getEnv("S3_SECRET_KEY", ""),
-			UsePathStyle:          getEnvBool("S3_USE_PATH_STYLE", true),
-			DisableSSL:            getEnvBool("S3_DISABLE_SSL", false),
-			ChunkSize:             getEnvSize("S3_CHUNK_SIZE", 64*1024*1024),
-			MaxBytes:              getEnvSize("S3_MAX_BYTES", 0),
-			UploadConcurrency:     clampConcurrency(getEnvInt("S3_UPLOAD_CONCURRENCY", 4), 4),
-			RecomposeConcurrency:  clampConcurrency(getEnvInt("S3_RECOMPOSE_CONCURRENCY", 6), 6),
-			RequestTimeout:        getEnvDuration("S3_REQUEST_TIMEOUT", 120*time.Second),
-			ResponseHeaderTimeout: getEnvDuration("S3_RESPONSE_HEADER_TIMEOUT", 60*time.Second),
-			RecomposeTimeout:      getEnvDuration("S3_RECOMPOSE_TIMEOUT", 30*time.Minute),
-		},
+		S3Config: func() S3Config {
+			rawMaxCap, hasMaxCap := os.LookupEnv("S3_READ_BUFFER_MAX_BYTES")
+			maxCapSet := hasMaxCap && strings.TrimSpace(rawMaxCap) != ""
+			return S3Config{
+				Endpoint:              getEnv("S3_ENDPOINT", ""),
+				Bucket:                getEnv("S3_BUCKET", ""),
+				Region:                getEnv("S3_REGION", "us-east-1"),
+				AccessKey:             getEnv("S3_ACCESS_KEY", ""),
+				SecretKey:             getEnv("S3_SECRET_KEY", ""),
+				UsePathStyle:          getEnvBool("S3_USE_PATH_STYLE", true),
+				DisableSSL:            getEnvBool("S3_DISABLE_SSL", false),
+				ChunkSize:             getEnvSize("S3_CHUNK_SIZE", 64*1024*1024),
+				MaxBytes:              getEnvSize("S3_MAX_BYTES", 0),
+				ReadBufferSize:        getEnvSize("S3_READ_BUFFER_SIZE", defaultS3ReadBufferSize),
+				ReadAheadSize:         getEnvSize("S3_READ_AHEAD_SIZE", 0),
+				ReadBufferMaxBytes:    getEnvSize("S3_READ_BUFFER_MAX_BYTES", defaultS3ReadBufferMaxBytes),
+				ReadBufferMaxBytesSet: maxCapSet,
+				UploadConcurrency:     clampConcurrency(getEnvInt("S3_UPLOAD_CONCURRENCY", 4), 4),
+				RecomposeConcurrency:  clampConcurrency(getEnvInt("S3_RECOMPOSE_CONCURRENCY", 6), 6),
+				RequestTimeout:        getEnvDuration("S3_REQUEST_TIMEOUT", 120*time.Second),
+				ResponseHeaderTimeout: getEnvDuration("S3_RESPONSE_HEADER_TIMEOUT", 60*time.Second),
+				RecomposeTimeout:      getEnvDuration("S3_RECOMPOSE_TIMEOUT", 30*time.Minute),
+			}
+		}(),
 		CacheMaxIdleAge:               getEnvDuration("CACHE_MAX_IDLE_AGE", 720*time.Hour),
 		CacheEvictInterval:            getEnvDuration("CACHE_EVICT_INTERVAL", 6*time.Hour),
 		DispatcharrURL:                getEnv("DISPATCHARR_URL", ""),
@@ -1029,6 +1097,17 @@ func formatS3MaxBytesLog(maxBytes int64) string {
 	return fmt.Sprintf("%.2fGB", float64(maxBytes)/gb)
 }
 
+func formatS3ReadBufferCapLog(val int64) string {
+	if val <= 0 {
+		return "disabled"
+	}
+	const gb = int64(1024 * 1024 * 1024)
+	if val < gb {
+		return fmt.Sprintf("%dMB", val/(1024*1024))
+	}
+	return formatS3MaxBytesLog(val)
+}
+
 func formatLogMaxBytesLog(maxBytes int64) string {
 	if maxBytes <= 0 {
 		return "disabled"
@@ -1047,7 +1126,8 @@ func LoadConfig() {
 	cfg := parseConfigFromEnv()
 	GlobalConfig = cfg
 	s3Cfg := cfg.GetS3Config()
-	log.Printf("[Config] Loaded configuration: Port=%s, CacheDir=%s, TmpDir=%s, StateDir=%s, StorageBackend=%s (Effective=%s), NASSequentialStage=%s, HybridDemoteThreshold=%d%%, HybridEagerS3Backup=%v, DispatcharrURL=%s, MaxCache=%dGB, CacheMaxItemPct=%d%%, CacheMinDiskFree=%dGB, TmpFileMax=%dMB, TmpMinDiskFree=%dMB, CacheMaxIdleAge=%s, CacheEvictInterval=%s, S3MaxBytes=%s, S3UploadConcurrency=%d, S3RecomposeConcurrency=%d, UpstreamReadTimeout=%s, MaxUpstreamRetries=%d, MaxUpstreamWorkers=%d, EnableTailPrefetch=%v, ClientHydrationWait=%s, ProbeFailureCooldown=%s, ProbeTransientCooldown=%s, SchedulerMinTime=%s, UpstreamUserAgent=%q, UpstreamUserAgentMode=%s, MinReadThreshold=%dMB, MaxProbeBuffers=%d, LiveSessionGrace=%s, LogMaxBytes=%s",
+	_, s3Ahead, s3Lookback, s3BufMax := effectiveS3ReadBufferConfig(s3Cfg)
+	log.Printf("[Config] Loaded configuration: Port=%s, CacheDir=%s, TmpDir=%s, StateDir=%s, StorageBackend=%s (Effective=%s), NASSequentialStage=%s, HybridDemoteThreshold=%d%%, HybridEagerS3Backup=%v, DispatcharrURL=%s, MaxCache=%dGB, CacheMaxItemPct=%d%%, CacheMinDiskFree=%dGB, TmpFileMax=%dMB, TmpMinDiskFree=%dMB, CacheMaxIdleAge=%s, CacheEvictInterval=%s, S3MaxBytes=%s, S3ReadBuffer=%dMB (Ahead=%dMB, Lookback=%dMB, GlobalCap=%s), S3UploadConcurrency=%d, S3RecomposeConcurrency=%d, UpstreamReadTimeout=%s, MaxUpstreamRetries=%d, MaxUpstreamWorkers=%d, EnableTailPrefetch=%v, ClientHydrationWait=%s, ProbeFailureCooldown=%s, ProbeTransientCooldown=%s, SchedulerMinTime=%s, UpstreamUserAgent=%q, UpstreamUserAgentMode=%s, MinReadThreshold=%dMB, MaxProbeBuffers=%d, LiveSessionGrace=%s, LogMaxBytes=%s",
 		cfg.Port,
 		cfg.CacheDir,
 		cfg.TmpDir,
@@ -1066,6 +1146,10 @@ func LoadConfig() {
 		cfg.GetCacheMaxIdleAge(),
 		cfg.GetCacheEvictInterval(),
 		formatS3MaxBytesLog(s3Cfg.MaxBytes),
+		s3Cfg.ReadBufferSize/(1024*1024),
+		s3Ahead/(1024*1024),
+		s3Lookback/(1024*1024),
+		formatS3ReadBufferCapLog(s3BufMax),
 		s3Cfg.UploadConcurrency,
 		s3Cfg.RecomposeConcurrency,
 		cfg.UpstreamReadTimeout,

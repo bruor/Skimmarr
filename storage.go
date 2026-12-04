@@ -164,6 +164,36 @@ func s3TransferLabelFromContext(ctx context.Context) string {
 	return "Upload"
 }
 
+// S3ReadClientInfo identifies an incoming client stream for per-head S3 read buffering
+// and bounded-range / probe clamping.
+type S3ReadClientInfo struct {
+	ClientIP        string
+	UserAgent       string
+	Username        string
+	RangeStart      int64
+	RangeEnd        int64 // inclusive end offset when HasBoundedRange is true
+	HasBoundedRange bool
+	IsProbe         bool
+}
+
+type s3ReadClientInfoCtxKey struct{}
+
+// WithS3ReadClientInfo attaches client stream identity and range hints to ctx.
+func WithS3ReadClientInfo(ctx context.Context, info S3ReadClientInfo) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, s3ReadClientInfoCtxKey{}, info)
+}
+
+func s3ReadClientInfoFromContext(ctx context.Context) (S3ReadClientInfo, bool) {
+	if ctx == nil {
+		return S3ReadClientInfo{}, false
+	}
+	info, ok := ctx.Value(s3ReadClientInfoCtxKey{}).(S3ReadClientInfo)
+	return info, ok
+}
+
 // GlobalStorage holds the active singleton storage backend
 var GlobalStorage StorageBackend
 

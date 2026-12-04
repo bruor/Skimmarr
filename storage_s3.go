@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -22,26 +24,68 @@ import (
 )
 
 const (
-	defaultS3ReadAheadSize         = 2 * 1024 * 1024 // 2MB read-ahead buffer
+	defaultS3ReadAheadSize         = 2 * 1024 * 1024 // 2MB initial streaming read window
 	defaultS3RequestTimeout        = 120 * time.Second
 	defaultS3ResponseHeaderTimeout = 60 * time.Second
 	defaultS3RecomposeTimeout      = 30 * time.Minute
 	defaultS3ControlTimeout        = 30 * time.Second
 	defaultS3DataTimeout           = 5 * time.Minute
+	defaultS3ReadIdleTimeout       = 15 * time.Second
+	defaultS3IdleConnTimeout       = 60 * time.Second
 )
 
 // S3StorageBackend implements StorageBackend using any S3-compatible service
 type S3StorageBackend struct {
-	client                    *s3.Client
+	readClient                *s3.Client
+	writeClient               *s3.Client
+	controlClient             *s3.Client
+	readTransport             *http.Transport
+	writeTransport            *http.Transport
+	controlTransport          *http.Transport
 	bucket                    string
 	chunkSize                 int64
 	uploadConcurrency         int
 	recomposeConcurrency      int
 	requestTimeout            time.Duration
 	recomposeTimeout          time.Duration
+	readIdleTimeout           time.Duration
 	hasExplicitRequestTimeout bool
+	readBuffers               *s3ReadBufferManager
 	mu                        sync.RWMutex
 	metaCache                 map[string]FileMeta
+}
+
+func newS3Transport(maxIdle, maxIdlePerHost, readBufSize, writeBufSize int, respHdrTimeout time.Duration) *http.Transport {
+	return &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: respHdrTimeout,
+		ExpectContinueTimeout: 2 * time.Second,
+		MaxIdleConns:          maxIdle,
+		MaxIdleConnsPerHost:   maxIdlePerHost,
+		IdleConnTimeout:       defaultS3IdleConnTimeout,
+		ReadBufferSize:        readBufSize,
+		WriteBufferSize:       writeBufSize,
+		ForceAttemptHTTP2:     false,
+		// Explicit non-nil empty map prevents Go's transport from negotiating ALPN HTTP/2 over TLS.
+		TLSNextProto: make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
+	}
+}
+
+func newS3ClientWithTransport(cfg S3Config, baseEndpoint *string, creds aws.CredentialsProvider, transport *http.Transport) *s3.Client {
+	return s3.New(s3.Options{
+		Region:       cfg.Region,
+		BaseEndpoint: baseEndpoint,
+		UsePathStyle: cfg.UsePathStyle,
+		Credentials:  creds,
+		HTTPClient: &http.Client{
+			Transport: transport,
+		},
+	})
 }
 
 // NewS3StorageBackend initializes an S3StorageBackend from S3Config
@@ -80,31 +124,34 @@ func NewS3StorageBackend(cfg S3Config) (*S3StorageBackend, error) {
 		respHdrTimeout = reqTimeout
 	}
 
-	httpClient := &http.Client{
-		Transport: &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
-			DialContext: (&net.Dialer{
-				Timeout:   10 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: respHdrTimeout,
-			ExpectContinueTimeout: 2 * time.Second,
-			MaxIdleConns:          100,
-			MaxIdleConnsPerHost:   100,
-			IdleConnTimeout:       90 * time.Second,
-			ForceAttemptHTTP2:     true,
-		},
+	readRespHdrTimeout := respHdrTimeout
+	if readRespHdrTimeout > defaultS3ReadIdleTimeout {
+		readRespHdrTimeout = defaultS3ReadIdleTimeout
+	}
+	readIdleTimeout := defaultS3ReadIdleTimeout
+	if hasExplicitReqTimeout && reqTimeout > 0 && reqTimeout < readIdleTimeout {
+		readIdleTimeout = reqTimeout
 	}
 
+	ctrlTimeout := defaultS3ControlTimeout
+	if hasExplicitReqTimeout && reqTimeout > 0 {
+		ctrlTimeout = reqTimeout
+	} else if reqTimeout > 0 && reqTimeout < ctrlTimeout {
+		ctrlTimeout = reqTimeout
+	}
+	ctrlRespHdrTimeout := respHdrTimeout
+	if ctrlTimeout > 0 && ctrlTimeout < ctrlRespHdrTimeout {
+		ctrlRespHdrTimeout = ctrlTimeout
+	}
+
+	readTransport := newS3Transport(64, 32, 512*1024, 0, readRespHdrTimeout)
+	writeTransport := newS3Transport(32, 16, 0, 512*1024, respHdrTimeout)
+	controlTransport := newS3Transport(32, 16, 0, 0, ctrlRespHdrTimeout)
+
 	creds := credentials.NewStaticCredentialsProvider(cfg.AccessKey, cfg.SecretKey, "")
-	client := s3.New(s3.Options{
-		Region:       cfg.Region,
-		BaseEndpoint: baseEndpoint,
-		UsePathStyle: cfg.UsePathStyle,
-		Credentials:  creds,
-		HTTPClient:   httpClient,
-	})
+	readClient := newS3ClientWithTransport(cfg, baseEndpoint, creds, readTransport)
+	writeClient := newS3ClientWithTransport(cfg, baseEndpoint, creds, writeTransport)
+	controlClient := newS3ClientWithTransport(cfg, baseEndpoint, creds, controlTransport)
 
 	chunkSize := cfg.ChunkSize
 	if chunkSize <= 0 {
@@ -115,14 +162,21 @@ func NewS3StorageBackend(cfg S3Config) (*S3StorageBackend, error) {
 	recomposeConc := clampConcurrency(cfg.RecomposeConcurrency, 6)
 
 	return &S3StorageBackend{
-		client:                    client,
+		readClient:                readClient,
+		writeClient:               writeClient,
+		controlClient:             controlClient,
+		readTransport:             readTransport,
+		writeTransport:            writeTransport,
+		controlTransport:          controlTransport,
 		bucket:                    cfg.Bucket,
 		chunkSize:                 chunkSize,
 		uploadConcurrency:         uploadConc,
 		recomposeConcurrency:      recomposeConc,
 		requestTimeout:            reqTimeout,
 		recomposeTimeout:          recompTimeout,
+		readIdleTimeout:           readIdleTimeout,
 		hasExplicitRequestTimeout: hasExplicitReqTimeout,
+		readBuffers:               newS3ReadBufferManager(cfg, readIdleTimeout),
 		metaCache:                 make(map[string]FileMeta),
 	}, nil
 }
@@ -273,12 +327,12 @@ func recordS3Outcome(err error) error {
 
 // Ping executes a lightweight ListObjectsV2 check to verify S3 reachability and update circuit state.
 func (b *S3StorageBackend) Ping(ctx context.Context) error {
-	if b == nil || b.client == nil {
+	if b == nil || b.controlClient == nil {
 		return nil
 	}
 	callCtx, cancel := withBoundedTimeout(ctx, b.controlTimeout())
 	defer cancel()
-	_, err := b.client.ListObjectsV2(callCtx, &s3.ListObjectsV2Input{
+	_, err := b.controlClient.ListObjectsV2(callCtx, &s3.ListObjectsV2Input{
 		Bucket:  aws.String(b.bucket),
 		Prefix:  aws.String("vod/"),
 		MaxKeys: aws.Int32(1),
@@ -291,7 +345,7 @@ func (b *S3StorageBackend) HasMonolithic(ctx context.Context, key string) (bool,
 	targetKey := b.monolithicKey(key)
 	callCtx, cancel := withBoundedTimeout(ctx, b.controlTimeout())
 	defer cancel()
-	_, err := b.client.HeadObject(callCtx, &s3.HeadObjectInput{
+	_, err := b.controlClient.HeadObject(callCtx, &s3.HeadObjectInput{
 		Bucket: aws.String(b.bucket),
 		Key:    aws.String(targetKey),
 	})
@@ -311,7 +365,7 @@ func (b *S3StorageBackend) StatWithTier(ctx context.Context, key string) (*FileM
 	targetKey := b.monolithicKey(key)
 	callCtx, cancel := withBoundedTimeout(ctx, b.controlTimeout())
 	defer cancel()
-	resp, err := b.client.HeadObject(callCtx, &s3.HeadObjectInput{
+	resp, err := b.controlClient.HeadObject(callCtx, &s3.HeadObjectInput{
 		Bucket: aws.String(b.bucket),
 		Key:    aws.String(targetKey),
 	})
@@ -390,17 +444,17 @@ func (b *S3StorageBackend) StatWithTier(ctx context.Context, key string) (*FileM
 const s3ReadRequestTimeout = 30 * time.Second
 
 type s3ReadSeeker struct {
-	client    *s3.Client
-	bucket    string
+	backend   *S3StorageBackend
 	key       string
 	totalSize int64
 	offset    int64
+	limitEnd  int64
 	ctx       context.Context
 	cancel    context.CancelFunc
+	buf       *s3SlidingBuffer
 
-	mu        sync.Mutex
-	buf       []byte
-	bufOffset int64
+	mu     sync.Mutex
+	closed bool
 }
 
 func (r *s3ReadSeeker) Size() int64 {
@@ -416,8 +470,17 @@ func (r *s3ReadSeeker) Close() error {
 		r.cancel()
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil
+	}
+	r.closed = true
+	buf := r.buf
 	r.buf = nil
+	r.mu.Unlock()
+	if buf != nil && r.backend != nil && r.backend.readBuffers != nil {
+		r.backend.readBuffers.Release(buf)
+	}
 	return nil
 }
 
@@ -451,122 +514,61 @@ func (r *s3ReadSeeker) contextErr() error {
 	return nil
 }
 
-func (r *s3ReadSeeker) fetchWindowLocked(off, toRead int64) error {
-	baseCtx := r.ctx
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
-	if err := baseCtx.Err(); err != nil {
-		return err
-	}
-
-	fetchSize := int64(defaultS3ReadAheadSize)
-	if toRead > fetchSize {
-		fetchSize = toRead
-	}
-	if off+fetchSize > r.totalSize {
-		fetchSize = r.totalSize - off
-	}
-
-	reqCtx, cancel := context.WithTimeout(baseCtx, s3ReadRequestTimeout)
-	defer cancel()
-
-	rangeHeader := fmt.Sprintf("bytes=%d-%d", off, off+fetchSize-1)
-	resp, err := r.client.GetObject(reqCtx, &s3.GetObjectInput{
-		Bucket: aws.String(r.bucket),
-		Key:    aws.String(r.key),
-		Range:  aws.String(rangeHeader),
-	})
-	if err != nil {
-		return recordS3Outcome(err)
-	}
-	defer resp.Body.Close()
-
-	buf, err := io.ReadAll(resp.Body)
-	if err != nil && err != io.EOF {
-		return recordS3Outcome(err)
-	}
-	RecordS3Success()
-
-	r.buf = buf
-	r.bufOffset = off
-	return nil
-}
-
 func (r *s3ReadSeeker) Read(p []byte) (int, error) {
 	if err := r.contextErr(); err != nil {
 		return 0, err
 	}
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	if err := r.contextErr(); err != nil {
-		return 0, err
+	if r.closed {
+		r.mu.Unlock()
+		return 0, io.ErrClosedPipe
 	}
-	if r.offset >= r.totalSize {
+	off := r.offset
+	limitEnd := r.limitEnd
+	buf := r.buf
+	r.mu.Unlock()
+
+	if off >= r.totalSize {
 		return 0, io.EOF
 	}
-
-	toRead := int64(len(p))
-	if r.offset+toRead > r.totalSize {
-		toRead = r.totalSize - r.offset
+	if buf == nil {
+		return 0, io.ErrClosedPipe
 	}
 
-	// 1. Check if covered by read-ahead buffer
-	bufEnd := r.bufOffset + int64(len(r.buf))
-	if r.buf == nil || r.offset < r.bufOffset || r.offset >= bufEnd {
-		if err := r.fetchWindowLocked(r.offset, toRead); err != nil {
-			return 0, err
-		}
+	n, err := buf.ReadSomeAt(r.ctx, p, off, limitEnd)
+	if n > 0 {
+		r.mu.Lock()
+		r.offset = off + int64(n)
+		r.mu.Unlock()
 	}
-
-	relStart := r.offset - r.bufOffset
-	avail := int64(len(r.buf)) - relStart
-	n := toRead
-	if n > avail {
-		n = avail
-	}
-	copy(p[:n], r.buf[relStart:relStart+n])
-	r.offset += n
-	return int(n), nil
+	return n, err
 }
 
 func (r *s3ReadSeeker) ReadAt(p []byte, off int64) (int, error) {
 	if err := r.contextErr(); err != nil {
 		return 0, err
 	}
+	if off < 0 {
+		return 0, errors.New("negative offset")
+	}
 	if off >= r.totalSize {
 		return 0, io.EOF
 	}
 
-	toRead := int64(len(p))
-	if off+toRead > r.totalSize {
-		toRead = r.totalSize - off
-	}
-
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	if err := r.contextErr(); err != nil {
-		return 0, err
+	if r.closed {
+		r.mu.Unlock()
+		return 0, io.ErrClosedPipe
 	}
+	limitEnd := r.limitEnd
+	buf := r.buf
+	r.mu.Unlock()
 
-	bufEnd := r.bufOffset + int64(len(r.buf))
-	if r.buf == nil || off < r.bufOffset || off >= bufEnd {
-		if err := r.fetchWindowLocked(off, toRead); err != nil {
-			return 0, err
-		}
+	if buf == nil {
+		return 0, io.ErrClosedPipe
 	}
-
-	relStart := off - r.bufOffset
-	avail := int64(len(r.buf)) - relStart
-	n := toRead
-	if n > avail {
-		n = avail
-	}
-	copy(p[:n], r.buf[relStart:relStart+n])
-	return int(n), nil
+	return buf.ReadFullAt(r.ctx, p, off, limitEnd)
 }
 
 func (b *S3StorageBackend) Open(ctx context.Context, key string) (StorageReadSeeker, error) {
@@ -609,13 +611,28 @@ func (b *S3StorageBackend) openKnownSize(ctx context.Context, key string, totalS
 	}
 	readerCtx, cancel := context.WithCancel(baseCtx)
 
+	info, _ := s3ReadClientInfoFromContext(baseCtx)
+	var limitEnd int64
+	if info.HasBoundedRange && info.RangeEnd >= info.RangeStart {
+		limitEnd = info.RangeEnd + 1
+		if totalSize > 0 && limitEnd > totalSize {
+			limitEnd = totalSize
+		}
+	}
+
+	opener := func(opCtx context.Context, off, length int64) (io.ReadCloser, error) {
+		return b.openMonolithicRangeRaw(opCtx, key, off, length)
+	}
+	buf := b.readBuffers.Acquire(readerCtx, key, totalSize, 0, info, opener)
+
 	return &s3ReadSeeker{
-		client:    b.client,
-		bucket:    b.bucket,
-		key:       b.monolithicKey(key),
+		backend:   b,
+		key:       key,
 		totalSize: totalSize,
+		limitEnd:  limitEnd,
 		ctx:       readerCtx,
 		cancel:    cancel,
+		buf:       buf,
 	}
 }
 
@@ -625,13 +642,13 @@ type s3ChunkReadSeeker struct {
 	totalSize int64
 	chunkSize int64
 	offset    int64
+	limitEnd  int64
 	ctx       context.Context
 	cancel    context.CancelFunc
+	buf       *s3SlidingBuffer
 
-	mu        sync.Mutex
-	buf       []byte
-	bufOffset int64
-	mono      *s3ReadSeeker
+	mu     sync.Mutex
+	closed bool
 }
 
 func (b *S3StorageBackend) openChunked(ctx context.Context, key string, totalSize, chunkSize int64) StorageReadSeeker {
@@ -641,13 +658,44 @@ func (b *S3StorageBackend) openChunked(ctx context.Context, key string, totalSiz
 	}
 	readerCtx, cancel := context.WithCancel(baseCtx)
 
+	info, _ := s3ReadClientInfoFromContext(baseCtx)
+	var limitEnd int64
+	if info.HasBoundedRange && info.RangeEnd >= info.RangeStart {
+		limitEnd = info.RangeEnd + 1
+		if totalSize > 0 && limitEnd > totalSize {
+			limitEnd = totalSize
+		}
+	}
+
+	var useMonolithic atomic.Bool
+	opener := func(opCtx context.Context, off, length int64) (io.ReadCloser, error) {
+		if !useMonolithic.Load() && chunkSize > 0 {
+			chunkIdx := int(off / chunkSize)
+			offsetInChunk := off - int64(chunkIdx)*chunkSize
+			rc, err := b.openChunkRangeRaw(opCtx, key, chunkIdx, offsetInChunk, length)
+			if err == nil {
+				return rc, nil
+			}
+			if isS3NotFoundError(err) {
+				useMonolithic.Store(true)
+				return b.openMonolithicRangeRaw(opCtx, key, off, length)
+			}
+			return nil, err
+		}
+		return b.openMonolithicRangeRaw(opCtx, key, off, length)
+	}
+
+	buf := b.readBuffers.Acquire(readerCtx, key, totalSize, chunkSize, info, opener)
+
 	return &s3ChunkReadSeeker{
 		backend:   b,
 		key:       key,
 		totalSize: totalSize,
 		chunkSize: chunkSize,
+		limitEnd:  limitEnd,
 		ctx:       readerCtx,
 		cancel:    cancel,
+		buf:       buf,
 	}
 }
 
@@ -664,12 +712,16 @@ func (r *s3ChunkReadSeeker) Close() error {
 		r.cancel()
 	}
 	r.mu.Lock()
-	mono := r.mono
-	r.mono = nil
+	if r.closed {
+		r.mu.Unlock()
+		return nil
+	}
+	r.closed = true
+	buf := r.buf
 	r.buf = nil
 	r.mu.Unlock()
-	if mono != nil {
-		return mono.Close()
+	if buf != nil && r.backend != nil && r.backend.readBuffers != nil {
+		r.backend.readBuffers.Release(buf)
 	}
 	return nil
 }
@@ -694,9 +746,6 @@ func (r *s3ChunkReadSeeker) Seek(offset int64, whence int) (int64, error) {
 		return 0, errors.New("negative offset")
 	}
 	r.offset = newOffset
-	if r.mono != nil {
-		_, _ = r.mono.Seek(newOffset, io.SeekStart)
-	}
 	return r.offset, nil
 }
 
@@ -707,127 +756,35 @@ func (r *s3ChunkReadSeeker) contextErr() error {
 	return nil
 }
 
-func (r *s3ChunkReadSeeker) switchToMonolithicLocked() *s3ReadSeeker {
-	if r.mono == nil {
-		r.mono = &s3ReadSeeker{
-			client:    r.backend.client,
-			bucket:    r.backend.bucket,
-			key:       r.backend.monolithicKey(r.key),
-			totalSize: r.totalSize,
-			offset:    r.offset,
-			ctx:       r.ctx,
-		}
-		r.buf = nil
-	}
-	return r.mono
-}
-
-func (r *s3ChunkReadSeeker) fetchWindowLocked(off, toRead int64) error {
-	if r.mono != nil {
-		return nil
-	}
-	baseCtx := r.ctx
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
-	if err := baseCtx.Err(); err != nil {
-		return err
-	}
-
-	chunkIdx := int(off / r.chunkSize)
-	chunkStart := int64(chunkIdx) * r.chunkSize
-	chunkEnd := chunkStart + r.chunkSize
-	if r.totalSize > 0 && chunkEnd > r.totalSize {
-		chunkEnd = r.totalSize
-	}
-	offsetInChunk := off - chunkStart
-
-	fetchSize := int64(defaultS3ReadAheadSize)
-	if toRead > fetchSize {
-		fetchSize = toRead
-	}
-	if off+fetchSize > chunkEnd {
-		fetchSize = chunkEnd - off
-	}
-	if fetchSize <= 0 {
-		return io.EOF
-	}
-
-	reqCtx, cancel := context.WithTimeout(baseCtx, s3ReadRequestTimeout)
-	defer cancel()
-
-	rc, err := r.backend.OpenChunkRange(reqCtx, r.key, chunkIdx, offsetInChunk, fetchSize)
-	if err != nil {
-		if isS3NotFoundError(err) {
-			r.switchToMonolithicLocked()
-			return nil
-		}
-		return err
-	}
-	defer rc.Close()
-
-	buf, rerr := io.ReadAll(rc)
-	if rerr != nil && rerr != io.EOF {
-		return recordS3Outcome(rerr)
-	}
-	RecordS3Success()
-
-	r.buf = buf
-	r.bufOffset = off
-	return nil
-}
-
 func (r *s3ChunkReadSeeker) Read(p []byte) (int, error) {
 	if err := r.contextErr(); err != nil {
 		return 0, err
 	}
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	if err := r.contextErr(); err != nil {
-		return 0, err
+	if r.closed {
+		r.mu.Unlock()
+		return 0, io.ErrClosedPipe
 	}
-	if r.offset >= r.totalSize {
+	off := r.offset
+	limitEnd := r.limitEnd
+	buf := r.buf
+	r.mu.Unlock()
+
+	if off >= r.totalSize {
 		return 0, io.EOF
 	}
-	if r.mono != nil {
-		_, _ = r.mono.Seek(r.offset, io.SeekStart)
-		n, err := r.mono.Read(p)
-		r.offset += int64(n)
-		return n, err
+	if buf == nil {
+		return 0, io.ErrClosedPipe
 	}
 
-	toRead := int64(len(p))
-	if r.offset+toRead > r.totalSize {
-		toRead = r.totalSize - r.offset
+	n, err := buf.ReadSomeAt(r.ctx, p, off, limitEnd)
+	if n > 0 {
+		r.mu.Lock()
+		r.offset = off + int64(n)
+		r.mu.Unlock()
 	}
-
-	bufEnd := r.bufOffset + int64(len(r.buf))
-	if r.buf == nil || r.offset < r.bufOffset || r.offset >= bufEnd {
-		if err := r.fetchWindowLocked(r.offset, toRead); err != nil {
-			return 0, err
-		}
-		if r.mono != nil {
-			_, _ = r.mono.Seek(r.offset, io.SeekStart)
-			n, err := r.mono.Read(p)
-			r.offset += int64(n)
-			return n, err
-		}
-	}
-
-	relStart := r.offset - r.bufOffset
-	avail := int64(len(r.buf)) - relStart
-	if avail <= 0 {
-		return 0, io.EOF
-	}
-	n := toRead
-	if n > avail {
-		n = avail
-	}
-	copy(p[:n], r.buf[relStart:relStart+n])
-	r.offset += n
-	return int(n), nil
+	return n, err
 }
 
 func (r *s3ChunkReadSeeker) ReadAt(p []byte, off int64) (int, error) {
@@ -842,54 +799,21 @@ func (r *s3ChunkReadSeeker) ReadAt(p []byte, off int64) (int, error) {
 	}
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	if err := r.contextErr(); err != nil {
-		return 0, err
+	if r.closed {
+		r.mu.Unlock()
+		return 0, io.ErrClosedPipe
 	}
+	limitEnd := r.limitEnd
+	buf := r.buf
+	r.mu.Unlock()
 
-	totalRead := 0
-	curOff := off
-	want := len(p)
-	if off+int64(want) > r.totalSize {
-		want = int(r.totalSize - off)
+	if buf == nil {
+		return 0, io.ErrClosedPipe
 	}
-
-	for totalRead < want {
-		if r.mono != nil {
-			n, err := r.mono.ReadAt(p[totalRead:want], curOff)
-			totalRead += n
-			return totalRead, err
-		}
-
-		rem := int64(want - totalRead)
-		bufEnd := r.bufOffset + int64(len(r.buf))
-		if r.buf == nil || curOff < r.bufOffset || curOff >= bufEnd {
-			if err := r.fetchWindowLocked(curOff, rem); err != nil {
-				return totalRead, err
-			}
-			if r.mono != nil {
-				continue
-			}
-		}
-
-		relStart := curOff - r.bufOffset
-		avail := int64(len(r.buf)) - relStart
-		if avail <= 0 {
-			return totalRead, io.ErrUnexpectedEOF
-		}
-		n := rem
-		if n > avail {
-			n = avail
-		}
-		copy(p[totalRead:totalRead+int(n)], r.buf[relStart:relStart+n])
-		totalRead += int(n)
-		curOff += n
-	}
-	return totalRead, nil
+	return buf.ReadFullAt(r.ctx, p, off, limitEnd)
 }
 
-func (b *S3StorageBackend) OpenRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+func (b *S3StorageBackend) openMonolithicRangeRaw(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
 	targetKey := b.monolithicKey(key)
 	var rangeHeader string
 	if length > 0 {
@@ -898,39 +822,18 @@ func (b *S3StorageBackend) OpenRange(ctx context.Context, key string, offset, le
 		rangeHeader = fmt.Sprintf("bytes=%d-", offset)
 	}
 
-	resp, err := b.client.GetObject(ctx, &s3.GetObjectInput{
+	resp, err := b.readClient.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(b.bucket),
 		Key:    aws.String(targetKey),
 		Range:  aws.String(rangeHeader),
 	})
 	if err != nil {
-		return nil, recordS3Outcome(err)
+		return nil, err
 	}
-	RecordS3Success()
 	return resp.Body, nil
 }
 
-func (b *S3StorageBackend) HasChunk(ctx context.Context, key string, chunkIndex int) (bool, error) {
-	chunkKey := b.chunkKey(key, chunkIndex)
-	callCtx, cancel := withBoundedTimeout(ctx, b.controlTimeout())
-	defer cancel()
-	_, err := b.client.HeadObject(callCtx, &s3.HeadObjectInput{
-		Bucket: aws.String(b.bucket),
-		Key:    aws.String(chunkKey),
-	})
-	if err != nil {
-		if isS3NotFoundError(err) {
-			RecordS3Success()
-			return false, nil
-		}
-		RecordS3Failure(err)
-		return false, err
-	}
-	RecordS3Success()
-	return true, nil
-}
-
-func (b *S3StorageBackend) OpenChunkRange(ctx context.Context, key string, chunkIndex int, offset, length int64) (io.ReadCloser, error) {
+func (b *S3StorageBackend) openChunkRangeRaw(ctx context.Context, key string, chunkIndex int, offset, length int64) (io.ReadCloser, error) {
 	chunkKey := b.chunkKey(key, chunkIndex)
 	var rangeHeader string
 	if length > 0 {
@@ -947,12 +850,59 @@ func (b *S3StorageBackend) OpenChunkRange(ctx context.Context, key string, chunk
 		input.Range = aws.String(rangeHeader)
 	}
 
-	resp, err := b.client.GetObject(ctx, input)
+	resp, err := b.readClient.GetObject(ctx, input)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Body, nil
+}
+
+func (b *S3StorageBackend) OpenRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+	rc, err := b.openMonolithicRangeRaw(ctx, key, offset, length)
 	if err != nil {
 		return nil, recordS3Outcome(err)
 	}
 	RecordS3Success()
-	return resp.Body, nil
+	return rc, nil
+}
+
+func (b *S3StorageBackend) HasChunk(ctx context.Context, key string, chunkIndex int) (bool, error) {
+	chunkKey := b.chunkKey(key, chunkIndex)
+	callCtx, cancel := withBoundedTimeout(ctx, b.controlTimeout())
+	defer cancel()
+	_, err := b.controlClient.HeadObject(callCtx, &s3.HeadObjectInput{
+		Bucket: aws.String(b.bucket),
+		Key:    aws.String(chunkKey),
+	})
+	if err != nil {
+		if isS3NotFoundError(err) {
+			RecordS3Success()
+			return false, nil
+		}
+		RecordS3Failure(err)
+		return false, err
+	}
+	RecordS3Success()
+	return true, nil
+}
+
+func (b *S3StorageBackend) OpenChunkRange(ctx context.Context, key string, chunkIndex int, offset, length int64) (io.ReadCloser, error) {
+	rc, err := b.openChunkRangeRaw(ctx, key, chunkIndex, offset, length)
+	if err != nil {
+		return nil, recordS3Outcome(err)
+	}
+	RecordS3Success()
+	return rc, nil
+}
+
+func openS3ChunkRangeRaw(ctx context.Context, storage StorageBackend, key string, chunkIndex int, offset, length int64) (io.ReadCloser, error) {
+	if s3b := extractS3Backend(storage); s3b != nil {
+		return s3b.openChunkRangeRaw(ctx, key, chunkIndex, offset, length)
+	}
+	if storage == nil {
+		return nil, errors.New("storage backend not initialized")
+	}
+	return storage.OpenChunkRange(ctx, key, chunkIndex, offset, length)
 }
 
 func (b *S3StorageBackend) UploadChunk(ctx context.Context, key string, chunkIndex int, r io.Reader, size int64) error {
@@ -996,7 +946,7 @@ func (b *S3StorageBackend) UploadChunk(ctx context.Context, key string, chunkInd
 
 	putCtx, cancel := withBoundedTimeout(ctx, b.dataTransferTimeout())
 	defer cancel()
-	_, err := b.client.PutObject(putCtx, &s3.PutObjectInput{
+	_, err := b.writeClient.PutObject(putCtx, &s3.PutObjectInput{
 		Bucket:        aws.String(b.bucket),
 		Key:           aws.String(chunkKey),
 		Body:          body,
@@ -1034,7 +984,7 @@ func (b *S3StorageBackend) recomposeWithProgressInner(ctx context.Context, key s
 
 	// 1. CreateMultipartUpload
 	createCtx, createCancel := withBoundedTimeout(overallCtx, b.controlTimeout())
-	createResp, err := b.client.CreateMultipartUpload(createCtx, &s3.CreateMultipartUploadInput{
+	createResp, err := b.controlClient.CreateMultipartUpload(createCtx, &s3.CreateMultipartUploadInput{
 		Bucket:   aws.String(b.bucket),
 		Key:      aws.String(targetKey),
 		Metadata: metaMap,
@@ -1051,7 +1001,7 @@ func (b *S3StorageBackend) recomposeWithProgressInner(ctx context.Context, key s
 			// Detach abort cleanup from a canceled/timed-out request context so multipart state never leaks in S3.
 			abortCtx, abortCancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer abortCancel()
-			_, _ = b.client.AbortMultipartUpload(abortCtx, &s3.AbortMultipartUploadInput{
+			_, _ = b.controlClient.AbortMultipartUpload(abortCtx, &s3.AbortMultipartUploadInput{
 				Bucket:   aws.String(b.bucket),
 				Key:      aws.String(targetKey),
 				UploadId: uploadID,
@@ -1111,7 +1061,7 @@ func (b *S3StorageBackend) recomposeWithProgressInner(ctx context.Context, key s
 					}
 
 					attemptCtx, attemptCancel := withBoundedTimeout(recomposeCtx, partTimeout)
-					copyResp, partErr = b.client.UploadPartCopy(attemptCtx, &s3.UploadPartCopyInput{
+					copyResp, partErr = b.controlClient.UploadPartCopy(attemptCtx, &s3.UploadPartCopyInput{
 						Bucket:     aws.String(b.bucket),
 						Key:        aws.String(targetKey),
 						UploadId:   uploadID,
@@ -1178,7 +1128,7 @@ func (b *S3StorageBackend) recomposeWithProgressInner(ctx context.Context, key s
 
 	// 3. CompleteMultipartUpload
 	completeCtx, completeCancel := withBoundedTimeout(overallCtx, b.dataTransferTimeout())
-	_, err = b.client.CompleteMultipartUpload(completeCtx, &s3.CompleteMultipartUploadInput{
+	_, err = b.controlClient.CompleteMultipartUpload(completeCtx, &s3.CompleteMultipartUploadInput{
 		Bucket:   aws.String(b.bucket),
 		Key:      aws.String(targetKey),
 		UploadId: uploadID,
@@ -1203,7 +1153,7 @@ func (b *S3StorageBackend) recomposeWithProgressInner(ctx context.Context, key s
 			end = len(chunkKeys)
 		}
 		delCtx, delCancel := withBoundedTimeout(ctx, b.controlTimeout())
-		_, _ = b.client.DeleteObjects(delCtx, &s3.DeleteObjectsInput{
+		_, _ = b.controlClient.DeleteObjects(delCtx, &s3.DeleteObjectsInput{
 			Bucket: aws.String(b.bucket),
 			Delete: &types.Delete{
 				Objects: chunkKeys[start:end],
@@ -1272,7 +1222,7 @@ func (b *S3StorageBackend) uploadFileWithProgressInner(ctx context.Context, key 
 		report("uploading", 0, 1)
 		log.Printf("[S3/%s] Uploading single-object %s (%.2f MB)...", label, targetKey, float64(fileSize)/(1024*1024))
 		putCtx, putCancel := withBoundedTimeout(ctx, b.dataTransferTimeout())
-		_, err := b.client.PutObject(putCtx, &s3.PutObjectInput{
+		_, err := b.writeClient.PutObject(putCtx, &s3.PutObjectInput{
 			Bucket:        aws.String(b.bucket),
 			Key:           aws.String(targetKey),
 			Body:          f,
@@ -1291,7 +1241,7 @@ func (b *S3StorageBackend) uploadFileWithProgressInner(ctx context.Context, key 
 	}
 
 	createCtx, createCancel := withBoundedTimeout(ctx, b.controlTimeout())
-	createResp, err := b.client.CreateMultipartUpload(createCtx, &s3.CreateMultipartUploadInput{
+	createResp, err := b.controlClient.CreateMultipartUpload(createCtx, &s3.CreateMultipartUploadInput{
 		Bucket:   aws.String(b.bucket),
 		Key:      aws.String(targetKey),
 		Metadata: b.metaToMap(meta),
@@ -1307,7 +1257,7 @@ func (b *S3StorageBackend) uploadFileWithProgressInner(ctx context.Context, key 
 		if !completedSuccessfully && uploadID != nil && *uploadID != "" {
 			abortCtx, abortCancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer abortCancel()
-			_, _ = b.client.AbortMultipartUpload(abortCtx, &s3.AbortMultipartUploadInput{
+			_, _ = b.controlClient.AbortMultipartUpload(abortCtx, &s3.AbortMultipartUploadInput{
 				Bucket:   aws.String(b.bucket),
 				Key:      aws.String(targetKey),
 				UploadId: uploadID,
@@ -1370,7 +1320,7 @@ func (b *S3StorageBackend) uploadFileWithProgressInner(ctx context.Context, key 
 
 					sr := io.NewSectionReader(f, partOffset, partLen)
 					attemptCtx, attemptCancel := withBoundedTimeout(uploadCtx, partUploadTimeout)
-					upResp, partErr = b.client.UploadPart(attemptCtx, &s3.UploadPartInput{
+					upResp, partErr = b.writeClient.UploadPart(attemptCtx, &s3.UploadPartInput{
 						Bucket:        aws.String(b.bucket),
 						Key:           aws.String(targetKey),
 						UploadId:      uploadID,
@@ -1438,7 +1388,7 @@ func (b *S3StorageBackend) uploadFileWithProgressInner(ctx context.Context, key 
 
 	report("finalizing", 0, 1)
 	completeCtx, completeCancel := withBoundedTimeout(ctx, b.dataTransferTimeout())
-	_, err = b.client.CompleteMultipartUpload(completeCtx, &s3.CompleteMultipartUploadInput{
+	_, err = b.controlClient.CompleteMultipartUpload(completeCtx, &s3.CompleteMultipartUploadInput{
 		Bucket:   aws.String(b.bucket),
 		Key:      aws.String(targetKey),
 		UploadId: uploadID,
@@ -1461,9 +1411,12 @@ func (b *S3StorageBackend) uploadFileWithProgressInner(ctx context.Context, key 
 }
 
 func (b *S3StorageBackend) Delete(ctx context.Context, key string) error {
+	if b.readBuffers != nil {
+		b.readBuffers.EvictKey(key)
+	}
 	targetKey := b.monolithicKey(key)
 	delCtx, cancel := withBoundedTimeout(ctx, b.controlTimeout())
-	_, err := b.client.DeleteObject(delCtx, &s3.DeleteObjectInput{
+	_, err := b.controlClient.DeleteObject(delCtx, &s3.DeleteObjectInput{
 		Bucket: aws.String(b.bucket),
 		Key:    aws.String(targetKey),
 	})
@@ -1490,7 +1443,7 @@ func (b *S3StorageBackend) deleteKeyBatch(ctx context.Context, keys []types.Obje
 			end = len(keys)
 		}
 		delCtx, cancel := withBoundedTimeout(ctx, b.controlTimeout())
-		_, err := b.client.DeleteObjects(delCtx, &s3.DeleteObjectsInput{
+		_, err := b.controlClient.DeleteObjects(delCtx, &s3.DeleteObjectsInput{
 			Bucket: aws.String(b.bucket),
 			Delete: &types.Delete{
 				Objects: keys[start:end],
@@ -1514,7 +1467,7 @@ func (b *S3StorageBackend) DeleteChunks(ctx context.Context, key string) error {
 		return ErrStorageCircuitOpen
 	}
 	prefix := fmt.Sprintf("chunks/%s/", key)
-	paginator := s3.NewListObjectsV2Paginator(b.client, &s3.ListObjectsV2Input{
+	paginator := s3.NewListObjectsV2Paginator(b.controlClient, &s3.ListObjectsV2Input{
 		Bucket: aws.String(b.bucket),
 		Prefix: aws.String(prefix),
 	})
@@ -1549,7 +1502,7 @@ func (b *S3StorageBackend) SweepStaleChunks(ctx context.Context, maxAge time.Dur
 	}
 
 	const prefix = "chunks/"
-	paginator := s3.NewListObjectsV2Paginator(b.client, &s3.ListObjectsV2Input{
+	paginator := s3.NewListObjectsV2Paginator(b.controlClient, &s3.ListObjectsV2Input{
 		Bucket: aws.String(b.bucket),
 		Prefix: aws.String(prefix),
 	})
@@ -1610,7 +1563,7 @@ func (b *S3StorageBackend) UpdateMetadata(ctx context.Context, key string, meta 
 
 func (b *S3StorageBackend) List(ctx context.Context) ([]StorageObjectInfo, error) {
 	const prefix = "vod/"
-	paginator := s3.NewListObjectsV2Paginator(b.client, &s3.ListObjectsV2Input{
+	paginator := s3.NewListObjectsV2Paginator(b.controlClient, &s3.ListObjectsV2Input{
 		Bucket: aws.String(b.bucket),
 		Prefix: aws.String(prefix),
 	})

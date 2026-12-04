@@ -28,11 +28,12 @@ type CacheReader struct {
 	s3Reader   StorageReadSeeker
 	s3ReaderMu sync.Mutex
 
-	chunkBuf    []byte
-	chunkBufIdx int
-	chunkBufOff int64
-	chunkBufMu  sync.Mutex
+	s3ChunkBuf *s3SlidingBuffer
+	chunkBufMu sync.Mutex
 
+	clientIP         string
+	userAgent        string
+	username         string
 	totalBytesRead   int64
 	maxReadOffset    int64
 	chainTouchedOnce sync.Once
@@ -114,6 +115,9 @@ func NewCacheReader(ctx context.Context, state *FileCacheState, req *http.Reques
 		clientID:          clientID,
 		ctx:               ctx,
 		lastEvictedOffset: startOffset,
+		clientIP:          remoteAddr,
+		userAgent:         userAgent,
+		username:          username,
 	}
 
 	if !isCompleted && !state.IsDiskMaterialized() && GlobalRegistry != nil {
@@ -177,6 +181,58 @@ func (r *CacheReader) getFileWithOrigin() (*os.File, bool, error) {
 	return nil, false, err
 }
 
+func (r *CacheReader) clientReadContext(off int64) context.Context {
+	if off < 0 {
+		off = 0
+	}
+	return WithS3ReadClientInfo(r.ctx, S3ReadClientInfo{
+		ClientIP:   r.clientIP,
+		UserAgent:  r.userAgent,
+		Username:   r.username,
+		RangeStart: off,
+	})
+}
+
+func (r *CacheReader) getOrInitS3ChunkBuf(cm *ScratchChunkManager, startOff int64) *s3SlidingBuffer {
+	r.chunkBufMu.Lock()
+	defer r.chunkBufMu.Unlock()
+	if r.s3ChunkBuf != nil {
+		return r.s3ChunkBuf
+	}
+	if cm == nil || r.state == nil {
+		return nil
+	}
+	chunkSize := cm.ChunkSize()
+	if chunkSize <= 0 {
+		return nil
+	}
+	r.state.Lock.Lock()
+	totalSize := r.state.TotalSize
+	key := r.state.Key
+	r.state.Lock.Unlock()
+
+	var mgr *s3ReadBufferManager
+	if s3b := extractS3Backend(GlobalStorage); s3b != nil {
+		mgr = s3b.readBuffers
+	}
+	opener := func(opCtx context.Context, off, length int64) (io.ReadCloser, error) {
+		cIdx := int(off / chunkSize)
+		if !cm.IsChunkUploaded(cIdx) {
+			return nil, errS3SpanUnavailable
+		}
+		offInChunk := off - int64(cIdx)*chunkSize
+		return openS3ChunkRangeRaw(opCtx, GlobalStorage, key, cIdx, offInChunk, length)
+	}
+	cb := mgr.Acquire(r.ctx, key, totalSize, chunkSize, S3ReadClientInfo{
+		ClientIP:   r.clientIP,
+		UserAgent:  r.userAgent,
+		Username:   r.username,
+		RangeStart: startOff,
+	}, opener)
+	r.s3ChunkBuf = cb
+	return cb
+}
+
 func (r *CacheReader) getS3Reader() (StorageReadSeeker, error) {
 	r.s3ReaderMu.Lock()
 	defer r.s3ReaderMu.Unlock()
@@ -186,12 +242,21 @@ func (r *CacheReader) getS3Reader() (StorageReadSeeker, error) {
 	if GlobalStorage == nil {
 		return nil, errors.New("storage backend not initialized")
 	}
+	var curOff int64
+	if r.state != nil {
+		r.state.Lock.Lock()
+		if r.state.ClientOffsets != nil {
+			curOff = r.state.ClientOffsets[r.clientID]
+		}
+		r.state.Lock.Unlock()
+	}
+	readCtx := r.clientReadContext(curOff)
 	var s3r StorageReadSeeker
 	var err error
 	if omb, ok := GlobalStorage.(OpenWithMetaBackend); ok && r.state != nil && r.state.TotalSize > 0 {
-		s3r, err = omb.OpenWithMeta(r.ctx, r.state.Key, &FileMeta{TotalSize: r.state.TotalSize}, TierS3)
+		s3r, err = omb.OpenWithMeta(readCtx, r.state.Key, &FileMeta{TotalSize: r.state.TotalSize}, TierS3)
 	} else {
-		s3r, err = GlobalStorage.Open(r.ctx, r.state.Key)
+		s3r, err = GlobalStorage.Open(readCtx, r.state.Key)
 	}
 	if err != nil {
 		return nil, err
@@ -267,6 +332,14 @@ func (r *CacheReader) Close() error {
 		r.s3Reader = nil
 	}
 	r.s3ReaderMu.Unlock()
+
+	r.chunkBufMu.Lock()
+	cb := r.s3ChunkBuf
+	r.s3ChunkBuf = nil
+	r.chunkBufMu.Unlock()
+	if cb != nil {
+		cb.manager.Release(cb)
+	}
 
 	r.state.Lock.Lock()
 
@@ -711,52 +784,16 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 					readLen = chunkRemaining
 				}
 
-				// Check chunk sliding buffer
-				r.chunkBufMu.Lock()
-				bufEnd := r.chunkBufOff + int64(len(r.chunkBuf))
-				if r.chunkBuf != nil && r.chunkBufIdx == chunkIdx && offsetInChunk >= r.chunkBufOff && offsetInChunk < bufEnd {
-					relStart := offsetInChunk - r.chunkBufOff
-					avail := int64(len(r.chunkBuf)) - relStart
-					n := readLen
-					if n > avail {
-						n = avail
+				var err error
+				if cb := r.getOrInitS3ChunkBuf(cm, off); cb != nil {
+					var n int
+					n, err = cb.ReadFullAt(r.ctx, p[:readLen], off, 0)
+					if n > 0 {
+						return readAttemptResult{n: n}
 					}
-					copy(p[:n], r.chunkBuf[relStart:relStart+n])
-					r.chunkBufMu.Unlock()
-					return readAttemptResult{n: int(n)}
+				} else {
+					err = errS3SpanUnavailable
 				}
-
-				// Buffer miss: fetch sliding read-ahead window (2MB) from chunk
-				fetchSize := int64(2 * 1024 * 1024)
-				if readLen > fetchSize {
-					fetchSize = readLen
-				}
-				if offsetInChunk+fetchSize > chunkSize {
-					fetchSize = chunkSize - offsetInChunk
-				}
-
-				s3ChunkReader, err := GlobalStorage.OpenChunkRange(r.ctx, r.state.Key, chunkIdx, offsetInChunk, fetchSize)
-				if err == nil {
-					buf, rerr := io.ReadAll(s3ChunkReader)
-					_ = s3ChunkReader.Close()
-					if (rerr == nil || rerr == io.EOF) && len(buf) > 0 {
-						r.chunkBuf = buf
-						r.chunkBufIdx = chunkIdx
-						r.chunkBufOff = offsetInChunk
-
-						n := readLen
-						if n > int64(len(buf)) {
-							n = int64(len(buf))
-						}
-						copy(p[:n], buf[:n])
-						r.chunkBufMu.Unlock()
-						return readAttemptResult{n: int(n)}
-					}
-					if rerr != nil {
-						err = rerr
-					}
-				}
-				r.chunkBufMu.Unlock()
 
 				// Chunk was already uploaded to S3 and hole-punched locally: NEVER fall back to reading zeroes from .part!
 				// If OpenChunkRange failed (e.g. DeleteObjects ran milliseconds before m.recomposed=true),
@@ -772,8 +809,12 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 					}
 				}
 				if r.ctx.Err() == nil {
-					RecordS3Failure(err)
-					RecordS3Failure(s3Err)
+					if shouldRecordS3ReadHealthFailure(err) {
+						RecordS3Failure(err)
+					}
+					if shouldRecordS3ReadHealthFailure(s3Err) {
+						RecordS3Failure(s3Err)
+					}
 					cm.InvalidateUploadedChunk(chunkIdx)
 					return readAttemptResult{retry: true}
 				}

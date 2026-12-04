@@ -229,11 +229,26 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 			log.Printf("[Server] Revalidate error for %s: %v", cacheFileName, err)
 		} else if valid {
 			var reader StorageReadSeeker
+			var hitTotalSize int64
+			if cacheMeta != nil && cacheMeta.TotalSize > 0 {
+				hitTotalSize = cacheMeta.TotalSize
+			}
+			rangeStart, rangeEnd, hasBounded := parseSingleByteRange(r.Header.Get("Range"), hitTotalSize)
+			isProbeReq := r.Method == http.MethodHead || (hasBounded && (rangeEnd-rangeStart+1) <= s3ProbeMaxBytes)
+			readCtx := WithS3ReadClientInfo(r.Context(), S3ReadClientInfo{
+				ClientIP:        getClientAddr(r),
+				UserAgent:       r.Header.Get("User-Agent"),
+				Username:        username,
+				RangeStart:      rangeStart,
+				RangeEnd:        rangeEnd,
+				HasBoundedRange: hasBounded,
+				IsProbe:         isProbeReq,
+			})
 			if GlobalStorage != nil {
 				if omb, ok := GlobalStorage.(OpenWithMetaBackend); ok {
-					reader, err = omb.OpenWithMeta(r.Context(), cacheFileName, cacheMeta, hitTier)
+					reader, err = omb.OpenWithMeta(readCtx, cacheFileName, cacheMeta, hitTier)
 				} else {
-					reader, err = GlobalStorage.Open(r.Context(), cacheFileName)
+					reader, err = GlobalStorage.Open(readCtx, cacheFileName)
 				}
 			} else {
 				f, ferr := os.Open(cacheFilePath)
@@ -863,4 +878,57 @@ func getMimeTypeByExt(ext string) string {
 	default:
 		return "video/x-matroska"
 	}
+}
+
+func parseSingleByteRange(rangeHeader string, totalSize int64) (start, end int64, hasBounded bool) {
+	rangeHeader = strings.TrimSpace(rangeHeader)
+	if !strings.HasPrefix(strings.ToLower(rangeHeader), "bytes=") {
+		return 0, 0, false
+	}
+	spec := strings.TrimSpace(rangeHeader[len("bytes="):])
+	if spec == "" || strings.Contains(spec, ",") {
+		return 0, 0, false
+	}
+	parts := strings.SplitN(spec, "-", 2)
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	startStr := strings.TrimSpace(parts[0])
+	endStr := strings.TrimSpace(parts[1])
+
+	if startStr == "" {
+		suffix, err := strconv.ParseInt(endStr, 10, 64)
+		if err != nil || suffix <= 0 || totalSize <= 0 {
+			return 0, 0, false
+		}
+		start = totalSize - suffix
+		if start < 0 {
+			start = 0
+		}
+		return start, totalSize - 1, true
+	}
+
+	parsedStart, err := strconv.ParseInt(startStr, 10, 64)
+	if err != nil || parsedStart < 0 {
+		return 0, 0, false
+	}
+	if totalSize > 0 && parsedStart >= totalSize {
+		return 0, 0, false
+	}
+
+	if endStr == "" {
+		if totalSize > 0 && (totalSize-parsedStart) <= s3ProbeMaxBytes {
+			return parsedStart, totalSize - 1, true
+		}
+		return parsedStart, 0, false
+	}
+
+	parsedEnd, err := strconv.ParseInt(endStr, 10, 64)
+	if err != nil || parsedEnd < parsedStart {
+		return 0, 0, false
+	}
+	if totalSize > 0 && parsedEnd >= totalSize {
+		parsedEnd = totalSize - 1
+	}
+	return parsedStart, parsedEnd, true
 }
