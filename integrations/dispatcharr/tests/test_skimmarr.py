@@ -1669,6 +1669,155 @@ class TestSkimmarrPlugin(unittest.TestCase):
         self.assertEqual(items["episode:33333333-3333-3333-3333-333333333333"]["season_number"], 1)
         self.assertEqual(items["episode:33333333-3333-3333-3333-333333333333"]["episode_number"], 9)
 
+    def test_parse_stream_byte_bounds(self):
+        """Verify _parse_stream_byte_bounds handles 206 Content-Range, wildcard totals, 200 Content-Length, and malformed inputs."""
+        parse = self.plugin_mod._parse_stream_byte_bounds
+        self.assertEqual(parse({"Content-Range": "bytes 500-999/2000"}, "bytes=500-"), (500, 2000))
+        self.assertEqual(parse({"content-range": "bytes 256-511/*"}, "bytes=256-511"), (256, 0))
+        self.assertEqual(parse({"Content-Length": "4096"}), (0, 4096))
+        self.assertEqual(parse({"content-length": "8192"}, "bytes=0-"), (0, 8192))
+        self.assertEqual(parse({"Content-Range": "bytes invalid", "Content-Length": "abc"}), (0, 0))
+        self.assertEqual(parse({}), (0, 0))
+        self.assertEqual(parse(MagicMock()), (0, 0))
+
+    def test_proxy_mode_206_seek_writes_initial_progress_and_user_agent(self):
+        """Verify proxy mode 206 seek records UA, seek offset/percentage, and triggers vod_stats on open and close."""
+        vod_views = sys.modules["apps.proxy.vod_proxy.views"]
+
+        req = MagicMock()
+        req.path = "/movie/alice/testpass/101.mp4"
+        req.headers = {"Range": "bytes=250-", "User-Agent": "Lavf/60.3.100"}
+        req.GET = {}
+        req.META = {"REMOTE_ADDR": "192.168.1.55"}
+        user_mock = MagicMock(id=9, username="alice", stream_limit=0)
+        req.user = user_mock
+
+        self.plugin._cached_settings = {
+            "enabled": True,
+            "delivery_mode": "proxy",
+            "skimmarr_base_url": "http://skimmarr:8080",
+            "dispatcharr_stream_url": "http://dispatcharr:9191",
+        }
+
+        mock_upstream = MagicMock()
+        mock_upstream.status_code = 206
+        mock_upstream.headers = {
+            "Content-Type": "video/mp4",
+            "Content-Range": "bytes 250-999/1000",
+            "Content-Length": "750",
+        }
+        mock_upstream.iter_content.return_value = [b"A" * 100]
+
+        mock_redis = MagicMock()
+        mock_redis.exists.return_value = False
+        mock_core_utils = types.ModuleType("core.utils")
+        mock_redis_cls = MagicMock()
+        mock_redis_cls.get_client.return_value = mock_redis
+        mock_core_utils.RedisClient = mock_redis_cls
+
+        mock_mgr_instance = MagicMock()
+        mock_mgr_cls = MagicMock()
+        mock_mgr_cls.get_instance.return_value = mock_mgr_instance
+        mock_mgr_mod = types.ModuleType("apps.proxy.vod_proxy.multi_worker_connection_manager")
+        mock_mgr_mod.MultiWorkerVODConnectionManager = mock_mgr_cls
+
+        with patch.dict(
+            sys.modules,
+            {
+                "core.utils": mock_core_utils,
+                "apps.proxy.vod_proxy.multi_worker_connection_manager": mock_mgr_mod,
+            },
+        ), patch("requests.get", return_value=mock_upstream), patch("plugin.time.time", return_value=2000.0):
+            resp = vod_views.stream_vod(req, "movie", "movie-seek-1", session_id="seek_sess_1", user=user_mock)
+            self.assertEqual(resp.status_code, 206)
+
+            mock_redis.hset.assert_called_once()
+            mapping = mock_redis.hset.call_args[1]["mapping"]
+            self.assertEqual(mapping["client_user_agent"], "Lavf/60.3.100")
+            self.assertEqual(mapping["content_length"], "1000")
+            self.assertEqual(mapping["total_content_size"], "1000")
+            self.assertEqual(mapping["bytes_sent"], "0")
+            self.assertEqual(mapping["last_seek_byte"], "250")
+            self.assertEqual(mapping["last_seek_percentage"], "25.00")
+            self.assertEqual(mapping["last_seek_timestamp"], "2000.0")
+            self.assertEqual(mock_mgr_instance._trigger_vod_stats_update.call_count, 1)
+
+            chunks = list(resp.streaming_content)
+            self.assertEqual(len(chunks), 1)
+            self.assertEqual(mock_mgr_instance._trigger_vod_stats_update.call_count, 2)
+            mock_redis.delete.assert_any_call("vod_persistent_connection:seek_sess_1")
+
+    def test_proxy_mode_periodic_progress_updates_redis_and_stats(self):
+        """Verify proxy mode refreshes Redis progress fields (>5s) and triggers vod_stats WebSocket updates."""
+        vod_views = sys.modules["apps.proxy.vod_proxy.views"]
+
+        req = MagicMock()
+        req.path = "/movie/bob/testpass/202.mp4"
+        req.headers = {"User-Agent": "Emby/4.8"}
+        req.GET = {}
+        req.META = {"REMOTE_ADDR": "192.168.1.77"}
+        user_mock = MagicMock(id=12, username="bob", stream_limit=0)
+        req.user = user_mock
+
+        self.plugin._cached_settings = {
+            "enabled": True,
+            "delivery_mode": "proxy",
+            "skimmarr_base_url": "http://skimmarr:8080",
+            "dispatcharr_stream_url": "http://dispatcharr:9191",
+        }
+
+        mock_upstream = MagicMock()
+        mock_upstream.status_code = 200
+        mock_upstream.headers = {
+            "Content-Type": "video/mp4",
+            "Content-Length": "1000",
+        }
+        mock_upstream.iter_content.return_value = [b"1" * 400, b"2" * 200, b"3" * 100]
+
+        mock_redis = MagicMock()
+        mock_redis.exists.return_value = False
+        mock_core_utils = types.ModuleType("core.utils")
+        mock_redis_cls = MagicMock()
+        mock_redis_cls.get_client.return_value = mock_redis
+        mock_core_utils.RedisClient = mock_redis_cls
+
+        mock_mgr_instance = MagicMock()
+        mock_mgr_cls = MagicMock()
+        mock_mgr_cls.get_instance.return_value = mock_mgr_instance
+        mock_mgr_mod = types.ModuleType("apps.proxy.vod_proxy.multi_worker_connection_manager")
+        mock_mgr_mod.MultiWorkerVODConnectionManager = mock_mgr_cls
+
+        # Sequence: now_init, stream_started, chunk1, chunk2 (>5s), chunk3, finally elapsed
+        times = iter([1000.0, 1000.0, 1001.0, 1006.5, 1008.0, 1009.0])
+
+        with patch.dict(
+            sys.modules,
+            {
+                "core.utils": mock_core_utils,
+                "apps.proxy.vod_proxy.multi_worker_connection_manager": mock_mgr_mod,
+            },
+        ), patch("requests.get", return_value=mock_upstream), patch("plugin.time.time", side_effect=lambda: next(times)):
+            resp = vod_views.stream_vod(req, "movie", "movie-prog-1", session_id="prog_sess_1", user=user_mock)
+            chunks = list(resp.streaming_content)
+
+        self.assertEqual(len(chunks), 3)
+        # Initial registration + 1 periodic (>5s) progress update
+        self.assertEqual(mock_redis.hset.call_count, 2)
+        prog_key = mock_redis.hset.call_args_list[1][0][0]
+        prog_mapping = mock_redis.hset.call_args_list[1][1]["mapping"]
+        self.assertEqual(prog_key, "vod_persistent_connection:prog_sess_1")
+        self.assertEqual(prog_mapping["bytes_sent"], "600")
+        self.assertEqual(prog_mapping["total_content_size"], "1000")
+        self.assertEqual(prog_mapping["last_seek_byte"], "600")
+        self.assertEqual(prog_mapping["last_seek_percentage"], "60.00")
+        self.assertEqual(prog_mapping["last_seek_timestamp"], "1006.5")
+        self.assertEqual(prog_mapping["last_activity"], "1006.5")
+        self.assertEqual(prog_mapping["last_position_update"], "1006.5")
+        self.assertEqual(mock_redis.expire.call_count, 2)
+        mock_redis.expire.assert_called_with("vod_persistent_connection:prog_sess_1", 60)
+        # Triggered at registration, periodic update, and cleanup
+        self.assertEqual(mock_mgr_instance._trigger_vod_stats_update.call_count, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

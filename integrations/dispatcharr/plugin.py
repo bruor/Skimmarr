@@ -2,6 +2,7 @@ import importlib
 import sys
 import uuid
 import logging
+import re
 import time
 import random
 import urllib.request
@@ -302,6 +303,78 @@ def _get_vod_stop_keys(session_id: str) -> tuple:
         pass
     legacy = f"vod_client_stop_key:{session_id}"
     return (canonical, legacy) if legacy != canonical else (canonical,)
+
+
+_CONTENT_RANGE_RE = re.compile(r"^\s*bytes\s+(\d+)-(\d+)/(\d+|\*)\s*$", re.IGNORECASE)
+
+
+def _get_header_ci(headers, name: str) -> str:
+    """Safely look up an HTTP header case-insensitively, ignoring MagicMock values."""
+    if not headers or type(headers).__name__.startswith("MagicMock"):
+        return ""
+    if hasattr(headers, "get"):
+        val = headers.get(name)
+        if val is not None and not type(val).__name__.startswith("MagicMock"):
+            return str(val).strip()
+        val_low = headers.get(name.lower())
+        if val_low is not None and not type(val_low).__name__.startswith("MagicMock"):
+            return str(val_low).strip()
+    if hasattr(headers, "items"):
+        try:
+            target = name.lower()
+            for k, v in headers.items():
+                if (
+                    isinstance(k, str)
+                    and k.lower() == target
+                    and v is not None
+                    and not type(v).__name__.startswith("MagicMock")
+                ):
+                    return str(v).strip()
+        except Exception:
+            pass
+    return ""
+
+
+def _parse_stream_byte_bounds(resp_headers, req_range: str = "") -> tuple:
+    """Extract (start_byte, total_content_size) from upstream Content-Range or Content-Length."""
+    cr = _get_header_ci(resp_headers, "Content-Range")
+    if cr:
+        m = _CONTENT_RANGE_RE.match(cr)
+        if m:
+            start_byte = int(m.group(1))
+            total_raw = m.group(3)
+            total_size = int(total_raw) if total_raw != "*" else 0
+            return start_byte, total_size
+
+    cl = _get_header_ci(resp_headers, "Content-Length")
+    if cl and cl.isdigit():
+        cl_int = int(cl)
+        if cl_int > 0:
+            return 0, cl_int
+    return 0, 0
+
+
+def _trigger_vod_stats_update() -> None:
+    """Ask Dispatcharr's MultiWorkerVODConnectionManager to push a vod_stats WebSocket update."""
+    try:
+        mgr_mod = importlib.import_module("apps.proxy.vod_proxy.multi_worker_connection_manager")
+        mgr_cls = getattr(mgr_mod, "MultiWorkerVODConnectionManager", None)
+        if mgr_cls is not None and hasattr(mgr_cls, "get_instance"):
+            mgr = mgr_cls.get_instance()
+            if mgr is not None and hasattr(mgr, "_trigger_vod_stats_update"):
+                mgr._trigger_vod_stats_update()
+    except Exception:
+        pass
+
+
+def _write_redis_hash(redis_client, key: str, mapping: dict, ttl: int = 60) -> None:
+    """Write or update fields on a Redis hash key and refresh its TTL."""
+    if hasattr(redis_client, "hset"):
+        redis_client.hset(key, mapping=mapping)
+    elif hasattr(redis_client, "hmset"):
+        redis_client.hmset(key, mapping)
+    if hasattr(redis_client, "expire"):
+        redis_client.expire(key, ttl)
 
 
 def get_provider_capacity(content_type: str = None, content_id: str = None) -> dict:
@@ -734,7 +807,7 @@ def vod_metadata_view(request):
 
 class Plugin:
     name = "Skimmarr"
-    version = "1.0.4"
+    version = "1.0.5"
     description = "Intercepts Xtream Codes (XC) VOD playback requests and redirects players to Skimmarr using canonical Dispatcharr playback URLs."
     author = "bruor"
     help_url = "https://github.com/bruor/Skimmarr"
@@ -1245,8 +1318,14 @@ class Plugin:
 
                     resp_status = getattr(upstream_resp, "status_code", 200)
                     resp_headers = getattr(upstream_resp, "headers", {}) or {}
-                    resp_range = resp_headers.get("Content-Range", "")
-                    resp_len = resp_headers.get("Content-Length", "")
+                    resp_range = _get_header_ci(resp_headers, "Content-Range")
+                    resp_len = _get_header_ci(resp_headers, "Content-Length")
+                    start_byte, total_size = _parse_stream_byte_bounds(resp_headers, forward_headers.get("Range", ""))
+                    client_ua = (
+                        forward_headers.get("User-Agent")
+                        or _extract_req_header(request, "User-Agent", "HTTP_USER_AGENT")
+                        or "Unknown"
+                    )
                     if isinstance(resp_status, int) and resp_status >= 400:
                         _skimmarr_log(
                             "minimal",
@@ -1273,6 +1352,12 @@ class Plugin:
                     client_ip = _resolve_client_ip(request)
 
                     if redis_client is not None and user_id is not None:
+                        now_init = time.time()
+                        initial_pct = (
+                            min(100.0, (start_byte / total_size) * 100.0)
+                            if (total_size > 0 and start_byte > 0)
+                            else 0.0
+                        )
                         conn_data = {
                             "user_id": str(user_id),
                             "username": str(username) if username else "",
@@ -1280,17 +1365,22 @@ class Plugin:
                             "content_obj_type": str(content_type),
                             "client_id": str(session_id),
                             "client_ip": str(client_ip),
-                            "created_at": str(time.time()),
-                            "last_activity": str(time.time()),
+                            "client_user_agent": str(client_ua),
+                            "content_length": str(total_size) if total_size > 0 else "",
+                            "total_content_size": str(total_size),
+                            "bytes_sent": "0",
+                            "position_seconds": "0",
+                            "last_position_update": str(now_init),
+                            "last_seek_byte": str(start_byte),
+                            "last_seek_percentage": f"{initial_pct:.2f}",
+                            "last_seek_timestamp": str(now_init) if (total_size > 0 and start_byte > 0) else "0.0",
+                            "created_at": str(now_init),
+                            "last_activity": str(now_init),
                             "active_streams": "1",
                         }
                         try:
-                            if hasattr(redis_client, "hset"):
-                                redis_client.hset(conn_key, mapping=conn_data)
-                            elif hasattr(redis_client, "hmset"):
-                                redis_client.hmset(conn_key, conn_data)
-                            if hasattr(redis_client, "expire"):
-                                redis_client.expire(conn_key, 60)
+                            _write_redis_hash(redis_client, conn_key, conn_data, ttl=60)
+                            _trigger_vod_stats_update()
                             _skimmarr_log(
                                 "verbose",
                                 logging.INFO,
@@ -1309,15 +1399,28 @@ class Plugin:
                                 if not chunk:
                                     continue
                                 now = time.time()
-                                if redis_client is not None and user_id is not None and now - last_refresh > 15:
+                                if redis_client is not None and user_id is not None and now - last_refresh > 5:
                                     last_refresh = now
                                     try:
                                         if hasattr(redis_client, "exists") and any(redis_client.exists(sk) for sk in stop_keys):
                                             terminated_by_stop_key = True
                                             _skimmarr_log("minimal", logging.INFO, f"Terminating VOD stream for {session_id} per stop key.")
                                             break
-                                        if hasattr(redis_client, "expire"):
-                                            redis_client.expire(conn_key, 60)
+                                        current_bytes_sent = bytes_streamed + len(chunk)
+                                        progress_update = {
+                                            "last_activity": str(now),
+                                            "bytes_sent": str(current_bytes_sent),
+                                            "last_position_update": str(now),
+                                        }
+                                        if total_size > 0:
+                                            current_byte = min(start_byte + current_bytes_sent, total_size)
+                                            pct = min(100.0, (current_byte / total_size) * 100.0)
+                                            progress_update["total_content_size"] = str(total_size)
+                                            progress_update["last_seek_byte"] = str(current_byte)
+                                            progress_update["last_seek_percentage"] = f"{pct:.2f}"
+                                            progress_update["last_seek_timestamp"] = str(now)
+                                        _write_redis_hash(redis_client, conn_key, progress_update, ttl=60)
+                                        _trigger_vod_stats_update()
                                     except Exception:
                                         pass
                                 bytes_streamed += len(chunk)
@@ -1333,6 +1436,7 @@ class Plugin:
                                         redis_client.delete(conn_key)
                                         for sk in stop_keys:
                                             redis_client.delete(sk)
+                                    _trigger_vod_stats_update()
                                 except Exception:
                                     pass
                             _skimmarr_log(
