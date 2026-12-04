@@ -41,6 +41,7 @@ type ClientConnection struct {
 	CacheSource    string `json:"cache_source,omitempty"`
 	ReadSource     string `json:"read_source,omitempty"`
 	StarvingOffset int64  `json:"starving_offset"` // -1 if not starving
+	PendingProbe   bool   `json:"-"`
 }
 
 type ClientSession struct {
@@ -60,6 +61,7 @@ type ClientSession struct {
 	ReadSource     string                      `json:"read_source,omitempty"`
 	StarvingOffset int64                       `json:"starving_offset"` // -1 if not starving
 	ActiveConns    int                         `json:"active_conns"`
+	PendingProbe   bool                        `json:"-"`
 	Conns          map[string]*SessionConnInfo `json:"-"`
 }
 
@@ -1577,6 +1579,9 @@ func (r *CacheRegistry) RegisterConnection(connID string, conn *ClientConnection
 		matchedSession.ActiveConns = len(matchedSession.Conns)
 		matchedSession.LastActive = time.Now()
 		matchedSession.Username = conn.Username
+		if !conn.PendingProbe {
+			matchedSession.PendingProbe = false
+		}
 		if conn.ReadSource != "" {
 			matchedSession.ReadSource = conn.ReadSource
 		}
@@ -1629,6 +1634,7 @@ func (r *CacheRegistry) RegisterConnection(connID string, conn *ClientConnection
 			ReadSource:     conn.ReadSource,
 			StarvingOffset: conn.StarvingOffset,
 			ActiveConns:    1,
+			PendingProbe:   conn.PendingProbe,
 			Conns: map[string]*SessionConnInfo{
 				connID: {Opened: time.Now()},
 			},
@@ -1637,7 +1643,43 @@ func (r *CacheRegistry) RegisterConnection(connID string, conn *ClientConnection
 	}
 }
 
+// MarkConnectionGraduated promotes a connection and its parent session out of
+// pending-probe status once cumulative client reads cross probe thresholds.
+func (r *CacheRegistry) MarkConnectionGraduated(connID string) {
+	if r == nil || connID == "" {
+		return
+	}
+	changed := false
+	r.Lock.Lock()
+	if r.Connections != nil {
+		if conn, ok := r.Connections[connID]; ok && conn.PendingProbe {
+			conn.PendingProbe = false
+			changed = true
+		}
+	}
+	if r.Sessions != nil {
+		for _, session := range r.Sessions {
+			if _, exists := session.Conns[connID]; exists {
+				if session.PendingProbe {
+					session.PendingProbe = false
+					changed = true
+				}
+				break
+			}
+		}
+	}
+	r.Lock.Unlock()
+
+	if changed && GlobalLogBroker != nil {
+		go GlobalLogBroker.BroadcastStateUpdate()
+	}
+}
+
 func (r *CacheRegistry) UnregisterConnection(connID string) {
+	r.UnregisterConnectionWithProbe(connID, false)
+}
+
+func (r *CacheRegistry) UnregisterConnectionWithProbe(connID string, isProbe bool) {
 	r.Lock.Lock()
 	defer r.Lock.Unlock()
 	var finalOffset int64 = -1
@@ -1650,20 +1692,26 @@ func (r *CacheRegistry) UnregisterConnection(connID string) {
 		delete(r.Connections, connID)
 	}
 	if r.Sessions != nil {
-		for _, session := range r.Sessions {
+		for sessID, session := range r.Sessions {
 			if _, exists := session.Conns[connID]; exists {
+				delete(session.Conns, connID)
+				session.ActiveConns = len(session.Conns)
+				if isProbe {
+					if len(session.Conns) == 0 && session.PendingProbe {
+						delete(r.Sessions, sessID)
+					}
+					break
+				}
 				if finalOffset >= 0 {
 					isNearEOF := connTotalSize > 15*1024*1024 && finalOffset >= connTotalSize-10*1024*1024
 					sessionIsNearEOF := session.TotalSize > 15*1024*1024 && session.Offset >= session.TotalSize-10*1024*1024
-					if len(session.Conns) <= 1 || !isNearEOF || sessionIsNearEOF {
+					if len(session.Conns) == 0 || !isNearEOF || sessionIsNearEOF {
 						session.Offset = finalOffset
 						if !isNearEOF && finalOffset > session.MaxOffset {
 							session.MaxOffset = finalOffset
 						}
 					}
 				}
-				delete(session.Conns, connID)
-				session.ActiveConns = len(session.Conns)
 				session.LastActive = time.Now()
 				break
 			}
@@ -1838,6 +1886,7 @@ func (r *CacheRegistry) GetActiveSessions() []ClientSession {
 								CacheSource:    cc.CacheSource,
 								StarvingOffset: cc.StarvingOffset,
 								ActiveConns:    1,
+								PendingProbe:   cc.PendingProbe || isProbe,
 								Conns: map[string]*SessionConnInfo{
 									id: info,
 								},
@@ -1893,7 +1942,7 @@ func (r *CacheRegistry) GetActiveSessions() []ClientSession {
 		}
 
 		for id, session := range r.Sessions {
-			if session.ActiveConns == 0 && now.Sub(session.LastActive) > sessionIdleTTL {
+			if session.ActiveConns == 0 && (session.PendingProbe || now.Sub(session.LastActive) > sessionIdleTTL) {
 				delete(r.Sessions, id)
 			}
 		}
@@ -1909,7 +1958,7 @@ func (r *CacheRegistry) GetActiveSessions() []ClientSession {
 	var list []ClientSession
 	if r.Sessions != nil {
 		for _, session := range r.Sessions {
-			if session.ActiveConns > 0 || (now.Sub(session.LastActive) < sessionIdleTTL && session.MaxOffset > 0) {
+			if session.ActiveConns > 0 || (!session.PendingProbe && now.Sub(session.LastActive) < sessionIdleTTL && session.MaxOffset > 0) {
 				list = append(list, *session)
 			}
 		}

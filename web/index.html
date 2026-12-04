@@ -233,7 +233,12 @@
             flex-direction: column;
             gap: 7px;
             text-align: left;
+            min-width: 0;
             transition: border-color 0.18s ease, background-color 0.18s ease, transform 0.12s ease;
+        }
+
+        .kpi-card.capacity-card {
+            container: capcard / inline-size;
         }
 
         .kpi-card:hover {
@@ -336,30 +341,75 @@
             min-width: 0;
         }
 
-        .mini-chips {
+        .cap-main {
             display: flex;
-            gap: 4px;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
             min-width: 0;
-            overflow: hidden;
         }
 
-        .mini-chip {
-            font-family: var(--mono);
-            font-size: 0.62rem;
+        .cap-providers {
+            display: flex;
+            flex-direction: column;
+            gap: 3px;
+            min-width: 0;
+            max-width: 48%;
+        }
+
+        .cap-prov-box {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 6px;
+            padding: 2px 6px;
+            border-radius: 5px;
             background: rgba(255, 255, 255, 0.04);
             border: 1px solid var(--border);
-            padding: 1px 5px;
-            border-radius: 4px;
+            font-family: var(--mono);
+            font-size: 0.61rem;
+            font-variant-numeric: tabular-nums;
             color: var(--muted);
+            min-width: 0;
+        }
+
+        .cap-prov-box.warn {
+            border-color: rgba(245, 158, 11, 0.4);
+            color: var(--amber);
+        }
+
+        .cap-prov-box.full {
+            border-color: rgba(248, 113, 113, 0.45);
+            color: var(--red);
+        }
+
+        .cap-prov-name {
+            min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+
+        .cap-prov-count {
+            color: var(--text);
+            font-weight: 700;
+            flex-shrink: 0;
+        }
+
+        .cap-foot-meta {
+            color: var(--muted);
+            font-size: 0.68rem;
             white-space: nowrap;
             overflow: hidden;
             text-overflow: ellipsis;
-            max-width: 96px;
+            min-width: 0;
         }
 
-        .mini-chip b { color: var(--text); }
-        .mini-chip.warn { border-color: rgba(245, 158, 11, 0.4); color: var(--amber); }
-        .mini-chip.full { border-color: rgba(248, 113, 113, 0.45); color: var(--red); }
+        @container capcard (max-width: 240px) {
+            .cap-providers {
+                display: none;
+            }
+        }
 
         .ratio-main {
             font-family: var(--mono);
@@ -390,16 +440,20 @@
 
         /* Storage Tier Rows */
         .tier-rows {
-            display: flex;
-            flex-direction: column;
-            gap: 6px;
+            display: grid;
+            grid-template-columns: max-content max-content minmax(44px, 1fr) max-content;
+            row-gap: 6px;
+            column-gap: 8px;
+            align-items: center;
         }
 
         .tier-row {
             display: grid;
-            grid-template-columns: 42px 96px minmax(0, 1fr) 58px;
+            grid-column: 1 / -1;
+            grid-template-columns: 42px 92px minmax(44px, 1fr) 74px;
+            grid-template-columns: subgrid;
             align-items: center;
-            gap: 7px;
+            column-gap: 8px;
         }
 
         .tier-name {
@@ -415,10 +469,9 @@
             font-family: var(--mono);
             font-size: 0.68rem;
             font-weight: 600;
+            font-variant-numeric: tabular-nums;
             color: var(--text);
             white-space: nowrap;
-            overflow: hidden;
-            text-overflow: ellipsis;
         }
 
         .tier-val span { color: var(--muted); font-weight: 500; }
@@ -507,7 +560,9 @@
         .tier-avail {
             font-family: var(--mono);
             font-size: 0.65rem;
+            font-variant-numeric: tabular-nums;
             color: var(--muted);
+            justify-self: end;
             text-align: right;
             white-space: nowrap;
         }
@@ -1442,9 +1497,15 @@
             .cap-pair-vals { font-size: 0.78rem; }
             .ratio-main { font-size: 0.78rem; }
 
+            .tier-rows {
+                grid-template-columns: max-content minmax(44px, 1fr) max-content;
+                column-gap: 7px;
+            }
+
             .tier-row {
-                grid-template-columns: 38px minmax(0, 1fr) 68px;
-                gap: 7px;
+                grid-template-columns: 38px minmax(44px, 1fr) 74px;
+                grid-template-columns: subgrid;
+                column-gap: 7px;
             }
 
             .tier-row .tier-val {
@@ -1553,21 +1614,22 @@
                     <span class="kpi-label"><span class="dot-sm" style="background: var(--cyan)"></span>CAPACITY</span>
                     <span class="pill pill-cyan" id="cap-slots-pill">-- / --</span>
                 </div>
-                <div class="cap-grid">
-                    <div class="cap-pair">
-                        <span class="cap-pair-title" style="color: var(--cyan)">VOD</span>
-                        <span class="cap-pair-vals" id="cap-vod-vals">0<span>↑</span> · 0<span>↓</span></span>
+                <div class="cap-main">
+                    <div class="cap-grid">
+                        <div class="cap-pair">
+                            <span class="cap-pair-title" style="color: var(--cyan)">VOD</span>
+                            <span class="cap-pair-vals" id="cap-vod-vals">0<span>↑</span> · 0<span>↓</span></span>
+                        </div>
+                        <div class="v-sep"></div>
+                        <div class="cap-pair">
+                            <span class="cap-pair-title" style="color: var(--emerald)">LIVE</span>
+                            <span class="cap-pair-vals" id="cap-live-vals">--<span>↑</span> · --<span>↓</span></span>
+                        </div>
                     </div>
-                    <div class="v-sep"></div>
-                    <div class="cap-pair">
-                        <span class="cap-pair-title" style="color: var(--emerald)">LIVE</span>
-                        <span class="cap-pair-vals" id="cap-live-vals">--<span>↑</span> · --<span>↓</span></span>
-                    </div>
+                    <div class="cap-providers" id="cap-provider-boxes" style="display: none;"></div>
                 </div>
                 <div class="kpi-foot">
-                    <div class="mini-chips" id="cap-provider-chips">
-                        <span class="mini-chip">Standalone</span>
-                    </div>
+                    <span class="cap-foot-meta" id="cap-foot-meta">Standalone</span>
                     <span class="chev">›</span>
                 </div>
             </button>
@@ -2345,8 +2407,9 @@
                 });
             });
 
+            const probeKeySet = new Set((data.probe_buffers || []).map(p => p.key));
             Object.keys(sMapByKey).forEach(k => {
-                if (usedKeys.has(k)) return;
+                if (usedKeys.has(k) || probeKeySet.has(k)) return;
                 const grpSessions = sMapByKey[k];
                 const first = grpSessions[0] || {};
                 const defaultBackend = (data.storage_backend || 'disk').toLowerCase();
@@ -2420,7 +2483,8 @@
             let liveDownText = '--';
             let slotsText = '-- / --';
             let slotsClass = 'pill pill-neutral';
-            let chipsHtml = '<span class="mini-chip">Standalone</span>';
+            let provBoxesHtml = '';
+            let capFootMeta = 'Standalone';
 
             const cap = data.provider_capacity;
             if (cap && cap.status === 'ok') {
@@ -2444,24 +2508,26 @@
                 }
 
                 const provs = Array.isArray(cap.providers) ? cap.providers : [];
-                if (provs.length > 0) {
-                    const shown = provs.slice(0, 2).map(p => {
+                if (provs.length > 1) {
+                    provBoxesHtml = provs.slice(0, 2).map(p => {
                         const pMax = (p.max_streams >= 999 || p.max_streams === 0) ? '∞' : p.max_streams;
                         const pAct = p.active_streams || 0;
                         const pAvail = p.available_streams || 0;
-                        let cls = 'mini-chip';
+                        let cls = 'cap-prov-box';
                         if (p.max_streams > 0 && p.max_streams < 999) {
                             if (pAvail <= 0 || pAct >= p.max_streams) cls += ' full';
                             else if (pAvail <= 1) cls += ' warn';
                         }
-                        return `<span class="${cls}">${escapeHtmlStr(p.account_name)} <b>${pAct}/${pMax}</b></span>`;
-                    });
-                    if (provs.length > 2) {
-                        shown.push(`<span class="mini-chip">+${provs.length - 2}</span>`);
-                    }
-                    chipsHtml = shown.join('');
+                        return `<div class="${cls}"><span class="cap-prov-name">${escapeHtmlStr(p.account_name)}</span><span class="cap-prov-count">${pAct}/${pMax}</span></div>`;
+                    }).join('');
+                    capFootMeta = provs.length > 2
+                        ? `${provs.length} providers · +${provs.length - 2} more`
+                        : `${provs.length} providers`;
+                } else if (provs.length === 1) {
+                    const profCount = Array.isArray(provs[0].profiles) ? provs[0].profiles.length : 0;
+                    capFootMeta = profCount > 1 ? `${profCount} account profiles` : 'Account pools';
                 } else {
-                    chipsHtml = `<span class="mini-chip">Free <b>${cap.total_available_streams ?? '--'}</b></span>`;
+                    capFootMeta = `Free ${cap.total_available_streams ?? '--'}`;
                 }
             }
 
@@ -2471,11 +2537,15 @@
             if (vodValsEl) vodValsEl.innerHTML = `${vodUp}<span>↑</span> · ${vodClients}<span>↓</span>`;
             const liveValsEl = document.getElementById('cap-live-vals');
             if (liveValsEl) liveValsEl.innerHTML = `${escapeHtmlStr(liveUpText)}<span>↑</span> · ${escapeHtmlStr(liveDownText)}<span>↓</span>`;
-            const chipsEl = document.getElementById('cap-provider-chips');
-            if (chipsEl && chipsEl._lastHtml !== chipsHtml) {
-                chipsEl._lastHtml = chipsHtml;
-                chipsEl.innerHTML = chipsHtml;
+            const provBoxesEl = document.getElementById('cap-provider-boxes');
+            if (provBoxesEl) {
+                provBoxesEl.style.display = provBoxesHtml ? 'flex' : 'none';
+                if (provBoxesEl._lastHtml !== provBoxesHtml) {
+                    provBoxesEl._lastHtml = provBoxesHtml;
+                    provBoxesEl.innerHTML = provBoxesHtml;
+                }
             }
+            setTextIfChanged(document.getElementById('cap-foot-meta'), capFootMeta);
 
             // 2. Cache Ratio Box
             const st = data.storage || {};
@@ -2573,7 +2643,7 @@
                 tmpResEl.style.width = tmpResW > 0 ? `${tmpResW.toFixed(1)}%` : '0%';
                 setClassIfChanged(tmpResEl, tmpLow ? 'tier-res danger' : 'tier-res');
             }
-            setTextIfChanged(document.getElementById('tier-avail-tmp'), `${formatCleanBytes(tmpAvail, tmpFrac)} fr`);
+            setTextIfChanged(document.getElementById('tier-avail-tmp'), `${formatCleanBytes(tmpAvail, tmpFrac)} free`);
 
             // DISK tier
             const diskRow = document.getElementById('tier-row-disk');
@@ -2642,7 +2712,7 @@
                         }
                     }
                     const dHeadroom = dMax > 0 ? Math.min(dAvail, Math.max(0, dMax - dUsed)) : dAvail;
-                    setTextIfChanged(document.getElementById('tier-avail-disk'), `${formatCleanBytes(dHeadroom, dFrac)} fr`);
+                    setTextIfChanged(document.getElementById('tier-avail-disk'), `${formatCleanBytes(dHeadroom, dFrac)} free`);
                 } else {
                     diskRow.style.display = 'none';
                 }
@@ -2672,7 +2742,7 @@
                         sFillEl.style.width = `${sPct.toFixed(1)}%`;
                         setClassIfChanged(sFillEl, `tier-fill ${sDanger ? 'danger' : (sWarn ? 'warn' : 's3')}`);
                     }
-                    setTextIfChanged(document.getElementById('tier-avail-s3'), sMax > 0 ? `${formatCleanBytes(Math.max(0, sMax - sUsed), sFrac)} fr` : '∞ fr');
+                    setTextIfChanged(document.getElementById('tier-avail-s3'), sMax > 0 ? `${formatCleanBytes(Math.max(0, sMax - sUsed), sFrac)} free` : '∞ free');
                 } else {
                     s3Row.style.display = 'none';
                 }

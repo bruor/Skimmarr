@@ -654,6 +654,7 @@ func collectDashboardSnapshot() dashboardSnapshot {
 
 	var activeFiles []dashboardFile
 	seenActiveKeys := make(map[string]bool)
+	probeFileKeys := make(map[string]bool)
 	var probeBuffers []dashboardProbeBuffer
 	liveBufByKey := make(map[string]*LiveBuffer)
 	var missingMetaURLs []string
@@ -717,6 +718,7 @@ func collectDashboardSnapshot() dashboardSnapshot {
 			}
 		}
 		if fileState.IsProbe {
+			probeFileKeys[fileState.Key] = true
 			ramBytes := int64(0)
 			if fileState.LiveBuffer != nil {
 				ramBytes = fileState.LiveBuffer.GetCurBytes()
@@ -779,6 +781,7 @@ func collectDashboardSnapshot() dashboardSnapshot {
 		// A file is drawn only if it has materialized on disk, is explicitly
 		// prehydrating/yielding, or is committing.
 		if isProbeFile {
+			probeFileKeys[fileState.Key] = true
 			fileState.Lock.Unlock()
 			continue
 		}
@@ -800,7 +803,7 @@ func collectDashboardSnapshot() dashboardSnapshot {
 		// Collect client playback positions for this file
 		var clientPositions []dashboardClientPos
 		for _, sess := range activeSessions {
-			if sess.Key == k {
+			if sess.Key == k && !sess.PendingProbe && !probeFileKeys[sess.Key] {
 				clientPositions = append(clientPositions, dashboardClientPos{
 					ID:         sess.ID,
 					Offset:     sess.Offset,
@@ -1009,9 +1012,17 @@ func collectDashboardSnapshot() dashboardSnapshot {
 		return compI > compJ
 	})
 
+	liveSessions := make([]ClientSession, 0, len(activeSessions))
+	for _, sess := range activeSessions {
+		if sess.PendingProbe || probeFileKeys[sess.Key] {
+			continue
+		}
+		liveSessions = append(liveSessions, sess)
+	}
+
 	// Sort active sessions by start time (oldest first)
-	sort.Slice(activeSessions, func(i, j int) bool {
-		return activeSessions[i].StartTime < activeSessions[j].StartTime
+	sort.Slice(liveSessions, func(i, j int) bool {
+		return liveSessions[i].StartTime < liveSessions[j].StartTime
 	})
 
 	var s3BufMgr *s3ReadBufferManager
@@ -1019,8 +1030,8 @@ func collectDashboardSnapshot() dashboardSnapshot {
 		s3BufMgr = s3b.readBuffers
 	}
 
-	dashSessions := make([]dashboardSession, 0, len(activeSessions))
-	for _, sess := range activeSessions {
+	dashSessions := make([]dashboardSession, 0, len(liveSessions))
+	for _, sess := range liveSessions {
 		sTitle, sMediaType := resolveMetadataForDashboard(sess.URL, &missingMetaURLs)
 		ds := dashboardSession{
 			ClientSession: sess,
@@ -1104,7 +1115,7 @@ func collectDashboardSnapshot() dashboardSnapshot {
 	}
 
 	activeVODClients := 0
-	for _, sess := range activeSessions {
+	for _, sess := range liveSessions {
 		if sess.ActiveConns > 0 {
 			activeVODClients++
 		}

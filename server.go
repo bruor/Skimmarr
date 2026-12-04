@@ -289,50 +289,68 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 					startOffset = parseRangeStart(r.Header.Get("Range"))
 				}
 
+				minThreshold := int64(5 * 1024 * 1024)
+				if GlobalConfig != nil {
+					minThreshold = GlobalConfig.GetMinReadThresholdBytes()
+				}
+				skipSessionReg := r.Method == http.MethodHead || (hasBounded && (rangeEnd-rangeStart+1) <= s3ProbeMaxBytes && totalSize > s3ProbeMaxBytes)
+
 				fallbackTier := hitTier
 				if fallbackTier == "" && GlobalStorage != nil && GlobalStorage.Type() == "s3" {
 					fallbackTier = TierS3
 				}
 				cacheSource := string(resolveReaderTier(reader, fallbackTier))
-				conn := &ClientConnection{
-					ID:             connID,
-					Key:            cacheFileName,
-					URL:            targetURL,
-					RemoteAddr:     remoteAddr,
-					UserAgent:      userAgent,
-					Username:       username,
-					Offset:         startOffset,
-					StartOffset:    startOffset,
-					TotalSize:      totalSize,
-					StartTime:      time.Now().Unix(),
-					InCache:        true,
-					CacheSource:    cacheSource,
-					ReadSource:     cacheSource,
-					StarvingOffset: -1,
+
+				var hitGraduated atomic.Bool
+				var hitGraduateOnce sync.Once
+				if !skipSessionReg {
+					conn := &ClientConnection{
+						ID:             connID,
+						Key:            cacheFileName,
+						URL:            targetURL,
+						RemoteAddr:     remoteAddr,
+						UserAgent:      userAgent,
+						Username:       username,
+						Offset:         startOffset,
+						StartOffset:    startOffset,
+						TotalSize:      totalSize,
+						StartTime:      time.Now().Unix(),
+						InCache:        true,
+						CacheSource:    cacheSource,
+						ReadSource:     cacheSource,
+						StarvingOffset: -1,
+						PendingProbe:   totalSize > minThreshold,
+					}
+					GlobalRegistry.RegisterConnection(connID, conn)
+					defer func() {
+						GlobalRegistry.UnregisterConnectionWithProbe(connID, totalSize > minThreshold && !hitGraduated.Load())
+					}()
 				}
-				GlobalRegistry.RegisterConnection(connID, conn)
-				defer GlobalRegistry.UnregisterConnection(connID)
 
 				// Wrap file in a tracking reader to monitor read offsets
 				var hitPrehydrateOnce sync.Once
 				var hitTotalRead int64
-				minThreshold := int64(5 * 1024 * 1024)
-				if GlobalConfig != nil {
-					minThreshold = GlobalConfig.GetMinReadThresholdBytes()
-				}
 				fileSize := totalSize
 
 				tracker := &trackingReader{
 					reader:            reader,
 					lastEvictedOffset: startOffset,
 					onRead: func(off int64, n int) {
-						GlobalRegistry.UpdateConnectionOffset(connID, off+int64(n))
+						if !skipSessionReg {
+							GlobalRegistry.UpdateConnectionOffset(connID, off+int64(n))
+						}
 						if r.Method != http.MethodHead && n > 0 {
 							if idx := getGlobalCacheIndex(); idx != nil {
 								idx.RecordCacheHitServeBytes(cacheFileName, cacheSource, int64(n))
 							}
 							newRead := atomic.AddInt64(&hitTotalRead, int64(n))
 							if newRead >= minThreshold || (fileSize > 0 && newRead >= fileSize) {
+								hitGraduated.Store(true)
+								hitGraduateOnce.Do(func() {
+									if !skipSessionReg {
+										GlobalRegistry.MarkConnectionGraduated(connID)
+									}
+								})
 								hitPrehydrateOnce.Do(func() {
 									if idx := getGlobalCacheIndex(); idx != nil {
 										idx.RecordAccessForTier(cacheFileName, targetURL, fileSize, cacheSource)

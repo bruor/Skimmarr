@@ -676,12 +676,26 @@ func TestSlotArbiterBlindStandaloneReactivePreemption(t *testing.T) {
 
 	payload := bytes.Repeat([]byte("A"), 1024)
 	var probeAttempts atomic.Int32
+	var capMu sync.Mutex
+	var capturedLiveFS *FileCacheState
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		probeAttempts.Add(1)
 		rng := r.Header.Get("Range")
 		if !p4Canceled.Load() {
 			http.Error(w, "connection limit reached", http.StatusServiceUnavailable)
 			return
+		}
+		if rng != "bytes=0-0" {
+			GlobalRegistry.Lock.RLock()
+			for _, fs := range GlobalRegistry.Files {
+				if fs != nil && fs.Key != p4FS.Key {
+					capMu.Lock()
+					capturedLiveFS = fs
+					capMu.Unlock()
+					break
+				}
+			}
+			GlobalRegistry.Lock.RUnlock()
 		}
 		w.Header().Set("Content-Type", "video/mp4")
 		w.Header().Set("ETag", "\"ok-etag\"")
@@ -726,17 +740,22 @@ func TestSlotArbiterBlindStandaloneReactivePreemption(t *testing.T) {
 		t.Fatalf("Expected full 1024-byte payload after reactive preemption, got %d bytes", rec.Body.Len())
 	}
 
-	// Clean up any coordinator started by handleMediaStream before TempDir removal
+	// Collect any live FileCacheState (both captured pointer and registry entries) so we wait even if commit already removed it from Files
+	seenFS := make(map[*FileCacheState]bool)
+	capMu.Lock()
+	if capturedLiveFS != nil {
+		seenFS[capturedLiveFS] = true
+	}
+	capMu.Unlock()
 	GlobalRegistry.Lock.RLock()
-	var toStop []*FileCacheState
 	for _, fs := range GlobalRegistry.Files {
 		if fs != nil && fs.Key != p4FS.Key {
-			toStop = append(toStop, fs)
+			seenFS[fs] = true
 		}
 	}
 	GlobalRegistry.Lock.RUnlock()
 	// Wait for coordinator/commit goroutines started by handleMediaStream to finish before cleanup restores globals
-	for _, fs := range toStop {
+	for fs := range seenFS {
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
 			fs.Lock.Lock()

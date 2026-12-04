@@ -37,6 +37,8 @@ type CacheReader struct {
 	totalBytesRead   int64
 	maxReadOffset    int64
 	chainTouchedOnce sync.Once
+	graduatedOnce    sync.Once
+	graduated        atomic.Bool
 }
 
 func NewCacheReader(ctx context.Context, state *FileCacheState, req *http.Request) *CacheReader {
@@ -76,6 +78,7 @@ func NewCacheReader(ctx context.Context, state *FileCacheState, req *http.Reques
 	}
 
 	isCompleted := state.RangeSet.IsComplete(state.TotalSize)
+	pendingProbe := !isCompleted && !state.DiskMaterialized
 
 	// Copy necessary state fields and release state.Lock before invoking GlobalRegistry.RegisterConnection
 	// to avoid a deadlock due to lock inversion with GlobalRegistry.Lock.
@@ -107,6 +110,7 @@ func NewCacheReader(ctx context.Context, state *FileCacheState, req *http.Reques
 		InCache:        isCompleted,
 		CacheSource:    cacheSource,
 		StarvingOffset: -1,
+		PendingProbe:   pendingProbe,
 	}
 	GlobalRegistry.RegisterConnection(clientID, conn)
 
@@ -287,6 +291,12 @@ func (r *CacheReader) recordRead(off int64, n int) {
 	isTailSeek := r.state != nil && r.state.TotalSize > 0 && off >= (r.state.TotalSize-2*1024*1024)
 	isWholeFile := r.state != nil && r.state.TotalSize > 0 && totalRead >= r.state.TotalSize
 	if totalRead >= minThreshold || (off >= minThreshold && !isTailSeek) || isWholeFile {
+		r.graduatedOnce.Do(func() {
+			r.graduated.Store(true)
+			if GlobalRegistry != nil {
+				GlobalRegistry.MarkConnectionGraduated(r.clientID)
+			}
+		})
 		if r.state != nil && !r.state.IsDiskMaterialized() && !r.state.RangeSet.IsComplete(r.state.TotalSize) {
 			cm := r.state.GetChunkManager()
 			if cm == nil || !cm.IsRecomposed() {
@@ -427,7 +437,8 @@ func (r *CacheReader) Close() error {
 	r.state.Lock.Unlock()
 
 	GlobalRegistry.UpdateConnectionStarvation(r.clientID, -1)
-	GlobalRegistry.UnregisterConnection(r.clientID)
+	isProbeSession := isProbe || (!isCompleted && !isDiskMat && totalRead < minThreshold && !r.graduated.Load())
+	GlobalRegistry.UnregisterConnectionWithProbe(r.clientID, isProbeSession)
 
 	if isProbe && remainingClients == 0 {
 		log.Printf("[Reader] Client %s closed probe (%d bytes read). Retaining in-memory probe buffer for %s (status: Probed (Idle))", r.clientID, totalRead, r.state.Key)
