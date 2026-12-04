@@ -1,5 +1,6 @@
 import importlib
 import sys
+import uuid
 import logging
 import time
 import random
@@ -560,9 +561,152 @@ def provider_capacity_view(request):
     return JsonResponse(data, status=200)
 
 
+def _valid_uuid_subset(raw_ids: list) -> list:
+    valid = []
+    for item in raw_ids:
+        try:
+            uuid.UUID(str(item))
+            valid.append(item)
+        except Exception:
+            continue
+    return valid
+
+
+def get_vod_metadata(items: list) -> dict:
+    """Resolve movie and episode titles by UUID from Dispatcharr's VOD catalog."""
+    movie_ids = []
+    episode_ids = []
+    seen = set()
+
+    for raw in items or []:
+        if not isinstance(raw, str) or ":" not in raw:
+            continue
+        c_type, raw_id = raw.split(":", 1)
+        c_type = c_type.strip().lower()
+        norm_id = raw_id.strip().lower()
+        if c_type not in ("movie", "episode") or not norm_id:
+            continue
+        key = f"{c_type}:{norm_id}"
+        if key in seen:
+            continue
+        seen.add(key)
+        if c_type == "movie":
+            movie_ids.append(norm_id)
+        else:
+            episode_ids.append(norm_id)
+        if len(seen) >= 100:
+            break
+
+    resolved = {}
+    if not movie_ids and not episode_ids:
+        return {"status": "ok", "items": resolved}
+
+    try:
+        vod_models = importlib.import_module("apps.vod.models")
+    except Exception as exc:
+        _skimmarr_log("verbose", logging.WARNING, f"Could not import apps.vod.models for vod-metadata: {exc}")
+        return {"status": "ok", "items": resolved}
+
+    Movie = getattr(vod_models, "Movie", None)
+    Episode = getattr(vod_models, "Episode", None)
+
+    if Movie is not None and movie_ids:
+        movies = []
+        try:
+            movies = list(Movie.objects.filter(uuid__in=movie_ids))
+        except Exception:
+            valid_movies = _valid_uuid_subset(movie_ids)
+            if valid_movies:
+                try:
+                    movies = list(Movie.objects.filter(uuid__in=valid_movies))
+                except Exception:
+                    movies = []
+        for m in movies:
+            m_uuid = str(getattr(m, "uuid", "") or "").strip().lower()
+            name = str(getattr(m, "name", "") or "").strip()
+            if not m_uuid or not name:
+                continue
+            year = getattr(m, "year", None)
+            title = f"{name} ({year})" if (year and f"({year})" not in name) else name
+            entry = {
+                "title": title,
+                "media_type": "movie",
+            }
+            if year:
+                try:
+                    entry["year"] = int(year)
+                except (TypeError, ValueError):
+                    pass
+            resolved[f"movie:{m_uuid}"] = entry
+
+    if Episode is not None and episode_ids:
+        episodes = []
+        try:
+            episodes = list(Episode.objects.select_related("series").filter(uuid__in=episode_ids))
+        except Exception:
+            valid_eps = _valid_uuid_subset(episode_ids)
+            if valid_eps:
+                try:
+                    episodes = list(Episode.objects.select_related("series").filter(uuid__in=valid_eps))
+                except Exception:
+                    episodes = []
+        for ep in episodes:
+            ep_uuid = str(getattr(ep, "uuid", "") or "").strip().lower()
+            if not ep_uuid:
+                continue
+            ep_name = str(getattr(ep, "name", "") or "").strip()
+            series = getattr(ep, "series", None)
+            series_name = str(getattr(series, "name", "") or "").strip() if series is not None else ""
+            s_num = getattr(ep, "season_number", None)
+            e_num = getattr(ep, "episode_number", None)
+
+            if series_name and s_num is not None and e_num is not None:
+                try:
+                    title = f"{series_name} · S{int(s_num):02d}E{int(e_num):02d}"
+                except (TypeError, ValueError):
+                    title = f"{series_name} · {ep_name}" if ep_name else series_name
+            elif series_name and ep_name:
+                title = f"{series_name} · {ep_name}"
+            else:
+                title = ep_name or series_name
+
+            if not title:
+                continue
+            entry = {
+                "title": title,
+                "media_type": "series",
+            }
+            if series_name:
+                entry["series_name"] = series_name
+            if ep_name:
+                entry["episode_name"] = ep_name
+            if s_num is not None:
+                try:
+                    entry["season_number"] = int(s_num)
+                except (TypeError, ValueError):
+                    pass
+            if e_num is not None:
+                try:
+                    entry["episode_number"] = int(e_num)
+                except (TypeError, ValueError):
+                    pass
+            resolved[f"episode:{ep_uuid}"] = entry
+
+    return {"status": "ok", "items": resolved}
+
+
+def vod_metadata_view(request):
+    """Django view resolving batch VOD titles by movie/episode UUID."""
+    raw_items = ""
+    if hasattr(request, "GET") and hasattr(request.GET, "get"):
+        raw_items = request.GET.get("items", "") or ""
+    items = [p.strip() for p in str(raw_items).split(",") if p.strip()]
+    return JsonResponse(get_vod_metadata(items), status=200)
+
+
 class Plugin:
     name = "Skimmarr"
-    version = "1.0.2"
+    version = "1.0.3"
     description = "Intercepts Xtream Codes (XC) VOD playback requests and redirects players to Skimmarr using canonical Dispatcharr playback URLs."
     author = "bruor"
     help_url = "https://github.com/bruor/Skimmarr"
@@ -1248,24 +1392,28 @@ class Plugin:
 
             logger.info("[Skimmarr] get_user_active_connections successfully wrapped.")
 
-        # Dynamically inject /plugins/skimmarr/provider-capacity route into dispatcharr.urls
+        # Dynamically inject /plugins/skimmarr/* routes into dispatcharr.urls
         try:
             urls_mod = self._import_module("dispatcharr.urls")
             if urls_mod is not None and hasattr(urls_mod, "urlpatterns"):
-                route_name = "skimmarr_provider_capacity"
-                already_installed = any(
-                    getattr(p, "name", None) == route_name
-                    or (hasattr(p, "pattern") and "plugins/skimmarr/provider-capacity" in str(p.pattern))
-                    for p in urls_mod.urlpatterns
-                )
-                if not already_installed:
-                    urls_mod.urlpatterns.insert(
-                        0,
-                        path("plugins/skimmarr/provider-capacity", provider_capacity_view, name=route_name),
+                injected_routes = [
+                    ("skimmarr_provider_capacity", "plugins/skimmarr/provider-capacity", provider_capacity_view),
+                    ("skimmarr_vod_metadata", "plugins/skimmarr/vod-metadata", vod_metadata_view),
+                ]
+                for route_name, route_pattern, route_view in injected_routes:
+                    already_installed = any(
+                        getattr(p, "name", None) == route_name
+                        or (hasattr(p, "pattern") and route_pattern in str(p.pattern))
+                        for p in urls_mod.urlpatterns
                     )
-                    logger.info("[Skimmarr] Successfully inserted /plugins/skimmarr/provider-capacity into dispatcharr.urls.")
+                    if not already_installed:
+                        urls_mod.urlpatterns.insert(
+                            0,
+                            path(route_pattern, route_view, name=route_name),
+                        )
+                        logger.info(f"[Skimmarr] Successfully inserted /{route_pattern} into dispatcharr.urls.")
         except Exception as e:
-            logger.warning(f"[Skimmarr] Could not inject provider-capacity route into dispatcharr.urls: {e}")
+            logger.warning(f"[Skimmarr] Could not inject plugin routes into dispatcharr.urls: {e}")
 
     def stop(self, context=None):
         """
@@ -1297,16 +1445,22 @@ class Plugin:
                 elif orig_conns is not None and getattr(getattr(mod, "get_user_active_connections", None), "_is_skimmarr_patched", False):
                     mod.get_user_active_connections = orig_conns
 
-        # Clean up injected provider-capacity route in place so cached URLResolver lists see the removal
+        # Clean up injected plugin routes in place so cached URLResolver lists see the removal
         try:
             urls_mod = sys.modules.get("dispatcharr.urls")
             if urls_mod is not None and hasattr(urls_mod, "urlpatterns"):
                 urls_mod.urlpatterns[:] = [
                     p for p in urls_mod.urlpatterns
-                    if getattr(p, "name", None) != "skimmarr_provider_capacity"
-                    and not (hasattr(p, "pattern") and "plugins/skimmarr/provider-capacity" in str(p.pattern))
+                    if getattr(p, "name", None) not in ("skimmarr_provider_capacity", "skimmarr_vod_metadata")
+                    and not (
+                        hasattr(p, "pattern")
+                        and (
+                            "plugins/skimmarr/provider-capacity" in str(p.pattern)
+                            or "plugins/skimmarr/vod-metadata" in str(p.pattern)
+                        )
+                    )
                 ]
-                _skimmarr_log("minimal", logging.INFO, "Removed provider-capacity route from dispatcharr.urls.", context_logger=ctx_logger)
+                _skimmarr_log("minimal", logging.INFO, "Removed Skimmarr plugin routes from dispatcharr.urls.", context_logger=ctx_logger)
         except Exception:
             pass
 

@@ -555,11 +555,12 @@ func (r *CacheReader) finalizeCache() {
 }
 
 type readAttemptResult struct {
-	n         int
-	retry     bool
-	synthetic bool // true for dead-zone zero-fill synthesis
-	inCache   bool // true when served from sealed/recomposed persistent cache object
-	err       error
+	n          int
+	retry      bool
+	synthetic  bool // true for dead-zone zero-fill synthesis
+	inCache    bool // true when served from sealed/recomposed persistent cache object
+	readSource string
+	err        error
 }
 
 func (r *CacheReader) ReadAt(p []byte, off int64) (int, error) {
@@ -583,6 +584,9 @@ func (r *CacheReader) ReadAt(p []byte, off int64) (int, error) {
 				if !res.synthetic {
 					r.recordRead(off, res.n)
 					GlobalRegistry.UpdateConnectionOffset(r.clientID, off+int64(res.n))
+					if res.readSource != "" {
+						GlobalRegistry.UpdateConnectionReadSource(r.clientID, res.readSource)
+					}
 					if res.inCache || (r.state != nil && r.state.RangeSet.IsComplete(r.state.TotalSize)) {
 						GlobalRegistry.SetConnectionInCache(r.clientID, true)
 					}
@@ -742,7 +746,7 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 					memN += diskN
 				}
 			}
-			return readAttemptResult{n: memN}
+			return readAttemptResult{n: memN, readSource: "ram"}
 		}
 	}
 
@@ -763,7 +767,7 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 			if err == nil {
 				s3N, rerr := s3Reader.ReadAt(p[:toRead], off)
 				if s3N > 0 {
-					return readAttemptResult{n: s3N, inCache: true}
+					return readAttemptResult{n: s3N, inCache: true, readSource: "s3"}
 				}
 				if rerr != nil {
 					return readAttemptResult{err: rerr}
@@ -789,7 +793,7 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 					var n int
 					n, err = cb.ReadFullAt(r.ctx, p[:readLen], off, 0)
 					if n > 0 {
-						return readAttemptResult{n: n}
+						return readAttemptResult{n: n, readSource: "s3"}
 					}
 				} else {
 					err = errS3SpanUnavailable
@@ -802,7 +806,7 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 				if s3Err == nil {
 					s3N, rerr := s3Reader.ReadAt(p[:toRead], off)
 					if s3N > 0 {
-						return readAttemptResult{n: s3N, inCache: true}
+						return readAttemptResult{n: s3N, inCache: true, readSource: "s3"}
 					}
 					if rerr != nil {
 						s3Err = rerr
@@ -845,7 +849,7 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 						readN, rerr := io.ReadFull(rc, p[:readLen])
 						_ = rc.Close()
 						if (rerr == nil || rerr == io.EOF || rerr == io.ErrUnexpectedEOF) && readN > 0 {
-							return readAttemptResult{n: readN}
+							return readAttemptResult{n: readN, readSource: "disk"}
 						}
 						if !(r.state.Path != "" && FileExists(r.state.Path)) {
 							if r.ctx.Err() == nil {
@@ -924,6 +928,10 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 		}
 	}
 	servedInCache := false
+	readSource := "disk"
+	if fromPart && (cm != nil || tier != TierDisk) {
+		readSource = "tmp"
+	}
 	if cm != nil && fromPart && cm.ChunkSize() > 0 && anyUploaded {
 		chunkSize := cm.ChunkSize()
 		chunkStart := int64(startChunk) * chunkSize
@@ -937,6 +945,11 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 			_ = rc.Close()
 			if (rerr == nil || rerr == io.EOF || rerr == io.ErrUnexpectedEOF) && readN > 0 {
 				n, err = readN, nil
+				if tier == TierS3 {
+					readSource = "s3"
+				} else {
+					readSource = "disk"
+				}
 			} else if rerr != nil {
 				if r.ctx.Err() == nil {
 					if tier == TierS3 {
@@ -954,6 +967,7 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 				n, err = s3Reader.ReadAt(p[:readLen], off)
 				if n > 0 {
 					servedInCache = true
+					readSource = "s3"
 				}
 			} else if r.ctx.Err() == nil {
 				RecordS3Failure(cerr)
@@ -965,6 +979,7 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 			}
 		} else if f2, stillFromPart, fErr := r.getFileWithOrigin(); fErr == nil && !stillFromPart {
 			n, err = f2.ReadAt(p[:readLen], off)
+			readSource = "disk"
 		} else if r.ctx.Err() == nil {
 			RecordNASFailure(cerr)
 			cm.InvalidateUploadedChunk(startChunk)
@@ -984,7 +999,7 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 			}
 		}
 	}
-	return readAttemptResult{n: n, inCache: servedInCache, err: err}
+	return readAttemptResult{n: n, inCache: servedInCache, readSource: readSource, err: err}
 }
 
 func (r *CacheReader) Read(p []byte) (int, error) {

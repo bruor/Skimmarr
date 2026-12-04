@@ -1136,6 +1136,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
             self.plugin._inject_hooks()
             route_names = [getattr(p, "name", None) for p in mock_urls_mod.urlpatterns]
             self.assertIn("skimmarr_provider_capacity", route_names)
+            self.assertIn("skimmarr_vod_metadata", route_names)
 
             # Test stop cleans it up in place without rebinding urlpatterns
             urlpatterns_id = id(mock_urls_mod.urlpatterns)
@@ -1143,6 +1144,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
             self.assertEqual(id(mock_urls_mod.urlpatterns), urlpatterns_id)
             route_names_after = [getattr(p, "name", None) for p in mock_urls_mod.urlpatterns]
             self.assertNotIn("skimmarr_provider_capacity", route_names_after)
+            self.assertNotIn("skimmarr_vod_metadata", route_names_after)
 
     def test_plugin_manifest_v2_and_version_sync(self):
         """Verify plugin.json declares manifest_version=2, required capabilities, and matches Plugin.version."""
@@ -1526,6 +1528,71 @@ class TestSkimmarrPlugin(unittest.TestCase):
             req_remote.headers = {}
             req_remote.META = {"REMOTE_ADDR": "192.168.1.100"}
             self.assertEqual(resolve(req_remote), "192.168.1.100")
+
+    def test_vod_metadata_view_resolves_movies_and_episodes(self):
+        """Verify vod-metadata endpoint formats movies and series episodes cleanly by UUID."""
+        mock_vod_models = types.ModuleType("apps.vod.models")
+        movie_row = types.SimpleNamespace(
+            uuid="11111111-1111-1111-1111-111111111111",
+            name="Dune: Part Two",
+            year=2024,
+        )
+        movie_no_year = types.SimpleNamespace(
+            uuid="22222222-2222-2222-2222-222222222222",
+            name="Untitled Preview",
+            year=None,
+        )
+        movie_dup_year = types.SimpleNamespace(
+            uuid="44444444-4444-4444-4444-444444444444",
+            name="Furiosa (2024)",
+            year=2024,
+        )
+        ep_row = types.SimpleNamespace(
+            uuid="33333333-3333-3333-3333-333333333333",
+            name="The We We Are",
+            season_number=1,
+            episode_number=9,
+            series=types.SimpleNamespace(name="Severance"),
+        )
+
+        mock_movie_mgr = MagicMock()
+        mock_movie_mgr.filter.return_value = [movie_row, movie_no_year, movie_dup_year]
+        mock_ep_qs = MagicMock()
+        mock_ep_qs.filter.return_value = [ep_row]
+        mock_ep_mgr = MagicMock()
+        mock_ep_mgr.select_related.return_value = mock_ep_qs
+
+        mock_vod_models.Movie = types.SimpleNamespace(objects=mock_movie_mgr)
+        mock_vod_models.Episode = types.SimpleNamespace(objects=mock_ep_mgr)
+
+        req = MagicMock()
+        req.GET = {
+            "items": (
+                "movie:11111111-1111-1111-1111-111111111111,"
+                "movie:22222222-2222-2222-2222-222222222222,"
+                "movie:44444444-4444-4444-4444-444444444444,"
+                "episode:33333333-3333-3333-3333-333333333333,"
+                "invalid:999,"
+                "movie:"
+            )
+        }
+
+        with patch.dict(sys.modules, {"apps.vod.models": mock_vod_models}):
+            resp = self.plugin_mod.vod_metadata_view(req)
+
+        self.assertEqual(resp.status_code, 200)
+        raw_content = resp.content.decode("utf-8") if isinstance(resp.content, bytes) else resp.content
+        payload = json.loads(raw_content)
+        self.assertEqual(payload["status"], "ok")
+        items = payload["items"]
+        self.assertEqual(items["movie:11111111-1111-1111-1111-111111111111"]["title"], "Dune: Part Two (2024)")
+        self.assertEqual(items["movie:11111111-1111-1111-1111-111111111111"]["media_type"], "movie")
+        self.assertEqual(items["movie:22222222-2222-2222-2222-222222222222"]["title"], "Untitled Preview")
+        self.assertEqual(items["movie:44444444-4444-4444-4444-444444444444"]["title"], "Furiosa (2024)")
+        self.assertEqual(items["episode:33333333-3333-3333-3333-333333333333"]["title"], "Severance · S01E09")
+        self.assertEqual(items["episode:33333333-3333-3333-3333-333333333333"]["media_type"], "series")
+        self.assertEqual(items["episode:33333333-3333-3333-3333-333333333333"]["season_number"], 1)
+        self.assertEqual(items["episode:33333333-3333-3333-3333-333333333333"]["episode_number"], 9)
 
 
 if __name__ == "__main__":

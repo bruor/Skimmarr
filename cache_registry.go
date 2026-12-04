@@ -39,6 +39,7 @@ type ClientConnection struct {
 	StartTime      int64  `json:"start_time"` // Unix timestamp
 	InCache        bool   `json:"in_cache"`
 	CacheSource    string `json:"cache_source,omitempty"`
+	ReadSource     string `json:"read_source,omitempty"`
 	StarvingOffset int64  `json:"starving_offset"` // -1 if not starving
 }
 
@@ -56,6 +57,7 @@ type ClientSession struct {
 	LastActive     time.Time                   `json:"last_active"`
 	InCache        bool                        `json:"in_cache"`
 	CacheSource    string                      `json:"cache_source,omitempty"`
+	ReadSource     string                      `json:"read_source,omitempty"`
 	StarvingOffset int64                       `json:"starving_offset"` // -1 if not starving
 	ActiveConns    int                         `json:"active_conns"`
 	Conns          map[string]*SessionConnInfo `json:"-"`
@@ -99,6 +101,9 @@ type FileCacheState struct {
 	DownloadSpeed        int64
 	AvgDownloadSpeed     int64
 	SmoothDownloadSpeed  float64
+	speedWindow          [3]int64
+	speedWindowIdx       int
+	speedWindowCount     int
 	ZeroSpeedSec         int
 	UpstreamStatus       string
 	UpstreamUserAgent    string
@@ -1373,17 +1378,10 @@ func (r *CacheRegistry) tickSpeedMonitor() {
 		var maxSpeedCandidate int64
 		for _, fileState := range files {
 			fileState.Lock.Lock()
-			instantSpeed := float64(atomic.SwapInt64(&fileState.BytesDownloadedSec, 0))
+			instantBytes := atomic.SwapInt64(&fileState.BytesDownloadedSec, 0)
+			instantSpeed := float64(instantBytes)
 
-			// Fast-Snap Speed Engine: instant drop to 0 and instant jump on start
-			if instantSpeed == 0 {
-				fileState.SmoothDownloadSpeed = 0
-			} else if fileState.SmoothDownloadSpeed == 0 {
-				fileState.SmoothDownloadSpeed = instantSpeed
-			} else {
-				fileState.SmoothDownloadSpeed = (0.5 * instantSpeed) + (0.5 * fileState.SmoothDownloadSpeed)
-			}
-			fileState.DownloadSpeed = int64(fileState.SmoothDownloadSpeed)
+			fileState.recordSpeedTickLocked(instantBytes)
 
 			if fileState.DownloadSpeed > maxSpeedCandidate {
 				maxSpeedCandidate = fileState.DownloadSpeed
@@ -1430,6 +1428,38 @@ func (r *CacheRegistry) tickSpeedMonitor() {
 	if shouldBroadcast && GlobalLogBroker != nil {
 		go GlobalLogBroker.BroadcastStateUpdate()
 	}
+}
+
+func (s *FileCacheState) recordSpeedTickLocked(instantBytes int64) int64 {
+	if !s.WriterActive {
+		s.speedWindow = [3]int64{}
+		s.speedWindowIdx = 0
+		s.speedWindowCount = 0
+		s.SmoothDownloadSpeed = 0
+		s.DownloadSpeed = 0
+		return 0
+	}
+
+	s.speedWindow[s.speedWindowIdx] = instantBytes
+	s.speedWindowIdx = (s.speedWindowIdx + 1) % len(s.speedWindow)
+	if s.speedWindowCount < len(s.speedWindow) {
+		s.speedWindowCount++
+	}
+
+	var sum int64
+	for i := 0; i < s.speedWindowCount; i++ {
+		sum += s.speedWindow[i]
+	}
+	if sum == 0 {
+		s.SmoothDownloadSpeed = 0
+		s.DownloadSpeed = 0
+		return 0
+	}
+
+	avg := float64(sum) / float64(s.speedWindowCount)
+	s.SmoothDownloadSpeed = avg
+	s.DownloadSpeed = int64(avg)
+	return s.DownloadSpeed
 }
 
 func getIPOnly(addr string) string {
@@ -1547,6 +1577,9 @@ func (r *CacheRegistry) RegisterConnection(connID string, conn *ClientConnection
 		matchedSession.ActiveConns = len(matchedSession.Conns)
 		matchedSession.LastActive = time.Now()
 		matchedSession.Username = conn.Username
+		if conn.ReadSource != "" {
+			matchedSession.ReadSource = conn.ReadSource
+		}
 
 		isNearEOF := conn.TotalSize > 15*1024*1024 && conn.Offset >= conn.TotalSize-10*1024*1024
 		wasNotPreceded := matchedSession.MaxOffset < conn.TotalSize-15*1024*1024
@@ -1593,6 +1626,7 @@ func (r *CacheRegistry) RegisterConnection(connID string, conn *ClientConnection
 			LastActive:     time.Now(),
 			InCache:        conn.InCache,
 			CacheSource:    conn.CacheSource,
+			ReadSource:     conn.ReadSource,
 			StarvingOffset: conn.StarvingOffset,
 			ActiveConns:    1,
 			Conns: map[string]*SessionConnInfo{
@@ -1707,6 +1741,40 @@ func (r *CacheRegistry) UpdateConnectionStarvation(connID string, starvingOffset
 				for _, session := range r.Sessions {
 					if _, exists := session.Conns[connID]; exists {
 						session.StarvingOffset = starvingOffset
+						session.LastActive = time.Now()
+						break
+					}
+				}
+			}
+		}
+	}
+}
+
+func (r *CacheRegistry) UpdateConnectionReadSource(connID, source string) {
+	if r == nil || connID == "" || source == "" {
+		return
+	}
+	r.Lock.RLock()
+	if r.Connections == nil {
+		r.Lock.RUnlock()
+		return
+	}
+	conn, ok := r.Connections[connID]
+	if !ok || conn.ReadSource == source {
+		r.Lock.RUnlock()
+		return
+	}
+	r.Lock.RUnlock()
+
+	r.Lock.Lock()
+	defer r.Lock.Unlock()
+	if r.Connections != nil {
+		if conn, ok := r.Connections[connID]; ok {
+			conn.ReadSource = source
+			if r.Sessions != nil {
+				for _, session := range r.Sessions {
+					if _, exists := session.Conns[connID]; exists {
+						session.ReadSource = source
 						session.LastActive = time.Now()
 						break
 					}

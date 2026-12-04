@@ -446,6 +446,8 @@ type dashboardWorker struct {
 type dashboardFile struct {
 	Key                  string               `json:"key"`
 	URL                  string               `json:"url"`
+	Title                string               `json:"title,omitempty"`
+	MediaType            string               `json:"media_type,omitempty"`
 	TotalSize            int64                `json:"total_size"`
 	Ranges               [][]int64            `json:"ranges"`
 	DownloadedBytes      int64                `json:"downloaded_bytes"`
@@ -486,11 +488,36 @@ type dashboardFile struct {
 type dashboardProbeBuffer struct {
 	Key            string   `json:"key"`
 	URL            string   `json:"url"`
+	Title          string   `json:"title,omitempty"`
+	MediaType      string   `json:"media_type,omitempty"`
 	TotalSize      int64    `json:"total_size"`
 	RAMBytes       int64    `json:"ram_bytes"`
 	UpstreamStatus string   `json:"upstream_status"`
 	IdleSeconds    int      `json:"idle_seconds"`
 	NextURLs       []string `json:"next_urls,omitempty"`
+}
+
+type dashboardQueuedPrehydration struct {
+	Key       string   `json:"key"`
+	URL       string   `json:"url"`
+	Title     string   `json:"title,omitempty"`
+	MediaType string   `json:"media_type,omitempty"`
+	NextURLs  []string `json:"next_urls,omitempty"`
+	NotBefore int64    `json:"not_before,omitempty"`
+	Attempts  int      `json:"probe_attempts,omitempty"`
+}
+
+type dashboardSession struct {
+	ClientSession
+	Title               string `json:"title,omitempty"`
+	MediaType           string `json:"media_type,omitempty"`
+	BufferKind          string `json:"buffer_kind,omitempty"`
+	BufferLookbackBytes int64  `json:"buffer_lookback_bytes,omitempty"`
+	BufferAheadBytes    int64  `json:"buffer_ahead_bytes,omitempty"`
+	BufferBytes         int64  `json:"buffer_bytes,omitempty"`
+	BufferCapacityBytes int64  `json:"buffer_capacity_bytes,omitempty"`
+	BufferLookbackCap   int64  `json:"buffer_lookback_cap_bytes,omitempty"`
+	BufferAheadCap      int64  `json:"buffer_ahead_cap_bytes,omitempty"`
 }
 
 type dashboardStorageInfo struct {
@@ -540,10 +567,11 @@ type dashboardSnapshot struct {
 	MaxObservedSpeed  int64                  `json:"max_observed_speed"`
 	DiskFreeBytes     uint64                 `json:"disk_free_bytes"`
 	MinDiskFreeBytes  int64                  `json:"min_disk_free_bytes"`
-	Storage           dashboardStorageInfo   `json:"storage"`
-	ActiveFiles       []dashboardFile        `json:"active_downloads"`
-	ActiveSessions    []ClientSession        `json:"active_connections"`
-	ActiveVODClients  int                    `json:"active_vod_clients"`
+	Storage                 dashboardStorageInfo          `json:"storage"`
+	ActiveFiles             []dashboardFile               `json:"active_downloads"`
+	ActiveSessions          []dashboardSession            `json:"active_connections"`
+	QueuedPrehydrationsList []dashboardQueuedPrehydration `json:"queued_prehydrations_list,omitempty"`
+	ActiveVODClients        int                           `json:"active_vod_clients"`
 	ActiveVODUpstream int                    `json:"active_vod_upstream"`
 	ActiveVODProbes   int                    `json:"active_vod_probes"`
 	ProbeActive       bool                   `json:"probe_active"`
@@ -582,14 +610,37 @@ func (s dashboardSnapshot) toBaseMap() map[string]interface{} {
 	if s.S3LastError != "" {
 		data["s3_last_error"] = s.S3LastError
 	}
+	if len(s.QueuedPrehydrationsList) > 0 {
+		data["queued_prehydrations_list"] = s.QueuedPrehydrationsList
+	}
 	if s.ProviderCapacity != nil {
 		data["provider_capacity"] = s.ProviderCapacity
 	}
 	return data
 }
 
+func resolveMetadataForDashboard(rawURL string, missingURLs *[]string) (title, mediaType string) {
+	mediaType = inferFallbackMediaType(rawURL)
+	if GlobalVODMetadataCache == nil || rawURL == "" {
+		return "", mediaType
+	}
+	if meta, ok := GlobalVODMetadataCache.Lookup(rawURL); ok {
+		if meta.MediaType != "" {
+			mediaType = meta.MediaType
+		}
+		return meta.Title, mediaType
+	}
+	if missingURLs != nil {
+		*missingURLs = append(*missingURLs, rawURL)
+	}
+	return "", mediaType
+}
+
 func collectDashboardSnapshot() dashboardSnapshot {
-	activeSessions := GlobalRegistry.GetActiveSessions()
+	var activeSessions []ClientSession
+	if GlobalRegistry != nil {
+		activeSessions = GlobalRegistry.GetActiveSessions()
+	}
 
 	var files []*FileCacheState
 	if GlobalRegistry != nil {
@@ -604,6 +655,8 @@ func collectDashboardSnapshot() dashboardSnapshot {
 	var activeFiles []dashboardFile
 	seenActiveKeys := make(map[string]bool)
 	var probeBuffers []dashboardProbeBuffer
+	liveBufByKey := make(map[string]*LiveBuffer)
+	var missingMetaURLs []string
 	activeVODUpstream := 0
 	activeVODProbes := 0
 	var tmpUsedBytes int64
@@ -643,6 +696,9 @@ func collectDashboardSnapshot() dashboardSnapshot {
 		fileState.WorkersLock.Unlock()
 
 		fileState.Lock.Lock()
+		if fileState.LiveBuffer != nil {
+			liveBufByKey[fileState.Key] = fileState.LiveBuffer
+		}
 		if fileState.ChunkManager != nil {
 			tmpUsedBytes += fileState.ChunkManager.GetInFlightBytes()
 			tmpObjects++
@@ -670,9 +726,12 @@ func collectDashboardSnapshot() dashboardSnapshot {
 			if lastProg > 0 {
 				idleSec = int(time.Since(time.Unix(0, lastProg)).Seconds())
 			}
+			probeTitle, probeMediaType := resolveMetadataForDashboard(fileState.URL, &missingMetaURLs)
 			probeBuffers = append(probeBuffers, dashboardProbeBuffer{
 				Key:            fileState.Key,
 				URL:            fileState.URL,
+				Title:          probeTitle,
+				MediaType:      probeMediaType,
 				TotalSize:      fileState.TotalSize,
 				RAMBytes:       ramBytes,
 				UpstreamStatus: fileState.UpstreamStatus,
@@ -836,9 +895,12 @@ func collectDashboardSnapshot() dashboardSnapshot {
 		}
 
 		seenActiveKeys[k] = true
+		fileTitle, fileMediaType := resolveMetadataForDashboard(fileState.URL, &missingMetaURLs)
 		activeFiles = append(activeFiles, dashboardFile{
 			Key:                  k,
 			URL:                  fileState.URL,
+			Title:                fileTitle,
+			MediaType:            fileMediaType,
 			TotalSize:            fileState.TotalSize,
 			Ranges:               ranges,
 			DownloadedBytes:      downloaded,
@@ -904,9 +966,12 @@ func collectDashboardSnapshot() dashboardSnapshot {
 			if transferURL == "" {
 				transferURL = tr.Key
 			}
+			trTitle, trMediaType := resolveMetadataForDashboard(transferURL, &missingMetaURLs)
 			activeFiles = append(activeFiles, dashboardFile{
 				Key:              tr.Key,
 				URL:              transferURL,
+				Title:            trTitle,
+				MediaType:        trMediaType,
 				TotalSize:        tr.TotalSize,
 				Ranges:           ranges,
 				DownloadedBytes:  tr.TotalSize,
@@ -948,6 +1013,95 @@ func collectDashboardSnapshot() dashboardSnapshot {
 	sort.Slice(activeSessions, func(i, j int) bool {
 		return activeSessions[i].StartTime < activeSessions[j].StartTime
 	})
+
+	var s3BufMgr *s3ReadBufferManager
+	if s3b := extractS3Backend(GlobalStorage); s3b != nil {
+		s3BufMgr = s3b.readBuffers
+	}
+
+	dashSessions := make([]dashboardSession, 0, len(activeSessions))
+	for _, sess := range activeSessions {
+		sTitle, sMediaType := resolveMetadataForDashboard(sess.URL, &missingMetaURLs)
+		ds := dashboardSession{
+			ClientSession: sess,
+			Title:         sTitle,
+			MediaType:     sMediaType,
+		}
+		if ds.ReadSource == "" {
+			if ds.InCache {
+				if ds.CacheSource != "" {
+					ds.ReadSource = ds.CacheSource
+				} else {
+					ds.ReadSource = string(TierDisk)
+				}
+			}
+		}
+
+		if sess.ReadSource == "ram" {
+			if lb := liveBufByKey[sess.Key]; lb != nil {
+				lbBack, lbAhead, lbTotal, lbCap := lb.WindowAround(sess.Offset)
+				if lbTotal > 0 || lbCap > 0 {
+					ds.BufferKind = "live_ram"
+					ds.BufferLookbackBytes = lbBack
+					ds.BufferAheadBytes = lbAhead
+					ds.BufferBytes = lbTotal
+					ds.BufferCapacityBytes = lbCap
+				}
+			}
+		}
+
+		if ds.BufferKind == "" && s3BufMgr != nil {
+			if snapBuf, ok := s3BufMgr.SnapshotForSession(sess.Key, sess.RemoteAddr, sess.UserAgent, sess.Username, sess.Offset); ok && (snapBuf.BufferedBytes > 0 || snapBuf.Active) {
+				ds.BufferKind = "s3_ram"
+				ds.BufferLookbackBytes = snapBuf.LookbackBytes
+				ds.BufferAheadBytes = snapBuf.AheadBytes
+				ds.BufferBytes = snapBuf.BufferedBytes
+				ds.BufferCapacityBytes = snapBuf.CapacityBytes
+				ds.BufferLookbackCap = snapBuf.LookbackCapBytes
+				ds.BufferAheadCap = snapBuf.AheadCapBytes
+			}
+		}
+
+		if ds.BufferKind == "" {
+			if lb := liveBufByKey[sess.Key]; lb != nil {
+				lbBack, lbAhead, lbTotal, lbCap := lb.WindowAround(sess.Offset)
+				if lbTotal > 0 {
+					ds.BufferKind = "live_ram"
+					ds.BufferLookbackBytes = lbBack
+					ds.BufferAheadBytes = lbAhead
+					ds.BufferBytes = lbTotal
+					ds.BufferCapacityBytes = lbCap
+				}
+			}
+		}
+
+		dashSessions = append(dashSessions, ds)
+	}
+
+	var queuedList []dashboardQueuedPrehydration
+	if GlobalPrehydrationManager != nil {
+		for _, qt := range GlobalPrehydrationManager.SnapshotQueue() {
+			qKey, qExt := getCacheKeyAndExt(qt.TargetURL)
+			qTitle, qMediaType := resolveMetadataForDashboard(qt.TargetURL, &missingMetaURLs)
+			var notBeforeUnix int64
+			if !qt.NotBefore.IsZero() {
+				notBeforeUnix = qt.NotBefore.Unix()
+			}
+			queuedList = append(queuedList, dashboardQueuedPrehydration{
+				Key:       qKey + qExt,
+				URL:       qt.TargetURL,
+				Title:     qTitle,
+				MediaType: qMediaType,
+				NextURLs:  qt.NextURLs,
+				NotBefore: notBeforeUnix,
+				Attempts:  qt.ProbeAttempts,
+			})
+		}
+	}
+
+	if GlobalVODMetadataCache != nil && len(missingMetaURLs) > 0 {
+		GlobalVODMetadataCache.EnqueueMissing(missingMetaURLs)
+	}
 
 	activeVODClients := 0
 	for _, sess := range activeSessions {
@@ -1005,7 +1159,10 @@ func collectDashboardSnapshot() dashboardSnapshot {
 	cacheEnabled := effBackend == "disk" || effBackend == "hybrid"
 	s3Enabled := effBackend == "s3" || effBackend == "hybrid"
 
-	cacheUsedBytes := GlobalRegistry.GetTotalSize()
+	cacheUsedBytes := int64(0)
+	if GlobalRegistry != nil {
+		cacheUsedBytes = GlobalRegistry.GetTotalSize()
+	}
 	if cacheUsedBytes == 0 && diskIdxBytes > 0 {
 		cacheUsedBytes = diskIdxBytes
 	}
@@ -1059,17 +1216,25 @@ func collectDashboardSnapshot() dashboardSnapshot {
 		HybridEagerS3Backup:      hybridEagerS3Backup,
 	}
 
+	var totalCacheSize int64
+	var maxObservedSpeed int64
+	if GlobalRegistry != nil {
+		totalCacheSize = GlobalRegistry.GetTotalSize()
+		maxObservedSpeed = GlobalRegistry.GetMaxObservedSpeed()
+	}
+
 	snap := dashboardSnapshot{
-		StorageBackend:    GlobalConfig.GetStorageBackend(),
-		TotalCacheSize:    GlobalRegistry.GetTotalSize(),
-		MaxCacheSize:      GlobalConfig.GetCacheMaxBytes(),
-		MaxObservedSpeed:  GlobalRegistry.GetMaxObservedSpeed(),
-		DiskFreeBytes:     atomic.LoadUint64(&GlobalDiskFreeBytes),
-		MinDiskFreeBytes:  GlobalConfig.GetCacheMinDiskFreeBytes(),
-		Storage:           storageInfo,
-		ActiveFiles:       activeFiles,
-		ActiveSessions:    activeSessions,
-		ActiveVODClients:  activeVODClients,
+		StorageBackend:          GlobalConfig.GetStorageBackend(),
+		TotalCacheSize:          totalCacheSize,
+		MaxCacheSize:            GlobalConfig.GetCacheMaxBytes(),
+		MaxObservedSpeed:        maxObservedSpeed,
+		DiskFreeBytes:           atomic.LoadUint64(&GlobalDiskFreeBytes),
+		MinDiskFreeBytes:        GlobalConfig.GetCacheMinDiskFreeBytes(),
+		Storage:                 storageInfo,
+		ActiveFiles:             activeFiles,
+		ActiveSessions:          dashSessions,
+		QueuedPrehydrationsList: queuedList,
+		ActiveVODClients:        activeVODClients,
 		ActiveVODUpstream: activeVODUpstream,
 		ActiveVODProbes:   activeVODProbes,
 		ProbeActive:       probeActive,

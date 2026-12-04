@@ -297,6 +297,7 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 					StartTime:      time.Now().Unix(),
 					InCache:        true,
 					CacheSource:    cacheSource,
+					ReadSource:     cacheSource,
 					StarvingOffset: -1,
 				}
 				GlobalRegistry.RegisterConnection(connID, conn)

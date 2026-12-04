@@ -287,6 +287,34 @@ func (lb *LiveBuffer) GetCurBytes() int64 {
 	return lb.curBytes
 }
 
+// WindowAround computes how many buffered bytes in LiveBuffer sit behind (lookbackBytes)
+// and ahead of (aheadBytes) the specified byte offset, along with current and max capacity.
+func (lb *LiveBuffer) WindowAround(offset int64) (lookbackBytes, aheadBytes, totalBytes, capacityBytes int64) {
+	if lb == nil {
+		return 0, 0, 0, 0
+	}
+	lb.mu.RLock()
+	defer lb.mu.RUnlock()
+	totalBytes = lb.curBytes
+	capacityBytes = lb.maxBytes
+	for _, c := range lb.chunks {
+		if c == nil || c.length <= 0 {
+			continue
+		}
+		start := c.offset
+		end := start + int64(c.length)
+		if end <= offset {
+			lookbackBytes += end - start
+		} else if start >= offset {
+			aheadBytes += end - start
+		} else {
+			lookbackBytes += offset - start
+			aheadBytes += end - offset
+		}
+	}
+	return lookbackBytes, aheadBytes, totalBytes, capacityBytes
+}
+
 // RemoveRange releases any non-in-flight chunks intersecting [start, end) from the in-memory ring.
 func (lb *LiveBuffer) RemoveRange(start, end int64) {
 	if lb == nil || start >= end {

@@ -113,6 +113,29 @@ func (pm *PrehydrationManager) Stop() {
 	pm.mu.Unlock()
 }
 
+func (pm *PrehydrationManager) SnapshotQueue() []PrehydrationTask {
+	if pm == nil {
+		return nil
+	}
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+	if len(pm.queue) == 0 {
+		return nil
+	}
+	out := make([]PrehydrationTask, 0, len(pm.queue))
+	for _, t := range pm.queue {
+		if t == nil {
+			continue
+		}
+		cp := *t
+		if len(t.NextURLs) > 0 {
+			cp.NextURLs = append([]string(nil), t.NextURLs...)
+		}
+		out = append(out, cp)
+	}
+	return out
+}
+
 func (pm *PrehydrationManager) GetLatestCapacity() *ProviderCapacityReport {
 	if pm == nil {
 		return nil

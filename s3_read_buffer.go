@@ -1618,3 +1618,127 @@ func (m *s3ReadBufferManager) EvictKey(key string) {
 		}
 	}
 }
+
+type S3SessionBufferSnapshot struct {
+	LookbackBytes    int64
+	AheadBytes       int64
+	BufferedBytes    int64
+	LookbackCapBytes int64
+	AheadCapBytes    int64
+	CapacityBytes    int64
+	Playhead         int64
+	Active           bool
+}
+
+type s3ByteInterval struct {
+	start int64
+	end   int64
+}
+
+func (m *s3ReadBufferManager) SnapshotForSession(key, clientIP, userAgent, username string, sessOffset int64) (S3SessionBufferSnapshot, bool) {
+	if m == nil || key == "" {
+		return S3SessionBufferSnapshot{}, false
+	}
+	bKey := makeS3ClientBucketKey(key, S3ReadClientInfo{
+		ClientIP:  clientIP,
+		UserAgent: userAgent,
+		Username:  username,
+	})
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	heads := m.buckets[bKey]
+	if len(heads) == 0 {
+		return S3SessionBufferSnapshot{}, false
+	}
+
+	var bestHead *s3SlidingBuffer
+	bestActive := false
+	var bestDist int64 = 1<<62 - 1
+
+	for _, h := range heads {
+		if h == nil {
+			continue
+		}
+		h.mu.Lock()
+		closed := h.closed
+		active := h.activeConns > 0
+		playhead := h.playhead
+		hasData := len(h.spans) > 0
+		h.mu.Unlock()
+		if closed || (!active && !hasData) {
+			continue
+		}
+		dist := playhead - sessOffset
+		if dist < 0 {
+			dist = -dist
+		}
+		if bestHead == nil || (active && !bestActive) || (active == bestActive && dist < bestDist) {
+			bestHead = h
+			bestActive = active
+			bestDist = dist
+		}
+	}
+
+	if bestHead == nil {
+		return S3SessionBufferSnapshot{}, false
+	}
+
+	bestHead.mu.Lock()
+	intervals := make([]s3ByteInterval, 0, len(bestHead.spans))
+	for _, sp := range bestHead.spans {
+		if sp == nil {
+			continue
+		}
+		n := sp.bufferedBytes()
+		if n > 0 {
+			intervals = append(intervals, s3ByteInterval{
+				start: sp.start,
+				end:   sp.start + n,
+			})
+		}
+	}
+	refPos := sessOffset
+	if refPos <= 0 && bestHead.playhead > 0 {
+		refPos = bestHead.playhead
+	}
+	snap := S3SessionBufferSnapshot{
+		LookbackCapBytes: bestHead.lookbackBytes,
+		AheadCapBytes:    bestHead.aheadBytes,
+		CapacityBytes:    bestHead.maxBufferBytes,
+		Playhead:         bestHead.playhead,
+		Active:           bestHead.activeConns > 0,
+	}
+	bestHead.mu.Unlock()
+
+	if len(intervals) > 0 {
+		sort.Slice(intervals, func(i, j int) bool {
+			if intervals[i].start == intervals[j].start {
+				return intervals[i].end < intervals[j].end
+			}
+			return intervals[i].start < intervals[j].start
+		})
+		merged := intervals[:0]
+		for _, iv := range intervals {
+			if len(merged) == 0 || iv.start > merged[len(merged)-1].end {
+				merged = append(merged, iv)
+			} else if iv.end > merged[len(merged)-1].end {
+				merged[len(merged)-1].end = iv.end
+			}
+		}
+		for _, iv := range merged {
+			if iv.end <= refPos {
+				snap.LookbackBytes += iv.end - iv.start
+			} else if iv.start >= refPos {
+				snap.AheadBytes += iv.end - iv.start
+			} else {
+				snap.LookbackBytes += refPos - iv.start
+				snap.AheadBytes += iv.end - refPos
+			}
+		}
+		snap.BufferedBytes = snap.LookbackBytes + snap.AheadBytes
+	}
+
+	return snap, true
+}
