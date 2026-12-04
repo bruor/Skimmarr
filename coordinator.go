@@ -227,6 +227,8 @@ type Worker struct {
 	id                int
 	startOffset       int64
 	cancel            context.CancelFunc
+	done              chan struct{}
+	doneOnce          sync.Once
 	currentOffset     int64 // guarded atomically
 	targetEndOffset   int64 // guarded atomically
 	speed             int64 // estimated speed (bytes/sec)
@@ -235,6 +237,17 @@ type Worker struct {
 	connBytesWritten  int64 // bytes read on this connection, guarded atomically
 	lastByteTimeNano  int64 // Unix nano timestamp of last byte received from upstream, guarded atomically
 	state             int32 // workerState* guarded atomically
+}
+
+func (w *Worker) signalDone() {
+	if w == nil {
+		return
+	}
+	w.doneOnce.Do(func() {
+		if w.done != nil {
+			close(w.done)
+		}
+	})
 }
 
 // StatusString returns the worker's live state: connecting, downloading, retrying, or stalled.
@@ -421,7 +434,6 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 
 	removeWorker := func(w *Worker) {
 		state.WorkersLock.Lock()
-		defer state.WorkersLock.Unlock()
 		for i, aw := range state.ActiveWorkers {
 			if aw.id == w.id {
 				state.ActiveWorkers = append(state.ActiveWorkers[:i], state.ActiveWorkers[i+1:]...)
@@ -432,6 +444,8 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 		case state.NotifyChan <- struct{}{}:
 		default:
 		}
+		state.WorkersLock.Unlock()
+		w.signalDone()
 	}
 
 	spawnWorkerAt := func(startOffset int64, allowPrehydrateMulti bool) {
@@ -459,6 +473,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			id:               workerIdGen,
 			startOffset:      startOffset,
 			cancel:           wCancel,
+			done:             make(chan struct{}),
 			currentOffset:    startOffset,
 			targetEndOffset:  state.TotalSize,
 			spawnTimeNano:    time.Now().UnixNano(),
@@ -507,6 +522,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 
 	// Initial scan to start worker(s)
 	state.Lock.Lock()
+	initialIsPrehydrating := state.IsPrehydrating
 	var initialTargetOffset int64 = -1
 	for _, starvingOffset := range state.Starving {
 		if !state.RangeSet.Contains(starvingOffset) {
@@ -517,6 +533,9 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 	state.Lock.Unlock()
 
 	if initialTargetOffset != -1 {
+		if !initialIsPrehydrating {
+			PrepareForLiveUpstreamRequest(parentCtx, state.URL, state.Key)
+		}
 		if initialTargetOffset < state.GetRingFloorOffset() {
 			state.LowerRingFloorOffset(initialTargetOffset)
 		}
@@ -524,6 +543,9 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 	} else {
 		gapStart, _, found := state.RangeSet.FindNextGap(state.GetRingFloorOffset(), state.TotalSize)
 		if found {
+			if !initialIsPrehydrating {
+				PrepareForLiveUpstreamRequest(parentCtx, state.URL, state.Key)
+			}
 			spawnWorker(gapStart)
 		}
 	}
@@ -617,11 +639,16 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 		if pendingTail > 0 && !isPrehydrating {
 			state.Lock.Unlock()
 			state.WorkersLock.Lock()
-			slotAvailable := len(state.ActiveWorkers) < GlobalConfig.GetMaxUpstreamWorkers()
+			activeWorkerCount := len(state.ActiveWorkers)
 			state.WorkersLock.Unlock()
 
+			slotAvailable := activeWorkerCount < GlobalConfig.GetMaxUpstreamWorkers() &&
+				CanAcquireUpstreamSlot(SlotPriorityBoost, state.URL)
+
 			state.Lock.Lock()
-			if slotAvailable && state.PendingTailPrefetchOffset == pendingTail && !state.IsPrehydrating && GlobalConfig.GetEnableTailPrefetch() && GlobalConfig.GetMaxUpstreamWorkers() > 1 {
+			if !slotAvailable && state.PendingTailPrefetchOffset == pendingTail {
+				state.PendingTailPrefetchOffset = -1
+			} else if slotAvailable && state.PendingTailPrefetchOffset == pendingTail && !state.IsPrehydrating && GlobalConfig.GetEnableTailPrefetch() && GlobalConfig.GetMaxUpstreamWorkers() > 1 {
 				state.PendingTailPrefetchOffset = -1
 				alreadyCached := state.RangeSet.Contains(pendingTail)
 				state.Lock.Unlock()
@@ -838,12 +865,35 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 				maxWorkers := GlobalConfig.GetMaxUpstreamWorkers()
 				if activeCount < maxWorkers {
 					state.WorkersLock.Unlock()
-					if sb < state.GetRingFloorOffset() {
-						state.LowerRingFloorOffset(sb)
+					canSpawn := activeCount == 0
+					if !canSpawn {
+						canSpawn = CanAcquireUpstreamSlot(SlotPriorityBoost, state.URL)
+					} else {
+						state.Lock.Lock()
+						coordIsPrehydrating := state.IsPrehydrating
+						state.Lock.Unlock()
+						if !coordIsPrehydrating {
+							PrepareForLiveUpstreamRequest(parentCtx, state.URL, state.Key)
+						}
 					}
-					log.Printf("[Coord] Spawning new worker starting at starving offset %d (Active: %d/%d)", sb, activeCount+1, maxWorkers)
-					spawnWorker(sb)
-					continue
+					if canSpawn {
+						if sb < state.GetRingFloorOffset() {
+							state.LowerRingFloorOffset(sb)
+						}
+						log.Printf("[Coord] Spawning new worker starting at starving offset %d (Active: %d/%d)", sb, activeCount+1, maxWorkers)
+						spawnWorker(sb)
+						continue
+					}
+					state.WorkersLock.Lock()
+					if len(state.ActiveWorkers) == 0 {
+						state.WorkersLock.Unlock()
+						if sb < state.GetRingFloorOffset() {
+							state.LowerRingFloorOffset(sb)
+						}
+						log.Printf("[Coord] Spawning new worker starting at starving offset %d (Active: 1/%d)", sb, maxWorkers)
+						spawnWorker(sb)
+						continue
+					}
 				}
 
 				// Worker limit reached. Find worker to pre-empt:
@@ -910,6 +960,15 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 					}
 					state.Lock.Unlock()
 
+					if view := SnapshotUpstreamCapacity(state.URL); view.Known && view.MaxSlots > 0 {
+						effectiveAvail := view.Available
+						if !view.FromDispatcharr {
+							effectiveAvail--
+						}
+						if effectiveAvail <= 0 {
+							WaitForWorkerDone(workerToPreempt, parentCtx, arbiterPreemptWaitTime)
+						}
+					}
 					if sb < state.GetRingFloorOffset() {
 						state.LowerRingFloorOffset(sb)
 					}
@@ -935,7 +994,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 				state.WorkersLock.Lock()
 				curWorkers := len(state.ActiveWorkers)
 				state.WorkersLock.Unlock()
-				if curWorkers < maxWorkers {
+				if curWorkers < maxWorkers && CanAcquireUpstreamSlot(SlotPriorityBoost, state.URL) {
 					if mid, gs, ge, ok := findLargestGapMidpoint(state); ok {
 						log.Printf("[Coord] Manual +Worker spawning at midpoint %d of largest remaining gap [%d, %d) (Active: %d/%d)",
 							mid, gs, ge, curWorkers+1, maxWorkers)
@@ -1278,6 +1337,42 @@ func runDownloadWorker(
 					}
 					return
 				}
+
+				if resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden {
+					preempted := PreemptLowerPrioritySlot(ctx, SlotPriorityLivePrimary, state.Key, fmt.Sprintf("Preempted on live HTTP %d", resp.StatusCode))
+					if resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusTooManyRequests {
+						if preempted {
+							log.Printf("[Worker-%d] Upstream returned HTTP %d; preempted lower-priority slot and retrying shortly", w.id, resp.StatusCode)
+							select {
+							case <-ctx.Done():
+								return
+							case <-time.After(500 * time.Millisecond):
+							}
+							continue
+						}
+						if handleFailure(false, "[Worker-%d] Upstream returned error status %d", w.id, resp.StatusCode) {
+							return
+						}
+						continue
+					}
+
+					// HTTP 403 handling: permanent on unmaterialized files unless we just preempted a lower-priority slot
+					// or we are operating in a known 1-2 slot capacity profile (bounded to 2 short retries).
+					view := SnapshotUpstreamCapacity(state.URL)
+					constrainedProfile := view.Known && view.MaxSlots > 0 && view.MaxSlots <= 2
+					if (preempted || (!isMaterialized && constrainedProfile)) && consecutiveFailures < 2 {
+						consecutiveFailures++
+						log.Printf("[Worker-%d] Upstream returned HTTP 403 (preempted=%v, constrained=%v, attempt=%d/2); retrying shortly",
+							w.id, preempted, constrainedProfile, consecutiveFailures)
+						select {
+						case <-ctx.Done():
+							return
+						case <-time.After(500 * time.Millisecond):
+						}
+						continue
+					}
+				}
+
 				isPermanent := !isMaterialized && (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone)
 				if handleFailure(isPermanent, "[Worker-%d] Upstream returned error status %d", w.id, resp.StatusCode) {
 					return

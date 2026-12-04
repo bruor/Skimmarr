@@ -816,15 +816,23 @@ class TestSkimmarrPlugin(unittest.TestCase):
             return None
         mock_redis_client.get.side_effect = fake_redis_get
         def fake_scan_iter(match=None, count=None):
-            if "live:channel:" in str(match):
+            m = str(match)
+            if "live:channel:*:metadata" in m:
+                return iter(["live:channel:1:metadata"])
+            if "live:channel:*:clients:*" in m:
                 return iter(["live:channel:1:clients:c1", "live:channel:1:clients:c2"])
-            if "vod_persistent_connection:" in str(match):
+            if "vod_persistent_connection:" in m:
                 return iter(["vod_persistent_connection:v1", "vod_persistent_connection:v2", "vod_persistent_connection:v3"])
             return iter([])
         mock_redis_client.scan_iter.side_effect = fake_scan_iter
 
         # v1 and v2 are proxied client sessions (no m3u_profile_id); v3 is a native provider stream
         def fake_redis_hget(key, field):
+            if key == "live:channel:1:metadata":
+                if field == "state":
+                    return b"active"
+                if field == "m3u_profile":
+                    return b"10"
             if "v3" in str(key) and field == "m3u_profile_id":
                 return b"10"
             return None
@@ -901,7 +909,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
             self.assertEqual(data["total_active_streams"], 0)
 
     def test_get_provider_capacity_includes_catchup_profile_connections(self):
-        """Verify active catchup streams (timeshift) are attributed to their M3U profiles."""
+        """Verify catch-up (timeshift) counts toward live_clients while only busy pools count toward live_streams/slots."""
         mock_m3u_mod = types.ModuleType("apps.m3u.models")
         mock_account_cls = MagicMock()
         mock_m3u_mod.M3UAccount = mock_account_cls
@@ -914,7 +922,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
         mock_account_cls.objects.filter.return_value.prefetch_related.return_value = [acc_inf]
 
         mock_redis_client = MagicMock()
-        # Redis has 2 live streams on wflx1, 1 live stream on wflx2
+        # Redis has 2 live streams on wflx1, 1 live stream on wflx2 (catch-up pool is idle between bursts)
         def fake_redis_get(k):
             if k == "profile_connections:34":
                 return "2"
@@ -923,22 +931,36 @@ class TestSkimmarrPlugin(unittest.TestCase):
             return None
         mock_redis_client.get.side_effect = fake_redis_get
 
-        # 3 live channel clients + 1 timeshift channel client
+        # 3 live channels + 1 timeshift channel, with active metadata and clients
         def fake_scan_iter(match=None, count=None):
             m = str(match)
+            if "live:channel:*:metadata" in m:
+                return iter([
+                    "live:channel:10:metadata",
+                    "live:channel:20:metadata",
+                    "live:channel:30:metadata",
+                ])
             if "live:channel:*:clients:*" in m:
-                return iter(["live:channel:10:clients:c1", "live:channel:20:clients:c2", "live:channel:30:clients:c3"])
+                return iter([
+                    "live:channel:10:clients:c1",
+                    "live:channel:20:clients:c2",
+                    "live:channel:30:clients:c3",
+                ])
+            if "timeshift:channel:*:metadata" in m:
+                return iter(["timeshift:channel:50_xyz:metadata"])
             if "timeshift:channel:*:clients:*" in m:
                 return iter(["timeshift:channel:50_xyz:clients:c4"])
             return iter([])
         mock_redis_client.scan_iter.side_effect = fake_scan_iter
 
-        # Channel 50_xyz timeshift metadata associates it with profile 35 (wflx2)
-        def fake_hget(k, field):
-            if k == "timeshift:channel:50_xyz:metadata" and field == "m3u_profile":
-                return "35"
-            return None
-        mock_redis_client.hget.side_effect = fake_hget
+        hashes = {
+            "live:channel:10:metadata": {"state": "active", "m3u_profile": "34"},
+            "live:channel:20:metadata": {"state": "active", "m3u_profile": "34"},
+            "live:channel:30:metadata": {"state": "active", "m3u_profile": "35"},
+            "timeshift:channel:50_xyz:metadata": {"m3u_profile": "35"},
+            "timeshift:pool:xyz": {"busy": "0"},
+        }
+        mock_redis_client.hget.side_effect = lambda k, field: hashes.get(k, {}).get(field)
 
         mock_core_utils = types.ModuleType("core.utils")
         mock_redis_cls = MagicMock()
@@ -951,36 +973,89 @@ class TestSkimmarrPlugin(unittest.TestCase):
         }):
             data = self.plugin_mod.get_provider_capacity()
             self.assertEqual(data["status"], "ok")
+            # 3 live + 1 idle catch-up viewer present in stats
             self.assertEqual(data["live_clients"], 4)
-            self.assertEqual(data["live_streams"], 4)
+            # Only the 3 active live channels have open upstream slots; idle catch-up is 0 up
+            self.assertEqual(data["live_streams"], 3)
             # wflx1: 2 active (3 free)
             self.assertEqual(data["providers"][0]["profiles"][0]["active_streams"], 2)
             self.assertEqual(data["providers"][0]["profiles"][0]["available_streams"], 3)
-            # wflx2: 2 active (3 free) - catchup raised it from 1 to 2
-            self.assertEqual(data["providers"][0]["profiles"][1]["active_streams"], 2)
-            self.assertEqual(data["providers"][0]["profiles"][1]["available_streams"], 3)
-            # Infinity account: 4 active (6 free)
-            self.assertEqual(data["providers"][0]["active_streams"], 4)
-            self.assertEqual(data["providers"][0]["available_streams"], 6)
-            self.assertEqual(data["total_active_streams"], 4)
-            self.assertEqual(data["total_available_streams"], 6)
+            # wflx2: 1 active (4 free) - no timeshift_uncounted slot inflation
+            self.assertEqual(data["providers"][0]["profiles"][1]["active_streams"], 1)
+            self.assertEqual(data["providers"][0]["profiles"][1]["available_streams"], 4)
+            # Infinity account: 3 active (7 free)
+            self.assertEqual(data["providers"][0]["active_streams"], 3)
+            self.assertEqual(data["providers"][0]["available_streams"], 7)
+            self.assertEqual(data["total_active_streams"], 3)
+            self.assertEqual(data["total_available_streams"], 7)
 
-            # Test when timeshift pool IS busy (holds the slot, e.g. profile_connections:35 is already 2)
+            # Test when timeshift pool IS busy (profile_connections:35 is now 2 and busy == "1")
             mock_redis_client.get.side_effect = lambda k: "2" if k in ("profile_connections:34", "profile_connections:35") else None
-            def fake_hget_busy(k, field):
-                if k == "timeshift:channel:50_xyz:metadata" and field == "m3u_profile":
-                    return "35"
-                if k == "timeshift:pool:xyz" and field == "busy":
-                    return "1"  # Pool is busy, already holding profile slot
-                return None
-            mock_redis_client.hget.side_effect = fake_hget_busy
+            hashes["timeshift:pool:xyz"] = {"busy": "1"}
 
             data_busy = self.plugin_mod.get_provider_capacity()
             self.assertEqual(data_busy["status"], "ok")
-            # Should NOT double-count: wflx2 stays 2, Infinity stays 4
+            self.assertEqual(data_busy["live_clients"], 4)
+            self.assertEqual(data_busy["live_streams"], 4)
             self.assertEqual(data_busy["providers"][0]["profiles"][1]["active_streams"], 2)
             self.assertEqual(data_busy["providers"][0]["active_streams"], 4)
             self.assertEqual(data_busy["total_active_streams"], 4)
+            self.assertEqual(data_busy["total_available_streams"], 6)
+
+    def test_get_provider_capacity_ignores_orphaned_and_stopped_live_keys(self):
+        """Verify orphaned client keys, stopped channels, and metadata missing m3u_profile are not falsely counted as upstream."""
+        mock_m3u_mod = types.ModuleType("apps.m3u.models")
+        mock_account_cls = MagicMock()
+        mock_m3u_mod.M3UAccount = mock_account_cls
+        mock_m3u_mod.M3UAccountProfile = MagicMock()
+
+        acc = MagicMock(id=1, name="Provider A", locked=False)
+        acc.profiles.filter.return_value = [MagicMock(id=10, name="P1", max_streams=5, is_active=True)]
+        mock_account_cls.objects.filter.return_value.prefetch_related.return_value = [acc]
+
+        mock_redis_client = MagicMock()
+        mock_redis_client.get.return_value = b"1"
+
+        def fake_scan_iter(match=None, count=None):
+            m = str(match)
+            if "live:channel:*:metadata" in m:
+                return iter([
+                    "live:channel:stopped_ch:metadata",
+                    "live:channel:released_ch:metadata",
+                    "live:channel:good_ch:metadata",
+                ])
+            if "live:channel:*:clients:*" in m:
+                return iter([
+                    "live:channel:orphan:clients:c1",
+                    "live:channel:stopped_ch:clients:c2",
+                    "live:channel:released_ch:clients:c3",
+                    "live:channel:good_ch:clients:c4",
+                ])
+            return iter([])
+        mock_redis_client.scan_iter.side_effect = fake_scan_iter
+
+        hashes = {
+            "live:channel:stopped_ch:metadata": {"state": "stopped", "m3u_profile": "10"},
+            "live:channel:released_ch:metadata": {"state": "active"},  # m3u_profile removed on release
+            "live:channel:good_ch:metadata": {"state": "active", "m3u_profile": "10"},
+        }
+        mock_redis_client.hget.side_effect = lambda k, field: hashes.get(k, {}).get(field)
+
+        mock_core_utils = types.ModuleType("core.utils")
+        mock_redis_cls = MagicMock()
+        mock_redis_cls.get_client.return_value = mock_redis_client
+        mock_core_utils.RedisClient = mock_redis_cls
+
+        with patch.dict(sys.modules, {
+            "apps.m3u.models": mock_m3u_mod,
+            "core.utils": mock_core_utils,
+        }):
+            data = self.plugin_mod.get_provider_capacity()
+            self.assertEqual(data["status"], "ok")
+            # Only good_ch has active upstream metadata with m3u_profile
+            self.assertEqual(data["live_streams"], 1)
+            # released_ch + good_ch have non-stopped metadata; orphan and stopped_ch are excluded
+            self.assertEqual(data["live_clients"], 2)
 
     def test_get_provider_capacity_scoped_to_content(self):
         """Verify target_available_streams scopes to the provider backing the requested content."""

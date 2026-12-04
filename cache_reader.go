@@ -516,7 +516,11 @@ func (r *CacheReader) Close() error {
 		} else if remainingClients == 0 && !isCompleted && !isPrehydrating && tier != TierTmp {
 			var grace time.Duration
 			if GlobalConfig != nil {
-				grace = GlobalConfig.GetLiveSessionGrace()
+				configuredGrace := GlobalConfig.GetLiveSessionGrace()
+				grace = EffectiveLiveSessionGrace(r.state.URL, configuredGrace)
+				if grace < configuredGrace {
+					log.Printf("[Prehydration] Capacity tight for %s; capping LIVE_SESSION_GRACE from %s to %s", r.state.Key, configuredGrace, grace)
+				}
 			}
 			if GlobalPrehydrationManager != nil {
 				if grace > 0 {

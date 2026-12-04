@@ -465,47 +465,20 @@ func (pm *PrehydrationManager) CanStartPrehydration(targetURL string) bool {
 		}
 	}
 
-	reservation := 1
-	if GlobalConfig != nil {
-		reservation = GlobalConfig.GetPrehydrateCapacityReservation()
-	}
-
-	pm.mu.RLock()
-	report := pm.latestCapacity
-	startedSincePoll := pm.prehydrationsStartedSinceLastPoll
-	pm.mu.RUnlock()
-
-	// If Skimmarr capacity is unavailable or unconfigured, fallback to reactive mode:
-	// allow 1 prehydration concurrently, yielding on 503
-	if report == nil || report.Status != "ok" {
-		pm.mu.RLock()
-		activeCount := len(pm.activePrehydrations)
-		pm.mu.RUnlock()
-		return activeCount == 0
-	}
-
-	available := report.TotalAvailableStreams
-	// If report is scoped or target content capacity exists:
-	if report.TargetAvailableStreams > 0 {
-		available = report.TargetAvailableStreams
-	}
-
-	effectiveAvailable := available - startedSincePoll
-	if effectiveAvailable < 0 {
-		effectiveAvailable = 0
-	}
-
-	// Starting threshold: effectiveAvailable >= reservation + 1
-	return effectiveAvailable >= (reservation + 1)
+	return canAcquireUpstreamSlotWithPM(SlotPriorityPrehydration, targetURL, pm)
 }
 
 // ShouldYieldPrehydration checks if live streams have encroached on the capacity reservation.
 // Because the running prehydration worker is already counted in active_streams, available represents
 // the remaining live headroom. Yield when available < reservation AND active human playback exists.
 func (pm *PrehydrationManager) ShouldYieldPrehydration(targetURL string) bool {
-	reservation := 1
-	if GlobalConfig != nil {
-		reservation = GlobalConfig.GetPrehydrateCapacityReservation()
+	view := snapshotUpstreamCapacityFromPM(targetURL, pm)
+	if !view.Known || view.MaxSlots == 0 || view.Available >= view.Reservation {
+		return false
+	}
+
+	if !view.FromDispatcharr {
+		return true
 	}
 
 	pm.mu.RLock()
@@ -513,15 +486,6 @@ func (pm *PrehydrationManager) ShouldYieldPrehydration(targetURL string) bool {
 	pm.mu.RUnlock()
 
 	if report == nil || report.Status != "ok" {
-		return false
-	}
-
-	available := report.TotalAvailableStreams
-	if report.TargetAvailableStreams > 0 && report.TargetAvailableStreams < available {
-		available = report.TargetAvailableStreams
-	}
-
-	if available >= reservation {
 		return false
 	}
 
@@ -554,29 +518,28 @@ func (pm *PrehydrationManager) ShouldYieldPrehydration(targetURL string) bool {
 
 // checkYieldConditions is called on every capacity poll to yield active prehydration workers if live streams started.
 func (pm *PrehydrationManager) checkYieldConditions() {
-	reservation := 1
-	if GlobalConfig != nil {
-		reservation = GlobalConfig.GetPrehydrateCapacityReservation()
-	}
-
-	pm.mu.RLock()
-	report := pm.latestCapacity
-	if report == nil || report.Status != "ok" {
-		pm.mu.RUnlock()
+	view := snapshotUpstreamCapacityFromPM("", pm)
+	if !view.Known || view.MaxSlots == 0 || view.Available >= view.Reservation {
 		return
 	}
-	available := report.TotalAvailableStreams
+
+	available := view.Available
+	reservation := view.Reservation
 	liveStreams := 0
 	hasExplicitLiveStreams := false
-	if report.LiveStreams != nil {
-		liveStreams = *report.LiveStreams
-		hasExplicitLiveStreams = true
-	}
-	liveClients := report.LiveClients
-	pm.mu.RUnlock()
+	liveClients := 0
 
-	if available >= reservation {
-		return
+	if view.FromDispatcharr {
+		pm.mu.RLock()
+		report := pm.latestCapacity
+		if report != nil && report.Status == "ok" {
+			if report.LiveStreams != nil {
+				liveStreams = *report.LiveStreams
+				hasExplicitLiveStreams = true
+			}
+			liveClients = report.LiveClients
+		}
+		pm.mu.RUnlock()
 	}
 
 	// Capacity tight: check for active playback sessions (Live TV or active VOD clients)
@@ -608,8 +571,9 @@ func (pm *PrehydrationManager) checkYieldConditions() {
 
 	// Only yield if real human playback is competing for capacity:
 	// If live streams/clients are active, or an active VOD client is playing in Skimmarr,
-	// or if the capacity report does not specify live breakdown (legacy/fallback).
-	hasActivePlayback := (!hasExplicitLiveStreams) || liveStreams > 0 || liveClients > 0 || hasActiveVODPlayback
+	// if the capacity report does not specify live breakdown (legacy/fallback),
+	// or in standalone capped mode where excess background leases encroach on reserved headroom.
+	hasActivePlayback := (!view.FromDispatcharr) || (!hasExplicitLiveStreams) || liveStreams > 0 || liveClients > 0 || hasActiveVODPlayback
 	if !hasActivePlayback {
 		// All active streams belong to background prehydrations or retrying workers.
 		// Never yield prehydrations to themselves!

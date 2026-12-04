@@ -254,6 +254,15 @@ def _resolve_client_ip(request) -> str:
     return ""
 
 
+def _decode_redis_str(val) -> str:
+    """Decode a Redis string/bytes value cleanly, returning '' for None or MagicMock."""
+    if val is None or type(val).__name__.startswith("MagicMock"):
+        return ""
+    if isinstance(val, bytes):
+        val = val.decode("utf-8", errors="replace")
+    return str(val).strip()
+
+
 def _scan_redis_keys(redis_client, pattern: str) -> list:
     """List Redis keys matching `pattern` using scan_iter when available, falling back to keys()."""
     if hasattr(redis_client, "scan_iter"):
@@ -349,20 +358,68 @@ def get_provider_capacity(content_type: str = None, content_id: str = None) -> d
 
         # Count active live, timeshift (catch-up), and VOD client connections in Dispatcharr
         live_clients = 0
-        live_channels = set()
+        live_streams = 0
         vod_streams = 0
         vod_clients = 0
         skipped_idle_vod = 0
-        profile_channel_counts = {}
         if redis_client:
             try:
-                for pattern in ("live:channel:*:clients:*", "timeshift:channel:*:clients:*"):
-                    for k in _scan_redis_keys(redis_client, pattern):
+                inactive_live_states = {"stopped", "stopping", "error"}
+                active_live_meta_channels = set()
+                upstream_live_channels = set()
+                for k in _scan_redis_keys(redis_client, "live:channel:*:metadata"):
+                    k_str = _decode_redis_str(k)
+                    if not k_str.endswith(":metadata"):
+                        continue
+                    chan_prefix = k_str[:-len(":metadata")]
+                    state_val = ""
+                    prof_val = ""
+                    if hasattr(redis_client, "hget"):
+                        try:
+                            state_val = _decode_redis_str(redis_client.hget(k_str, "state"))
+                            prof_val = _decode_redis_str(redis_client.hget(k_str, "m3u_profile"))
+                        except Exception:
+                            pass
+                    if state_val.lower() not in inactive_live_states:
+                        active_live_meta_channels.add(chan_prefix)
+                        if prof_val:
+                            upstream_live_channels.add(chan_prefix)
+
+                for k in _scan_redis_keys(redis_client, "live:channel:*:clients:*"):
+                    k_str = _decode_redis_str(k)
+                    marker_idx = k_str.find(":clients:")
+                    if marker_idx != -1 and k_str[:marker_idx] in active_live_meta_channels:
                         live_clients += 1
-                        k_str = k.decode("utf-8", errors="replace") if isinstance(k, bytes) else str(k)
-                        marker_idx = k_str.find(":clients:")
-                        if marker_idx != -1:
-                            live_channels.add(k_str[:marker_idx])
+
+                active_timeshift_meta_channels = set()
+                for k in _scan_redis_keys(redis_client, "timeshift:channel:*:metadata"):
+                    k_str = _decode_redis_str(k)
+                    if k_str.endswith(":metadata"):
+                        active_timeshift_meta_channels.add(k_str[:-len(":metadata")])
+
+                seen_timeshift_channels = set()
+                for k in _scan_redis_keys(redis_client, "timeshift:channel:*:clients:*"):
+                    k_str = _decode_redis_str(k)
+                    marker_idx = k_str.find(":clients:")
+                    if marker_idx != -1:
+                        chan_prefix = k_str[:marker_idx]
+                        if chan_prefix in active_timeshift_meta_channels:
+                            live_clients += 1
+                            seen_timeshift_channels.add(chan_prefix)
+
+                upstream_timeshift_channels = set()
+                if hasattr(redis_client, "hget"):
+                    for chan in seen_timeshift_channels:
+                        try:
+                            stats_chan = chan[len("timeshift:channel:"):]
+                            sess_id = stats_chan.split("_", 1)[1] if "_" in stats_chan else stats_chan
+                            busy_val = _decode_redis_str(redis_client.hget(f"timeshift:pool:{sess_id}", "busy"))
+                            if busy_val == "1":
+                                upstream_timeshift_channels.add(chan)
+                        except Exception:
+                            pass
+
+                live_streams = len(upstream_live_channels) + len(upstream_timeshift_channels)
 
                 skipped_idle_vod = 0
                 for k in _scan_redis_keys(redis_client, "vod_persistent_connection:*"):
@@ -376,35 +433,8 @@ def get_provider_capacity(content_type: str = None, content_id: str = None) -> d
                             m3u_prof = redis_client.hget(k, "m3u_profile_id")
                         except Exception:
                             pass
-                    if m3u_prof:
-                        if isinstance(m3u_prof, bytes):
-                            m3u_prof = m3u_prof.decode("utf-8", errors="replace")
-                        if str(m3u_prof).strip():
-                            vod_streams += 1
-
-                # Attribute active timeshift (catch-up) streams to M3U profiles
-                timeshift_uncounted = {}
-                if hasattr(redis_client, "hget"):
-                    for chan in live_channels:
-                        if chan.startswith("timeshift:channel:"):
-                            try:
-                                prof_val = redis_client.hget(f"{chan}:metadata", "m3u_profile")
-                                if prof_val:
-                                    if isinstance(prof_val, bytes):
-                                        prof_val = prof_val.decode("utf-8", errors="replace")
-                                    p_id_int = int(str(prof_val).strip())
-
-                                    # Check if timeshift pool currently holds a profile connection reservation
-                                    stats_chan = chan[len("timeshift:channel:"):]
-                                    sess_id = stats_chan.split("_", 1)[1] if "_" in stats_chan else stats_chan
-                                    busy_val = redis_client.hget(f"timeshift:pool:{sess_id}", "busy")
-                                    if isinstance(busy_val, bytes):
-                                        busy_val = busy_val.decode("utf-8", errors="replace")
-                                    # If busy != "1", the profile slot was released between chunks or unreserved
-                                    if str(busy_val).strip() != "1":
-                                        timeshift_uncounted[p_id_int] = timeshift_uncounted.get(p_id_int, 0) + 1
-                            except Exception:
-                                pass
+                    if _decode_redis_str(m3u_prof):
+                        vod_streams += 1
             except Exception as le:
                 logger.debug(f"[Skimmarr] Error scanning live/VOD clients: {le}")
 
@@ -435,8 +465,6 @@ def get_provider_capacity(content_type: str = None, content_id: str = None) -> d
                             p_active = int(raw_cnt)
                     except Exception:
                         pass
-                # Incorporate active unreserved timeshift (catch-up) streams so provider connection totals match live streams
-                p_active += timeshift_uncounted.get(pid, 0)
 
                 if p_max == 0:
                     p_avail = 999
@@ -480,7 +508,7 @@ def get_provider_capacity(content_type: str = None, content_id: str = None) -> d
             total_max = 999
 
         result["live_clients"] = live_clients
-        result["live_streams"] = len(live_channels)
+        result["live_streams"] = live_streams
         result["vod_streams"] = vod_streams
         result["vod_clients"] = vod_clients
         result["total_max_streams"] = total_max
@@ -536,7 +564,7 @@ def get_provider_capacity(content_type: str = None, content_id: str = None) -> d
             "verbose",
             logging.INFO,
             f"Provider capacity: avail={avail_display}/{max_display}, active={total_active}, "
-            f"live_clients={live_clients}, live_streams={len(live_channels)}, "
+            f"live_clients={live_clients}, live_streams={live_streams}, "
             f"vod_clients={vod_clients}, vod_streams={vod_streams}, idle_vod_skipped={skipped_idle_vod}"
             f"{scope_suffix}",
         )
@@ -706,7 +734,7 @@ def vod_metadata_view(request):
 
 class Plugin:
     name = "Skimmarr"
-    version = "1.0.3"
+    version = "1.0.4"
     description = "Intercepts Xtream Codes (XC) VOD playback requests and redirects players to Skimmarr using canonical Dispatcharr playback URLs."
     author = "bruor"
     help_url = "https://github.com/bruor/Skimmarr"

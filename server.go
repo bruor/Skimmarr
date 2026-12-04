@@ -22,6 +22,16 @@ import (
 
 var b64RouteRegex = regexp.MustCompile(`^/u/([-_A-Za-z0-9=]+)$`)
 
+func isCapacityBackpressureError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "unexpected status code: 503") ||
+		strings.Contains(msg, "unexpected status code: 429") ||
+		strings.Contains(msg, "unexpected status code: 403")
+}
+
 func parseHeaderIP(raw string) net.IP {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -373,7 +383,14 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 
 		// Probe the upstream CDN to fetch total size, Content-Type, ETag, and Last-Modified headers
 		log.Printf("[Server] Cache MISS for %s. Probing upstream CDN for metadata...", key)
+		PrepareForLiveUpstreamRequest(r.Context(), targetURL, cacheFileName)
 		totalSize, probeContentType, etag, lastMod, _, err := probeUpstream(r.Context(), targetURL, r.Header, nil)
+		if err != nil && isCapacityBackpressureError(err) {
+			if PreemptLowerPrioritySlot(r.Context(), SlotPriorityLivePrimary, cacheFileName, "Preempted after live probe backpressure") {
+				log.Printf("[Server] Retrying upstream probe for %s after preempting lower-priority slot", key)
+				totalSize, probeContentType, etag, lastMod, _, err = probeUpstream(r.Context(), targetURL, r.Header, nil)
+			}
+		}
 		if err != nil {
 			log.Printf("[Server] Upstream probe failed: %v", err)
 			cooldown := GlobalConfig.GetProbeTransientCooldown()
@@ -823,6 +840,10 @@ func handleAddWorker(w http.ResponseWriter, r *http.Request) {
 	fileState.WorkersLock.Unlock()
 	if activeWorkers >= maxWorkers {
 		http.Error(w, fmt.Sprintf("Maximum upstream workers already active (%d/%d)", activeWorkers, maxWorkers), http.StatusConflict)
+		return
+	}
+	if !CanAcquireUpstreamSlot(SlotPriorityBoost, fileState.URL) {
+		http.Error(w, "No spare upstream provider slot available for an additional worker", http.StatusConflict)
 		return
 	}
 

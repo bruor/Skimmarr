@@ -219,6 +219,12 @@ func RevalidateWithMeta(key string, url string, playerHeader http.Header, prefet
 	}
 
 	age := time.Since(time.Unix(meta.LastValidated, 0))
+	if !CanAcquireUpstreamSlot(SlotPriorityBoost, url) {
+		log.Printf("[Revalidate] Deferring expired metadata probe for %s (Age: %s) due to tight upstream capacity", key, age.Truncate(time.Second))
+		flight.valid = true
+		flight.meta = cloneFileMetaPtr(&meta)
+		return true, &meta, nil
+	}
 	log.Printf("[Revalidate] Cache validation expired for %s (Age: %s). Probing CDN upstream...", key, age.Truncate(time.Second))
 
 	upstreamSize, _, upstreamETag, upstreamLastModified, notModified, err := probeUpstream(context.Background(), url, playerHeader, &meta)

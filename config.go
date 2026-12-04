@@ -45,9 +45,11 @@ type Config struct {
 	S3Config                      S3Config
 	CacheMaxIdleAge               time.Duration
 	CacheEvictInterval            time.Duration
-	DispatcharrURL                string
-	PrehydrateCapacityReservation int
-	DispatcharrPollInterval       time.Duration
+	DispatcharrURL                   string
+	PrehydrateCapacityReservation    int
+	PrehydrateCapacityReservationSet bool
+	MaxUpstreamConnections           int
+	DispatcharrPollInterval          time.Duration
 	PrehydrateYieldBackoff        time.Duration
 	EvictYieldedParts             bool
 	EnableEpisodePrehydration     bool
@@ -780,6 +782,12 @@ func (c *Config) GetPrehydrateCapacityReservation() int {
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	if c.PrehydrateCapacityReservationSet {
+		if c.PrehydrateCapacityReservation < 0 {
+			return 0
+		}
+		return c.PrehydrateCapacityReservation
+	}
 	if c.PrehydrateCapacityReservation <= 0 {
 		return 1
 	}
@@ -790,9 +798,64 @@ func (c *Config) SetPrehydrateCapacityReservation(val int) {
 	if c == nil {
 		return
 	}
+	if val < 0 {
+		val = 0
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.PrehydrateCapacityReservation = val
+	c.PrehydrateCapacityReservationSet = true
+}
+
+// GetEffectivePrehydrateCapacityReservation resolves the slot reservation count:
+// explicit settings (including 0) always win; when unset, Dispatcharr mode defaults to 1
+// while standalone mode defaults to 0.
+func (c *Config) GetEffectivePrehydrateCapacityReservation(hasDispatcharr bool) int {
+	if c == nil {
+		if hasDispatcharr {
+			return 1
+		}
+		return 0
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.PrehydrateCapacityReservationSet {
+		if c.PrehydrateCapacityReservation < 0 {
+			return 0
+		}
+		return c.PrehydrateCapacityReservation
+	}
+	if hasDispatcharr {
+		if c.PrehydrateCapacityReservation > 0 {
+			return c.PrehydrateCapacityReservation
+		}
+		return 1
+	}
+	return 0
+}
+
+func (c *Config) GetMaxUpstreamConnections() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.MaxUpstreamConnections < 0 {
+		return 0
+	}
+	return c.MaxUpstreamConnections
+}
+
+func (c *Config) SetMaxUpstreamConnections(val int) {
+	if c == nil {
+		return
+	}
+	if val < 0 {
+		val = 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.MaxUpstreamConnections = val
 }
 
 func (c *Config) GetDispatcharrPollInterval() time.Duration {
@@ -945,6 +1008,27 @@ func parseConfigFromEnv() *Config {
 	cacheMaxItemPct := getEnvPercent("CACHE_MAX_ITEM_PCT", 50)
 	defaultDemoteThreshold := defaultHybridDemoteThreshold(cacheMaxItemPct)
 
+	prehydrateRes := 1
+	prehydrateResSet := false
+	if rawRes, ok := os.LookupEnv("PREHYDRATE_CAPACITY_RESERVATION"); ok {
+		trimmed := strings.TrimSpace(rawRes)
+		if trimmed != "" {
+			if parsed, err := strconv.Atoi(trimmed); err == nil {
+				if parsed < 0 {
+					parsed = 0
+				}
+				prehydrateRes = parsed
+				prehydrateResSet = true
+			} else {
+				log.Printf("[Config] Warning: Invalid integer value for PREHYDRATE_CAPACITY_RESERVATION: %s. Using default 1", rawRes)
+			}
+		}
+	}
+	maxUpstreamConns := getEnvInt("MAX_UPSTREAM_CONNECTIONS", 0)
+	if maxUpstreamConns < 0 {
+		maxUpstreamConns = 0
+	}
+
 	cfg := &Config{
 		Port:                    getEnv("PORT", ":8080"),
 		CacheDir:                getEnv("CACHE_DIR", "./cache/files"),
@@ -1000,9 +1084,11 @@ func parseConfigFromEnv() *Config {
 		}(),
 		CacheMaxIdleAge:               getEnvDuration("CACHE_MAX_IDLE_AGE", 720*time.Hour),
 		CacheEvictInterval:            getEnvDuration("CACHE_EVICT_INTERVAL", 6*time.Hour),
-		DispatcharrURL:                getEnv("DISPATCHARR_URL", ""),
-		PrehydrateCapacityReservation: getEnvInt("PREHYDRATE_CAPACITY_RESERVATION", 1),
-		DispatcharrPollInterval:       getEnvDuration("DISPATCHARR_POLL_INTERVAL", 5*time.Second),
+		DispatcharrURL:                   getEnv("DISPATCHARR_URL", ""),
+		PrehydrateCapacityReservation:    prehydrateRes,
+		PrehydrateCapacityReservationSet: prehydrateResSet,
+		MaxUpstreamConnections:           maxUpstreamConns,
+		DispatcharrPollInterval:          getEnvDuration("DISPATCHARR_POLL_INTERVAL", 5*time.Second),
 		PrehydrateYieldBackoff:        getEnvDuration("PREHYDRATE_YIELD_BACKOFF", 30*time.Second),
 		EvictYieldedParts:             getEnvBool("EVICT_YIELDED_PARTS", false),
 		EnableEpisodePrehydration:     getEnvBool("ENABLE_EPISODE_PREHYDRATION", true),
@@ -1127,7 +1213,7 @@ func LoadConfig() {
 	GlobalConfig = cfg
 	s3Cfg := cfg.GetS3Config()
 	_, s3Ahead, s3Lookback, s3BufMax := effectiveS3ReadBufferConfig(s3Cfg)
-	log.Printf("[Config] Loaded configuration: Port=%s, CacheDir=%s, TmpDir=%s, StateDir=%s, StorageBackend=%s (Effective=%s), NASSequentialStage=%s, HybridDemoteThreshold=%d%%, HybridEagerS3Backup=%v, DispatcharrURL=%s, MaxCache=%dGB, CacheMaxItemPct=%d%%, CacheMinDiskFree=%dGB, TmpFileMax=%dMB, TmpMinDiskFree=%dMB, CacheMaxIdleAge=%s, CacheEvictInterval=%s, S3MaxBytes=%s, S3ReadBuffer=%dMB (Ahead=%dMB, Lookback=%dMB, GlobalCap=%s), S3UploadConcurrency=%d, S3RecomposeConcurrency=%d, UpstreamReadTimeout=%s, MaxUpstreamRetries=%d, MaxUpstreamWorkers=%d, EnableTailPrefetch=%v, ClientHydrationWait=%s, ProbeFailureCooldown=%s, ProbeTransientCooldown=%s, SchedulerMinTime=%s, UpstreamUserAgent=%q, UpstreamUserAgentMode=%s, MinReadThreshold=%dMB, MaxProbeBuffers=%d, LiveSessionGrace=%s, LogMaxBytes=%s",
+	log.Printf("[Config] Loaded configuration: Port=%s, CacheDir=%s, TmpDir=%s, StateDir=%s, StorageBackend=%s (Effective=%s), NASSequentialStage=%s, HybridDemoteThreshold=%d%%, HybridEagerS3Backup=%v, DispatcharrURL=%s, MaxCache=%dGB, CacheMaxItemPct=%d%%, CacheMinDiskFree=%dGB, TmpFileMax=%dMB, TmpMinDiskFree=%dMB, CacheMaxIdleAge=%s, CacheEvictInterval=%s, S3MaxBytes=%s, S3ReadBuffer=%dMB (Ahead=%dMB, Lookback=%dMB, GlobalCap=%s), S3UploadConcurrency=%d, S3RecomposeConcurrency=%d, UpstreamReadTimeout=%s, MaxUpstreamRetries=%d, MaxUpstreamWorkers=%d, MaxUpstreamConns=%d, PrehydrateReservation=%d (explicit=%v), EnableTailPrefetch=%v, ClientHydrationWait=%s, ProbeFailureCooldown=%s, ProbeTransientCooldown=%s, SchedulerMinTime=%s, UpstreamUserAgent=%q, UpstreamUserAgentMode=%s, MinReadThreshold=%dMB, MaxProbeBuffers=%d, LiveSessionGrace=%s, LogMaxBytes=%s",
 		cfg.Port,
 		cfg.CacheDir,
 		cfg.TmpDir,
@@ -1155,6 +1241,9 @@ func LoadConfig() {
 		cfg.UpstreamReadTimeout,
 		cfg.MaxUpstreamRetries,
 		cfg.MaxUpstreamWorkers,
+		cfg.GetMaxUpstreamConnections(),
+		cfg.GetPrehydrateCapacityReservation(),
+		cfg.PrehydrateCapacityReservationSet,
 		cfg.GetEnableTailPrefetch(),
 		cfg.ClientHydrationWait,
 		cfg.ProbeFailureCooldown,
@@ -1169,6 +1258,13 @@ func LoadConfig() {
 	)
 	if w := detectHybridThresholdWarning(cfg); w != "" {
 		log.Printf("[Config] WARNING: %s", w)
+	}
+	if maxConns := cfg.GetMaxUpstreamConnections(); maxConns > 0 {
+		effRes := cfg.GetEffectivePrehydrateCapacityReservation(strings.TrimSpace(cfg.GetDispatcharrURL()) != "")
+		if maxConns <= effRes {
+			log.Printf("[Config] WARNING: MAX_UPSTREAM_CONNECTIONS (%d) <= PREHYDRATE_CAPACITY_RESERVATION (%d): background prehydration has 0 available slots and will stay paused. Set PREHYDRATE_CAPACITY_RESERVATION=0 to allow idle prehydration (warning: on a single-slot account, active prehydration will occupy the sole upstream slot and can conflict with Live TV / Catch-Up viewing).",
+				maxConns, effRes)
+		}
 	}
 }
 
