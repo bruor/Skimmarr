@@ -73,8 +73,15 @@ func NewCacheReader(ctx context.Context, state *FileCacheState, req *http.Reques
 		remoteAddr = "Internal"
 	}
 
+	var hadLiveHold bool
+	var liveHoldGap time.Duration
 	if !state.LiveHoldUntil.IsZero() && !state.IsPrehydrating && !state.IsYielding {
+		hadLiveHold = true
+		if !state.LiveHoldStartedAt.IsZero() {
+			liveHoldGap = time.Since(state.LiveHoldStartedAt)
+		}
 		state.LiveHoldUntil = time.Time{}
+		state.LiveHoldStartedAt = time.Time{}
 	}
 
 	isCompleted := state.RangeSet.IsComplete(state.TotalSize)
@@ -87,6 +94,10 @@ func NewCacheReader(ctx context.Context, state *FileCacheState, req *http.Reques
 	url := state.URL
 	tailMetaOffset := state.GetTailMetaOffset()
 	state.Lock.Unlock()
+
+	if hadLiveHold {
+		getGraceTelemetry().RecordLiveHydrationReconnect(liveHoldGap)
+	}
 
 	cacheSource := ""
 	if isCompleted {
@@ -525,9 +536,9 @@ func (r *CacheReader) Close() error {
 			GlobalRegistry.Lock.Unlock()
 			log.Printf("[Reader] Released active pending-recompose state on last client exit (chunks retained in S3): %s", r.state.Key)
 		} else if remainingClients == 0 && !isCompleted && !isPrehydrating && tier != TierTmp {
-			var grace time.Duration
+			var configuredGrace, grace time.Duration
 			if GlobalConfig != nil {
-				configuredGrace := GlobalConfig.GetLiveSessionGrace()
+				configuredGrace = GlobalConfig.GetLiveSessionGrace()
 				grace = EffectiveLiveSessionGrace(r.state.URL, configuredGrace)
 				if grace < configuredGrace {
 					log.Printf("[Prehydration] Capacity tight for %s; capping LIVE_SESSION_GRACE from %s to %s", r.state.Key, configuredGrace, grace)
@@ -535,13 +546,16 @@ func (r *CacheReader) Close() error {
 			}
 			if GlobalPrehydrationManager != nil {
 				if grace > 0 {
+					nowHold := time.Now()
 					r.state.Lock.Lock()
 					shouldHold := len(r.state.Clients) == 0 && !r.state.IsPrehydrating && !r.state.IsYielding && !r.state.IsCommitting && !r.state.IsProbe && !r.state.RangeSet.IsComplete(r.state.TotalSize)
 					if shouldHold {
-						r.state.LiveHoldUntil = time.Now().Add(grace)
+						r.state.LiveHoldStartedAt = nowHold
+						r.state.LiveHoldUntil = nowHold.Add(grace)
 					}
 					r.state.Lock.Unlock()
 					if shouldHold {
+						getGraceTelemetry().RecordLiveHydrationHoldStarted(grace < configuredGrace)
 						log.Printf("[Prehydration] Last live client disconnected from %s. Holding live session door open for %s before downshifting.", r.state.Key, grace)
 						if GlobalLogBroker != nil {
 							go GlobalLogBroker.BroadcastStateUpdate()

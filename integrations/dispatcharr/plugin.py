@@ -19,7 +19,6 @@ ACTIVE_PLUGIN = None
 # Default settings fallback
 DEFAULT_SETTINGS = {
     "enabled": True,
-    "delivery_mode": "proxy",
     "skimmarr_base_url": "http://skimmarr:8080",
     "dispatcharr_stream_url": "http://dispatcharr:9191",
     "prehydrate_count": 1,
@@ -80,7 +79,7 @@ def _skimmarr_log(
     target.log(level, f"[Skimmarr] {message}", exc_info=exc_info)
 
 try:
-    from django.http import HttpResponseRedirect, StreamingHttpResponse, JsonResponse
+    from django.http import StreamingHttpResponse, JsonResponse
 except ImportError:
     class _HeaderDict(dict):
         def __getitem__(self, key):
@@ -111,24 +110,6 @@ except ImportError:
 
         def __contains__(self, key):
             return any(k.lower() == key.lower() for k in self.keys())
-
-    class HttpResponseRedirect:
-        def __init__(self, redirect_url, status=302):
-            self.status_code = status
-            self.url = redirect_url
-            self.headers = _HeaderDict({"Location": redirect_url})
-
-        def __getitem__(self, item):
-            return self.headers[item]
-
-        def __setitem__(self, item, value):
-            self.headers[item] = value
-
-        def get(self, item, default=None):
-            return self.headers.get(item, default)
-
-        def __contains__(self, item):
-            return item in self.headers
 
     class StreamingHttpResponse:
         def __init__(self, streaming_content=(), status=200, content_type=None):
@@ -807,8 +788,8 @@ def vod_metadata_view(request):
 
 class Plugin:
     name = "Skimmarr"
-    version = "1.0.5"
-    description = "Intercepts Xtream Codes (XC) VOD playback requests and redirects players to Skimmarr using canonical Dispatcharr playback URLs."
+    version = "1.2.0"
+    description = "Intercepts Xtream Codes (XC) VOD playback requests and proxies players through Skimmarr using canonical Dispatcharr playback URLs."
     author = "bruor"
     help_url = "https://github.com/bruor/Skimmarr"
 
@@ -818,35 +799,17 @@ class Plugin:
             "label": "Enable Skimmarr Interceptor",
             "type": "boolean",
             "default": True,
-            "help_text": "Master switch to enable or disable XC VOD redirection to Skimmarr.",
-            "description": "Master switch to enable or disable XC VOD redirection to Skimmarr.",
-        },
-        {
-            "id": "delivery_mode",
-            "type": "select",
-            "label": "Delivery Mode",
-            "description": "Choose delivery mode: 'Proxy' (Default) in-line streams through Dispatcharr with native stream termination and zero Nginx buffering; 'Redirect' offloads to Skimmarr with HTTP 429 gate rejection.",
-            "help_text": "In Proxy mode, Dispatcharr manages the connection, supporting native 'Terminate on Limit Exceeded' to kill victim streams. In Redirect mode, streams are offloaded to Skimmarr; Dispatcharr cannot terminate external connections, so limit enforcement acts as an admission gate that rejects new streams with HTTP 429.",
-            "default": "proxy",
-            "options": [
-                {
-                    "label": "Proxy (Default - Native Connection Limits, Stream Termination & Zero Nginx Buffering)",
-                    "value": "proxy",
-                },
-                {
-                    "label": "Redirect (Direct Skimmarr Offload & HTTP 429 Abuse Gate)",
-                    "value": "redirect",
-                },
-            ],
+            "help_text": "Master switch to enable or disable XC VOD proxying through Skimmarr.",
+            "description": "Master switch to enable or disable XC VOD proxying through Skimmarr.",
         },
         {
             "id": "skimmarr_base_url",
             "label": "Skimmarr Base URL",
             "type": "string",
             "default": "http://skimmarr:8080",
-            "placeholder": "http://skimmarr:8080 or https://skimmarr.yourdomain.ca",
-            "help_text": "In Proxy mode (Default), enter the address this container needs to use to connect to Skimmarr (e.g., http://skimmarr:8080). In Redirect mode, enter the address the player needs to use to connect to Skimmarr directly (e.g., https://skimmarr.yourdomain.ca). Note that in Redirect mode, this container must also be able to reach that address for session queries.",
-            "description": "In Proxy mode, enter the address this container uses to connect to Skimmarr (e.g., http://skimmarr:8080). In Redirect mode, enter the address the player uses to connect to Skimmarr (e.g., https://skimmarr.yourdomain.ca).",
+            "placeholder": "http://skimmarr:8080",
+            "help_text": "The address Dispatcharr uses to connect to Skimmarr (e.g., http://skimmarr:8080).",
+            "description": "The address Dispatcharr uses to connect to Skimmarr (e.g., http://skimmarr:8080).",
         },
         {
             "id": "dispatcharr_stream_url",
@@ -872,7 +835,7 @@ class Plugin:
             "type": "select",
             "label": "Plugin Log Level",
             "description": "Controls Skimmarr logging verbosity in Dispatcharr logs without changing Dispatcharr's global log level.",
-            "help_text": "Minimal: errors, fallbacks, 429 rejections, stop-key kills, and startup/stop. Standard (Default): adds XC stream interceptions, next-episode prehydration, and admin actions. Verbose: logs passthrough reasons, Redis session tracking, limit-hook merges, and capacity polls at INFO level.",
+            "help_text": "Minimal: errors, fallbacks, 429 rejections, stop-key kills, and startup/stop. Standard (Default): adds XC stream interceptions, next-episode prehydration, and admin actions. Verbose: logs passthrough reasons, Redis session tracking, and capacity polls at INFO level.",
             "default": "standard",
             "options": [
                 {"label": "Minimal (Errors, Rejections & Lifecycle)", "value": "minimal"},
@@ -913,8 +876,6 @@ class Plugin:
         global ACTIVE_PLUGIN
         ACTIVE_PLUGIN = self
         self._cached_settings = {}
-        self._user_cache = {}
-        self._sessions_cache = {}
         self._inject_hooks()
         logger.info("[Skimmarr] Plugin initialized and registered as active instance.")
 
@@ -933,74 +894,6 @@ class Plugin:
     @classmethod
     def _get_proxy_utils_module(cls):
         return cls._import_module("apps.proxy.utils")
-
-    def resolve_username(self, user_id):
-        """Resolves username for a given user or user_id."""
-        if user_id is None or type(user_id).__name__.startswith("MagicMock"):
-            return None
-        if hasattr(user_id, "username"):
-            raw = getattr(user_id, "username", None)
-            if raw and not type(raw).__name__.startswith("MagicMock"):
-                return str(raw)
-        if user_id in self._user_cache:
-            return self._user_cache[user_id]
-        try:
-            from apps.accounts.models import User
-            u = User.objects.filter(id=user_id).first()
-            if u and hasattr(u, "username"):
-                uname = str(u.username)
-                self._user_cache[user_id] = uname
-                return uname
-        except Exception:
-            pass
-        if isinstance(user_id, str):
-            return user_id
-        return str(user_id)
-
-    def get_skimmarr_sessions(self, username: str) -> list:
-        """
-        Queries Skimmarr GET /api/sessions?user={username} with a 2-second in-memory cache.
-        """
-        if not username:
-            return []
-        now = time.time()
-        cached = self._sessions_cache.get(username)
-        if cached is not None:
-            ts, data = cached
-            if now - ts < 2.0:
-                return data
-
-        sc_base = str(
-            self.get_setting("skimmarr_base_url", "http://skimmarr:8080")
-            or "http://skimmarr:8080"
-        ).strip().rstrip("/")
-        url = f"{sc_base}/api/sessions?user={quote(str(username))}"
-        try:
-            resp = requests.get(url, timeout=2)
-            if resp.status_code == 200:
-                raw_data = resp.json()
-                if isinstance(raw_data, dict):
-                    data = raw_data.get("sessions", [])
-                    if not isinstance(data, list):
-                        data = []
-                elif isinstance(raw_data, list):
-                    data = raw_data
-                else:
-                    data = []
-                self._sessions_cache[username] = (now, data)
-                return data
-            else:
-                logger.warning(
-                    f"[Skimmarr] Skimmarr /api/sessions returned HTTP {resp.status_code} for user {username}"
-                )
-                return []
-        except Exception as e:
-            logger.warning(
-                f"[Skimmarr] Error querying Skimmarr sessions for user {username}: {e}"
-            )
-            if cached is not None:
-                return cached[1]
-            return []
 
     def _get_plugin_config(self):
         """
@@ -1033,7 +926,7 @@ class Plugin:
 
     def _inject_hooks(self):
         """
-        Dynamically wraps `stream_vod` and `get_user_active_connections`.
+        Dynamically wraps `stream_vod` for XC VOD interception.
         """
         vod_views = self._get_vod_views_module()
         if vod_views is not None:
@@ -1107,11 +1000,6 @@ class Plugin:
                     if raw_id is not None and not type(raw_id).__name__.startswith("MagicMock"):
                         user_id = raw_id
 
-                if user_id is not None and username:
-                    ACTIVE_PLUGIN._user_cache[user_id] = username
-
-                delivery_mode = ACTIVE_PLUGIN.get_setting("delivery_mode", "proxy")
-
                 next_urls = []
                 req_method = getattr(request, "method", "GET") or "GET"
                 if content_type == "episode":
@@ -1145,74 +1033,7 @@ class Plugin:
                                     f"No upcoming episodes found for prehydration after episode/{content_id}",
                                 )
 
-                if delivery_mode == "redirect":
-                    try:
-                        raw_limit = getattr(user, "stream_limit", 0) if user else 0
-                        stream_limit = (
-                            int(raw_limit)
-                            if (isinstance(raw_limit, (int, float)) and not type(raw_limit).__name__.startswith("MagicMock"))
-                            else 0
-                        )
-                        if stream_limit > 0:
-                            proxy_utils = ACTIVE_PLUGIN._get_proxy_utils_module()
-                            get_conns_func = (
-                                getattr(proxy_utils, "get_user_active_connections", None)
-                                if proxy_utils
-                                else None
-                            )
-                            lookup_id = user_id or username
-                            if get_conns_func is not None:
-                                active_conns = get_conns_func(lookup_id)
-                            else:
-                                active_conns = []
-                                if username:
-                                    sc_sessions = ACTIVE_PLUGIN.get_skimmarr_sessions(username)
-                                    for s in sc_sessions:
-                                        active_conns.append({
-                                            "media_id": s["key"],
-                                            "client_id": s["id"],
-                                            "connected_at": time.time(),
-                                            "type": "vod",
-                                        })
-
-                            if len(active_conns) >= stream_limit:
-                                _skimmarr_log(
-                                    "minimal",
-                                    logging.WARNING,
-                                    f"User {username} exceeded stream limit ({stream_limit} allowed, {len(active_conns)} active). Returning 429.",
-                                )
-                                return JsonResponse(
-                                    {
-                                        "error": f"Stream limit exceeded ({stream_limit} concurrent streams allowed)"
-                                    },
-                                    status=429,
-                                )
-                            _skimmarr_log(
-                                "verbose",
-                                logging.INFO,
-                                f"Redirect stream-limit check passed for user={username} ({len(active_conns)}/{stream_limit} active) on {content_type}/{content_id}",
-                            )
-
-                        redirect_url = ACTIVE_PLUGIN.build_skimmarr_redirect_url(
-                            content_type, str(content_id), username=username, next_urls=next_urls
-                        )
-                        _skimmarr_log(
-                            "standard",
-                            logging.INFO,
-                            f"Intercepted XC {content_type} ({content_id}, user={username or 'anonymous'}, mode=redirect, next_urls={len(next_urls)}) -> {redirect_url}",
-                        )
-                        close_old_connections()
-                        return HttpResponseRedirect(redirect_url, status=302)
-                    except Exception as e:
-                        _skimmarr_log(
-                            "minimal",
-                            logging.ERROR,
-                            f"Error generating Skimmarr redirect: {e}. Falling back to default stream.",
-                            exc_info=True,
-                        )
-                        return orig_stream_vod(request, content_type, content_id, *args, **kwargs)
-
-                # Default to Proxy mode
+                # Proxy mode
                 try:
                     # Resolve or mint session_id
                     session_id = None
@@ -1289,17 +1110,24 @@ class Plugin:
                             f"Proxy stream-limit check passed for user={username} (limit={stream_limit}, session={session_id}) on {content_type}/{content_id}",
                         )
 
+                    client_ip = _resolve_client_ip(request)
                     forward_headers = {}
                     for hdr_name, meta_name in [
                         ("Range", "HTTP_RANGE"),
                         ("If-Range", "HTTP_IF_RANGE"),
-                        ("User-Agent", "HTTP_USER_AGENT"),
                     ]:
                         val = _extract_req_header(request, hdr_name, meta_name)
                         if val:
                             forward_headers[hdr_name] = str(val)
 
-                    upstream_url = ACTIVE_PLUGIN.build_skimmarr_redirect_url(
+                    ua_val = _extract_req_header(request, "User-Agent", "HTTP_USER_AGENT")
+                    # Explicitly pass empty User-Agent when omitted so Python requests does not
+                    # inject "python-requests/<version>" (Skimmarr normalizes "" to "Unknown").
+                    forward_headers["User-Agent"] = str(ua_val) if ua_val else ""
+                    if client_ip:
+                        forward_headers["X-Forwarded-For"] = client_ip
+
+                    upstream_url = ACTIVE_PLUGIN.build_skimmarr_stream_url(
                         content_type, str(content_id), username=username, next_urls=next_urls
                     )
                     range_desc = forward_headers.get("Range", "full")
@@ -1349,7 +1177,6 @@ class Plugin:
 
                     conn_key = f"vod_persistent_connection:{session_id}"
                     stop_keys = _get_vod_stop_keys(session_id)
-                    client_ip = _resolve_client_ip(request)
 
                     if redis_client is not None and user_id is not None:
                         now_init = time.time()
@@ -1473,57 +1300,6 @@ class Plugin:
             vod_views.stream_vod = patched_stream_vod
             logger.info("[Skimmarr] stream_vod successfully wrapped for XC VOD interception.")
 
-        proxy_utils = self._get_proxy_utils_module()
-        if proxy_utils is not None:
-            if not hasattr(proxy_utils, "_skimmarr_orig_get_user_active_connections"):
-                proxy_utils._skimmarr_orig_get_user_active_connections = proxy_utils.get_user_active_connections
-
-            orig_get_conns = proxy_utils._skimmarr_orig_get_user_active_connections
-
-            @wraps(orig_get_conns)
-            def patched_get_user_active_connections(user_id=None, *args, **kwargs):
-                conns = orig_get_conns(user_id, *args, **kwargs)
-                connections = list(conns) if conns is not None else []
-
-                if not ACTIVE_PLUGIN or not ACTIVE_PLUGIN.is_enabled():
-                    return connections
-
-                delivery_mode = ACTIVE_PLUGIN.get_setting("delivery_mode", "proxy")
-                if delivery_mode == "redirect" and user_id:
-                    username = ACTIVE_PLUGIN.resolve_username(user_id)
-                    if username:
-                        sc_sessions = ACTIVE_PLUGIN.get_skimmarr_sessions(username)
-                        for s in sc_sessions:
-                            connections.append({
-                                "media_id": s["key"],
-                                "client_id": s["id"],
-                                "connected_at": time.time(),
-                                "type": "vod",
-                            })
-                        if sc_sessions:
-                            _skimmarr_log(
-                                "verbose",
-                                logging.INFO,
-                                f"Augmented get_user_active_connections for user={username} (user_id={user_id}): "
-                                f"+{len(sc_sessions)} Skimmarr session(s) (total={len(connections)})",
-                            )
-
-                return connections
-
-            patched_get_user_active_connections._is_skimmarr_patched = True
-            proxy_utils.get_user_active_connections = patched_get_user_active_connections
-
-            for mod_name in ("apps.output.views", "apps.timeshift.views"):
-                if mod_name not in sys.modules:
-                    continue
-                mod = self._import_module(mod_name)
-                if mod is not None and hasattr(mod, "get_user_active_connections"):
-                    if not hasattr(mod, "_skimmarr_orig_get_user_active_connections"):
-                        mod._skimmarr_orig_get_user_active_connections = mod.get_user_active_connections
-                    mod.get_user_active_connections = patched_get_user_active_connections
-
-            logger.info("[Skimmarr] get_user_active_connections successfully wrapped.")
-
         # Dynamically inject /plugins/skimmarr/* routes into dispatcharr.urls
         try:
             urls_mod = self._import_module("dispatcharr.urls")
@@ -1559,23 +1335,6 @@ class Plugin:
             vod_views.stream_vod = vod_views._skimmarr_orig_stream_vod
             delattr(vod_views, "_skimmarr_orig_stream_vod")
             _skimmarr_log("minimal", logging.INFO, "Restored original stream_vod function.", context_logger=ctx_logger)
-
-        proxy_utils = self._get_proxy_utils_module()
-        orig_conns = None
-        if proxy_utils is not None and hasattr(proxy_utils, "_skimmarr_orig_get_user_active_connections"):
-            orig_conns = proxy_utils._skimmarr_orig_get_user_active_connections
-            proxy_utils.get_user_active_connections = orig_conns
-            delattr(proxy_utils, "_skimmarr_orig_get_user_active_connections")
-            _skimmarr_log("minimal", logging.INFO, "Restored original get_user_active_connections function.", context_logger=ctx_logger)
-
-        for mod_name in ("apps.output.views", "apps.timeshift.views"):
-            mod = sys.modules.get(mod_name)
-            if mod is not None:
-                if hasattr(mod, "_skimmarr_orig_get_user_active_connections"):
-                    mod.get_user_active_connections = mod._skimmarr_orig_get_user_active_connections
-                    delattr(mod, "_skimmarr_orig_get_user_active_connections")
-                elif orig_conns is not None and getattr(getattr(mod, "get_user_active_connections", None), "_is_skimmarr_patched", False):
-                    mod.get_user_active_connections = orig_conns
 
         # Clean up injected plugin routes in place so cached URLResolver lists see the removal
         try:
@@ -1689,7 +1448,7 @@ class Plugin:
             logger.debug(f"[Skimmarr] Failed to resolve next episode URLs for {content_id}: {e}")
         return urls
 
-    def build_skimmarr_redirect_url(
+    def build_skimmarr_stream_url(
         self,
         content_type: str,
         content_uuid: str,
@@ -1697,7 +1456,7 @@ class Plugin:
         next_urls: list = None,
     ) -> str:
         """
-        Constructs the Skimmarr redirect URL:
+        Constructs the Skimmarr upstream stream URL:
         http://{skimmarr_base}/stream?url={encoded_dispatcharr_url}[&user={username}][&next_url={encoded_next_url}...]
         matching the exact MD5 cache key format expected by dp2strm and Skimmarr.
         """
@@ -1723,6 +1482,8 @@ class Plugin:
                 if nu:
                     url += f"&next_url={quote(str(nu), safe='')}"
         return url
+
+    build_skimmarr_redirect_url = build_skimmarr_stream_url
 
     def run(self, action: str, params: dict = None, context: dict = None) -> dict:
         """
@@ -1752,40 +1513,30 @@ class Plugin:
                 and hasattr(vod_views, "_skimmarr_orig_stream_vod")
                 and getattr(vod_views.stream_vod, "_is_skimmarr_patched", False)
             )
-            proxy_utils = self._get_proxy_utils_module()
-            is_utils_hooked = bool(
-                proxy_utils is not None
-                and hasattr(proxy_utils, "_skimmarr_orig_get_user_active_connections")
-                and getattr(
-                    proxy_utils.get_user_active_connections, "_is_skimmarr_patched", False
-                )
-            )
 
-            sample_url = self.build_skimmarr_redirect_url(
+            sample_url = self.build_skimmarr_stream_url(
                 "movie", "00000000-0000-0000-0000-000000000000"
             )
-            delivery_mode = self.get_setting("delivery_mode", "proxy")
             log_level = _active_log_level()
             enabled = self.is_enabled()
             _skimmarr_log(
                 "standard",
                 logging.INFO,
                 f"Action 'status_check': enabled={enabled}, vod_hooked={is_vod_hooked}, "
-                f"connections_hooked={is_utils_hooked}, mode={delivery_mode}, log_level={log_level}",
+                f"mode=proxy, log_level={log_level}",
                 context_logger=ctx_logger,
             )
             return {
                 "status": "ok",
                 "is_hooked": is_vod_hooked,
                 "hook_installed": is_vod_hooked,
-                "connections_hooked": is_utils_hooked,
-                "delivery_mode": delivery_mode,
+                "mode": "proxy",
                 "log_level": log_level,
                 "is_enabled": enabled,
-                "sample_redirect": sample_url,
+                "sample_url": sample_url,
                 "message": (
                     f"Skimmarr is {'active and hooked' if (enabled and is_vod_hooked) else 'DISABLED or unhooked'} "
-                    f"in {delivery_mode} mode (log_level={log_level}). Sample redirect: {sample_url}"
+                    f"in proxy mode (log_level={log_level}). Sample stream URL: {sample_url}"
                 ),
             }
 

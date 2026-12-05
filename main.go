@@ -16,6 +16,9 @@ func main() {
 	// 3. Initialize Log Broker (redirects standard logs to console and SSE listeners)
 	InitLogBroker()
 
+	// 3b. Initialize persistent grace-gap telemetry
+	InitGraceTelemetry()
+
 	// 4. Initialize Storage Backend (Local filesystem or S3)
 	if err := InitStorage(); err != nil {
 		log.Fatalf("[Main] Failed to initialize storage backend: %v", err)

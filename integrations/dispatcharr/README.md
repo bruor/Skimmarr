@@ -1,11 +1,11 @@
 # Skimmarr Dispatcharr Plugin
 
-**Skimmarr** includes a high-performance [Dispatcharr](https://github.com/Dispatcharr/Dispatcharr) plugin that transparently intercepts incoming Xtream Codes (XC) Video-on-Demand (VOD) playback requests from XC clients (such as AerioTV, IPTV Deck, Tivimate, etc.) and redirects or proxies them through [Skimmarr](https://github.com/bruor/Skimmarr) using canonical Dispatcharr playback URLs.
+**Skimmarr** includes a high-performance [Dispatcharr](https://github.com/Dispatcharr/Dispatcharr) plugin that transparently intercepts incoming Xtream Codes (XC) Video-on-Demand (VOD) playback requests from XC clients (such as AerioTV, IPTV Deck, Tivimate, and Emby/Fencerr) and proxies them in-line through [Skimmarr](https://github.com/bruor/Skimmarr) using canonical Dispatcharr playback URLs (`X-Accel-Buffering: no`, native Redis session tracking, stream-limit enforcement, and `Terminate on Limit Exceeded` support).
 
 By routing clients through Skimmarr with Dispatcharr's canonical `/proxy/vod/...` playback URL, the plugin provides:
-* **Zero Upstream Overhead on Cache Hits**: If a movie or episode is already in the cache, Dispatcharr and your upstream IPTV provider are **100% idle**.
-* **100% Shared Cache with Emby (`dp2strm`)**: Content cached by Emby via [dp2strm](https://github.com/bruor/dp2strm) produces the exact same MD5 cache key in Skimmarr as streams requested through XC clients (AerioTV, IPTV Deck, Tivimate), eliminating redundant downloads.
-* **Natural Loop Prevention**: End-user XC requests enter via `/movie/...` and `/series/...` (which the Skimmarr plugin intercepts), while Skimmarr queries `/proxy/vod/...` on cache misses (which passes through to the provider without redirecting).
+* **Zero Upstream Overhead on Cache Hits**: If a movie or episode is already in the cache, Dispatcharr's upstream fetcher and your IPTV provider are **100% idle**.
+* **100% Shared Cache with Direct `.strm` Clients**: Content cached via `/proxy/vod/...` produces the exact same MD5 cache key in Skimmarr regardless of how a client connected, eliminating redundant downloads.
+* **Natural Loop Prevention**: End-user XC requests enter via `/movie/...` and `/series/...` (which the Skimmarr plugin intercepts), while Skimmarr queries `/proxy/vod/...` on cache misses (which passes through to the provider without proxying back into Skimmarr).
 
 ---
 
@@ -14,30 +14,31 @@ By routing clients through Skimmarr with Dispatcharr's canonical `/proxy/vod/...
 ```mermaid
 sequenceDiagram
     autonumber
-    actor Player as XC Client (AerioTV / IPTV Deck / Tivimate)
+    actor Player as XC Client (Roku / IPTV Deck / Emby via Fencerr)
     participant Dispatcharr as Dispatcharr (+ Skimmarr Plugin)
     participant Skimmarr as Skimmarr
     participant Provider as Upstream IPTV Provider
 
-    Note over Player,Dispatcharr: Step 1: Interception & 302 Redirection
+    Note over Player,Dispatcharr: Step 1: In-Line XC Interception (Proxy Mode)
     Player->>Dispatcharr: GET /movie/{user}/{pass}/{stream_id}.mp4
-    Note over Dispatcharr: Skimmarr plugin intercepts stream_vod -> issues 302 Redirect
-    Dispatcharr-->>Player: HTTP 302 Found -> http://skimmarr:8080/stream?url=http%3A%2F%2Fdispatcharr%3A9191%2Fproxy%2Fvod%2Fmovie%2F{uuid}
+    Note over Dispatcharr: Skimmarr plugin intercepts stream_vod -> enforces limits & tracks Redis session
+    Dispatcharr->>Skimmarr: GET /stream?url=http%3A%2F%2Fdispatcharr%3A9191%2Fproxy%2Fvod%2Fmovie%2F{uuid}&user=...
 
-    Note over Player,Skimmarr: Step 2: Skimmarr Resolution
-    Player->>Skimmarr: GET /stream?url=...
+    Note over Dispatcharr,Skimmarr: Step 2: Skimmarr Resolution
     Note over Skimmarr: Calculates MD5(http://dispatcharr:9191/proxy/vod/movie/{uuid})
 
-    alt Cache Hit (Cached via Emby/dp2strm or prior playback)
-        Skimmarr-->>Player: 200 OK / 206 Partial Content (Direct from disk)
-        Note over Skimmarr,Provider: Zero provider connections consumed!
+    alt Cache Hit (L1 Disk or L2 S3)
+        Skimmarr-->>Dispatcharr: 200 OK / 206 Partial Content
+        Dispatcharr-->>Player: Stream bytes (X-Accel-Buffering: no)
+        Note over Dispatcharr,Provider: Zero provider connections consumed!
     else Cache Miss
         Skimmarr->>Dispatcharr: GET /proxy/vod/movie/{uuid}
-        Note over Dispatcharr: Path is /proxy/vod/ -> NOT redirected -> streams from provider
+        Note over Dispatcharr: Path is /proxy/vod/ -> NOT intercepted -> streams from provider
         Dispatcharr->>Provider: Request stream
         Provider-->>Dispatcharr: Stream chunks
         Dispatcharr-->>Skimmarr: Stream chunks
-        Skimmarr-->>Player: Stream to player while saving to disk
+        Skimmarr-->>Dispatcharr: Stream bytes while caching
+        Dispatcharr-->>Player: Stream bytes (X-Accel-Buffering: no)
     end
 ```
 
@@ -61,18 +62,17 @@ Skimmarr automatically renders a configuration interface in the Dispatcharr web 
 
 | Setting | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| **Enable Skimmarr Interceptor** | `boolean` | `true` | Master switch to enable or disable XC VOD redirection to Skimmarr. Disabling immediately restores standard Dispatcharr playback without container restarts. |
-| **Delivery Mode** | `select` | `proxy` | Choose delivery mode: <br>• **`proxy` (Default)**: In-line streams through Dispatcharr with `X-Accel-Buffering: no` (zero Nginx temp disk buffering). Native connection limits and Dispatcharr's **Terminate on Limit Exceeded** feature work 100% natively.<br>• **`redirect`**: Offloads raw video streaming directly to Skimmarr via `HTTP 302`. Because streams are served outside Dispatcharr, external connections cannot be forcefully terminated; instead, Skimmarr enforces an **admission gate** that rejects new streams with `HTTP 429` when user stream limits are reached. |
-| **Skimmarr Base URL** | `string` | `http://skimmarr:8080` | In `proxy` mode, the container address Dispatcharr uses to connect to Skimmarr. In `redirect` mode, the publicly accessible Skimmarr endpoint that XC clients will be redirected to (e.g., `https://skimmarr.yourdomain.ca`). |
-| **Dispatcharr Base URL** | `string` | `http://dispatcharr:9191` | The canonical Dispatcharr base URL passed inside the target `?url=` parameter that Skimmarr uses to fetch media via `/proxy/vod/...` on cache misses. Setting this explicitly to match `dp2strm` ensures all requests use identical pathing and produce identical MD5 cache keys regardless of how a client connected. |
+| **Enable Skimmarr Interceptor** | `boolean` | `true` | Master switch to enable or disable XC VOD proxying through Skimmarr. Disabling immediately restores standard Dispatcharr playback without container restarts. |
+| **Skimmarr Base URL** | `string` | `http://skimmarr:8080` | The internal container/LAN address Dispatcharr uses to connect to Skimmarr (e.g., `http://skimmarr:8080`). |
+| **Dispatcharr Base URL** | `string` | `http://dispatcharr:9191` | The canonical Dispatcharr base URL passed inside the target `?url=` parameter that Skimmarr uses to fetch media via `/proxy/vod/...` on cache misses. Setting this explicitly to match direct `.strm` URLs ensures identical MD5 cache keys regardless of how a client connected. |
 | **Next Episode Prehydration Count** | `number` | `1` | Number of upcoming sequential episodes to pass via `&next_url=` to Skimmarr for completion-gated prehydration. |
-| **Plugin Log Level** | `select` | `standard` | Controls Skimmarr log verbosity in Dispatcharr's Python/container logs (`minimal`: errors, rejections & lifecycle; `standard`: adds interceptions, prehydration & actions; `verbose`: adds passthrough reasons, Redis tracking, limit-hook merges & capacity polls at `INFO` without changing Dispatcharr's global `LOG_LEVEL`). |
+| **Plugin Log Level** | `select` | `standard` | Controls Skimmarr log verbosity in Dispatcharr's Python/container logs (`minimal`: errors, rejections & lifecycle; `standard`: adds interceptions, prehydration & actions; `verbose`: adds passthrough reasons, Redis tracking & capacity polls at `INFO` without changing Dispatcharr's global `LOG_LEVEL`). |
 
 ---
 
 ## 🔒 Security & Skimmarr Hardening
 
-If your XC clients connect to Skimmarr over the public internet (WAN), make sure to harden your Skimmarr deployment:
+Because all XC client traffic proxies in-line through Dispatcharr over the container/LAN network, **Skimmarr does not need `/stream` or any other endpoint exposed to the WAN** when used exclusively with this plugin.
 
 ### 1. Restrict Upstream Hosts in Skimmarr (`ALLOWED_HOSTS`)
 Skimmarr fetches media from the target URL provided in the `?url=` query parameter. To prevent your instance from acting as an open proxy or SSRF vector, configure `ALLOWED_HOSTS` in your Skimmarr environment to **only** allow your Dispatcharr instance:
@@ -81,16 +81,15 @@ ALLOWED_HOSTS="dispatcharr:9191,dp.yourdomain.ca"
 ```
 Any request attempting to stream from an unapproved upstream host will immediately be rejected with `403 Forbidden Host`.
 
-### 2. Lock Down Sensitive Endpoints at the Reverse Proxy
-Skimmarr serves both playback routes and internal administrative/debug endpoints on the same port. At your reverse proxy (Traefik, Nginx, Caddy, etc.), **only expose the playback endpoints to the WAN**:
+### 2. Keep Skimmarr Endpoints LAN / VPN Only
+At your reverse proxy (Traefik, Nginx, Caddy, etc.), keep Skimmarr's endpoints restricted to your internal network or VPN (no WAN `/stream` exposure required in Proxy mode):
 
-* **Expose to WAN**:
+* **Restrict to LAN / VPN / Docker internal network**:
   * `/stream` (and `/u/*` if base64 routes are used)
-* **Restrict to LAN / VPN only**:
   * `/` (Web Dashboard)
   * `/dashboard/*` (Live SSE metrics)
-  * `/api/*` (Download hydration controls)
-  * `/debug/*` (Go runtime diagnostics and pprof profiling)
+  * `/api/*` (Download hydration controls & sessions)
+  * `/debug/*` (Go runtime diagnostics, grace-gap telemetry, and pprof profiling)
 
 ---
 

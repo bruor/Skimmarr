@@ -1201,6 +1201,7 @@ func (m *s3ReadBufferManager) sweepExpiredLocked(now time.Time) {
 			h.mu.Lock()
 			expired := h.activeConns == 0 && !h.idleSince.IsZero() && now.Sub(h.idleSince) >= ttl
 			if expired {
+				ua := h.bucketKey.UserAgent
 				if h.graceTimer != nil {
 					h.graceTimer.Stop()
 					h.graceTimer = nil
@@ -1208,6 +1209,7 @@ func (m *s3ReadBufferManager) sweepExpiredLocked(now time.Time) {
 				h.closed = true
 				h.clearSpansLocked()
 				h.mu.Unlock()
+				getGraceTelemetry().RecordS3Expired(ua)
 				continue
 			}
 			h.mu.Unlock()
@@ -1226,17 +1228,20 @@ func (m *s3ReadBufferManager) expireHead(b *s3SlidingBuffer) {
 		return
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	b.mu.Lock()
 	if b.activeConns == 0 && !b.closed && !b.idleSince.IsZero() && time.Since(b.idleSince) >= m.graceTTL() {
+		ua := b.bucketKey.UserAgent
 		b.graceTimer = nil
 		b.closed = true
 		b.clearSpansLocked()
 		b.mu.Unlock()
 		m.removeHeadLocked(b)
+		m.mu.Unlock()
+		getGraceTelemetry().RecordS3Expired(ua)
 		return
 	}
 	b.mu.Unlock()
+	m.mu.Unlock()
 }
 
 func (m *s3ReadBufferManager) EnforceGlobalCap() {
@@ -1277,6 +1282,7 @@ func (m *s3ReadBufferManager) enforceGlobalCapLocked() {
 		if oldestIdle == nil {
 			break
 		}
+		ua := oldestIdle.bucketKey.UserAgent
 		oldestIdle.mu.Lock()
 		if oldestIdle.graceTimer != nil {
 			oldestIdle.graceTimer.Stop()
@@ -1286,6 +1292,7 @@ func (m *s3ReadBufferManager) enforceGlobalCapLocked() {
 		oldestIdle.clearSpansLocked()
 		oldestIdle.mu.Unlock()
 		m.removeHeadLocked(oldestIdle)
+		getGraceTelemetry().RecordS3EvictedCap(ua)
 		curTotal = m.totalUniqueBytesLocked()
 	}
 
@@ -1412,6 +1419,8 @@ func (m *s3ReadBufferManager) Acquire(
 
 	if matched != nil {
 		matched.mu.Lock()
+		prevIdleSince := matched.idleSince
+		ua := matched.bucketKey.UserAgent
 		matched.activeConns = 1
 		matched.opener = opener
 		matched.chunkSize = chunkSize
@@ -1424,6 +1433,9 @@ func (m *s3ReadBufferManager) Acquire(
 		matched.prepareReadTargetLocked(ctx, startOffset, limitEnd, false)
 		matched.mu.Unlock()
 		m.mu.Unlock()
+		if !prevIdleSince.IsZero() {
+			getGraceTelemetry().RecordS3Reattach(ua, time.Since(prevIdleSince), bestCovers)
+		}
 		return matched
 	}
 
@@ -1566,9 +1578,13 @@ func (m *s3ReadBufferManager) Release(b *s3SlidingBuffer) {
 		return
 	}
 
+	enteredGrace := false
+	graceUA := ""
 	if b.activeConns == 0 && !b.closed {
 		ttl := m.graceTTL()
 		b.idleSince = time.Now()
+		enteredGrace = true
+		graceUA = b.bucketKey.UserAgent
 		if b.graceTimer != nil {
 			b.graceTimer.Stop()
 		}
@@ -1579,6 +1595,10 @@ func (m *s3ReadBufferManager) Release(b *s3SlidingBuffer) {
 	b.mu.Unlock()
 	m.enforceGlobalCapLocked()
 	m.mu.Unlock()
+
+	if enteredGrace {
+		getGraceTelemetry().RecordS3HoldStarted(graceUA)
+	}
 
 	if wg != nil {
 		wg.Wait()
@@ -1741,4 +1761,55 @@ func (m *s3ReadBufferManager) SnapshotForSession(key, clientIP, userAgent, usern
 	}
 
 	return snap, true
+}
+
+func (m *s3ReadBufferManager) StatsSnapshot() S3ReadBufferLiveStats {
+	if m == nil {
+		return S3ReadBufferLiveStats{}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var stats S3ReadBufferLiveStats
+	seenAll := make(map[*s3BufSpan]struct{})
+	seenIdle := make(map[*s3BufSpan]struct{})
+	for _, heads := range m.buckets {
+		for _, h := range heads {
+			if h == nil {
+				continue
+			}
+			h.mu.Lock()
+			closed := h.closed
+			active := h.activeConns > 0
+			idle := !closed && h.activeConns == 0 && !h.idleSince.IsZero()
+			if !closed {
+				if active {
+					stats.ActiveHeads++
+				} else if idle {
+					stats.IdleGraceHeads++
+				}
+				for _, sp := range h.spans {
+					if sp == nil {
+						continue
+					}
+					n := sp.bufferedBytes()
+					if n <= 0 {
+						continue
+					}
+					if _, ok := seenAll[sp]; !ok {
+						seenAll[sp] = struct{}{}
+						stats.TotalBufferedBytes += n
+					}
+					if idle {
+						if _, ok := seenIdle[sp]; !ok {
+							seenIdle[sp] = struct{}{}
+							stats.IdleGraceBytes += n
+						}
+					}
+				}
+			}
+			h.mu.Unlock()
+		}
+	}
+	return stats
 }

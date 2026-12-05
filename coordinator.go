@@ -1945,6 +1945,11 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 	}
 
 	state.Lock.Lock()
+	wasInHold := !state.LiveHoldUntil.IsZero()
+	if wasInHold {
+		state.LiveHoldUntil = time.Time{}
+		state.LiveHoldStartedAt = time.Time{}
+	}
 	if fileToClose == nil && state.File != nil {
 		fileToClose = state.File
 		state.File = nil
@@ -1958,6 +1963,9 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 		state.LiveBuffer = nil
 	}
 	state.Lock.Unlock()
+	if wasInHold {
+		getGraceTelemetry().RecordLiveHydrationCompletedDuringHold()
+	}
 
 	if pipeline != nil {
 		if err := pipeline.FlushAndClose(); err != nil {

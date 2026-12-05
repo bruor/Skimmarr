@@ -65,11 +65,15 @@ type ClientSession struct {
 	ActiveConns    int                         `json:"active_conns"`
 	PendingProbe   bool                        `json:"-"`
 	TailMetaOffset int64                       `json:"-"`
+	IdleSince      time.Time                   `json:"-"`
 	Conns          map[string]*SessionConnInfo `json:"-"`
 }
 
 type SessionConnInfo struct {
-	Opened time.Time
+	Opened             time.Time
+	PendingIdleGap     time.Duration
+	HasPendingIdleGap  bool
+	CheckLateReconnect bool
 }
 
 type FileCacheState struct {
@@ -129,6 +133,7 @@ type FileCacheState struct {
 	IsYielding           bool
 	IsProbe              bool
 	LiveHoldUntil        time.Time
+	LiveHoldStartedAt    time.Time
 	YieldCooldownUntil   time.Time
 	YieldCount           int
 	LastYieldTime        time.Time
@@ -866,12 +871,20 @@ func (s *FileCacheState) PromoteToLivePlayback(materialize bool) bool {
 	wasYielding := s.IsYielding
 	wasProbe := s.IsProbe
 	hadHold := !s.LiveHoldUntil.IsZero()
+	var holdReconnectGap time.Duration
+	if hadHold && !s.LiveHoldStartedAt.IsZero() {
+		holdReconnectGap = time.Since(s.LiveHoldStartedAt)
+	}
 	s.LiveHoldUntil = time.Time{}
+	s.LiveHoldStartedAt = time.Time{}
 
 	if !wasPrehydrating && !wasProbe {
 		s.Lock.Unlock()
-		if hadHold && GlobalLogBroker != nil {
-			go GlobalLogBroker.BroadcastStateUpdate()
+		if hadHold {
+			getGraceTelemetry().RecordLiveHydrationReconnect(holdReconnectGap)
+			if GlobalLogBroker != nil {
+				go GlobalLogBroker.BroadcastStateUpdate()
+			}
 		}
 		return false
 	}
@@ -887,6 +900,10 @@ func (s *FileCacheState) PromoteToLivePlayback(materialize bool) bool {
 	cm := s.ChunkManager
 	prevStatus := s.UpstreamStatus
 	s.Lock.Unlock()
+
+	if hadHold {
+		getGraceTelemetry().RecordLiveHydrationReconnect(holdReconnectGap)
+	}
 
 	if wasProbe && GlobalRegistry != nil {
 		GlobalRegistry.UnregisterProbeBuffer(key)
@@ -1460,12 +1477,17 @@ func (r *CacheRegistry) startSpeedMonitor() {
 	defer ticker.Stop()
 
 	stopCh := r.stopCh
+	ticks := 0
 	for {
 		select {
 		case <-stopCh:
 			return
 		case <-ticker.C:
 			r.tickSpeedMonitor()
+			ticks++
+			if ticks%30 == 0 {
+				r.SweepExpiredSessions()
+			}
 		}
 	}
 }
@@ -1674,16 +1696,107 @@ func (r *CacheRegistry) recomputeSessionActiveConnsLocked(session *ClientSession
 	return nonProbeCount, oldestNonProbeOffset
 }
 
-func (r *CacheRegistry) RegisterConnection(connID string, conn *ClientConnection) {
+type sessionTelemetryRef struct {
+	ua       string
+	username string
+}
+
+type sessionReconnectTelemetry struct {
+	ua       string
+	username string
+	gap      time.Duration
+}
+
+type lateReconnectTelemetry struct {
+	key        string
+	remoteAddr string
+	ua         string
+	username   string
+	openedAt   time.Time
+}
+
+type expiredSessionRecord struct {
+	key        string
+	remoteAddr string
+	userAgent  string
+	username   string
+	idleSince  time.Time
+}
+
+func effectiveSessionIdleTTL() time.Duration {
+	sessionIdleTTL := 120 * time.Second
+	if GlobalConfig != nil {
+		if g := GlobalConfig.GetLiveSessionGrace(); g > 0 {
+			sessionIdleTTL = g
+		}
+	}
+	return sessionIdleTTL
+}
+
+func (r *CacheRegistry) sweepExpiredSessionsLocked(now time.Time) []expiredSessionRecord {
+	if r == nil || r.Sessions == nil {
+		return nil
+	}
+	sessionIdleTTL := effectiveSessionIdleTTL()
+	var expired []expiredSessionRecord
+	for id, session := range r.Sessions {
+		if len(session.Conns) != 0 {
+			continue
+		}
+		completed := isSessionCompleted(session.Offset, session.TotalSize, session.TailMetaOffset)
+		idleExpired := !session.LastActive.IsZero() && now.Sub(session.LastActive) > sessionIdleTTL
+		if session.PendingProbe || completed || idleExpired {
+			if !session.PendingProbe && !completed && idleExpired && !session.IdleSince.IsZero() {
+				expired = append(expired, expiredSessionRecord{
+					key:        session.Key,
+					remoteAddr: session.RemoteAddr,
+					userAgent:  session.UserAgent,
+					username:   session.Username,
+					idleSince:  session.IdleSince,
+				})
+			}
+			delete(r.Sessions, id)
+		}
+	}
+	return expired
+}
+
+func recordExpiredSessionTelemetry(records []expiredSessionRecord) {
+	if len(records) == 0 {
+		return
+	}
+	gt := getGraceTelemetry()
+	for _, rec := range records {
+		gt.RecordSessionExpired(rec.key, rec.remoteAddr, rec.userAgent, rec.username, rec.idleSince)
+	}
+}
+
+// SweepExpiredSessions prunes idle sessions past LIVE_SESSION_GRACE and records expiry telemetry.
+func (r *CacheRegistry) SweepExpiredSessions() {
+	if r == nil {
+		return
+	}
 	r.Lock.Lock()
-	defer r.Lock.Unlock()
+	expired := r.sweepExpiredSessionsLocked(time.Now())
+	r.Lock.Unlock()
+	recordExpiredSessionTelemetry(expired)
+}
+
+func (r *CacheRegistry) RegisterConnection(connID string, conn *ClientConnection) {
+	now := time.Now()
+	var expired []expiredSessionRecord
+	var reconnectEvent *sessionReconnectTelemetry
+	var lateCheck *lateReconnectTelemetry
+
+	r.Lock.Lock()
 	if r.Connections == nil {
 		r.Connections = make(map[string]*ClientConnection)
 	}
 	r.Connections[connID] = conn
 
+	expired = r.sweepExpiredSessionsLocked(now)
+
 	// Find a matching session
-	now := time.Now()
 	var matchedSession *ClientSession
 	if r.Sessions != nil {
 		var bestSession *ClientSession
@@ -1697,6 +1810,9 @@ func (r *CacheRegistry) RegisterConnection(connID string, conn *ClientConnection
 				continue
 			}
 			if !userAgentsMatch(session.UserAgent, conn.UserAgent) {
+				continue
+			}
+			if session.Username != "" && conn.Username != "" && !strings.EqualFold(session.Username, conn.Username) {
 				continue
 			}
 
@@ -1731,18 +1847,31 @@ func (r *CacheRegistry) RegisterConnection(connID string, conn *ClientConnection
 		if matchedSession.Conns == nil {
 			matchedSession.Conns = make(map[string]*SessionConnInfo)
 		}
+		isProbe := isTailProbeConn(conn, matchedSession, conn.Offset)
+		isImmediateGraduated := !conn.PendingProbe && !isProbe
+		wasIdle := !matchedSession.IdleSince.IsZero()
+		var idleGap time.Duration
+		if wasIdle {
+			idleGap = now.Sub(matchedSession.IdleSince)
+			if idleGap < 0 {
+				idleGap = 0
+			}
+		}
 		matchedSession.Conns[connID] = &SessionConnInfo{
-			Opened: now,
+			Opened:            now,
+			PendingIdleGap:    idleGap,
+			HasPendingIdleGap: wasIdle && !isImmediateGraduated && !isProbe,
 		}
 		if conn.TailMetaOffset > 0 && matchedSession.TailMetaOffset <= 0 {
 			matchedSession.TailMetaOffset = conn.TailMetaOffset
 		}
 
-		isProbe := isTailProbeConn(conn, matchedSession, conn.Offset)
-		if !conn.PendingProbe && !isProbe {
+		if isImmediateGraduated {
 			matchedSession.PendingProbe = false
 			matchedSession.LastActive = now
-			matchedSession.Username = conn.Username
+			if conn.Username != "" {
+				matchedSession.Username = conn.Username
+			}
 			if conn.ReadSource != "" {
 				matchedSession.ReadSource = conn.ReadSource
 			}
@@ -1758,6 +1887,14 @@ func (r *CacheRegistry) RegisterConnection(connID string, conn *ClientConnection
 				matchedSession.CacheSource = conn.CacheSource
 			}
 			matchedSession.StarvingOffset = conn.StarvingOffset
+			if wasIdle {
+				matchedSession.IdleSince = time.Time{}
+				reconnectEvent = &sessionReconnectTelemetry{
+					ua:       matchedSession.UserAgent,
+					username: matchedSession.Username,
+					gap:      idleGap,
+				}
+			}
 		}
 		r.recomputeSessionActiveConnsLocked(matchedSession)
 	} else {
@@ -1774,6 +1911,13 @@ func (r *CacheRegistry) RegisterConnection(connID string, conn *ClientConnection
 		activeConns := 0
 		if !isPending {
 			activeConns = 1
+			lateCheck = &lateReconnectTelemetry{
+				key:        conn.Key,
+				remoteAddr: conn.RemoteAddr,
+				ua:         conn.UserAgent,
+				username:   conn.Username,
+				openedAt:   now,
+			}
 		}
 
 		newSession := &ClientSession{
@@ -1796,10 +1940,22 @@ func (r *CacheRegistry) RegisterConnection(connID string, conn *ClientConnection
 			PendingProbe:   isPending,
 			TailMetaOffset: conn.TailMetaOffset,
 			Conns: map[string]*SessionConnInfo{
-				connID: {Opened: now},
+				connID: {
+					Opened:             now,
+					CheckLateReconnect: isPending && !isProbe,
+				},
 			},
 		}
 		r.Sessions[connID] = newSession
+	}
+	r.Lock.Unlock()
+
+	recordExpiredSessionTelemetry(expired)
+	if reconnectEvent != nil {
+		getGraceTelemetry().RecordSessionReconnect(reconnectEvent.ua, reconnectEvent.username, reconnectEvent.gap)
+	}
+	if lateCheck != nil {
+		getGraceTelemetry().CheckAndRecordLateReconnect(lateCheck.key, lateCheck.remoteAddr, lateCheck.ua, lateCheck.username, lateCheck.openedAt)
 	}
 }
 
@@ -1810,6 +1966,9 @@ func (r *CacheRegistry) MarkConnectionGraduated(connID string) {
 		return
 	}
 	changed := false
+	var reconnectEvent *sessionReconnectTelemetry
+	var lateCheck *lateReconnectTelemetry
+
 	r.Lock.Lock()
 	var cc *ClientConnection
 	if r.Connections != nil {
@@ -1824,7 +1983,7 @@ func (r *CacheRegistry) MarkConnectionGraduated(connID string) {
 	if r.Sessions != nil {
 		now := time.Now()
 		for _, session := range r.Sessions {
-			if _, exists := session.Conns[connID]; exists {
+			if info, exists := session.Conns[connID]; exists {
 				if session.PendingProbe {
 					session.PendingProbe = false
 					changed = true
@@ -1855,6 +2014,25 @@ func (r *CacheRegistry) MarkConnectionGraduated(connID string) {
 						}
 					}
 				}
+				if info != nil && info.HasPendingIdleGap && !session.IdleSince.IsZero() {
+					session.IdleSince = time.Time{}
+					info.HasPendingIdleGap = false
+					info.CheckLateReconnect = false
+					reconnectEvent = &sessionReconnectTelemetry{
+						ua:       session.UserAgent,
+						username: session.Username,
+						gap:      info.PendingIdleGap,
+					}
+				} else if info != nil && info.CheckLateReconnect {
+					info.CheckLateReconnect = false
+					lateCheck = &lateReconnectTelemetry{
+						key:        session.Key,
+						remoteAddr: session.RemoteAddr,
+						ua:         session.UserAgent,
+						username:   session.Username,
+						openedAt:   info.Opened,
+					}
+				}
 				r.recomputeSessionActiveConnsLocked(session)
 				break
 			}
@@ -1862,6 +2040,12 @@ func (r *CacheRegistry) MarkConnectionGraduated(connID string) {
 	}
 	r.Lock.Unlock()
 
+	if reconnectEvent != nil {
+		getGraceTelemetry().RecordSessionReconnect(reconnectEvent.ua, reconnectEvent.username, reconnectEvent.gap)
+	}
+	if lateCheck != nil {
+		getGraceTelemetry().CheckAndRecordLateReconnect(lateCheck.key, lateCheck.remoteAddr, lateCheck.ua, lateCheck.username, lateCheck.openedAt)
+	}
 	if changed && GlobalLogBroker != nil {
 		go GlobalLogBroker.BroadcastStateUpdate()
 	}
@@ -1873,6 +2057,10 @@ func (r *CacheRegistry) UnregisterConnection(connID string) {
 
 func (r *CacheRegistry) UnregisterConnectionWithProbe(connID string, isProbe bool) {
 	purgedCompleted := false
+	var holdEvent *sessionTelemetryRef
+	var completedEvent *sessionTelemetryRef
+	now := time.Now()
+
 	r.Lock.Lock()
 	var cc *ClientConnection
 	var finalOffset int64 = -1
@@ -1896,6 +2084,9 @@ func (r *CacheRegistry) UnregisterConnectionWithProbe(connID string, isProbe boo
 					if len(session.Conns) == 0 && (session.PendingProbe || isSessionCompleted(session.Offset, session.TotalSize, tailMeta)) {
 						if !session.PendingProbe {
 							purgedCompleted = true
+							if session.IdleSince.IsZero() {
+								completedEvent = &sessionTelemetryRef{ua: session.UserAgent, username: session.Username}
+							}
 						}
 						delete(r.Sessions, sessID)
 					}
@@ -1912,10 +2103,17 @@ func (r *CacheRegistry) UnregisterConnectionWithProbe(connID string, isProbe boo
 					}
 				}
 				if len(session.Conns) == 0 && isSessionCompleted(session.Offset, session.TotalSize, tailMeta) {
+					if session.IdleSince.IsZero() && !session.PendingProbe {
+						completedEvent = &sessionTelemetryRef{ua: session.UserAgent, username: session.Username}
+					}
 					delete(r.Sessions, sessID)
 					purgedCompleted = true
 				} else {
-					session.LastActive = time.Now()
+					session.LastActive = now
+					if session.ActiveConns == 0 && !session.PendingProbe && session.MaxOffset > 0 && session.IdleSince.IsZero() {
+						session.IdleSince = now
+						holdEvent = &sessionTelemetryRef{ua: session.UserAgent, username: session.Username}
+					}
 				}
 				break
 			}
@@ -1923,6 +2121,12 @@ func (r *CacheRegistry) UnregisterConnectionWithProbe(connID string, isProbe boo
 	}
 	r.Lock.Unlock()
 
+	if completedEvent != nil {
+		getGraceTelemetry().RecordSessionCompletedImmediately(completedEvent.ua, completedEvent.username)
+	}
+	if holdEvent != nil {
+		getGraceTelemetry().RecordSessionHoldStarted(holdEvent.ua, holdEvent.username)
+	}
 	if purgedCompleted && GlobalLogBroker != nil {
 		go GlobalLogBroker.BroadcastStateUpdate()
 	}
@@ -2055,16 +2259,10 @@ func (r *CacheRegistry) MarkConnectionsAsInCache(key string) {
 
 func (r *CacheRegistry) GetActiveSessions() []ClientSession {
 	r.Lock.Lock()
-	defer r.Lock.Unlock()
 
 	now := time.Now()
-
-	sessionIdleTTL := 120 * time.Second
-	if GlobalConfig != nil {
-		if g := GlobalConfig.GetLiveSessionGrace(); g > 0 {
-			sessionIdleTTL = g
-		}
-	}
+	sessionIdleTTL := effectiveSessionIdleTTL()
+	var expired []expiredSessionRecord
 
 	if r.Sessions != nil {
 		for _, session := range r.Sessions {
@@ -2094,6 +2292,9 @@ func (r *CacheRegistry) GetActiveSessions() []ClientSession {
 							activeConns := 0
 							if !isPending {
 								activeConns = 1
+							}
+							if info != nil {
+								info.HasPendingIdleGap = false
 							}
 
 							newSession := &ClientSession{
@@ -2141,11 +2342,7 @@ func (r *CacheRegistry) GetActiveSessions() []ClientSession {
 			}
 		}
 
-		for id, session := range r.Sessions {
-			if len(session.Conns) == 0 && (session.PendingProbe || isSessionCompleted(session.Offset, session.TotalSize, session.TailMetaOffset) || now.Sub(session.LastActive) > sessionIdleTTL) {
-				delete(r.Sessions, id)
-			}
-		}
+		expired = r.sweepExpiredSessionsLocked(now)
 	}
 
 	var list []ClientSession
@@ -2156,6 +2353,9 @@ func (r *CacheRegistry) GetActiveSessions() []ClientSession {
 			}
 		}
 	}
+	r.Lock.Unlock()
+
+	recordExpiredSessionTelemetry(expired)
 	return list
 }
 

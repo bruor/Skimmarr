@@ -61,80 +61,49 @@ class TestSkimmarrPlugin(unittest.TestCase):
         # Restore original get_user_active_connections in utils module
         if "apps.proxy.utils" in sys.modules:
             mock_proxy_utils = sys.modules["apps.proxy.utils"]
-            if hasattr(mock_proxy_utils, "_skimmarr_orig_get_user_active_connections"):
-                mock_proxy_utils.get_user_active_connections = mock_proxy_utils._skimmarr_orig_get_user_active_connections
-                delattr(mock_proxy_utils, "_skimmarr_orig_get_user_active_connections")
+            mock_proxy_utils.get_user_active_connections = self.orig_get_user_active_conns_mock
         sys.modules.pop("apps.plugins.models", None)
 
     def test_hook_injection(self):
-        """Verify stream_vod and get_user_active_connections are wrapped and originals preserved."""
+        """Verify stream_vod is wrapped and get_user_active_connections is NOT monkey-patched."""
         vod_views = sys.modules["apps.proxy.vod_proxy.views"]
         proxy_utils = sys.modules["apps.proxy.utils"]
         self.assertTrue(hasattr(vod_views, "_skimmarr_orig_stream_vod"))
         self.assertNotEqual(vod_views.stream_vod, self.orig_stream_vod_mock)
-        self.assertTrue(hasattr(proxy_utils, "_skimmarr_orig_get_user_active_connections"))
-        self.assertNotEqual(proxy_utils.get_user_active_connections, self.orig_get_user_active_conns_mock)
+        self.assertFalse(hasattr(proxy_utils, "_skimmarr_orig_get_user_active_connections"))
+        self.assertIs(proxy_utils.get_user_active_connections, self.orig_get_user_active_conns_mock)
 
-    def test_delivery_mode_default_is_proxy(self):
-        """Verify delivery_mode default setting is 'proxy'."""
-        self.assertEqual(self.plugin_mod.DEFAULT_SETTINGS["delivery_mode"], "proxy")
-        self.assertEqual(self.plugin.get_setting("delivery_mode"), "proxy")
-
-    def test_xc_movie_redirection(self):
-        """Verify XC movie requests are intercepted and redirected to Skimmarr in redirect mode."""
-        vod_views = sys.modules["apps.proxy.vod_proxy.views"]
-
-        req = MagicMock()
-        req.path = "/movie/testuser/testpass/101.mp4"
-        req.headers = {}
-        req.GET = {}
-        req.user = None
-
-        self.plugin._cached_settings = {
-            "enabled": True,
-            "delivery_mode": "redirect",
-            "skimmarr_base_url": "https://skimmarr.domain.ca",
-            "dispatcharr_stream_url": "https://dp.domain.ca",
-        }
-
-        resp = vod_views.stream_vod(req, "movie", "movie-uuid-999")
-
-        # Must not call the original upstream stream
-        self.orig_stream_vod_mock.assert_not_called()
-
-        # Must return an HTTP 302 redirect
-        self.assertEqual(resp.status_code, 302)
-        location = resp["Location"]
-
-        # Expected target URL embedded in Skimmarr ?url= query parameter
-        self.assertTrue(location.startswith("https://skimmarr.domain.ca/stream?url="))
-        extracted_url = unquote(location.split("url=")[1])
-        self.assertEqual(extracted_url, "https://dp.domain.ca/proxy/vod/movie/movie-uuid-999")
-
-    def test_xc_series_episode_redirection(self):
-        """Verify XC episode requests are intercepted and redirected to Skimmarr in redirect mode."""
+    def test_xc_series_episode_proxying(self):
+        """Verify XC episode requests are intercepted and proxied through Skimmarr."""
         vod_views = sys.modules["apps.proxy.vod_proxy.views"]
 
         req = MagicMock()
         req.path = "/series/testuser/testpass/555.mkv"
-        req.headers = {}
+        req.headers = {"User-Agent": "Roku/DVP-12.5"}
+        req.META = {"REMOTE_ADDR": "198.51.100.25"}
         req.GET = {}
         req.user = None
 
         self.plugin._cached_settings = {
             "enabled": True,
-            "delivery_mode": "redirect",
-            "skimmarr_base_url": "https://skimmarr.domain.ca",
+            "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "https://dp.domain.ca",
         }
 
-        resp = vod_views.stream_vod(req, "episode", "ep-uuid-456")
+        mock_upstream = MagicMock()
+        mock_upstream.status_code = 200
+        mock_upstream.headers = {"Content-Type": "video/x-matroska"}
+        mock_upstream.iter_content.return_value = [b"mkvbytes"]
+
+        with patch("requests.get", return_value=mock_upstream) as mock_get:
+            resp = vod_views.stream_vod(req, "episode", "ep-uuid-456")
+            chunks = list(resp.streaming_content)
 
         self.orig_stream_vod_mock.assert_not_called()
-        self.assertEqual(resp.status_code, 302)
-
-        location = resp["Location"]
-        extracted_url = unquote(location.split("url=")[1])
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(chunks, [b"mkvbytes"])
+        call_url = mock_get.call_args[0][0]
+        extracted_url = unquote(call_url.split("url=")[1])
         self.assertEqual(extracted_url, "https://dp.domain.ca/proxy/vod/episode/ep-uuid-456")
 
     def test_xc_series_episode_head_request_skips_prehydration(self):
@@ -149,20 +118,25 @@ class TestSkimmarrPlugin(unittest.TestCase):
         req.user = None
 
         self.plugin._cached_settings = {
-            "delivery_mode": "redirect",
-            "skimmarr_base_url": "https://skimmarr.domain.ca",
+            "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "https://dp.domain.ca",
             "prehydrate_count": 2,
         }
 
-        with patch.object(self.plugin, "get_next_episode_urls", return_value=["http://dp/next1", "http://dp/next2"]) as mock_next:
+        mock_upstream = MagicMock()
+        mock_upstream.status_code = 200
+        mock_upstream.headers = {"Content-Type": "video/x-matroska", "Content-Length": "12345"}
+        mock_upstream.iter_content.return_value = []
+
+        with patch.object(self.plugin, "get_next_episode_urls", return_value=["http://dp/next1", "http://dp/next2"]) as mock_next, \
+             patch("requests.get", return_value=mock_upstream) as mock_get:
             resp = vod_views.stream_vod(req, "episode", "ep-uuid-456")
             mock_next.assert_not_called()
 
-        self.assertEqual(resp.status_code, 302)
-        location = resp["Location"]
-        self.assertNotIn("next_url", location)
-        self.assertIn("url=", location)
+        self.assertEqual(resp.status_code, 200)
+        call_url = mock_get.call_args[0][0]
+        self.assertNotIn("next_url", call_url)
+        self.assertIn("url=", call_url)
 
     def test_proxy_mode_streaming_response(self):
         """Verify proxy mode in-line streaming with Range headers, status 206, and X-Accel-Buffering: no."""
@@ -180,7 +154,6 @@ class TestSkimmarrPlugin(unittest.TestCase):
 
         self.plugin._cached_settings = {
             "enabled": True,
-            "delivery_mode": "proxy",
             "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "http://dispatcharr:9191",
         }
@@ -247,7 +220,6 @@ class TestSkimmarrPlugin(unittest.TestCase):
 
         self.plugin._cached_settings = {
             "enabled": True,
-            "delivery_mode": "proxy",
             "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "http://dispatcharr:9191",
         }
@@ -310,7 +282,6 @@ class TestSkimmarrPlugin(unittest.TestCase):
 
         self.plugin._cached_settings = {
             "enabled": True,
-            "delivery_mode": "proxy",
             "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "http://dispatcharr:9191",
         }
@@ -335,7 +306,6 @@ class TestSkimmarrPlugin(unittest.TestCase):
             "enabled": True,
             "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "http://dispatcharr:9191",
-            # delivery_mode omitted to test default fallback
         }
 
         mock_upstream = MagicMock()
@@ -350,185 +320,93 @@ class TestSkimmarrPlugin(unittest.TestCase):
             self.assertEqual(resp.status_code, 200)
             self.assertEqual(resp["X-Accel-Buffering"], "no")
 
-    def test_redirect_mode_with_user_parameter(self):
-        """Verify redirect mode appends &user=alice when user object is provided."""
+    def test_proxy_mode_forwards_empty_ua_and_xff_headers(self):
+        """Verify proxy mode preserves omitted UA as '' (blocking python-requests UA) and forwards real UA + X-Forwarded-For."""
         vod_views = sys.modules["apps.proxy.vod_proxy.views"]
 
-        req = MagicMock()
-        req.path = "/movie/alice/pass123/101.mp4"
-        req.headers = {}
-        req.GET = {}
-
-        user_mock = MagicMock()
-        user_mock.id = 10
-        user_mock.username = "alice"
-        user_mock.stream_limit = 0  # unlimited
-        req.user = user_mock
+        mock_upstream = MagicMock()
+        mock_upstream.status_code = 200
+        mock_upstream.headers = {"Content-Type": "video/x-matroska"}
+        mock_upstream.iter_content.return_value = [b"bytes"]
 
         self.plugin._cached_settings = {
             "enabled": True,
-            "delivery_mode": "redirect",
             "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "http://dispatcharr:9191",
         }
 
-        resp = vod_views.stream_vod(req, "movie", "movie-uuid-123", user=user_mock)
+        # 1. Missing User-Agent (e.g., Emby Direct Play .NET HttpClient) must send explicit ""
+        req_no_ua = MagicMock()
+        req_no_ua.path = "/series/emby2/pass/101.mkv"
+        req_no_ua.headers = {}
+        req_no_ua.GET = {}
+        req_no_ua.META = {"REMOTE_ADDR": "172.20.0.10"}
+        req_no_ua.user = None
 
-        self.assertEqual(resp.status_code, 302)
-        location = resp["Location"]
-        self.assertTrue(location.endswith("&user=alice"))
+        with patch.dict(sys.modules, {"dispatcharr.utils": None}), \
+             patch("requests.get", return_value=mock_upstream) as mock_get:
+            resp = vod_views.stream_vod(req_no_ua, "episode", "ep-uuid-1")
+            list(resp.streaming_content)
+            headers_sent = mock_get.call_args[1]["headers"]
+            self.assertIn("User-Agent", headers_sent)
+            self.assertEqual(headers_sent["User-Agent"], "")
+            self.assertEqual(headers_sent.get("X-Forwarded-For"), "172.20.0.10")
 
-    def test_redirect_mode_stream_limit_rejection_429(self):
-        """Verify redirect mode returns 429 when user stream limit is reached or exceeded."""
-        vod_views = sys.modules["apps.proxy.vod_proxy.views"]
-        proxy_utils = sys.modules["apps.proxy.utils"]
+        # 2. Explicit player User-Agents (Lavf, Roku) and resolved X-Forwarded-For are forwarded verbatim
+        for ua, ip in [("Lavf/59.27.100", "203.0.113.55"), ("Roku/DVP-12.5", "198.51.100.77")]:
+            req_ua = MagicMock()
+            req_ua.path = "/movie/alice/pass/202.mp4"
+            req_ua.headers = {"User-Agent": ua}
+            req_ua.GET = {}
+            req_ua.META = {"REMOTE_ADDR": ip}
+            req_ua.user = None
 
-        req = MagicMock()
-        req.path = "/movie/alice/pass123/101.mp4"
-        req.headers = {}
-        req.GET = {}
+            with patch.dict(sys.modules, {"dispatcharr.utils": None}), \
+                 patch("requests.get", return_value=mock_upstream) as mock_get:
+                resp = vod_views.stream_vod(req_ua, "movie", "mov-uuid-2")
+                list(resp.streaming_content)
+                headers_sent = mock_get.call_args[1]["headers"]
+                self.assertEqual(headers_sent.get("User-Agent"), ua)
+                self.assertEqual(headers_sent.get("X-Forwarded-For"), ip)
 
-        user_mock = MagicMock()
-        user_mock.id = 10
-        user_mock.username = "alice"
-        user_mock.stream_limit = 1  # max 1 concurrent stream
-        req.user = user_mock
-
-        self.plugin._cached_settings = {
-            "enabled": True,
-            "delivery_mode": "redirect",
-            "skimmarr_base_url": "http://skimmarr:8080",
-            "dispatcharr_stream_url": "http://dispatcharr:9191",
-        }
-
-        # Mock proxy_utils.get_user_active_connections to return 1 active session
-        self.orig_get_user_active_conns_mock.return_value = [
-            {"media_id": "live-channel-1", "client_id": "c1", "connected_at": time.time(), "type": "live"}
-        ]
-
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.json.return_value = []
-
-        with patch("requests.get", return_value=mock_resp):
-            resp = vod_views.stream_vod(req, "movie", "movie-uuid-123", user=user_mock)
-
-        self.assertEqual(resp.status_code, 429)
-        data = json.loads(resp.content) if hasattr(resp, "content") else resp.json()
-        self.assertIn("Stream limit exceeded (1 concurrent streams allowed)", data["error"])
-
-    def test_redirect_mode_within_stream_limit_allowed(self):
-        """Verify redirect mode allows playback when user is below stream limit."""
+    def test_legacy_delivery_mode_redirect_setting_ignored(self):
+        """Verify persisted legacy delivery_mode='redirect' in DB settings is ignored and still proxies."""
         vod_views = sys.modules["apps.proxy.vod_proxy.views"]
 
+        mock_config = MagicMock()
+        mock_config.enabled = True
+        mock_config.settings = {
+            "enabled": True,
+            "delivery_mode": "redirect",
+            "skimmarr_base_url": "http://skimmarr:8080",
+            "dispatcharr_stream_url": "http://dispatcharr:9191",
+        }
+        mock_models = types.ModuleType("apps.plugins.models")
+        mock_plugin_config_cls = MagicMock()
+        mock_plugin_config_cls.objects.filter.return_value.first.return_value = mock_config
+        mock_models.PluginConfig = mock_plugin_config_cls
+
         req = MagicMock()
-        req.path = "/movie/alice/pass123/101.mp4"
+        req.path = "/movie/alice/pass/101.mp4"
         req.headers = {}
+        req.META = {}
         req.GET = {}
+        req.user = None
 
-        user_mock = MagicMock()
-        user_mock.id = 10
-        user_mock.username = "alice"
-        user_mock.stream_limit = 2  # limit is 2
-        req.user = user_mock
+        mock_upstream = MagicMock()
+        mock_upstream.status_code = 200
+        mock_upstream.headers = {"Content-Type": "video/mp4"}
+        mock_upstream.iter_content.return_value = [b"ok"]
 
-        self.plugin._cached_settings = {
-            "enabled": True,
-            "delivery_mode": "redirect",
-            "skimmarr_base_url": "http://skimmarr:8080",
-            "dispatcharr_stream_url": "http://dispatcharr:9191",
-        }
+        with patch.dict(sys.modules, {"apps.plugins.models": mock_models}), \
+             patch("requests.get", return_value=mock_upstream) as mock_get:
+            resp = vod_views.stream_vod(req, "movie", "movie-uuid-legacy")
+            chunks = list(resp.streaming_content)
 
-        # 1 active session in Dispatcharr
-        self.orig_get_user_active_conns_mock.return_value = [
-            {"media_id": "live-channel-1", "client_id": "c1", "connected_at": time.time(), "type": "live"}
-        ]
-
-        # 0 sessions in Skimmarr
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.json.return_value = []
-
-        with patch("requests.get", return_value=mock_resp):
-            resp = vod_views.stream_vod(req, "movie", "movie-uuid-123", user=user_mock)
-
-            self.assertEqual(resp.status_code, 302)
-            self.assertTrue(resp["Location"].endswith("&user=alice"))
-
-    def test_get_user_active_connections_merges_skimmarr_sessions(self):
-        """
-        Verify get_user_active_connections merges active sessions from Skimmarr
-        when delivery_mode is 'redirect', with 2-second caching.
-        """
-        proxy_utils = sys.modules["apps.proxy.utils"]
-
-        self.plugin._cached_settings = {
-            "enabled": True,
-            "delivery_mode": "redirect",
-            "skimmarr_base_url": "http://skimmarr:8080",
-            "dispatcharr_stream_url": "http://dispatcharr:9191",
-        }
-
-        # Populate user cache for user_id 5 -> "charlie"
-        self.plugin._user_cache[5] = "charlie"
-
-        # Dispatcharr native active streams
-        self.orig_get_user_active_conns_mock.return_value = [
-            {"media_id": "chan-99", "client_id": "client-99", "connected_at": 1000.0, "type": "live"}
-        ]
-
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.json.return_value = {
-            "count": 1,
-            "user": "charlie",
-            "sessions": [{"id": "sc-session-42", "key": "movie-cache-key-101"}],
-        }
-
-        with patch("requests.get", return_value=mock_resp) as mock_get:
-            conns = proxy_utils.get_user_active_connections(user_id=5)
-
-            # Check HTTP call was made
-            mock_get.assert_called_once_with(
-                "http://skimmarr:8080/api/sessions?user=charlie",
-                timeout=2,
-            )
-
-            # Check merged connections
-            self.assertEqual(len(conns), 2)
-            self.assertEqual(conns[0]["type"], "live")
-            self.assertEqual(conns[0]["media_id"], "chan-99")
-            self.assertEqual(conns[1]["type"], "vod")
-            self.assertEqual(conns[1]["media_id"], "movie-cache-key-101")
-            self.assertEqual(conns[1]["client_id"], "sc-session-42")
-
-            # Test 2-second in-memory cache: second call does not query HTTP again
-            mock_get.reset_mock()
-            conns_cached = proxy_utils.get_user_active_connections(user_id=5)
-            mock_get.assert_not_called()
-            self.assertEqual(len(conns_cached), 2)
-
-    def test_get_user_active_connections_in_proxy_mode_does_not_query_skimmarr(self):
-        """Verify get_user_active_connections does NOT query Skimmarr in proxy mode."""
-        proxy_utils = sys.modules["apps.proxy.utils"]
-
-        self.plugin._cached_settings = {
-            "enabled": True,
-            "delivery_mode": "proxy",
-            "skimmarr_base_url": "http://skimmarr:8080",
-            "dispatcharr_stream_url": "http://dispatcharr:9191",
-        }
-
-        self.plugin._user_cache[5] = "charlie"
-        self.orig_get_user_active_conns_mock.return_value = [
-            {"media_id": "chan-99", "client_id": "client-99", "connected_at": 1000.0, "type": "live"}
-        ]
-
-        with patch("requests.get") as mock_get:
-            conns = proxy_utils.get_user_active_connections(user_id=5)
-            mock_get.assert_not_called()
-            self.assertEqual(len(conns), 1)
-            self.assertEqual(conns[0]["media_id"], "chan-99")
+        mock_get.assert_called_once()
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(chunks, [b"ok"])
+        self.assertEqual(resp["X-Accel-Buffering"], "no")
 
     def test_skimmarr_md5_cache_key_compatibility(self):
         """
@@ -536,12 +414,13 @@ class TestSkimmarrPlugin(unittest.TestCase):
         for URLs generated by Skimmarr (without ?api_key=) as it does for dp2strm (with ?api_key=).
         """
         self.plugin._cached_settings = {
-            "skimmarr_base_url": "https://skimmarr.domain.ca",
+            "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "https://dp.domain.ca",
         }
 
-        redirect_url = self.plugin.build_skimmarr_redirect_url("movie", "uuid-777")
-        extracted_target = unquote(redirect_url.split("url=")[1])
+        stream_url = self.plugin.build_skimmarr_stream_url("movie", "uuid-777")
+        self.assertEqual(self.plugin.build_skimmarr_redirect_url("movie", "uuid-777"), stream_url)
+        extracted_target = unquote(stream_url.split("url=")[1])
 
         # Simulate Skimmarr's getCacheKeyAndExt logic:
         # cleanURL := parsed.Scheme + "://" + parsed.Host + parsed.Path
@@ -560,7 +439,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
 
     def test_internal_playback_route_not_redirected(self):
         """
-        Verify internal routes (/proxy/vod/...) are NEVER redirected.
+        Verify internal routes (/proxy/vod/...) are NEVER intercepted.
         This ensures Skimmarr can pull from Dispatcharr on a cache miss without looping.
         """
         vod_views = sys.modules["apps.proxy.vod_proxy.views"]
@@ -577,7 +456,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
         self.assertEqual(res, "ORIGINAL_STREAM_CALLED")
 
     def test_disabled_plugin_falls_back_to_original(self):
-        """Verify toggling enabled to False immediately disables redirection."""
+        """Verify toggling enabled to False immediately disables interception."""
         vod_views = sys.modules["apps.proxy.vod_proxy.views"]
 
         req = MagicMock()
@@ -603,7 +482,6 @@ class TestSkimmarrPlugin(unittest.TestCase):
         mock_config.enabled = True
         mock_config.settings = {
             "enabled": True,
-            "delivery_mode": "redirect",
             "skimmarr_base_url": "http://old-cache:8080",
             "dispatcharr_stream_url": "http://old-dp:9191",
         }
@@ -617,36 +495,40 @@ class TestSkimmarrPlugin(unittest.TestCase):
         req = MagicMock()
         req.path = "/movie/testuser/testpass/101.mp4"
         req.headers = {}
+        req.META = {}
         req.GET = {}
         req.user = None
 
-        resp1 = vod_views.stream_vod(req, "movie", "movie-uuid-999")
-        self.assertIn("http://old-cache:8080/stream?url=", resp1["Location"])
+        mock_upstream = MagicMock()
+        mock_upstream.status_code = 200
+        mock_upstream.headers = {"Content-Type": "video/mp4"}
+        mock_upstream.iter_content.return_value = [b"ok"]
 
-        # Simulate user saving new settings in the Dispatcharr Web UI
-        mock_config.settings = {
-            "enabled": True,
-            "delivery_mode": "redirect",
-            "skimmarr_base_url": "http://new-cache:8080",
-            "dispatcharr_stream_url": "http://new-dp:9191",
-        }
+        with patch("requests.get", return_value=mock_upstream) as mock_get:
+            vod_views.stream_vod(req, "movie", "movie-uuid-999")
+            self.assertIn("http://old-cache:8080/stream?url=", mock_get.call_args[0][0])
 
-        resp2 = vod_views.stream_vod(req, "movie", "movie-uuid-999")
-        self.assertIn("http://new-cache:8080/stream?url=", resp2["Location"])
-        extracted_url = unquote(resp2["Location"].split("url=")[1])
-        self.assertEqual(extracted_url, "http://new-dp:9191/proxy/vod/movie/movie-uuid-999")
+            # Simulate user saving new settings in the Dispatcharr Web UI
+            mock_config.settings = {
+                "enabled": True,
+                "skimmarr_base_url": "http://new-cache:8080",
+                "dispatcharr_stream_url": "http://new-dp:9191",
+            }
+
+            vod_views.stream_vod(req, "movie", "movie-uuid-999")
+            new_url = mock_get.call_args[0][0]
+            self.assertIn("http://new-cache:8080/stream?url=", new_url)
+            extracted_url = unquote(new_url.split("url=")[1])
+            self.assertEqual(extracted_url, "http://new-dp:9191/proxy/vod/movie/movie-uuid-999")
 
     def test_plugin_stop_restores_original_functions(self):
-        """Verify calling stop() unhooks stream_vod and get_user_active_connections, and clears ACTIVE_PLUGIN."""
+        """Verify calling stop() unhooks stream_vod and clears ACTIVE_PLUGIN."""
         vod_views = sys.modules["apps.proxy.vod_proxy.views"]
-        proxy_utils = sys.modules["apps.proxy.utils"]
         self.assertNotEqual(vod_views.stream_vod, self.orig_stream_vod_mock)
-        self.assertNotEqual(proxy_utils.get_user_active_connections, self.orig_get_user_active_conns_mock)
 
         self.plugin.stop(context={"reason": "disable"})
 
         self.assertEqual(vod_views.stream_vod, self.orig_stream_vod_mock)
-        self.assertEqual(proxy_utils.get_user_active_connections, self.orig_get_user_active_conns_mock)
         self.assertIsNone(self.plugin_mod.ACTIVE_PLUGIN)
 
     def test_proxy_mode_upstream_error_fallback(self):
@@ -661,7 +543,6 @@ class TestSkimmarrPlugin(unittest.TestCase):
 
         self.plugin._cached_settings = {
             "enabled": True,
-            "delivery_mode": "proxy",
             "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "http://dispatcharr:9191",
         }
@@ -688,71 +569,37 @@ class TestSkimmarrPlugin(unittest.TestCase):
 
         self.plugin._cached_settings = {
             "enabled": True,
-            "delivery_mode": "redirect",
             "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "http://dispatcharr:9191",
         }
 
-        # stream_vod signature: (request, content_type, content_id, session_id, profile_id, user)
-        resp = vod_views.stream_vod(req, "movie", "movie-uuid-123", "session-xyz", 1, user_mock)
-        self.assertEqual(resp.status_code, 302)
-        self.assertTrue(resp["Location"].endswith("&user=david"))
-        self.assertEqual(self.plugin._user_cache.get(99), "david")
+        mock_upstream = MagicMock()
+        mock_upstream.status_code = 200
+        mock_upstream.headers = {"Content-Type": "video/mp4"}
+        mock_upstream.iter_content.return_value = [b"ok"]
 
-    def test_redirect_mode_limit_exceeded_via_skimmarr_sessions(self):
-        """Verify redirect mode detects stream limit exceeded when active session is in Skimmarr."""
-        vod_views = sys.modules["apps.proxy.vod_proxy.views"]
-
-        req = MagicMock()
-        req.path = "/movie/david/pass/101.mp4"
-        req.headers = {}
-        req.META = {}
-
-        user_mock = MagicMock()
-        user_mock.id = 77
-        user_mock.username = "david"
-        user_mock.stream_limit = 1
-        req.user = user_mock
-
-        self.plugin._cached_settings = {
-            "enabled": True,
-            "delivery_mode": "redirect",
-            "skimmarr_base_url": "http://skimmarr:8080",
-            "dispatcharr_stream_url": "http://dispatcharr:9191",
-        }
-
-        # Dispatcharr has 0 active connections
-        self.orig_get_user_active_conns_mock.return_value = []
-
-        # Skimmarr has 1 active session
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.json.return_value = {
-            "count": 1,
-            "user": "david",
-            "sessions": [{"id": "sc-sess-1", "key": "some-media-key"}],
-        }
-
-        with patch("requests.get", return_value=mock_resp):
-            resp = vod_views.stream_vod(req, "movie", "movie-uuid-123", user=user_mock)
-
-        self.assertEqual(resp.status_code, 429)
-        data = json.loads(resp.content) if hasattr(resp, "content") else resp.json()
-        self.assertIn("Stream limit exceeded (1 concurrent streams allowed)", data["error"])
+        with patch("requests.get", return_value=mock_upstream) as mock_get:
+            # stream_vod signature: (request, content_type, content_id, session_id, profile_id, user)
+            resp = vod_views.stream_vod(req, "movie", "movie-uuid-123", "session-xyz", 1, user_mock)
+            list(resp.streaming_content)
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(mock_get.call_args[0][0].endswith("&user=david"))
 
     def test_status_check_action(self):
-        """Verify status_check action returns diagnostic info."""
+        """Verify status_check action returns diagnostic info for proxy-only mode."""
         result = self.plugin.run("status_check", {}, {})
         self.assertEqual(result["status"], "ok")
         self.assertTrue(result["is_hooked"])
         self.assertTrue(result["is_enabled"])
-        self.assertTrue(result["connections_hooked"])
-        self.assertEqual(result["delivery_mode"], "proxy")
+        self.assertEqual(result["mode"], "proxy")
+        self.assertNotIn("connections_hooked", result)
+        self.assertNotIn("delivery_mode", result)
+        self.assertIn("sample_url", result)
         self.assertIn("active and hooked", result["message"])
 
-    def test_build_skimmarr_redirect_url_with_next_urls(self):
-        """Verify build_skimmarr_redirect_url correctly appends &next_url= parameters."""
-        url = self.plugin.build_skimmarr_redirect_url(
+    def test_build_skimmarr_stream_url_with_next_urls(self):
+        """Verify build_skimmarr_stream_url correctly appends &next_url= parameters."""
+        url = self.plugin.build_skimmarr_stream_url(
             "episode",
             "ep-uuid-1",
             username="alice",
@@ -1232,10 +1079,16 @@ class TestSkimmarrPlugin(unittest.TestCase):
         self.assertEqual(manifest.get("manifest_version"), 2)
         self.assertEqual(manifest.get("name"), "Skimmarr")
         self.assertEqual(manifest.get("name"), self.plugin.name)
+        self.assertEqual(manifest.get("version"), "1.2.0")
         self.assertEqual(manifest.get("version"), self.plugin.version)
         self.assertEqual(manifest.get("help_url"), self.plugin.help_url)
         caps = set(manifest.get("capabilities", []))
         self.assertTrue({"outbound_network", "proxy_internals", "user_data"}.issubset(caps))
+        manifest_field_ids = {f.get("id") for f in manifest.get("fields", [])}
+        plugin_field_ids = {f.get("id") for f in self.plugin.fields}
+        self.assertNotIn("delivery_mode", manifest_field_ids)
+        self.assertNotIn("delivery_mode", plugin_field_ids)
+        self.assertNotIn("delivery_mode", self.plugin_mod.DEFAULT_SETTINGS)
 
     def test_proxy_mode_terminates_on_dispatcharr_vod_stop_key(self):
         """Verify proxy mode stops streaming when Dispatcharr sets vod_proxy:client:{session_id}:stop."""
@@ -1251,7 +1104,6 @@ class TestSkimmarrPlugin(unittest.TestCase):
 
         self.plugin._cached_settings = {
             "enabled": True,
-            "delivery_mode": "proxy",
             "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "http://dispatcharr:9191",
         }
@@ -1300,7 +1152,6 @@ class TestSkimmarrPlugin(unittest.TestCase):
 
         self.plugin._cached_settings = {
             "enabled": True,
-            "delivery_mode": "proxy",
             "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "http://dispatcharr:9191",
         }
@@ -1363,16 +1214,6 @@ class TestSkimmarrPlugin(unittest.TestCase):
             self.assertEqual(data["vod_clients"], 2)
             self.assertEqual(data["vod_streams"], 1)
 
-    def test_stop_unhooks_late_imported_views_modules(self):
-        """Verify stop() restores get_user_active_connections even on modules imported after _inject_hooks."""
-        proxy_utils = sys.modules["apps.proxy.utils"]
-        late_output_mod = types.ModuleType("apps.output.views")
-        late_output_mod.get_user_active_connections = proxy_utils.get_user_active_connections
-
-        with patch.dict(sys.modules, {"apps.output.views": late_output_mod}):
-            self.plugin.stop()
-            self.assertIs(late_output_mod.get_user_active_connections, self.orig_get_user_active_conns_mock)
-
     def test_logging_tiers_and_no_password_leak(self):
         """Verify minimal/standard/verbose log tiers, impact messages, and XC password omission."""
         vod_views = sys.modules["apps.proxy.vod_proxy.views"]
@@ -1382,6 +1223,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
         req_xc.path = "/movie/alice/supersecretpass99/101.mp4"
         req_xc.method = "GET"
         req_xc.headers = {}
+        req_xc.META = {}
         req_xc.GET = {}
         req_xc.user = MagicMock(id=5, username="alice", stream_limit=0)
 
@@ -1389,21 +1231,26 @@ class TestSkimmarrPlugin(unittest.TestCase):
         req_internal.path = "/proxy/vod/movie/movie-uuid-999"
         req_internal.method = "GET"
         req_internal.headers = {}
+        req_internal.META = {}
         req_internal.GET = {}
+
+        mock_upstream = MagicMock()
+        mock_upstream.status_code = 200
+        mock_upstream.headers = {"Content-Type": "video/mp4"}
+        mock_upstream.iter_content.return_value = [b"data"]
 
         # 1. Minimal suppresses standard interception INFO logs, keeps 429 warnings
         self.plugin._cached_settings = {
             "enabled": True,
-            "delivery_mode": "redirect",
             "log_level": "minimal",
             "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "http://dispatcharr:9191",
         }
-        with self.assertLogs(self.plugin_mod.logger, level="DEBUG") as cm_min:
-            # Emit one forced warning to satisfy assertLogs when INFO is skipped
+        with patch("requests.get", return_value=mock_upstream), \
+             self.assertLogs(self.plugin_mod.logger, level="DEBUG") as cm_min:
             vod_views.stream_vod(req_xc, "movie", "movie-uuid-999")
             req_xc.user.stream_limit = 1
-            with patch.object(proxy_utils, "get_user_active_connections", return_value=[{"id": "x"}]):
+            with patch.object(proxy_utils, "check_user_stream_limits", create=True, return_value=False):
                 resp_429 = vod_views.stream_vod(req_xc, "movie", "movie-uuid-999")
                 self.assertEqual(resp_429.status_code, 429)
         min_text = "\n".join(cm_min.output)
@@ -1414,7 +1261,8 @@ class TestSkimmarrPlugin(unittest.TestCase):
         # 2. Standard logs XC interception, suppresses verbose passthroughs at INFO
         req_xc.user.stream_limit = 0
         self.plugin._cached_settings["log_level"] = "standard"
-        with self.assertLogs(self.plugin_mod.logger, level="INFO") as cm_std:
+        with patch("requests.get", return_value=mock_upstream), \
+             self.assertLogs(self.plugin_mod.logger, level="INFO") as cm_std:
             vod_views.stream_vod(req_xc, "movie", "movie-uuid-999")
             vod_views.stream_vod(req_internal, "movie", "movie-uuid-999")
         std_text = "\n".join(cm_std.output)
@@ -1422,25 +1270,24 @@ class TestSkimmarrPlugin(unittest.TestCase):
         self.assertNotIn("Passthrough to Dispatcharr default stream_vod", std_text)
         self.assertNotIn("supersecretpass99", std_text)
 
-        # 3. Verbose logs passthrough reason, HEAD skip, and get_user_active_connections merge at INFO
+        # 3. Verbose logs passthrough reason and HEAD skip at INFO
         self.plugin._cached_settings["log_level"] = "verbose"
         req_head = MagicMock()
         req_head.path = "/series/alice/supersecretpass99/202.mkv"
         req_head.method = "HEAD"
         req_head.headers = {}
+        req_head.META = {}
         req_head.GET = {}
         req_head.user = MagicMock(id=5, username="alice", stream_limit=0)
 
-        with self.assertLogs(self.plugin_mod.logger, level="INFO") as cm_verb:
+        with patch("requests.get", return_value=mock_upstream), \
+             self.assertLogs(self.plugin_mod.logger, level="INFO") as cm_verb:
             vod_views.stream_vod(req_internal, "movie", "movie-uuid-999")
             vod_views.stream_vod(req_head, "episode", "ep-uuid-2")
-            with patch.object(self.plugin, "get_skimmarr_sessions", return_value=[{"key": "k1", "id": "c1"}]):
-                proxy_utils.get_user_active_connections(5)
         verb_text = "\n".join(cm_verb.output)
         self.assertIn("[Skimmarr][verbose] Passthrough to Dispatcharr default stream_vod", verb_text)
         self.assertIn("loop avoidance", verb_text)
         self.assertIn("Skipped episode prehydration for episode/ep-uuid-2 (method=HEAD probe)", verb_text)
-        self.assertIn("Augmented get_user_active_connections for user=alice", verb_text)
         self.assertNotIn("supersecretpass99", verb_text)
 
     def test_action_uses_context_logger_when_provided(self):
@@ -1547,7 +1394,6 @@ class TestSkimmarrPlugin(unittest.TestCase):
 
         self.plugin._cached_settings = {
             "enabled": True,
-            "delivery_mode": "proxy",
             "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "http://dispatcharr:9191",
         }
@@ -1569,13 +1415,14 @@ class TestSkimmarrPlugin(unittest.TestCase):
         with patch.dict(
             sys.modules,
             {"core.utils": mock_core_utils, "dispatcharr.utils": mock_dispatcharr_utils},
-        ), patch("requests.get", return_value=mock_upstream):
+        ), patch("requests.get", return_value=mock_upstream) as mock_get:
             resp = vod_views.stream_vod(
                 req, "episode", "ep-uuid-303", session_id="xff_sess_1", user=user_mock
             )
             list(resp.streaming_content)
 
         mock_dispatcharr_utils.get_client_ip.assert_called_once_with(req)
+        self.assertEqual(mock_get.call_args[1]["headers"].get("X-Forwarded-For"), "203.0.113.42")
         call_mapping = mock_redis.hset.call_args[1]["mapping"]
         self.assertEqual(call_mapping["client_ip"], "203.0.113.42")
 
@@ -1694,7 +1541,6 @@ class TestSkimmarrPlugin(unittest.TestCase):
 
         self.plugin._cached_settings = {
             "enabled": True,
-            "delivery_mode": "proxy",
             "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "http://dispatcharr:9191",
         }
@@ -1761,7 +1607,6 @@ class TestSkimmarrPlugin(unittest.TestCase):
 
         self.plugin._cached_settings = {
             "enabled": True,
-            "delivery_mode": "proxy",
             "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "http://dispatcharr:9191",
         }

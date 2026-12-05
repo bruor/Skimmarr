@@ -291,9 +291,14 @@ func yieldFileForArbiter(fs *FileCacheState, reason string) {
 	cancel := fs.Cancel
 	fs.Cancel = nil
 	fs.IsYielding = true
+	wasInHold := !fs.LiveHoldUntil.IsZero()
 	fs.LiveHoldUntil = time.Time{}
+	fs.LiveHoldStartedAt = time.Time{}
 	fs.WriterActive = false
 	fs.Lock.Unlock()
+	if wasInHold {
+		getGraceTelemetry().RecordLiveHydrationPreempted()
+	}
 	fs.SetUpstreamStatus("Yielding")
 	if cancel != nil {
 		cancel()

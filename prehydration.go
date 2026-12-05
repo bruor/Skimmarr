@@ -663,10 +663,12 @@ func (pm *PrehydrationManager) checkExpiredLiveHolds() {
 		key := fs.Key
 		if expired {
 			fs.LiveHoldUntil = time.Time{}
+			fs.LiveHoldStartedAt = time.Time{}
 		}
 		fs.Lock.Unlock()
 
 		if expired {
+			getGraceTelemetry().RecordLiveHydrationExpired()
 			log.Printf("[Prehydration] Live session grace expired for %s. Downshifting to prehydration mode.", key)
 			pm.OnDownshift(fs)
 		}
@@ -800,7 +802,9 @@ func (pm *PrehydrationManager) YieldState(state *FileCacheState, reason string) 
 	state.Cancel = nil
 	state.IsYielding = true
 	state.IsPrehydrating = true
+	wasInHold := !state.LiveHoldUntil.IsZero()
 	state.LiveHoldUntil = time.Time{}
+	state.LiveHoldStartedAt = time.Time{}
 	backoff := 30 * time.Second
 	if GlobalConfig != nil {
 		backoff = GlobalConfig.GetPrehydrateYieldBackoff()
@@ -824,6 +828,10 @@ func (pm *PrehydrationManager) YieldState(state *FileCacheState, reason string) 
 	state.WriterActive = false
 	cm := state.ChunkManager
 	state.Lock.Unlock()
+
+	if wasInHold {
+		getGraceTelemetry().RecordLiveHydrationPreempted()
+	}
 
 	state.SetUpstreamStatus("Yielding")
 
@@ -1029,6 +1037,7 @@ func (pm *PrehydrationManager) OnDownshift(state *FileCacheState) {
 	state.Lock.Lock()
 	state.IsPrehydrating = true
 	state.LiveHoldUntil = time.Time{}
+	state.LiveHoldStartedAt = time.Time{}
 	key := state.Key
 	targetURL := state.URL
 	state.Lock.Unlock()

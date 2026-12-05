@@ -4084,14 +4084,14 @@ func TestUserAttributionAndAPISessions(t *testing.T) {
 	ip := "192.168.1.50:11111"
 	ua := "VLC/3.0.18"
 
-	// 1. Connection with username creates session with username
+	// 1. Initial connection with empty username creates session, then follow-up with username sets it
 	conn1 := &ClientConnection{
 		ID:          "conn-user-1",
 		Key:         key,
 		URL:         url,
 		RemoteAddr:  ip,
 		UserAgent:   ua,
-		Username:    "alice",
+		Username:    "",
 		Offset:      1000,
 		StartOffset: 1000,
 		TotalSize:   50000000,
@@ -4104,8 +4104,8 @@ func TestUserAttributionAndAPISessions(t *testing.T) {
 	if len(sessions) != 1 {
 		t.Fatalf("Expected 1 session, got %d", len(sessions))
 	}
-	if sessions[0].Username != "alice" {
-		t.Errorf("Expected session username 'alice', got %q", sessions[0].Username)
+	if sessions[0].Username != "" {
+		t.Errorf("Expected initial empty session username, got %q", sessions[0].Username)
 	}
 
 	// 2. Matching existing session updates/sets username
@@ -4115,7 +4115,7 @@ func TestUserAttributionAndAPISessions(t *testing.T) {
 		URL:         url,
 		RemoteAddr:  "192.168.1.50:22222",
 		UserAgent:   ua,
-		Username:    "alice_updated",
+		Username:    "alice",
 		Offset:      2000,
 		StartOffset: 2000,
 		TotalSize:   50000000,
@@ -4128,9 +4128,34 @@ func TestUserAttributionAndAPISessions(t *testing.T) {
 	if len(sessions) != 1 {
 		t.Fatalf("Expected 1 grouped session, got %d", len(sessions))
 	}
-	if sessions[0].Username != "alice_updated" {
-		t.Errorf("Expected updated session username 'alice_updated', got %q", sessions[0].Username)
+	if sessions[0].Username != "alice" {
+		t.Errorf("Expected updated session username 'alice', got %q", sessions[0].Username)
 	}
+
+	// 2b. Different non-empty username on same IP/UA/key stays isolated in a separate session
+	connOther := &ClientConnection{
+		ID:          "conn-user-other",
+		Key:         key,
+		URL:         url,
+		RemoteAddr:  "192.168.1.50:33333",
+		UserAgent:   ua,
+		Username:    "bob_other",
+		Offset:      3000,
+		StartOffset: 3000,
+		TotalSize:   50000000,
+		StartTime:   time.Now().Unix(),
+		InCache:     true,
+	}
+	GlobalRegistry.RegisterConnection("conn-user-other", connOther)
+
+	sessions = GlobalRegistry.GetActiveSessions()
+	if len(sessions) != 2 {
+		t.Fatalf("Expected 2 isolated sessions for distinct usernames, got %d", len(sessions))
+	}
+	GlobalRegistry.UnregisterConnection("conn-user-other")
+	GlobalRegistry.Lock.Lock()
+	delete(GlobalRegistry.Sessions, "conn-user-other")
+	GlobalRegistry.Lock.Unlock()
 
 	// 3. 120-second sliding idle lease
 	GlobalRegistry.UnregisterConnection("conn-user-1")

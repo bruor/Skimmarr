@@ -105,6 +105,7 @@ func StartServer() {
 
 	// Live Diagnostics Suite
 	mux.HandleFunc("/debug/state", handleDebugState)
+	mux.HandleFunc("/debug/grace-telemetry/reset", handleDebugGraceTelemetryReset)
 	mux.HandleFunc("/debug/pprof/", pprof.Index)
 	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
 	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
@@ -548,6 +549,12 @@ func handleDebugState(w http.ResponseWriter, r *http.Request) {
 		data["disk_cached_bytes"] = diskBytes
 		data["cache_max_idle_age_seconds"] = int64(GlobalConfig.GetCacheMaxIdleAge().Seconds())
 	}
+
+	var s3Live S3ReadBufferLiveStats
+	if s3b := extractS3Backend(GlobalStorage); s3b != nil && s3b.readBuffers != nil {
+		s3Live = s3b.readBuffers.StatsSnapshot()
+	}
+	data["grace_telemetry"] = getGraceTelemetry().Snapshot(s3Live)
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(data)

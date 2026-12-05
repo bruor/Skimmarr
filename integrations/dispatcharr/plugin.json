@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "Skimmarr",
-  "version": "1.0.5",
-  "description": "Intercepts Xtream Codes (XC) VOD playback requests and redirects players to Skimmarr using canonical Dispatcharr playback URLs.",
+  "version": "1.2.0",
+  "description": "Intercepts Xtream Codes (XC) VOD playback requests and proxies players through Skimmarr using canonical Dispatcharr playback URLs.",
   "author": "bruor",
   "help_url": "https://github.com/bruor/Skimmarr",
   "capabilities": [
@@ -16,29 +16,17 @@
       "label": "Enable Skimmarr Interceptor",
       "type": "boolean",
       "default": true,
-      "help_text": "Master switch to enable or disable XC VOD redirection to Skimmarr.",
-      "description": "Master switch to enable or disable XC VOD redirection to Skimmarr."
-    },
-    {
-      "id": "delivery_mode",
-      "type": "select",
-      "label": "Delivery Mode",
-      "description": "Choose delivery mode: 'Proxy' (Default) in-line streams through Dispatcharr with native stream termination and zero Nginx buffering; 'Redirect' offloads to Skimmarr with HTTP 429 gate rejection.",
-      "help_text": "In Proxy mode, Dispatcharr manages the connection, supporting native 'Terminate on Limit Exceeded' to kill victim streams. In Redirect mode, streams are offloaded to Skimmarr; Dispatcharr cannot terminate external connections, so limit enforcement acts as an admission gate that rejects new streams with HTTP 429.",
-      "default": "proxy",
-      "options": [
-        { "label": "Proxy (Default - Native Connection Limits, Stream Termination & Zero Nginx Buffering)", "value": "proxy" },
-        { "label": "Redirect (Direct Skimmarr Offload & HTTP 429 Abuse Gate)", "value": "redirect" }
-      ]
+      "help_text": "Master switch to enable or disable XC VOD proxying through Skimmarr.",
+      "description": "Master switch to enable or disable XC VOD proxying through Skimmarr."
     },
     {
       "id": "skimmarr_base_url",
       "label": "Skimmarr Base URL",
       "type": "string",
       "default": "http://skimmarr:8080",
-      "placeholder": "http://skimmarr:8080 or https://skimmarr.yourdomain.ca",
-      "help_text": "In Proxy mode (Default), enter the address this container needs to use to connect to Skimmarr (e.g., http://skimmarr:8080). In Redirect mode, enter the address the player needs to use to connect to Skimmarr directly (e.g., https://skimmarr.yourdomain.ca). Note that in Redirect mode, this container must also be able to reach that address for session queries.",
-      "description": "In Proxy mode, enter the address this container uses to connect to Skimmarr (e.g., http://skimmarr:8080). In Redirect mode, enter the address the player uses to connect to Skimmarr (e.g., https://skimmarr.yourdomain.ca)."
+      "placeholder": "http://skimmarr:8080",
+      "help_text": "The address Dispatcharr uses to connect to Skimmarr (e.g., http://skimmarr:8080).",
+      "description": "The address Dispatcharr uses to connect to Skimmarr (e.g., http://skimmarr:8080)."
     },
     {
       "id": "dispatcharr_stream_url",
@@ -64,7 +52,7 @@
       "type": "select",
       "label": "Plugin Log Level",
       "description": "Controls Skimmarr logging verbosity in Dispatcharr logs without changing Dispatcharr's global log level.",
-      "help_text": "Minimal: errors, fallbacks, 429 rejections, stop-key kills, and startup/stop. Standard (Default): adds XC stream interceptions, next-episode prehydration, and admin actions. Verbose: logs passthrough reasons, Redis session tracking, limit-hook merges, and capacity polls at INFO level.",
+      "help_text": "Minimal: errors, fallbacks, 429 rejections, stop-key kills, and startup/stop. Standard (Default): adds XC stream interceptions, next-episode prehydration, and admin actions. Verbose: logs passthrough reasons, Redis session tracking, and capacity polls at INFO level.",
       "default": "standard",
       "options": [
         { "label": "Minimal (Errors, Rejections & Lifecycle)", "value": "minimal" },
