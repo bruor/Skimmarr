@@ -1079,7 +1079,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
         self.assertEqual(manifest.get("manifest_version"), 2)
         self.assertEqual(manifest.get("name"), "Skimmarr")
         self.assertEqual(manifest.get("name"), self.plugin.name)
-        self.assertEqual(manifest.get("version"), "1.2.0")
+        self.assertEqual(manifest.get("version"), "1.2.1")
         self.assertEqual(manifest.get("version"), self.plugin.version)
         self.assertEqual(manifest.get("help_url"), self.plugin.help_url)
         caps = set(manifest.get("capabilities", []))

@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Skimmarr",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Intercepts Xtream Codes (XC) VOD playback requests and proxies players through Skimmarr using canonical Dispatcharr playback URLs.",
   "author": "bruor",
   "help_url": "https://github.com/bruor/Skimmarr",
@@ -34,8 +34,8 @@
       "type": "string",
       "default": "http://dispatcharr:9191",
       "placeholder": "https://dispatcharr.yourdomain.ca",
-      "help_text": "The canonical Dispatcharr base URL passed inside the target ?url= parameter that Skimmarr uses to fetch media via /proxy/vod/... on cache misses. Setting this explicitly to match dp2strm ensures all requests use identical pathing and produce identical MD5 cache keys regardless of how a client connected.",
-      "description": "The canonical Dispatcharr base URL passed inside the target ?url= parameter that Skimmarr uses to fetch media via /proxy/vod/... on cache misses. Setting this explicitly to match dp2strm ensures all requests use identical pathing and produce identical MD5 cache keys regardless of how a client connected."
+      "help_text": "The canonical Dispatcharr base URL passed inside the target ?url= parameter that Skimmarr uses to fetch media via /proxy/vod/... on cache misses. Setting this explicitly to match Fencerr ensures all requests use identical pathing and produce identical MD5 cache keys regardless of how a client connected.",
+      "description": "The canonical Dispatcharr base URL passed inside the target ?url= parameter that Skimmarr uses to fetch media via /proxy/vod/... on cache misses. Setting this explicitly to match Fencerr ensures all requests use identical pathing and produce identical MD5 cache keys regardless of how a client connected."
     },
     {
       "id": "prehydrate_count",

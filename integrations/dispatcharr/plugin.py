@@ -788,7 +788,7 @@ def vod_metadata_view(request):
 
 class Plugin:
     name = "Skimmarr"
-    version = "1.2.0"
+    version = "1.2.1"
     description = "Intercepts Xtream Codes (XC) VOD playback requests and proxies players through Skimmarr using canonical Dispatcharr playback URLs."
     author = "bruor"
     help_url = "https://github.com/bruor/Skimmarr"
@@ -817,8 +817,8 @@ class Plugin:
             "type": "string",
             "default": "http://dispatcharr:9191",
             "placeholder": "https://dispatcharr.yourdomain.ca",
-            "help_text": "The canonical Dispatcharr base URL passed inside the target ?url= parameter that Skimmarr uses to fetch media via /proxy/vod/... on cache misses. Setting this explicitly to match dp2strm ensures all requests use identical pathing and produce identical MD5 cache keys regardless of how a client connected.",
-            "description": "The canonical Dispatcharr base URL passed inside the target ?url= parameter that Skimmarr uses to fetch media via /proxy/vod/... on cache misses. Setting this explicitly to match dp2strm ensures all requests use identical pathing and produce identical MD5 cache keys regardless of how a client connected.",
+            "help_text": "The canonical Dispatcharr base URL passed inside the target ?url= parameter that Skimmarr uses to fetch media via /proxy/vod/... on cache misses. Setting this explicitly to match Fencerr ensures all requests use identical pathing and produce identical MD5 cache keys regardless of how a client connected.",
+            "description": "The canonical Dispatcharr base URL passed inside the target ?url= parameter that Skimmarr uses to fetch media via /proxy/vod/... on cache misses. Setting this explicitly to match Fencerr ensures all requests use identical pathing and produce identical MD5 cache keys regardless of how a client connected.",
         },
         {
             "id": "prehydrate_count",
@@ -1458,7 +1458,7 @@ class Plugin:
         """
         Constructs the Skimmarr upstream stream URL:
         http://{skimmarr_base}/stream?url={encoded_dispatcharr_url}[&user={username}][&next_url={encoded_next_url}...]
-        matching the exact MD5 cache key format expected by dp2strm and Skimmarr.
+        matching the exact MD5 cache key format expected by Fencerr and Skimmarr.
         """
         sc_base = str(
             self.get_setting("skimmarr_base_url", "http://skimmarr:8080")

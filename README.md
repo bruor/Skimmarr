@@ -1,176 +1,301 @@
-# Skimmarr - VOD Caching Proxy
+# Skimmarr — On-Demand VOD Caching Proxy
 
-Skimmarr is a high-performance HTTP proxy written in Go, specifically designed to optimize Video On Demand (VOD) streaming (such as IPTV streams, large video assets, and static media files). 
-
-It dynamically proxies video requests, downloads and caches content on-demand using a high-precision **blockless continuous byte-range engine**, handles byte-range seeking requests with sub-20ms TTFB, and implements automated cache eviction, container metadata prefetching, and upstream revalidation.
+**Skimmarr** is a high-performance HTTP VOD caching proxy written in Go that turns slow, bursty, or connection-limited IPTV and HTTP video streams into instant-seeking, locally or S3-cached playback — complete with sequential next-episode prehydration and a real-time web dashboard.
 
 ---
 
-## 🚀 Key Features
+## How Skimmarr Fits Into the Ecosystem
 
-- **On-Demand Caching & Non-Blocking Commits**: Media files are cached on-demand when requested by a client. Once triggered, the proxy downloads the media in parallel to guarantee a complete local copy. Upon completion, file finalization (`.part` to final cache filename) occurs instantly via non-blocking atomic rename (<1ms) without hardware storage barriers (`fsync`), ensuring concurrent downloads run smoothly with zero freezes. Upstream CDN bandwidth is saved by deduplicating concurrent and subsequent requests for the same media file.
-- **Continuous Byte-Range Streaming & Sub-20ms TTFB**: Unlike legacy chunked proxies that force players to wait seconds for full 4MB blocks to buffer, Skimmarr streams upstream data to disk in 128KB network slices with instant client wakeups. Clients begin playing within milliseconds of the first byte arriving.
-- **Multi-Worker State Synchronization & Starvation Scheduling**: The proxy coordinates media downloads across multiple parallel workers (configured via `MAX_UPSTREAM_WORKERS`). If a player seeks to a different part of the video, the coordinator instantly shifts priority by spawning or pre-empting download workers to satisfy the starved offset first:
-  - *Collision Leapfrogging & Gap Backfill*: Worker threads that reach already-cached data automatically leapfrog over completed intervals to the next un-downloaded gap. When downstream ranges finish, workers automatically backfill earlier skipped gaps until the media file is 100% complete.
-  - *Client Hydration Wait*: If an active worker is already streaming toward a starved offset and its estimated time of arrival (ETA) is under `CLIENT_HYDRATION_WAIT` (default `2s`), the proxy suppresses spawning new connections, conserving valuable upstream network sessions.
-  - *Starvation Stall Breakout*: If all workers actively covering a starved offset have been throttled without incoming download activity for $\ge$ `STARVATION_STALL_TIMEOUT` (default `30s`), the coordinator cleanly breaks out of proximity suppression, aborts and reaps the stalled worker socket(s) to free up concurrency slots, and reconnects directly at the client's starving offset. When worker concurrency limits are reached during seeks or jumps, stalled workers are also prioritized for preemption first. `SCHEDULER_MIN_TIME` (default `2s`) acts as a startup grace period on each reconnect to prevent connection churn on bursty providers.
-- **Exact Container Metadata Pre-fetching**: As soon as media download begins and the initial 128KB container header is buffered to disk, the proxy inspects MP4 (`moov`) and MKV (`Cues`) headers. When `ENABLE_TAIL_PREFETCH=true` and `MAX_UPSTREAM_WORKERS >= 2`, if a non-faststart MP4 (`mdat` precedes `moov`) or MKV with a trailing `Cues` index is detected, the proxy proactively spawns a parallel worker to fetch the metadata range without waiting for a player's secondary range hit (and exits automatically at EOF via claimed-gap tracking if the rest of the file is covered). When `ENABLE_TAIL_PREFETCH=false` (default) or `MAX_UPSTREAM_WORKERS=1`, tail seeks are handled purely on demand via client starvation signaling so single-connection upstreams are never interrupted.
-- **Full Range Request Support**: Fully compatible with standard HTTP `Range` and `Accept-Ranges` headers. Video players can seek forward or backward smoothly.
-- **Smart Cache Pre-Eviction (LRU)**: Automatically pre-evicts inactive cached files in LRU order at the start of hydration as soon as the media file size is determined, ensuring sufficient disk space and cache quota before downloads begin.
-- **Incomplete Download Garbage Collection**: If a background download is aborted or fails during runtime, the proxy automatically cleans up the incomplete `.part` file, deletes the companion JSON metadata, and clears the file from memory as soon as all clients disconnect, reclaiming disk space instantly.
-- **Asynchronous Pipelined Writeback & Non-Blocking Commits**:
-  - *Decoupled Storage Writeback*: Ingests streaming upstream network chunks into a bounded producer-consumer queue (`WRITEBACK_BUFFER_SIZE`, default `64MB`), decoupling network downloads from disk I/O bottlenecks.
-  - *Zero-Copy LiveBuffer Fast-Path*: Active video players reading near the live edge of active hydrations stream directly from RAM (`LiveBuffer`), achieving sub-0.1ms TTFB without disk read operations.
-  - *Native Continuous Linux Writeback Pacing*: On Linux, paces hardware writeouts asynchronously via `unix.SyncFileRange(SYNC_FILE_RANGE_WRITE)` in 8MB windows, followed by `unix.SyncFileRange(WAIT_BEFORE|WRITE|WAIT_AFTER)` and `unix.Fadvise(POSIX_FADV_DONTNEED)` to evict clean pages immediately from host RAM. Prevents multi-gigabyte page cache saturation and container OOM kills.
-  - *Asynchronous Finalization & Commit*: When a download completes, the coordinator immediately hands off commit finalization to a background worker (`finalizeAndCommitCache`), keeping `Committing` status visible on the dashboard without blocking other active hydrations or dropping network download speeds.
-- **Upstream Connection Read Timeout & Tempered Retries**: Implements socket-level inactivity read timeouts to detect and break hung TCP connections, combined with an exponential backoff retry cycle (starting at `2s`, scaling to `30s`), an immediate exit policy for permanent CDN errors (`403`, `404`, `410`), and configurable max retries (`MAX_UPSTREAM_RETRIES`, defaulting to `0` / unlimited retries for high-resilience streaming during backend storage rebalances).
-- **Non-Blocking NAS / S3 Outage Circuit Breakers & `TMP_DIR` Ring-Buffer Fallback**: A bounded watchdog (`3s` timeout) isolates kernel `D`-state hangs on stalled NFS/SMB `CACHE_DIR` mounts while tracking S3 availability. When a tier is unreachable, incoming streams automatically route around the failed tier (S3 in `hybrid` mode or a bounded sliding `TMP_DIR` hole-punched ring buffer when no persistent tier is available), auto-pause background prehydration, preserve forward playback without re-fetching punched segments, and resume normal caching once storage recovers.
-- **Upstream Cache Revalidation**: Periodically queries the upstream CDN (e.g. hourly) to check if the video file has been updated (via `ETag`/`Last-Modified`). If the upstream file changes, the local cache is automatically invalidated.
-- **CDN-Friendly Robust Metadata Probing & Adaptive Learning**:
-  - Automatically sanitizes player request headers to bypass CDN blocklists and compression conflicts (stripping headers like `Accept-Encoding: gzip` or conditional headers).
-  - Uses an adaptive learning algorithm (in-memory thread-safe registry) to discover and cache the optimal probing method (`Range: bytes=0-0` or standard `GET`) per CDN host/IP on the fly.
-  - Sequentially falls back from range requests to standard `GET` requests (inspecting headers and closing the body instantly to prevent downloading content) to handle CDNs that block range requests or reject HEAD requests.
-  - Leverages HTTP conditional revalidation (`If-None-Match`/`If-Modified-Since`) to return fast `304 Not Modified` responses, conserving upstream bandwidth.
-- **Dynamic Missing Metadata Recovery**: If a cached media file's companion `.json` metadata file is missing or deleted, the proxy dynamically regenerates it using the file's size and original disk modification time (`ModTime`) rather than evicting the file, ensuring seamless integration with the revalidation pipeline with zero redundant downloads.
-- **Dual Proxy Formats**: Supports query parameters (`/stream?url=...`) as well as clean, Base64-encoded URL paths (`/u/<base64_url>`).
-- **SSE Web Dashboard & Telemetry Visualizers**: Includes a high-performance web dashboard powered by a unified, authoritative SSE stream (dynamic 250ms cadence during active transfers/playback, scaling down to 3s when idle). Features include:
-  - *Dual-Color Playback Needles & Canvas Overlays*: Real-time canvas overlay rendering continuous green download chunks, orange starving hashed regions, and client playback position needles (**Neon Cyan** for normal/buffered playback, **Alert Red** for starved playback) with interactive hover tooltips.
-  - *Peak-Scaled Speed Gradient & Stall Halo*: Live download speed card with background fill scaled from 0 to peak observed throughput (`MaxObservedSpeed`), plus an animated pulsating orange halo when transfers stall for $\ge 3\text{s}$.
-  - *Collapsible Active Client Sessions*: Compact collapsible panel tracking active player sessions, offsets, percentages, and playback health without dashboard clutter.
+**Skimmarr** works standalone with any video player or `.strm` setup, or as the high-speed VOD caching layer alongside **[Dispatcharr](https://github.com/Dispatcharr/Dispatcharr)**, **[Fencerr](https://github.com/bruor/Fencerr)**, and **[Trimarr](https://github.com/bruor/Trimarr)**:
 
----
+```mermaid
+flowchart LR
+    Players["Video Players & XC Apps"] -->|"Live / VOD / Catch-Up"| Dispatcharr
+    Players -->|"Direct /stream or /u/ (Standalone)"| Skimmarr
+    Emby["Emby Server"] -->|"Reads .strm & hits /play"| Fencerr["Fencerr (Optional)"]
 
-## ⚙️ Configuration Guide
+    Fencerr -.->|"Dispatcharr mode: 302 to XC routes"| Dispatcharr
+    Fencerr -.->|"Direct XC mode: /stream + next_url"| Skimmarr
 
-Skimmarr is configured using environment variables. Default fallback values are designed for local development.
+    subgraph Dispatcharr["Dispatcharr (Optional)"]
+        SkimmarrPlug["Skimmarr Plugin (Optional)"]
+        FencerrPlug["Fencerr Plugin (Optional)"]
+        TrimarrPlug["Trimarr Plugin (Optional)"]
+    end
 
-| Environment Variable | Default | Description |
-|---|---|---|
-| `PORT` | `:8080` | Port the proxy server listens on. |
-| `STORAGE_BACKEND` | `disk` | Storage backend (`tmp`, `disk`, `s3`, or `hybrid`). Setting `disk` with `CACHE_DIR` disabled routes to `tmp`; setting `hybrid` with `CACHE_DIR` disabled routes to `s3`. |
-| `CACHE_DIR` | `./cache/files` | Location where completed cached media files and JSON metadata are stored (only created/used when `STORAGE_BACKEND=disk` or `hybrid`). |
-| `TMP_DIR` | `./cache/tmp` | Location where active `.part` scratch downloads are assembled (keep bind-mounted on a native hole-punching host SSD/NVMe filesystem). |
-| `STATE_DIR` | `TMP_DIR/state` | Durable internal state directory (stores `cache_index.json`), kept independent of `CACHE_DIR`. |
-| `TMP_FILE_MAX_BYTES` | `512MB` | Per-file in-flight scratch budget in `TMP_DIR` before hole-punched upload/staging catches up (floored to at least `2 × chunk size`). |
-| `TMP_MIN_DISK_FREE_BYTES` | `1GB` | Hard physical free-space floor monitored on `TMP_DIR` (auto-clamped to 25% of total mount size on small SSD/tmpfs mounts). |
-| `CACHE_MAX_BYTES` | `50GB` | Maximum size of the cache directory. Set to `0`, `none`, or `off` to disable the limit and rely solely on disk space checks. Supports size units (e.g. `50GB`, `1TB`). |
-| `CACHE_MAX_ITEM_PCT` | `50` | Maximum percentage of effective L1 capacity (`min(CACHE_MAX_BYTES, L1Used + (diskFree - CACHE_MIN_DISK_FREE_BYTES))`, or the dynamic disk pool when `CACHE_MAX_BYTES` is `0`) allowed for any single L1 disk item (`0` disables; oversized or un-admissible items bypass L1 via `TierTmp` / S3). |
-| `CACHE_MIN_DISK_FREE_BYTES` | `10GB` | Safety buffer for physical disk space on `CACHE_DIR` (auto-raised to `max(CACHE_MIN_DISK_FREE_BYTES, effectiveTmpMinFree + TMP_FILE_MAX_BYTES)` when `TMP_DIR` and `CACHE_DIR` share a volume). |
-| `NAS_SEQUENTIAL_STAGE` | `auto` | Cross-filesystem `TMP_DIR` -> `CACHE_DIR` chunk staging mode (`auto` forces sequential offset order on CIFS/SMB/FUSE shares; `true` / `false` overrides). |
-| `HYBRID_DEMOTE_THRESHOLD` | `max(50, 100 - CACHE_MAX_ITEM_PCT)` (`50` by default; `100` if `CACHE_MAX_ITEM_PCT` is `0` or `100`) | `CACHE_DIR` usage percentage of effective L1 capacity (`min(CACHE_MAX_BYTES, L1Used + (diskFree - CACHE_MIN_DISK_FREE_BYTES))`, or the dynamic disk pool when `CACHE_MAX_BYTES` is `0`) above which cold entries proactively demote (`DISK` → `S3`). `100` disables proactive demotion (relying on instant `Tier=="both"` reclaim + bounded reactive headroom demotion). |
-| `HYBRID_EAGER_S3_BACKUP` | `false` | When `true` in `hybrid` mode, asynchronously uploads newly committed L1 files to S3 while keeping the warm L1 copy (`Tier: "both"`). |
-| `CACHE_MAX_IDLE_AGE` | `720h` | Maximum idle age before unused cached objects are evicted. |
-| `CACHE_EVICT_INTERVAL` | `6h` | Background interval for idle-age cache & stale chunk cleanup sweeps. |
-| `CACHE_REVALIDATE_INTERVAL` | `1h` | Cache expiration age before forcing an HTTP revalidation probe to the source host. |
-| `S3_ENDPOINT` | *(empty)* | Custom S3-compatible endpoint URL (used when `STORAGE_BACKEND=s3`). |
-| `S3_BUCKET` | *(empty)* | Target S3 bucket name (`STORAGE_BACKEND=s3`). |
-| `S3_REGION` | `us-east-1` | AWS/S3 region name. |
-| `S3_ACCESS_KEY` / `S3_SECRET_KEY` | *(empty)* | Static S3 credentials. |
-| `S3_USE_PATH_STYLE` | `true` | Use path-style S3 addressing (`endpoint/bucket/key`). |
-| `S3_DISABLE_SSL` | `false` | Use HTTP instead of HTTPS when `S3_ENDPOINT` omits a scheme. |
-| `S3_CHUNK_SIZE` | `64MB` | Target multipart chunk size for S3 staging uploads (`>= 5MB` in production). |
-| `S3_MAX_BYTES` | `0` (disabled) | Maximum total size of cached objects in the S3 bucket (`STORAGE_BACKEND=s3` or `hybrid`). Set to `0`, `none`, or `off` to disable and rely solely on `CACHE_MAX_IDLE_AGE`. Supports size units including `GB`, `TB`, `GiB`, `TiB`, and decimals (e.g. `500GB`, `2TB`, `3.5TB`). When exceeded, evicts least-recently-used S3 objects on startup, after S3 commits, and every `CACHE_EVICT_INTERVAL` without removing warm L1 disk copies in `hybrid` mode. |
-| `S3_UPLOAD_CONCURRENCY` | `4` | Concurrent chunk `PutObject` uploads per active stream (`1–16`). |
-| `S3_RECOMPOSE_CONCURRENCY` | `6` | Parallel server-side `UploadPartCopy` workers during S3 recomposition (`1–16`). |
-| `MIN_READ_THRESHOLD_BYTES` | `5MB` | Minimum player read threshold before promoting a probe buffer into a full persistent hydration. |
-| `MAX_PROBE_BUFFERS` | `128` | Maximum in-flight probe buffers retained in LRU before oldest probes are evicted. |
-| `ALLOWED_HOSTS` | *(empty)* | Optional comma-separated list of domain names (e.g. `cdn.example.com`) to restrict which upstreams can be proxied. |
-| `SCHEDULER_MIN_TIME` | `2s` | Minimum duration to stream a segment before switching worker targets (debouncer against seek thrashing and startup grace period). Set to `0` or `none` to disable. |
-| `STARVATION_STALL_TIMEOUT` | `30s` | Duration a downloading worker must be throttled without download activity before a starving client triggers the coordinator to abort the stalled worker and reconnect directly at the starving offset. |
-| `UPSTREAM_READ_TIMEOUT` | `0s` (unlimited) | Read timeout for stalled upstream reads. Default is `0s` (unlimited/no timeout), allowing IPTV providers with pause/burst throttling to remain connected. Can be set to a duration (e.g. `30s`, `90s`) to tune down if needed. |
-| `MAX_UPSTREAM_RETRIES` | `0` (unlimited) | Maximum consecutive retry attempts per worker before worker self-termination. Default is `0` (unlimited retries). Can be set to a positive integer (e.g. `5`, `8`) to cap retries. |
-| `MAX_UPSTREAM_WORKERS` | `2` | Maximum concurrent upstream downloader threads per VOD file (automatically constrained per global provider headroom when capacity limits apply). |
-| `MAX_UPSTREAM_CONNECTIONS` | `0` (unlimited / Dispatcharr-governed) | Optional total upstream connection cap across all active Skimmarr downloads and probes. Recommended `1` or `2` for standalone Emby/direct `.strm` deployments without `DISPATCHARR_URL` so seeks, boost workers, and prehydration stay within provider account slot limits. |
-| `ENABLE_TAIL_PREFETCH` | `false` | Opt-in speculative parallel worker for non-faststart MP4 (`moov`) and MKV (`Cues`) headers when `MAX_UPSTREAM_WORKERS >= 2`. Disabled automatically when `MAX_UPSTREAM_WORKERS=1` (relies on demand-driven starvation seeks). |
-| `CLIENT_HYDRATION_WAIT` | `2s` | Duration the proxy waits for active hydration to catch up sequentially before spawning a new connection (Jump Suppression). |
-| `PROBE_FAILURE_COOLDOWN` | `10m` | Cooldown duration for caching catastrophic/permanent probe failures (e.g. HTML blocks, HTTP 403/404) to block retries. |
-| `PROBE_TRANSIENT_COOLDOWN` | `30s` | Cooldown duration for caching transient probe failures (e.g. timeouts, network drops, HTTP 500/503) to absorb retry storms. |
-| `UPSTREAM_USER_AGENT_MODE` | `smart` | User-Agent spoofing mode for upstream CDN requests (`smart`, `force`, `passthrough`). `smart` passes valid player UAs while automatically rewriting throttled/bot signatures (e.g. `Lavf`, `FFmpeg`, `Unknown`). `force` always overrides all client UAs. `passthrough` passes client UAs, using default only if empty. |
-| `UPSTREAM_USER_AGENT` | `VLC/3.0.20 LibVLC/3.0.20` | Upstream User-Agent string sent to CDNs when spoofing or fallback is applied. |
-| `WRITEBACK_BUFFER_SIZE` | `64MB` | Size of the in-memory writeback ring buffer and LiveBuffer sliding window (bounds: `16MB` to `256MB`). Decouples upstream network ingestion from storage I/O, speeds up live-edge playback directly from RAM, and paces asynchronous kernel writebacks without stalling concurrent downloads. |
-| `LOG_VERBOSE` | `false` | Enable verbose per-packet scheduler trace logging for debugging. When `false`, suppresses routine in-flight check noise. |
-| `DISPATCHARR_URL` | *(empty)* | Base URL of Dispatcharr (e.g. `http://dispatcharr:9191`). Enables real-time capacity polling via the Skimmarr Dispatcharr plugin (`/plugins/skimmarr/provider-capacity`). |
-| `PREHYDRATE_CAPACITY_RESERVATION` | `1` (with `DISPATCHARR_URL`), `0` (standalone) | Number of free provider stream slots reserved strictly for live human viewers. Background prehydration will not start unless `available >= reservation + 1` (pausing when capacity `<= reservation`), and yields when `available < reservation`. Explicitly set `0` on a single-slot account if you want idle prehydration enabled (warning: active prehydration will occupy the sole upstream slot and can conflict with Live TV / Catch-Up viewing). |
-| `PREHYDRATE_YIELD_BACKOFF` | `30s` | Stabilization cooldown duration applied when prehydration yields to protect providers from rapid socket churn. |
-| `EVICT_YIELDED_PARTS` | `false` | Whether to delete `.part` files when a prehydration task yields. When `false` (default), partial downloads are preserved so prehydration resumes right where it left off. |
-| `ENABLE_EPISODE_PREHYDRATION` | `true` | Master toggle for background sequential episode prehydration via `&next_url=`. |
+    Dispatcharr <-->|"In-line VOD cache, capacity API & titles"| Skimmarr["Skimmarr (This Repo)"]
+    Skimmarr -->|"Only on Cache Miss"| Providers["Upstream IPTV / HTTP / CDN"]
+    Dispatcharr -->|"Live TV / Catch-Up (Balanced by Trimarr)"| Providers
 
-### Single-Connection & Constrained Provider Guidance
-
-Skimmarr enforces a unified upstream slot arbiter across downloads, seeks, probes, session holds, and episode prehydration (`P1` Live VOD & Cache MISS probes > `P2` secondary boost workers, tail-prefetch, and expired HIT revalidation > `P3` `LIVE_SESSION_GRACE` holds > `P4` background episode prehydration):
-
-- **With Dispatcharr (`DISPATCHARR_URL` configured)**: Skimmarr discovers your provider's slot limit automatically via `/plugins/skimmarr/provider-capacity`. With the default `PREHYDRATE_CAPACITY_RESERVATION=1`, a **1-slot account** keeps background prehydration paused (logging a one-time notice) so Live TV and Catch-Up remain unobstructed, while seeks synchronously close the active socket before reconnecting and metadata revalidation / extra workers defer whenever no spare slot is free. Setting `PREHYDRATE_CAPACITY_RESERVATION=0` enables idle prehydration on a 1-slot account, which preempts automatically for incoming Live VOD requests through Skimmarr, but active prehydration will occupy the sole upstream slot and can still conflict with Live TV / Catch-Up viewing.
-- **Standalone / Direct `.strm` (no Dispatcharr)**: Set `MAX_UPSTREAM_CONNECTIONS=1` (or `2`) to match your provider limit. Skimmarr defaults `PREHYDRATE_CAPACITY_RESERVATION` to `0` in standalone mode, disables parallel boost workers / speculative tail-prefetch when the cap is full, waits for cancelled worker sockets to close before seeking, and preempts idle `P4`/`P3` work when live playback arrives. Even with `MAX_UPSTREAM_CONNECTIONS=0`, Skimmarr reactively yields lower-priority `P4`/`P3`/`P2` slots if upstream probes or downloads encounter `503`/`429` backpressure.
-- **Account Limits**: A single-connection provider account supports one active upstream VOD or Live TV stream at a time; playing two concurrent uncached VODs on a 1-slot account is not supported.
-
----
-
-## 🏃 Getting Started & Running the Service
-
-### Run Locally (Go Installed)
-
-1. Clone or download the repository.
-2. Download dependencies and run the tests:
-   ```bash
-   go mod tidy
-   go test -v ./...
-   ```
-3. Build the binary:
-   ```bash
-   go build -o skimmarr
-   ```
-4. Run the proxy:
-   ```bash
-   ./skimmarr
-   ```
-   *The server will start listening on port `8080` by default. You can access the real-time SSE Web Dashboard at `http://localhost:8080/`.*
-
----
-
-### Run with Docker / Docker Compose
-
-If you have Docker installed, the easiest way to start the service is via Docker Compose:
-
-1. Build the image and start the container in the background:
-   ```bash
-   docker compose up -d --build
-   ```
-2. Monitor application logs:
-   ```bash
-   docker compose logs -f
-   ```
-3. Stop the container:
-   ```bash
-   docker compose down
-   ```
-
-*Notes: Keep `./tmp:/var/cache/skimmarr/tmp` explicitly mounted on a native hole-punching host SSD/NVMe filesystem so scratch I/O never fills Docker container layers. If `./cache` is backed by a network share (NFS or SMB/CIFS), configure the host mount with `soft` timeout options (e.g., `soft,timeo=30` on NFS) so transient NAS outages fail cleanly instead of stalling in kernel D-state. Docker Compose pulls and builds directly from the public GitHub repository (`https://github.com/bruor/Skimmarr.git#main`); change `context:` to `.` in `docker-compose.yml` to build locally.*
-
----
-
-## 📺 How to Use the Proxy
-
-Once Skimmarr is running, you can stream media by pointing your video players (e.g. VLC, MPV, Kodi, TiviMate, or HTML5 player) to the proxy using either of the routing methods:
-
-### Method A: Query Parameter Routing
-Append the full, URL-encoded video URL to the `/stream` endpoint:
-```http
-http://localhost:8080/stream?url=https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4
+    style Skimmarr stroke:#2563eb,stroke-width:3px
+    style SkimmarrPlug stroke:#2563eb,stroke-width:2px
+    style Fencerr stroke-dasharray: 5 5
+    style Dispatcharr stroke-dasharray: 5 5
+    style FencerrPlug stroke-dasharray: 5 5
+    style TrimarrPlug stroke-dasharray: 5 5
 ```
 
-### Method B: Base64 URL Routing
-For clean URLs or to hide raw upstream links from clients, Base64-encode the target URL (supports standard/URL-safe Base64) and append it to `/u/`:
-1. Encode `https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4` to:
-   `aHR0cHM6Ly9jb21tb25kYXRhc3RvcmFnZS5nb29nbGVhcGlzLmNvbS9ndHYtdmlkZW9zLWJ1Y2tldC9zYW1wbGUvQmlnQnVja0J1bm55Lm1wNA==`
-2. Stream via:
-   ```http
-   http://localhost:8080/u/aHR0cHM6Ly9jb21tb25kYXRhc3RvcmFnZS5nb29nbGVhcGlzLmNvbS9ndHYtdmlkZW9zLWJ1Y2tldC9zYW1wbGUvQmlnQnVja0J1bm55Lm1wNA==
-   ```
+### Deployment Scenarios
+
+| Scenario | Components Used | What You Gain |
+| :--- | :--- | :--- |
+| **Recommended Full Stack** | Players + Emby via [Fencerr](https://github.com/bruor/Fencerr) + Dispatcharr (**Skimmarr Plugin**, Fencerr Plugin, [Trimarr](https://github.com/bruor/Trimarr)) + **Skimmarr** | Single shared cache across Emby and native XC players, zero upstream provider connections on cache hits, live Dispatcharr capacity-aware prehydration, balanced cache-miss fetches, and human-readable VOD titles on the dashboard. |
+| **Partial — Dispatcharr + Skimmarr Plugin (No Fencerr)** | XC Players (TiviMate, AerioTV, IPTV Deck, etc.) + Dispatcharr (**Skimmarr Plugin**) + **Skimmarr** | Transparent VOD caching, fast seeking, and next-episode prehydration for native XC apps without needing Emby or Fencerr. |
+| **Partial — Direct XC + Fencerr (No Dispatcharr)** | Emby + [Fencerr](https://github.com/bruor/Fencerr) (`SKIMMARR_URL` set) + **Skimmarr** → Upstream XC | Emby VOD caching and sequential episode prehydration directly against an XC provider (`MAX_UPSTREAM_CONNECTIONS` enforces your provider slot limit). |
+| **Standalone — Generic HTTP VOD Proxy** | VLC, MPV, Kodi, HTML5, or custom `.strm` → **Skimmarr** → Any HTTP/MP4/MKV source | Drop-in byte-range caching proxy via `/stream?url=...` or `/u/<base64>` with zero external dependencies. |
 
 ---
 
-## 🛠️ Diagnostics & Development
+## How Caching & Tiered Storage Work
 
-- **SSE Web Dashboard**: `http://localhost:8080/` (displays cache storage status, active downloads with continuous range progress bars, system logs, and stable client playback sessions with play offset, percentage progress, active connection count, and downloaded/hydrating/idle status tracking)
-- **JSON Registry State**: `http://localhost:8080/debug/state` (exposes memory maps of cached byte ranges and detailed client connection metadata)
-- **Go pprof Profile Endpoint**: `http://localhost:8080/debug/pprof/` (runtime profiling tools)
+Unlike block-based proxies that force players to wait for multi-megabyte chunks to finish downloading, **Skimmarr** streams 128 KB slices immediately into RAM (`LiveBuffer`) for instant playback while persisting to your chosen storage tier:
+
+```mermaid
+flowchart LR
+    Client["Media Player"] -->|"HTTP GET / Range"| Proxy["Skimmarr Proxy"]
+    Proxy -->|"Probe <= 5MB (ffprobe)"| RAMOnly["RAM Probe Buffer (Never written to disk)"]
+    Proxy -->|"Cache HIT"| Tiers
+    Proxy -->|"Cache MISS"| Upstream["Upstream Server / Dispatcharr"]
+    Upstream -->|"128KB Slices"| LiveRAM["RAM LiveBuffer (Sub-ms playback edge)"]
+    LiveRAM -->|"Async Writeback"| Tmp["TMP_DIR Scratch (SSD/NVMe hole-punched)"]
+
+    subgraph Tiers["Persistent Cache Tiers (STORAGE_BACKEND)"]
+        Disk["L1 Disk / NAS (disk / hybrid)"]
+        S3["L2 Object Storage (s3 / hybrid)"]
+        Disk -.->|"Cold demotion / eager backup"| S3
+    end
+
+    Tmp -->|"Atomic commit / chunk upload"| Tiers
+
+    style Proxy stroke:#2563eb,stroke-width:3px
+    style RAMOnly stroke-dasharray: 5 5
+    style S3 stroke-dasharray: 5 5
+```
+
+### Storage Backends at a Glance (`STORAGE_BACKEND`)
+
+| Mode | Where Cache Lives | Best For |
+| :--- | :--- | :--- |
+| **`disk`** *(default)* | `CACHE_DIR` (local disk or NAS share), staged through `TMP_DIR` | Most home servers — persistent library cache on HDD, SSD, or NAS. |
+| **`tmp`** | `TMP_DIR` only (bounded ephemeral ring buffer; auto-selected if `CACHE_DIR` is disabled) | Zero-persistence acceleration — fast seeking & shared active streams without long-term storage. |
+| **`s3`** | S3-compatible bucket (`S3_BUCKET`) using `TMP_DIR` for chunk staging | Stateless or low-storage nodes offloading cached media to S3 / MinIO / R2 / OVH. |
+| **`hybrid`** | Warm L1 in `CACHE_DIR` + cold L2 tier in `S3_BUCKET` | Fast LAN playback for recent movies/episodes with automatic cold offload to S3. |
+
+---
+
+## Key Highlights
+
+- **Instant Playback & Seeking:** Streams live-edge playback straight from RAM (`LiveBuffer`) and fills byte ranges continuously without waiting for multi-megabyte blocks.
+- **Shared Downloads & Pre-Buffering:** Multiple viewers watching the same movie/episode share a single upstream download, and `&next_url=` prehydrates upcoming episodes in the background when spare provider slots exist.
+- **Probe Isolation:** Short `ffprobe` / player header checks stay strictly in memory (`MIN_READ_THRESHOLD_BYTES`), never polluting disk or S3.
+- **NAS & S3 Outage Protection:** Bounded watchdogs isolate stalled NFS/SMB mounts or S3 outages, seamlessly keeping playback running via `TMP_DIR` or fallback tiers until storage recovers.
+- **Real-Time SSE Web Dashboard:** Monitor active client sessions, live download/buffer range bars, storage tiers, and logs at `http://localhost:8080/`.
+- **Optional Dispatcharr Plugin:** Intercepts Dispatcharr XC VOD traffic transparently with shared cache keys, stream-limit enforcement, and capacity telemetry ([`integrations/dispatcharr/`](integrations/dispatcharr/README.md)).
+
+---
+
+## Quick Start
+
+### Docker Compose (Recommended)
+
+A complete annotated template is in [`docker-compose.yml`](docker-compose.yml). Minimal starter:
+
+```yaml
+services:
+  skimmarr:
+    build:
+      context: https://github.com/bruor/Skimmarr.git#main
+    container_name: skimmarr
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./cache:/var/cache/skimmarr/files # Persistent L1 cache (disk / hybrid)
+      - ./tmp:/var/cache/skimmarr/tmp     # Keep on native host SSD/NVMe (supports hole-punching)
+    environment:
+      - PORT=8080
+      - STORAGE_BACKEND=disk
+      - CACHE_DIR=/var/cache/skimmarr/files
+      - TMP_DIR=/var/cache/skimmarr/tmp
+      - CACHE_MAX_BYTES=50GB
+      # - DISPATCHARR_URL=http://dispatcharr:9191 # Enables capacity-aware prehydration & VOD titles
+      # - MAX_UPSTREAM_CONNECTIONS=1              # Set to match provider limit if NOT using DISPATCHARR_URL
+      # - ALLOWED_HOSTS=dispatcharr:9191          # Recommended when proxying specific upstreams
+```
+
+> [!TIP]
+> Always keep `TMP_DIR` mounted on a native host SSD/NVMe filesystem so scratch writes never bloat Docker's container layer. If `CACHE_DIR` points at an NFS or SMB/CIFS share, mount it on the host with `soft` timeout options (e.g. `soft,timeo=30`) so NAS reboots recover cleanly.
+
+### Local Go Build
+
+```bash
+go mod tidy
+go test -v ./...
+go build -o skimmarr .
+./skimmarr
+```
+
+### Proxy URL Formats
+
+- **Query Parameter:** `http://localhost:8080/stream?url=https%3A%2F%2Fexample.com%2Fvideo.mp4`
+- **Base64 Path (Clean URLs):** `http://localhost:8080/u/<base64_encoded_url>`
+
+---
+
+## Dispatcharr Companion Plugin
+
+If you run Dispatcharr, install `Skimmarr-<version>.zip` from [GitHub Releases](https://github.com/bruor/Skimmarr/releases/latest) to transparently proxy XC VOD requests (`/movie/...`, `/series/...`) through Skimmarr while keeping native Dispatcharr stream-limit enforcement and sharing cache keys with Fencerr.
+
+See [`integrations/dispatcharr/README.md`](integrations/dispatcharr/README.md) for installation, plugin settings, and reverse-proxy hardening (`ALLOWED_HOSTS`).
+
+---
+
+## Configuration Reference
+
+### Essential Configuration
+
+| Variable | Default | Description |
+| :--- | :---: | :--- |
+| `PORT` | `:8080` | HTTP listen address/port for the proxy and dashboard. |
+| `STORAGE_BACKEND` | `disk` | Storage mode: `tmp`, `disk`, `s3`, or `hybrid` (`disk` with disabled `CACHE_DIR` uses `tmp`; `hybrid` with disabled `CACHE_DIR` uses `s3`). |
+| `CACHE_DIR` | `./cache/files` | Persistent L1 cache directory (`disk` and `hybrid` modes). |
+| `TMP_DIR` | `./cache/tmp` | Active scratch directory (mount on native SSD/NVMe supporting hole-punching). |
+| `CACHE_MAX_BYTES` | `50GB` | Maximum L1 disk cache size (`50GB`, `1TB`, etc., or `0`/`none`/`off`/`disabled` for free-space-only bounds). |
+| `DISPATCHARR_URL` | `""` | Dispatcharr base URL (e.g. `http://dispatcharr:9191`) for live provider-capacity checks and VOD title enrichment. |
+| `MAX_UPSTREAM_CONNECTIONS` | `0` (`unlimited` / Dispatcharr-governed) | Optional global cap across active Skimmarr upstream connections. Set to `1` or `2` when running standalone without `DISPATCHARR_URL` on slot-limited providers. |
+| `ALLOWED_HOSTS` | `""` | Optional comma-separated allowlist of upstream hostnames (e.g. `dispatcharr:9191,cdn.example.com`) to prevent open-proxy abuse. |
+
+> [!NOTE]
+> **Single-Connection & Constrained Providers:**
+> - **With Dispatcharr (`DISPATCHARR_URL` set):** Skimmarr discovers account slot limits automatically and reserves `1` slot for human viewers (`PREHYDRATE_CAPACITY_RESERVATION=1`), keeping background prehydration paused on 1-slot accounts so Live TV and Catch-Up remain unobstructed.
+> - **Without Dispatcharr (Standalone):** Set `MAX_UPSTREAM_CONNECTIONS=1` (or your provider's limit). Skimmarr disables extra parallel workers when full, cleanly closes active sockets before seeking, and preempts idle background prehydration whenever live playback arrives.
+
+### Advanced & Tuning Configuration
+
+<details>
+<summary><strong>State Directories &amp; Logging</strong> — <em>Durable index location, log rotation, and scheduler trace debugging</em></summary>
+
+> **When to tune these:** Set `STATE_DIR` separately if you recreate `TMP_DIR` across boots but want `cache_index.json` and telemetry preserved; enable `LOG_VERBOSE` only while diagnosing seek/scheduler behavior.
+
+| Variable | Default | Description |
+| :--- | :---: | :--- |
+| `STATE_DIR` | `<TMP_DIR>/state` | Directory for durable internal state (`cache_index.json`, `grace_telemetry.json`, rotating logs), kept independent of `CACHE_DIR`. |
+| `LOG_MAX_BYTES` | `10MB` | Max size of persistent rotating log (`STATE_DIR/skimmarr.log` + `.1`). Set `0`/`off` to disable file logging. |
+| `LOG_VERBOSE` | `false` | Enables verbose per-packet scheduler and trace logging. |
+
+</details>
+
+<details>
+<summary><strong>Scratch Budget, RAM Writeback &amp; NAS Staging</strong> — <em>Controlling SSD scratch footprint, live RAM buffering, and SMB/CIFS write patterns</em></summary>
+
+> **When to tune these:** Raise `WRITEBACK_BUFFER_SIZE` (recommended `16MB`–`256MB`) if your LAN players burst ahead aggressively or disk I/O lags behind fast downloads; set `NAS_SEQUENTIAL_STAGE=true` if writing to a network share where random-offset chunk copying hurts throughput.
+
+| Variable | Default | Description |
+| :--- | :---: | :--- |
+| `TMP_FILE_MAX_BYTES` | `512MB` | Per-file scratch budget in `TMP_DIR` before hole-punching catches up (floored to ≥ `2 × chunk size`). |
+| `TMP_MIN_DISK_FREE_BYTES` | `1GB` | Free-space floor monitored on `TMP_DIR` (auto-clamped to 25% of mount size on small SSD/tmpfs mounts). |
+| `WRITEBACK_BUFFER_SIZE` | `64MB` | In-memory writeback ring buffer and `LiveBuffer` sliding window serving live-edge playback from RAM. |
+| `NAS_SEQUENTIAL_STAGE` | `auto` | Cross-filesystem `TMP_DIR` → `CACHE_DIR` staging order (`auto` enforces sequential offset order on CIFS/SMB/FUSE mounts; `true`/`false` overrides). |
+
+</details>
+
+<details>
+<summary><strong>Persistent L1 Cache Bounds, Eviction &amp; Revalidation</strong> — <em>Disk safety buffers, huge-file protection, and upstream freshness</em></summary>
+
+> **When to tune these:** Lower `CACHE_MAX_ITEM_PCT` if giant 4K remuxes evict too many smaller episodes from your L1 cache; raise `CACHE_REVALIDATE_INTERVAL` if your provider doesn't replace files in place and you want fewer `ETag`/`Last-Modified` header checks.
+
+| Variable | Default | Description |
+| :--- | :---: | :--- |
+| `CACHE_MAX_ITEM_PCT` | `50` | Max % of effective L1 capacity allowed for any single disk item (`0` disables; larger files stream via `tmp`/S3). |
+| `CACHE_MIN_DISK_FREE_BYTES` | `10GB` | Physical free-space safety buffer reserved on `CACHE_DIR`. |
+| `CACHE_MAX_IDLE_AGE` | `720h` | Maximum idle age (`30d`) before unplayed cached files are evicted. |
+| `CACHE_EVICT_INTERVAL` | `6h` | Background interval between idle-age and stale-chunk cleanup sweeps. |
+| `CACHE_REVALIDATE_INTERVAL` | `1h` | Age threshold before revalidating cached items against upstream `ETag`/`Last-Modified`. |
+
+</details>
+
+<details>
+<summary><strong>S3 &amp; Hybrid Tiered Storage</strong> — <em>Bucket credentials, S3 read-ahead RAM buffers, concurrency, and L1 → S3 demotion</em></summary>
+
+> **When to tune these:** Required for `s3` and `hybrid` modes. Tune `S3_READ_BUFFER_SIZE` / `S3_READ_BUFFER_MAX_BYTES` if many simultaneous S3 viewers push RAM usage up; adjust `S3_CHUNK_SIZE` / `S3_UPLOAD_CONCURRENCY` / `S3_RECOMPOSE_CONCURRENCY` for your S3 provider's throughput; adjust `HYBRID_DEMOTE_THRESHOLD` to control how full L1 disk gets before cold items move to S3.
+
+| Variable | Default | Description |
+| :--- | :---: | :--- |
+| `S3_ENDPOINT` | `""` | S3-compatible endpoint URL (for AWS, MinIO, R2, OVH, Backblaze, etc.). |
+| `S3_BUCKET` | `""` | Target S3 bucket name. |
+| `S3_REGION` | `us-east-1` | S3 region name. |
+| `S3_ACCESS_KEY` / `S3_SECRET_KEY` | `""` | Static S3 access credentials. |
+| `S3_USE_PATH_STYLE` | `true` | Use path-style addressing (`endpoint/bucket/key`). |
+| `S3_DISABLE_SSL` | `false` | Use HTTP when `S3_ENDPOINT` omits a scheme. |
+| `S3_CHUNK_SIZE` | `64MB` | Multipart upload chunk size (`>= 5MB` in production). |
+| `S3_MAX_BYTES` | `0` (disabled) | Max cached bytes in S3 (`500GB`, `2TB`, `3.5TB`, or `0`/`none`/`off` for idle-age only). |
+| `S3_READ_BUFFER_SIZE` | `128MB` | Per-playback-head sliding RAM read buffer (lookback + ahead combined). |
+| `S3_READ_AHEAD_SIZE` | `0` (auto) | Forward read-ahead slice (`0` = 25% of buffer clamped `[4MB, 32MB]`, i.e., `32MB` ahead + `96MB` lookback at `128MB`). |
+| `S3_READ_BUFFER_MAX_BYTES` | `2GB` | Global RAM cap across all active/grace S3 read buffers (`0`/`none`/`off` disables). |
+| `S3_UPLOAD_CONCURRENCY` | `4` | Parallel chunk `PutObject` uploads per stream (`1`–`16`). |
+| `S3_RECOMPOSE_CONCURRENCY` | `6` | Parallel server-side `UploadPartCopy` workers during multipart recomposition (`1`–`16`). |
+| `S3_REQUEST_TIMEOUT` | `120s` | Per-request S3 HTTP timeout. |
+| `S3_RESPONSE_HEADER_TIMEOUT` | `60s` | Timeout waiting for S3 response headers. |
+| `S3_RECOMPOSE_TIMEOUT` | `30m` | Overall timeout for server-side multipart recomposition. |
+| `HYBRID_DEMOTE_THRESHOLD` | `max(50, 100 - CACHE_MAX_ITEM_PCT)` (`50` default; `100` if `0`/`100`) | Effective L1 % above which cold files demote from Disk → S3 (`100` disables proactive demotion). |
+| `HYBRID_EAGER_S3_BACKUP` | `false` | In `hybrid` mode, asynchronously back up newly committed L1 files to S3 while keeping the warm disk copy. |
+
+</details>
+
+<details>
+<summary><strong>Upstream Coordinator, Retries &amp; Seek Scheduling</strong> — <em>Fixing provider throttling, seek thrashing, and non-faststart MP4/MKV stalls</em></summary>
+
+> **When to tune these:** Lower `MAX_UPSTREAM_WORKERS` to `1` if your upstream strictly forbids parallel range connections per file; enable `ENABLE_TAIL_PREFETCH=true` (when `MAX_UPSTREAM_WORKERS >= 2`) if you play many non-faststart MP4s with `moov` at the end; set `UPSTREAM_READ_TIMEOUT` (e.g. `30s`–`90s`) if a CDN hangs TCP sockets silently instead of closing them.
+
+| Variable | Default | Description |
+| :--- | :---: | :--- |
+| `MAX_UPSTREAM_WORKERS` | `2` | Max concurrent upstream range workers per file (constrained automatically by provider slot limits). |
+| `ENABLE_TAIL_PREFETCH` | `false` | Speculatively prefetch trailing MP4 `moov` / MKV `Cues` headers when `MAX_UPSTREAM_WORKERS >= 2`. |
+| `CLIENT_HYDRATION_WAIT` | `2s` | Wait time for an approaching worker to catch up to a seek offset before opening a new socket. |
+| `SCHEDULER_MIN_TIME` | `2s` | Minimum run time before preempting a worker (`0`/`none` disables). Prevents rapid seek churn. |
+| `STARVATION_STALL_TIMEOUT` | `35s` | How long an active worker can stay stalled before a starving player triggers socket teardown & reconnect. |
+| `STALL_TEARDOWN_COOLDOWN` | `5s` | Cooldown between repeated stall-breakout socket teardowns on the same worker/offset. |
+| `UPSTREAM_READ_TIMEOUT` | `0s` (`unlimited`) | Inactivity read timeout on upstream sockets (`0s` tolerates burst/pause IPTV throttling). |
+| `MAX_UPSTREAM_RETRIES` | `0` (`unlimited`) | Consecutive retry limit per worker before termination (`0` retries with exponential backoff). |
+
+</details>
+
+<details>
+<summary><strong>Upstream Probing &amp; Client Identity</strong> — <em>Bypassing CDN bot filters and filtering short media probes</em></summary>
+
+> **When to tune these:** Increase `MIN_READ_THRESHOLD_BYTES` if aggressive scanners trigger unwanted disk writes; adjust `UPSTREAM_USER_AGENT_MODE` / `UPSTREAM_USER_AGENT` if an origin CDN rejects `VLC` or requires exact client user-agent passthrough.
+
+| Variable | Default | Description |
+| :--- | :---: | :--- |
+| `MIN_READ_THRESHOLD_BYTES` | `5MB` | Bytes a client must read before a RAM probe graduates into persistent disk/S3 caching. |
+| `MAX_PROBE_BUFFERS` | `128` | Maximum in-memory probe buffers retained in LRU before evicting oldest probes. |
+| `PROBE_FAILURE_COOLDOWN` | `10m` | Cooldown caching permanent probe errors (`403`, `404`, HTML block pages). |
+| `PROBE_TRANSIENT_COOLDOWN` | `30s` | Cooldown caching transient probe errors (`500`, `503`, timeouts) to dampen retry storms. |
+| `UPSTREAM_USER_AGENT_MODE` | `smart` | `smart` (rewrites `Lavf`/`FFmpeg`/`Unknown`), `force` (always use `UPSTREAM_USER_AGENT`), or `passthrough`. |
+| `UPSTREAM_USER_AGENT` | `VLC/3.0.20 LibVLC/3.0.20` | Fallback / spoofed User-Agent string sent to upstream CDNs. |
+
+</details>
+
+<details>
+<summary><strong>Episode Prehydration &amp; Session Grace</strong> — <em>Tuning background next-episode preloading and pause/resume hold behavior</em></summary>
+
+> **When to tune these:** Set `PREHYDRATE_CAPACITY_RESERVATION=0` only if you intentionally want idle prehydration enabled on a 1-slot Dispatcharr account (knowing it will occupy the single slot until preempted); lower `LIVE_SESSION_GRACE` if bursty players hold slots idle for too long after stopping playback.
+
+| Variable | Default | Description |
+| :--- | :---: | :--- |
+| `DISPATCHARR_POLL_INTERVAL` | `5s` | How frequently Skimmarr polls Dispatcharr's capacity endpoint. |
+| `ENABLE_EPISODE_PREHYDRATION` | `true` | Master toggle for background next-episode prehydration via `&next_url=`. |
+| `PREHYDRATE_CAPACITY_RESERVATION` | `1` (with `DISPATCHARR_URL`), `0` (standalone) | Free provider slots reserved for live viewers; background prehydration waits until `available >= reservation + 1`. |
+| `PREHYDRATE_YIELD_BACKOFF` | `30s` | Stabilization cooldown after prehydration yields a slot to live traffic. |
+| `EVICT_YIELDED_PARTS` | `false` | When `false`, preserves yielded partial prehydration files so they resume cleanly later. |
+| `LIVE_SESSION_GRACE` | `5m` | Duration to hold live playback priority after sockets disconnect (`0s` disables). |
+
+</details>
+
+---
+
+## Diagnostics & Architecture
+
+- **Web Dashboard:** `http://localhost:8080/` — Live SSE telemetry for active streams, continuous byte-range progress bars, storage tier utilization, client sessions, and logs.
+- **Diagnostics Endpoints:** `/debug/state` (JSON registry, active connections, scheduler state, and grace-gap telemetry), `/api/sessions`, and `/debug/pprof/` (Go runtime profiler).
+- **Technical & Agent Architecture Reference:** See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for deep technical details on the byte-range coordinator, slot arbiter, writeback pacing, S3 sliding buffer design, and Dispatcharr plugin internals.
