@@ -14,6 +14,8 @@ import (
 	"time"
 )
 
+const cacheReaderTransferSyncBytes int64 = 1 * 1024 * 1024
+
 var globalClientIDSeq uint64
 
 type CacheReader struct {
@@ -632,8 +634,9 @@ func (r *CacheReader) ReadAt(p []byte, off int64) (int, error) {
 		res := r.readAtAttempt(p, off)
 		if !res.retry {
 			if res.n > 0 {
+				var newSV int64
 				if r.state != nil {
-					atomic.AddInt64(&r.state.TotalBytesServed, int64(res.n))
+					newSV = atomic.AddInt64(&r.state.TotalBytesServed, int64(res.n))
 				}
 				r.state.SetClientOffset(r.clientID, off+int64(res.n))
 				if !res.synthetic {
@@ -644,6 +647,12 @@ func (r *CacheReader) ReadAt(p []byte, off int64) (int, error) {
 					}
 					if res.inCache || (r.state != nil && r.state.RangeSet.IsComplete(r.state.TotalSize)) {
 						GlobalRegistry.SetConnectionInCache(r.clientID, true)
+					}
+				}
+				if r.state != nil && (res.inCache || (r.state.RangeSet != nil && r.state.RangeSet.IsComplete(r.state.TotalSize))) &&
+					newSV-atomic.LoadInt64(&r.state.syncedBytesServed) >= cacheReaderTransferSyncBytes {
+					if idx := getGlobalCacheIndex(); idx != nil {
+						r.state.syncTransferToIndex(idx, false)
 					}
 				}
 				if cm := r.state.GetChunkManager(); cm != nil && cm.IsRingBufferMode() {

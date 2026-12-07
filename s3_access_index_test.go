@@ -909,8 +909,9 @@ func TestLifetimeCacheHitRatioAccountingAndPersistence(t *testing.T) {
 	atomic.AddInt64(&st.TotalBytesServed, 1000)
 
 	snap0 := collectDashboardSnapshot().Storage
-	if snap0.CacheBytesDownloaded != 1000 || snap0.CacheBytesServed != 1000 || snap0.CacheHitRatioPct != 0 {
-		t.Fatalf("Expected 1:1 download/serve -> 0%% ratio, got %+v", snap0)
+	if snap0.CacheBytesDownloaded != 1000 || snap0.CacheBytesServed != 1000 || snap0.CacheHitRatioPct != 0 ||
+		snap0.CacheBytesServedS3 != 1000 || snap0.CacheBytesServedDisk != 0 {
+		t.Fatalf("Expected 1:1 download/serve -> 0%% ratio and unsynced S3=1000 Disk=0, got %+v", snap0)
 	}
 
 	// 2. Commit and flush transfer bytes to CacheIndex without double counting while state stays in registry.
@@ -918,8 +919,9 @@ func TestLifetimeCacheHitRatioAccountingAndPersistence(t *testing.T) {
 	st.FlushTransferToIndex(idx)
 
 	snap1 := collectDashboardSnapshot().Storage
-	if snap1.CacheBytesDownloaded != 1000 || snap1.CacheBytesServed != 1000 {
-		t.Fatalf("Expected zero double counting after FlushTransferToIndex, got %+v", snap1)
+	if snap1.CacheBytesDownloaded != 1000 || snap1.CacheBytesServed != 1000 ||
+		snap1.CacheBytesServedS3 != 1000 || snap1.CacheBytesServedDisk != 0 {
+		t.Fatalf("Expected zero double counting after FlushTransferToIndex (S3=1000 Disk=0), got %+v", snap1)
 	}
 
 	GlobalRegistry.Lock.Lock()
@@ -932,8 +934,10 @@ func TestLifetimeCacheHitRatioAccountingAndPersistence(t *testing.T) {
 	idx.MarkAddedToTier("movie_a.mkv", IndexTierDisk)
 	idx.RecordCacheHitServeBytes("movie_a.mkv", IndexTierDisk, 1000)
 	snap2 := collectDashboardSnapshot().Storage
-	if snap2.CacheRatio < 1.99 || snap2.CacheRatio > 2.01 || snap2.CacheHitRatioPct < 49.9 || snap2.CacheHitRatioPct > 50.1 || snap2.CacheBytesServedDisk != 1000 {
-		t.Fatalf("Expected 2.0x ratio (50%% hit ratio) and Disk=1000, got %+v", snap2)
+	if snap2.CacheRatio < 1.99 || snap2.CacheRatio > 2.01 || snap2.CacheHitRatioPct < 49.9 || snap2.CacheHitRatioPct > 50.1 ||
+		snap2.CacheBytesServedDisk != 1000 || snap2.CacheBytesServedS3 != 1000 ||
+		snap2.CacheBytesServed != snap2.CacheBytesServedDisk+snap2.CacheBytesServedS3 {
+		t.Fatalf("Expected 2.0x ratio (50%% hit ratio) and Disk=1000 S3=1000, got %+v", snap2)
 	}
 
 	idx.MarkRemovedFromTier("movie_a.mkv", IndexTierDisk)
@@ -960,9 +964,9 @@ func TestLifetimeCacheHitRatioAccountingAndPersistence(t *testing.T) {
 	idx.RecordTTLEviction(3, 9000)
 
 	snap3Pre := collectDashboardSnapshot().Storage
-	// TotalDL = 1000 (movie_a) + 2000 (legacy_existing fallback) = 3000; TotalSV = 4000 -> 1.333x
+	// TotalDL = 1000 (movie_a) + 2000 (legacy_existing fallback) = 3000; TotalSV = 4000 (Disk=1000, S3=3000) -> 1.333x
 	if snap3Pre.CacheBytesDownloaded != 3000 || snap3Pre.CacheBytesServed != 4000 ||
-		snap3Pre.CacheBytesServedDisk != 1000 || snap3Pre.CacheBytesServedS3 != 2000 {
+		snap3Pre.CacheBytesServedDisk != 1000 || snap3Pre.CacheBytesServedS3 != 3000 {
 		t.Fatalf("Unexpected eager-fallback/tier-split totals: %+v", snap3Pre)
 	}
 	if snap3Pre.CacheRatio < 1.32 || snap3Pre.CacheRatio > 1.34 {
@@ -1004,8 +1008,8 @@ func TestLifetimeCacheHitRatioAccountingAndPersistence(t *testing.T) {
 
 	snap4 := collectDashboardSnapshot().Storage
 	if snap4.CacheBytesDownloaded != 3000 || snap4.CacheBytesServed != 4000 ||
-		snap4.CacheBytesServedDisk != 1000 || snap4.CacheBytesServedS3 != 2000 {
-		t.Fatalf("Expected persisted stats (dl=3000 sv=4000 disk=1000 s3=2000), got %+v", snap4)
+		snap4.CacheBytesServedDisk != 1000 || snap4.CacheBytesServedS3 != 3000 {
+		t.Fatalf("Expected persisted stats (dl=3000 sv=4000 disk=1000 s3=3000), got %+v", snap4)
 	}
 	if snap4.DemotedDiskToS3 != 2 || snap4.DemotedDiskToS3Bytes != 5000 ||
 		snap4.EvictedCapacity != 1 || snap4.EvictedCapacityBytes != 1500 ||
@@ -1014,5 +1018,140 @@ func TestLifetimeCacheHitRatioAccountingAndPersistence(t *testing.T) {
 			snap4.DemotedDiskToS3, snap4.DemotedDiskToS3Bytes,
 			snap4.EvictedCapacity, snap4.EvictedCapacityBytes,
 			snap4.EvictedTTL, snap4.EvictedTTLBytes)
+	}
+}
+
+func TestTransferStatsReconcilesLegacyOrphanedServedBytes(t *testing.T) {
+	idx := NewCacheIndex("")
+	idx.mu.Lock()
+	idx.entries["s3_orphan.mkv"] = &CacheIndexEntry{
+		Key:             "s3_orphan.mkv",
+		Size:            5000,
+		Tier:            IndexTierS3,
+		BytesDownloaded: 5000,
+		BytesServed:     5000,
+		BytesServedDisk: 1000,
+		BytesServedS3:   2000, // 2000 unattributed -> credited to S3
+	}
+	idx.entries["disk_orphan.mkv"] = &CacheIndexEntry{
+		Key:             "disk_orphan.mkv",
+		Size:            3000,
+		Tier:            IndexTierDisk,
+		BytesDownloaded: 3000,
+		BytesServed:     3000,
+		BytesServedDisk: 500, // 2500 unattributed -> credited to Disk
+		BytesServedS3:   0,
+	}
+	idx.entries["both_orphan.mkv"] = &CacheIndexEntry{
+		Key:             "both_orphan.mkv",
+		Size:            2000,
+		Tier:            IndexTierBoth,
+		BytesDownloaded: 2000,
+		BytesServed:     2000,
+		BytesServedDisk: 0, // 1500 unattributed -> credited to Disk
+		BytesServedS3:   500,
+	}
+	idx.mu.Unlock()
+
+	dl, sv, disk, s3 := idx.TransferStats()
+	if dl != 10000 || sv != 10000 || disk != 5500 || s3 != 4500 {
+		t.Fatalf("TransferStats() = (dl=%d, sv=%d, disk=%d, s3=%d), want (10000, 10000, 5500, 4500)", dl, sv, disk, s3)
+	}
+	if disk+s3 != sv {
+		t.Fatalf("Expected servedDisk+servedS3 == served, got %d+%d != %d", disk, s3, sv)
+	}
+}
+
+func TestCacheReaderPostCommitPeriodicTransferSync(t *testing.T) {
+	saveAndRestorePhase1Globals(t)
+
+	tempDir := t.TempDir()
+	cacheDir := filepath.Join(tempDir, "cache")
+	tmpDir := filepath.Join(tempDir, "tmp")
+	stateDir := filepath.Join(tempDir, "state")
+	_ = os.MkdirAll(cacheDir, 0755)
+	_ = os.MkdirAll(tmpDir, 0755)
+	_ = os.MkdirAll(stateDir, 0755)
+
+	GlobalConfig = &Config{
+		StorageBackend:  "disk",
+		CacheDir:        cacheDir,
+		TmpDir:          tmpDir,
+		StateDir:        stateDir,
+		CacheMaxBytes:   512 * 1024 * 1024,
+		CacheMaxIdleAge: 24 * time.Hour,
+	}
+	InitRegistry()
+	GlobalStorage = NewLocalStorageBackend(cacheDir, tmpDir)
+	GlobalPrehydrationManager = nil
+	setGlobalStorageHealth(nil)
+
+	idx := NewCacheIndex(filepath.Join(stateDir, "s3_index.json"))
+	GlobalCacheIndex = idx
+	GlobalS3Index = idx
+
+	key := "post_commit_sync.mkv"
+	fileSize := int64(3 * 1024 * 1024)
+	finalPath := filepath.Join(cacheDir, key)
+	payload := bytes.Repeat([]byte("M"), int(fileSize))
+	if err := os.WriteFile(finalPath, payload, 0644); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+
+	idx.RecordCommitForTier(key, FileMeta{TotalSize: fileSize, URL: "http://origin/post_commit.mkv"}, IndexTierDisk)
+
+	state := &FileCacheState{
+		Key:              key,
+		URL:              "http://origin/post_commit.mkv",
+		Path:             finalPath,
+		PartPath:         filepath.Join(tmpDir, key+".part"),
+		TotalSize:        fileSize,
+		RangeSet:         NewRangeSet(),
+		DiskRangeSet:     NewRangeSet(),
+		Clients:          make(map[string]chan struct{}),
+		Starving:         make(map[string]int64),
+		StarvingSince:    make(map[string]time.Time),
+		ClientOffsets:    make(map[string]int64),
+		NotifyChan:       make(chan struct{}, 4),
+		TargetTier:       TierDisk,
+		DiskMaterialized: true,
+	}
+	state.RangeSet.Add(0, fileSize)
+
+	req := httptest.NewRequest(http.MethodGet, "http://localhost/stream?url="+url.QueryEscape(state.URL), nil)
+	req.Header.Set("User-Agent", "VLC/3.0.20")
+	req.RemoteAddr = "10.0.0.10:5000"
+	reader := NewCacheReader(context.Background(), state, req)
+
+	// Read 2 MB (> 1 MB sync threshold) while reader stays open & state is NOT in GlobalRegistry.Files.
+	buf1 := make([]byte, 2*1024*1024)
+	n1, err := reader.ReadAt(buf1, 0)
+	if err != nil || n1 != len(buf1) {
+		_ = reader.Close()
+		t.Fatalf("ReadAt 2MB failed: n=%d err=%v", n1, err)
+	}
+
+	snapMid := collectDashboardSnapshot().Storage
+	if snapMid.CacheBytesServed != 2*1024*1024 || snapMid.CacheBytesServedDisk != 2*1024*1024 {
+		_ = reader.Close()
+		t.Fatalf("Expected live post-commit sync of 2MB before Close(), got sv=%d disk=%d s3=%d",
+			snapMid.CacheBytesServed, snapMid.CacheBytesServedDisk, snapMid.CacheBytesServedS3)
+	}
+
+	// Read remaining 1 MB and close reader -> exact 3 MB served, zero double counting.
+	buf2 := make([]byte, 1*1024*1024)
+	n2, err := reader.ReadAt(buf2, 2*1024*1024)
+	if err != nil || n2 != len(buf2) {
+		_ = reader.Close()
+		t.Fatalf("ReadAt remaining 1MB failed: n=%d err=%v", n2, err)
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatalf("reader.Close() error: %v", err)
+	}
+
+	snapEnd := collectDashboardSnapshot().Storage
+	if snapEnd.CacheBytesServed != fileSize || snapEnd.CacheBytesServedDisk != fileSize || snapEnd.CacheBytesServedS3 != 0 {
+		t.Fatalf("Expected exact 3MB Disk served after Close(), got sv=%d disk=%d s3=%d",
+			snapEnd.CacheBytesServed, snapEnd.CacheBytesServedDisk, snapEnd.CacheBytesServedS3)
 	}
 }

@@ -625,6 +625,13 @@ func (idx *CacheIndex) MarkRemovedFromTier(key, tier string) {
 // RecordTransferBytes adds lifetime upstream downloaded and/or client served bytes
 // to an already-tracked CacheIndexEntry without creating phantom entries.
 func (idx *CacheIndex) RecordTransferBytes(key string, downloadedDelta, servedDelta int64) {
+	idx.RecordTransferBytesForTier(key, "", downloadedDelta, servedDelta)
+}
+
+// RecordTransferBytesForTier adds lifetime upstream downloaded and/or client served bytes
+// to an already-tracked CacheIndexEntry, attributing servedDelta to tier ("disk" or "s3",
+// falling back to the entry's tracked tier when unspecified).
+func (idx *CacheIndex) RecordTransferBytesForTier(key, tier string, downloadedDelta, servedDelta int64) {
 	if idx == nil || key == "" || (downloadedDelta <= 0 && servedDelta <= 0) {
 		return
 	}
@@ -636,6 +643,20 @@ func (idx *CacheIndex) RecordTransferBytes(key string, downloadedDelta, servedDe
 		}
 		if servedDelta > 0 {
 			e.BytesServed += servedDelta
+			effectiveTier := tier
+			if effectiveTier != IndexTierDisk && effectiveTier != IndexTierS3 {
+				if e.Tier == IndexTierS3 {
+					effectiveTier = IndexTierS3
+				} else {
+					effectiveTier = IndexTierDisk
+				}
+			}
+			switch effectiveTier {
+			case IndexTierS3:
+				e.BytesServedS3 += servedDelta
+			case IndexTierDisk:
+				e.BytesServedDisk += servedDelta
+			}
 		}
 		idx.dirty = true
 	}
@@ -664,8 +685,8 @@ func (idx *CacheIndex) RecordCacheHitServeBytes(key, tier string, servedDelta in
 }
 
 // TransferStats returns lifetime upstream downloaded bytes (with eager Size fallback for pre-existing
-// cached entries that predate transfer tracking), total client served bytes, and served cache-hit bytes
-// split by tier.
+// cached entries that predate transfer tracking), total client served bytes, and served bytes
+// split by tier (attributing any legacy unattributed remainder to the entry's current tier).
 func (idx *CacheIndex) TransferStats() (downloaded, served, servedDisk, servedS3 int64) {
 	if idx == nil {
 		return 0, 0, 0, 0
@@ -680,10 +701,19 @@ func (idx *CacheIndex) TransferStats() (downloaded, served, servedDisk, servedS3
 		if in == 0 && e.Size > 0 {
 			in = e.Size
 		}
+		disk := e.BytesServedDisk
+		s3 := e.BytesServedS3
+		if unattributed := e.BytesServed - (disk + s3); unattributed > 0 {
+			if e.Tier == IndexTierS3 {
+				s3 += unattributed
+			} else {
+				disk += unattributed
+			}
+		}
 		downloaded += in
 		served += e.BytesServed
-		servedDisk += e.BytesServedDisk
-		servedS3 += e.BytesServedS3
+		servedDisk += disk
+		servedS3 += s3
 	}
 	idx.mu.Unlock()
 	return downloaded, served, servedDisk, servedS3

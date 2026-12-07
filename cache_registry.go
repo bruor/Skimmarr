@@ -456,6 +456,10 @@ func (s *FileCacheState) LowerRingFloorOffset(floor int64) {
 // FlushTransferToIndex atomically flushes any unsynced downloaded/served bytes for s.Key
 // into idx once s.Key is present in idx, preventing double-counting and pre-commit loss.
 func (s *FileCacheState) FlushTransferToIndex(idx *CacheIndex) {
+	s.syncTransferToIndex(idx, true)
+}
+
+func (s *FileCacheState) syncTransferToIndex(idx *CacheIndex, flushDisk bool) {
 	if s == nil || idx == nil || s.Key == "" {
 		return
 	}
@@ -490,8 +494,11 @@ func (s *FileCacheState) FlushTransferToIndex(idx *CacheIndex) {
 	}
 
 	if deltaDL > 0 || deltaSV > 0 {
-		idx.RecordTransferBytes(s.Key, deltaDL, deltaSV)
-		_ = idx.Flush()
+		tier := string(s.GetTargetTier())
+		idx.RecordTransferBytesForTier(s.Key, tier, deltaDL, deltaSV)
+		if flushDisk {
+			_ = idx.Flush()
+		}
 	}
 }
 

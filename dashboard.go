@@ -663,7 +663,7 @@ func collectDashboardSnapshot() dashboardSnapshot {
 	var tmpUsedBytes int64
 	var tmpObjects int
 	var inFlightDiskBytes int64
-	var unsyncedDL, unsyncedSV int64
+	var unsyncedDL, unsyncedSV, unsyncedSVDisk, unsyncedSVS3 int64
 	stallTimeout := 35 * time.Second
 	if GlobalConfig != nil {
 		stallTimeout = GlobalConfig.GetStarvationStallTimeout()
@@ -672,6 +672,14 @@ func collectDashboardSnapshot() dashboardSnapshot {
 		fileDL, fileSV := fileState.UnsyncedTransferBytes()
 		unsyncedDL += fileDL
 		unsyncedSV += fileSV
+		if fileSV > 0 {
+			switch fileState.GetTargetTier() {
+			case TierS3:
+				unsyncedSVS3 += fileSV
+			case TierDisk:
+				unsyncedSVDisk += fileSV
+			}
+		}
 
 		// Snapshot live workers under WorkersLock BEFORE acquiring fileState.Lock (lock ordering).
 		var workerInfos []dashboardWorker
@@ -1146,6 +1154,8 @@ func collectDashboardSnapshot() dashboardSnapshot {
 	}
 	totalDL += unsyncedDL
 	totalSV += unsyncedSV
+	servedDisk += unsyncedSVDisk
+	servedS3 += unsyncedSVS3
 	var cacheRatio float64
 	if totalDL > 0 {
 		cacheRatio = float64(totalSV) / float64(totalDL)
