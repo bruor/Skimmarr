@@ -1387,11 +1387,9 @@
             width: 100%;
             height: 22px;
             display: block;
-            cursor: crosshair;
-            touch-action: manipulation;
         }
 
-        .scrub-readout {
+        .range-readout {
             display: flex;
             justify-content: space-between;
             align-items: center;
@@ -2000,48 +1998,6 @@
             return '#6ee7b7';
         }
 
-        function isOffsetInRanges(off, ranges) {
-            if (!ranges || ranges.length === 0) return false;
-            for (let i = 0; i < ranges.length; i++) {
-                if (off >= ranges[i][0] && off < ranges[i][1]) return true;
-            }
-            return false;
-        }
-
-        function describeOffsetTier(fileData, off, total) {
-            const isTransfer = fileData.transfer_kind === 'demote' || fileData.transfer_kind === 'backup';
-            const cp = fileData.commit_progress;
-            const hasSweep = fileData.upstream_status === 'Committing' && cp && cp.total > 0;
-            const commitRatio = hasSweep ? Math.min(1, Math.max(0, (cp.completed || 0) / cp.total)) : 0;
-            const inSweep = total > 0 && off <= commitRatio * total;
-
-            if (isTransfer) {
-                if (cp && cp.stage === 'finalizing') return 'S3 (Finalizing Monolithic) + Local L1';
-                if (inSweep) return 'S3 (Monolithic Part Uploaded) + Local L1';
-                return 'Local Disk L1 (Pending S3 Upload)';
-            }
-
-            const hasMultipartProgress = (fileData.total_chunks || 0) > 1 || (fileData.staged_chunks || 0) > 0 || (cp && (cp.completed || 0) > 0);
-            if (hasSweep && cp.stage === 'finalizing' && fileData.staging_target === 's3' && hasMultipartProgress) return 'S3 (Finalizing Monolithic)';
-            if (hasSweep && cp.stage === 'finalizing' && fileData.staging_target === 'nas' && (inSweep || hasMultipartProgress)) return 'NAS Disk (Finalizing)';
-            if (hasSweep && inSweep) {
-                if (cp.stage === 'recomposing' || (cp.stage === 'finalizing' && fileData.staging_target === 's3')) return 'S3 (Recomposing Monolithic)';
-                if (cp.stage === 'finalizing' && fileData.staging_target === 'nas') return 'NAS Disk (Finalizing)';
-                if (cp.stage === 'uploading' && (!fileData.staged_ranges || fileData.staged_ranges.length === 0)) return 'S3 (Uploading Single Object)';
-            }
-
-            if (isOffsetInRanges(off, fileData.staged_ranges)) {
-                if (fileData.staging_target === 's3') return 'S3 Chunk (Staged)';
-                if (fileData.staging_target === 'nas') return 'NAS Chunk (Staged)';
-            }
-
-            if (!isOffsetInRanges(off, fileData.ranges)) return 'Missing (Uncached)';
-            if (fileData.staging_target === 's3') return 'TMP Scratch (Awaiting S3)';
-            if (fileData.staging_target === 'nas') return 'TMP Scratch (Awaiting NAS)';
-            if (fileData.target_tier === 'tmp') return 'TMP Ring Scratch';
-            return 'Disk (.part)';
-        }
-
         // Render sleek single-track progress bar with leading-edge worker fade & 2-tone S3
         function renderStreamBar(canvas, opts) {
             if (!canvas || !opts) return;
@@ -2239,7 +2195,7 @@
         let sessionsById = {};
         let sessionsByKey = {};
         let liveStreamKeysOrder = [];
-        let activeModal = null; // { type, key, sessionId, scrubRatio }
+        let activeModal = null; // { type, key, sessionId }
         let currentServerInstanceId = null;
 
         const consoleLines = [];
@@ -2317,7 +2273,7 @@
         window.addEventListener('pointercancel', flushDeferredModalRender);
 
         function openModal(type, key = '', sessionId = '') {
-            activeModal = { type, key, sessionId, scrubRatio: null };
+            activeModal = { type, key, sessionId };
             modalRenderDeferred = false;
             if (dialogBody) dialogBody._lastStaticKey = '';
             if (dialogFootActions) dialogFootActions._lastHtml = '';
@@ -3435,9 +3391,67 @@
 
                 const totalSize = (file && file.total_size) || (attached[0] && attached[0].total_size) || 0;
                 const downloaded = file ? (file.downloaded_bytes || 0) : totalSize;
-                const curScrubRatio = activeModal.scrubRatio !== null ? activeModal.scrubRatio : (totalSize > 0 && attached[0] ? (attached[0].offset || 0) / totalSize : 0);
-                const scrubOff = totalSize > 1 ? Math.min(totalSize - 1, Math.floor(curScrubRatio * totalSize)) : 0;
-                const scrubDesc = file ? describeOffsetTier(file, scrubOff, totalSize) : (cacheTier === 's3' ? 'S3 Monolithic Cache' : 'Local Disk Cache');
+
+                let rangeReadoutLeft = '';
+                let rangeReadoutRight = '';
+                if (isCompletedCached) {
+                    rangeReadoutRight = cacheTier === 's3' ? 'S3 Monolithic Cache' : 'Local Disk Cache';
+                    if (attached.length > 0) {
+                        const playOff = attached[0].offset || 0;
+                        const playPct = totalSize > 0 ? ((playOff / totalSize) * 100).toFixed(1) : '0.0';
+                        const viewersNote = attached.length > 1 ? ` · ${attached.length} viewers` : '';
+                        rangeReadoutLeft = `Playback: <b style="color:var(--text)">${formatBytes(playOff)} (${playPct}%)</b>${viewersNote}`;
+                    } else {
+                        rangeReadoutLeft = `Cached: <b style="color:var(--text)">${formatBytes(totalSize)} (100.0%)</b>`;
+                    }
+                } else if (file && (file.upstream_status === 'Committing' || file.transfer_kind === 'demote' || file.transfer_kind === 'backup')) {
+                    const cp = file.commit_progress;
+                    let stageLabel = 'Commit';
+                    if (file.transfer_kind === 'demote') {
+                        stageLabel = cp && cp.stage === 'finalizing' ? 'S3 Demote (Finalizing)' : 'S3 Demote';
+                    } else if (file.transfer_kind === 'backup') {
+                        stageLabel = cp && cp.stage === 'finalizing' ? 'S3 Backup (Finalizing)' : 'S3 Backup';
+                    } else if (cp && cp.stage === 'uploading') {
+                        stageLabel = 'S3 Upload';
+                    } else if (cp && cp.stage === 'recomposing') {
+                        stageLabel = 'S3 Recompose';
+                    } else if (cp && cp.stage === 'staging') {
+                        stageLabel = 'NAS Stage';
+                    } else if (cp && cp.stage === 'finalizing') {
+                        stageLabel = file.staging_target === 'nas' ? 'NAS Finalizing' : 'S3 Finalizing';
+                    }
+                    if (cp && cp.total > 0) {
+                        if (cp.stage === 'finalizing' && cp.total <= 1) {
+                            rangeReadoutLeft = `${stageLabel}: <b style="color:var(--text)">100.0%</b>`;
+                        } else {
+                            const done = cp.completed || 0;
+                            const phasePct = ((done / cp.total) * 100).toFixed(1);
+                            rangeReadoutLeft = `${stageLabel}: <b style="color:var(--text)">${done} / ${cp.total} parts (${phasePct}%)</b>`;
+                        }
+                    } else {
+                        const pct = totalSize > 0 ? ((downloaded / totalSize) * 100).toFixed(1) : '0.0';
+                        rangeReadoutLeft = `${stageLabel}: <b style="color:var(--text)">${formatBytes(downloaded)} (${pct}%)</b>`;
+                    }
+                    if (file.transfer_kind === 'demote' || file.transfer_kind === 'backup') {
+                        rangeReadoutRight = cp && cp.stage === 'finalizing' ? 'S3 Finalizing + Local L1' : 'Local L1 → S3';
+                    } else {
+                        rangeReadoutRight = targetLabel;
+                    }
+                } else {
+                    const dlPct = totalSize > 0 ? ((downloaded / totalSize) * 100).toFixed(1) : '0.0';
+                    let playSuffix = '';
+                    if (attached.length > 0 && totalSize > 0) {
+                        const playPct = (((attached[0].offset || 0) / totalSize) * 100).toFixed(1);
+                        playSuffix = ` · Playback: <b style="color:var(--text)">${playPct}%</b>${attached.length > 1 ? ` (${attached.length} viewers)` : ''}`;
+                    }
+                    rangeReadoutLeft = `Cached: <b style="color:var(--text)">${formatBytes(downloaded)} (${dlPct}%)</b>${playSuffix}`;
+                    const statusWord = file.upstream_status === 'Pending Recompose'
+                        ? 'Pending Recompose'
+                        : ((file.is_yielding || file.upstream_status === 'Yielding')
+                            ? 'Yielding'
+                            : ((file.is_prehydrating || file.upstream_status === 'Prehydrating') ? 'Prehydrating' : 'Hydrating'));
+                    rangeReadoutRight = `${statusWord} · ${targetLabel}`;
+                }
 
                 let telemetryGrid = '';
                 if (file) {
@@ -3518,11 +3532,11 @@
                         <span class="pill pill-neutral">${targetLabel}</span>
                     </div>
                     <div class="sub-box">
-                        <div class="sec-lbl" style="margin-bottom:0;"><span>Interactive Range Map (Hover or Tap Offset)</span><span>${formatBytes(totalSize)}</span></div>
-                        <canvas class="inspector-canvas" id="inspector-scrub-canvas"></canvas>
-                        <div class="scrub-readout" id="inspector-scrub-readout">
-                            <span>Offset: <b style="color:var(--text)">${formatBytes(scrubOff)} (${(curScrubRatio * 100).toFixed(1)}%)</b></span>
-                            <span style="color:var(--cyan)">${escapeHtmlStr(scrubDesc)}</span>
+                        <div class="sec-lbl" style="margin-bottom:0;"><span>Range Map</span><span>${formatBytes(totalSize)}</span></div>
+                        <canvas class="inspector-canvas" id="inspector-range-canvas"></canvas>
+                        <div class="range-readout" id="inspector-range-readout">
+                            <span>${rangeReadoutLeft}</span>
+                            <span style="color:var(--cyan)">${escapeHtmlStr(rangeReadoutRight)}</span>
                         </div>
                     </div>
                     ${telemetryGrid}
@@ -3539,9 +3553,9 @@
                     </div>
                 `;
 
-                const scrubCanvas = document.getElementById('inspector-scrub-canvas');
-                if (scrubCanvas) {
-                    renderStreamBar(scrubCanvas, {
+                const rangeCanvas = document.getElementById('inspector-range-canvas');
+                if (rangeCanvas) {
+                    renderStreamBar(rangeCanvas, {
                         file,
                         sessions: attached,
                         cacheTier,
@@ -3549,20 +3563,6 @@
                         trackHeight: 11,
                         dotRadius: 5.5,
                     });
-                    const handleScrub = (clientX) => {
-                        const rect = scrubCanvas.getBoundingClientRect();
-                        const w = Math.max(1, rect.width);
-                        const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / w));
-                        activeModal.scrubRatio = ratio;
-                        const off = totalSize > 1 ? Math.min(totalSize - 1, Math.floor(ratio * totalSize)) : 0;
-                        const desc = file ? describeOffsetTier(file, off, totalSize) : (cacheTier === 's3' ? 'S3 Monolithic Cache' : 'Local Disk Cache');
-                        const ro = document.getElementById('inspector-scrub-readout');
-                        if (ro) {
-                            ro.innerHTML = `<span>Offset: <b style="color:var(--text)">${formatBytes(off)} (${(ratio * 100).toFixed(1)}%)</b></span><span style="color:var(--cyan)">${escapeHtmlStr(desc)}</span>`;
-                        }
-                    };
-                    scrubCanvas.onmousemove = (e) => handleScrub(e.clientX);
-                    scrubCanvas.onclick = (e) => handleScrub(e.clientX);
                 }
 
                 if (file && !isCompletedCached) {
