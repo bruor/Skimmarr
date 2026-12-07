@@ -25,7 +25,6 @@
             --dim: #5b6578;
             --emerald: #34d399;
             --emerald-hi: #6ee7b7;
-            --teal: #2dd4bf;
             --cyan: #38bdf8;
             --s3-light: #d8b4fe;
             --s3-mid: #a855f7;
@@ -152,9 +151,9 @@
         }
 
         .mode-tag.tmp {
-            background: rgba(45, 212, 191, 0.12);
-            color: var(--teal);
-            border-color: rgba(45, 212, 191, 0.3);
+            background: rgba(56, 189, 248, 0.12);
+            color: var(--cyan);
+            border-color: rgba(56, 189, 248, 0.3);
         }
 
         .topbar-actions {
@@ -201,7 +200,7 @@
         }
 
         .pill-green { background: rgba(52, 211, 153, 0.13); color: var(--emerald); border-color: rgba(52, 211, 153, 0.32); }
-        .pill-teal { background: rgba(45, 212, 191, 0.12); color: var(--teal); border-color: rgba(45, 212, 191, 0.32); }
+        .pill-teal { background: rgba(56, 189, 248, 0.12); color: var(--cyan); border-color: rgba(56, 189, 248, 0.32); }
         .pill-cyan { background: rgba(56, 189, 248, 0.12); color: var(--cyan); border-color: rgba(56, 189, 248, 0.32); }
         .pill-s3 { background: rgba(168, 85, 247, 0.15); color: var(--s3-light); border-color: rgba(168, 85, 247, 0.36); }
         .pill-s3-dark { background: rgba(126, 34, 206, 0.3); color: #e9d5ff; border-color: rgba(168, 85, 247, 0.5); }
@@ -446,7 +445,9 @@
         /* Storage Tier Rows */
         .tier-rows {
             display: grid;
-            grid-template-columns: max-content var(--tier-val-w, 10.5ch) minmax(60px, 1fr);
+            grid-template-columns: max-content var(--tier-val-w, 10.2ch) minmax(60px, 1fr);
+            font-family: var(--mono);
+            font-size: 0.68rem;
             row-gap: 8px;
             column-gap: 8px;
             align-items: center;
@@ -455,7 +456,7 @@
         .tier-row {
             display: grid;
             grid-column: 1 / -1;
-            grid-template-columns: 42px var(--tier-val-w, 10.5ch) minmax(60px, 1fr);
+            grid-template-columns: 42px var(--tier-val-w, 10.2ch) minmax(60px, 1fr);
             grid-template-columns: subgrid;
             align-items: center;
             column-gap: 8px;
@@ -505,7 +506,7 @@
             transition: width 0.25s ease;
         }
 
-        .tier-alloc.tmp { background: rgba(45, 212, 191, 0.14); }
+        .tier-alloc.tmp { background: rgba(56, 189, 248, 0.14); }
         .tier-alloc.disk { background: rgba(52, 211, 153, 0.16); }
 
         .tier-fill {
@@ -517,7 +518,7 @@
             transition: width 0.25s ease, background-color 0.25s ease;
         }
 
-        .tier-fill.tmp { background: var(--teal); }
+        .tier-fill.tmp { background: var(--cyan); }
         .tier-fill.disk { background: var(--emerald); }
         .tier-fill.s3 { background: var(--s3-mid); }
         .tier-fill.warn { background: var(--amber); }
@@ -533,7 +534,7 @@
             display: none;
             transition: width 0.25s ease, right 0.25s ease, background-color 0.25s ease;
         }
-        .tier-fill-rtl.tmp { background: var(--teal); }
+        .tier-fill-rtl.tmp { background: var(--cyan); }
         .tier-fill-rtl.warn { background: var(--amber); }
         .tier-fill-rtl.danger { background: var(--red); }
 
@@ -651,7 +652,7 @@
         .bar-lbl-disk { color: var(--emerald); }
         .bar-lbl-s3 { color: var(--s3-light); }
         .bar-lbl-orig { color: var(--cyan); }
-        .bar-lbl-tmp { color: var(--teal); }
+        .bar-lbl-tmp { color: var(--cyan); }
         .bar-lbl-res { color: var(--amber); }
         .bar-lbl-warn { color: var(--amber); }
         .bar-lbl-danger { color: var(--red); }
@@ -1600,12 +1601,12 @@
             .ratio-main { font-size: 0.78rem; }
 
             .tier-rows {
-                grid-template-columns: max-content var(--tier-val-w, 10.5ch) minmax(50px, 1fr);
+                grid-template-columns: max-content var(--tier-val-w, 10.2ch) minmax(50px, 1fr);
                 column-gap: 6px;
             }
 
             .tier-row {
-                grid-template-columns: 38px var(--tier-val-w, 10.5ch) minmax(50px, 1fr);
+                grid-template-columns: 38px var(--tier-val-w, 10.2ch) minmax(50px, 1fr);
                 grid-template-columns: subgrid;
                 column-gap: 6px;
             }
@@ -1792,7 +1793,7 @@
                         <span class="bar-lbl bar-lbl-res" id="storage-lbl-res"></span>
                     </div>
                     <div class="tier-row" id="tier-row-tmp">
-                        <span class="tier-name" id="tier-lbl-tmp" style="color: var(--teal)"><span class="dot-sm" style="background: var(--teal)"></span>TMP</span>
+                        <span class="tier-name" id="tier-lbl-tmp" style="color: var(--cyan)"><span class="dot-sm" style="background: var(--cyan)"></span>TMP</span>
                         <span class="tier-val" id="tier-val-tmp">0 <span>/ 0 B</span></span>
                         <div class="tier-track-wrap">
                             <div class="tier-track">
@@ -1836,7 +1837,7 @@
                     <span class="count-pill" id="streams-count-pill">0 streams</span>
                 </div>
                 <div class="bar-legend">
-                    <span class="bl-item"><span class="bl-sw" style="background: var(--teal)"></span>TMP</span>
+                    <span class="bl-item"><span class="bl-sw" style="background: var(--cyan)"></span>TMP</span>
                     <span class="bl-item"><span class="bl-sw" style="background: var(--emerald)"></span>Disk / Wk OK</span>
                     <span class="bl-item"><span class="bl-sw" style="background: var(--amber)"></span>Wk Retry</span>
                     <span class="bl-item"><span class="bl-sw" style="background: var(--s3-light)"></span>S3 Upload</span>
@@ -2271,7 +2272,7 @@
                 if (isTransfer) {
                     baseColor = 'rgba(52, 211, 153, 0.42)';
                 } else if (file.staging_target === 's3' || file.staging_target === 'nas' || file.target_tier === 'tmp') {
-                    baseColor = '#2dd4bf';
+                    baseColor = '#38bdf8';
                 }
 
                 // 1. Local downloaded ranges
@@ -2820,7 +2821,7 @@
             const tierRowsEl = document.getElementById('tier-rows');
             const applyTierValWidth = () => {
                 if (!tierRowsEl) return;
-                const valW = `${(maxTierValChars + 0.5).toFixed(1)}ch`;
+                const valW = `${(maxTierValChars + 0.2).toFixed(1)}ch`;
                 if (tierRowsEl.style.getPropertyValue('--tier-val-w') !== valW) {
                     tierRowsEl.style.setProperty('--tier-val-w', valW);
                 }
@@ -2980,7 +2981,7 @@
                             setClassIfChanged(sharedLblRes, `bar-lbl ${tmpLowShared ? 'bar-lbl-danger' : 'bar-lbl-res'}`);
 
                             layoutBarLabels(sharedLabelsEl, [
-                                { el: sharedLblDisk, visible: true, anchorPct: dFillW / 2, align: 'center' },
+                                { el: sharedLblDisk, visible: true, anchorPct: 0, align: 'left' },
                                 { el: sharedLblTmp, visible: true, anchorPct: Math.max(0, 100 - resW), align: 'right' },
                                 { el: sharedLblRes, visible: tmpMin > 0, anchorPct: 100, align: 'right' },
                             ], 6);
@@ -3620,7 +3621,7 @@
                 blocks += `
                     <div class="sub-box">
                         <div class="kv-row" style="padding:0;border:none;">
-                            <span style="font-family:var(--mono);font-weight:700;color:var(--teal);">TMP SCRATCH${sameFS ? ' · SHARED VOLUME' : ''}</span>
+                            <span style="font-family:var(--mono);font-weight:700;color:var(--cyan);">TMP SCRATCH${sameFS ? ' · SHARED VOLUME' : ''}</span>
                             <span class="pill ${tmpFree <= tmpMin && tmpMin > 0 ? 'pill-red' : 'pill-cyan'}">${formatBytes(tmpAvail)} avail</span>
                         </div>
                         <div style="font-family:var(--mono);font-size:0.66rem;color:var(--dim);word-break:break-all;">${escapeHtmlStr(st.tmp_dir || '--')}${st.tmp_fs_type ? ` (${escapeHtmlStr(st.tmp_fs_type)})` : ''} · ${formatFileCount(st.tmp_objects)}${st.tmp_file_max_bytes > 0 ? ` · ${formatBytes(st.tmp_file_max_bytes)}/file max` : ''}</div>
@@ -3864,7 +3865,7 @@
                         <div class="stat-grid">
                             <div class="stat-box"><span class="stat-k">Downloaded</span><span class="stat-v">${formatBytes(downloaded)} / ${formatBytes(totalSize)}</span><span class="stat-s">Target: ${targetLabel}</span></div>
                             <div class="stat-box"><span class="stat-k">RAM LiveBuffer</span><span class="stat-v" style="color:var(--cyan)">${formatBytes(file.ram_buffer_bytes || 0)}</span><span class="stat-s">Zero-copy hot edge</span></div>
-                            <div class="stat-box"><span class="stat-k">TMP / Disk</span><span class="stat-v" style="color:var(--teal)">${formatBytes(file.tmp_scratch_bytes || 0)}${tmpLimit}</span><span class="stat-s">Disk: ${formatBytes(file.disk_written_bytes || 0)}</span></div>
+                            <div class="stat-box"><span class="stat-k">TMP / Disk</span><span class="stat-v" style="color:var(--cyan)">${formatBytes(file.tmp_scratch_bytes || 0)}${tmpLimit}</span><span class="stat-s">Disk: ${formatBytes(file.disk_written_bytes || 0)}</span></div>
                             <div class="stat-box"><span class="stat-k">Chunks Staged</span><span class="stat-v" style="color:var(--s3-light)">${chunkInfo}</span><span class="stat-s">Status: ${escapeHtmlStr(file.upstream_status || 'Downloading')}</span></div>
                             <div class="stat-box"><span class="stat-k">Active Clients</span><span class="stat-v">${clientSummary}</span><span class="stat-s">Reconnects 30s: ${file.connections_last_30s || 0}</span></div>
                             <div class="stat-box"><span class="stat-k">Workers / Queue</span><span class="stat-v">${file.active_workers || 0} / ${file.max_workers || 2}</span><span class="stat-s">${file.observed_cooldown > 0 ? `Cooldown: ${file.observed_cooldown.toFixed(1)}s` : `${file.queued_prehydrations || 0} prehydrations queued`}</span></div>
