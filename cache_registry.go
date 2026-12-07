@@ -1676,6 +1676,7 @@ func (r *CacheRegistry) recomputeSessionActiveConnsLocked(session *ClientSession
 	}
 	var oldestNonProbeOffset int64 = -1
 	var oldestNonProbeTime time.Time
+	var oldestNonProbeConn *ClientConnection
 	nonProbeCount := 0
 	for id, info := range session.Conns {
 		cc, ok := r.Connections[id]
@@ -1690,9 +1691,13 @@ func (r *CacheRegistry) recomputeSessionActiveConnsLocked(session *ClientSession
 		if oldestNonProbeTime.IsZero() || info.Opened.Before(oldestNonProbeTime) {
 			oldestNonProbeTime = info.Opened
 			oldestNonProbeOffset = ccOffset
+			oldestNonProbeConn = cc
 		}
 	}
 	session.ActiveConns = nonProbeCount
+	if oldestNonProbeConn != nil && oldestNonProbeConn.UserAgent != "" {
+		session.UserAgent = oldestNonProbeConn.UserAgent
+	}
 	return nonProbeCount, oldestNonProbeOffset
 }
 

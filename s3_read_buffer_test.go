@@ -1209,6 +1209,185 @@ func TestCacheReaderS3ChunkBufferAndFallback(t *testing.T) {
 		t.Fatalf("Chunk 3 post-recomposition payload mismatch")
 	}
 
+	reader.chunkBufMu.Lock()
+	remChunkBuf := reader.s3ChunkBuf
+	reader.chunkBufMu.Unlock()
+	if remChunkBuf != nil || !reader.s3MonolithicActive.Load() {
+		t.Fatalf("Expected s3ChunkBuf to be discarded and s3MonolithicActive=true, got buf=%v mono=%v",
+			remChunkBuf != nil, reader.s3MonolithicActive.Load())
+	}
+	if stats := backend.readBuffers.StatsSnapshot(); stats.ActiveHeads != 1 || stats.IdleGraceHeads != 0 {
+		t.Fatalf("Expected ActiveHeads=1 and IdleGraceHeads=0 after transition, got %+v", stats)
+	}
+
+	_ = reader.Close()
+	assertNoPrefetchGoroutinesLeaked(t)
+}
+
+func TestCacheReaderChunkToMonolithicDiscardsChunkBuffer(t *testing.T) {
+	saveAndRestoreReadBufferTestGlobals(t)
+	gt := setupIsolatedGraceTelemetry(t, "")
+
+	tempDir := t.TempDir()
+	GlobalConfig = &Config{
+		CacheDir:              filepath.Join(tempDir, "cache"),
+		TmpDir:                filepath.Join(tempDir, "tmp"),
+		CacheMaxBytes:         512 * 1024 * 1024,
+		MinReadThresholdBytes: 5 * 1024 * 1024,
+		LiveSessionGrace:      2 * time.Minute,
+	}
+	_ = os.MkdirAll(GlobalConfig.CacheDir, 0755)
+	_ = os.MkdirAll(GlobalConfig.TmpDir, 0755)
+	GlobalRegistry = &CacheRegistry{
+		Files:        make(map[string]*FileCacheState),
+		Connections:  make(map[string]*ClientConnection),
+		Sessions:     make(map[string]*ClientSession),
+		FailedProbes: make(map[string]time.Time),
+	}
+
+	chunkSize := int64(2 * 1024 * 1024)
+	totalChunks := 5 // 10 MB total so initial read > 5 MB MinReadThresholdBytes
+	totalSize := int64(totalChunks) * chunkSize
+	payload := makeDeterministicPayload(int(totalSize))
+
+	_, backend := newTestS3BackendWithMock(t, func(cfg *S3Config) {
+		cfg.ChunkSize = chunkSize
+		cfg.ReadBufferSize = 16 * 1024 * 1024
+		cfg.ReadAheadSize = 4 * 1024 * 1024
+	})
+	GlobalStorage = backend
+	hm := NewStorageHealthMonitor(&Config{StorageBackend: "s3"}, backend)
+	setGlobalStorageHealth(hm)
+
+	key := "chunk_to_mono_discard.mkv"
+	partPath := filepath.Join(GlobalConfig.TmpDir, key+".part")
+	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0644)
+	if err != nil {
+		t.Fatalf("OpenFile failed: %v", err)
+	}
+	if _, err := f.WriteAt(payload[:3*chunkSize], 0); err != nil {
+		_ = f.Close()
+		t.Fatalf("WriteAt failed: %v", err)
+	}
+	_ = f.Close()
+
+	state := &FileCacheState{
+		Key:              key,
+		Path:             filepath.Join(GlobalConfig.CacheDir, key),
+		PartPath:         partPath,
+		MetaPath:         filepath.Join(GlobalConfig.CacheDir, key+".meta"),
+		TotalSize:        totalSize,
+		RangeSet:         NewRangeSet(),
+		DiskRangeSet:     NewRangeSet(),
+		Clients:          make(map[string]chan struct{}),
+		Starving:         make(map[string]int64),
+		StarvingSince:    make(map[string]time.Time),
+		NotifyChan:       make(chan struct{}, 10),
+		ContentType:      "video/x-matroska",
+		TargetTier:       TierS3,
+		DiskMaterialized: true,
+	}
+	state.RangeSet.Add(0, 3*chunkSize)
+	cm := NewScratchChunkManager(state, backend, chunkSize)
+	state.ChunkManager = cm
+
+	cm.CheckAndTriggerUploads()
+	cm.wg.Wait()
+	if !cm.IsChunkUploaded(0) || !cm.IsChunkUploaded(1) || !cm.IsChunkUploaded(2) || cm.IsChunkUploaded(3) {
+		t.Fatalf("Expected chunks 0..2 uploaded and chunk 3 pending")
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, "http://localhost/stream/"+key+"?user=emby2", nil)
+	req.Header.Set("User-Agent", "Unknown")
+	req.RemoteAddr = "172.31.0.12:4444"
+	reader := NewCacheReader(context.Background(), state, req)
+
+	// Read 6 MB (> 5 MB minGraceBytes) via in-flight S3 chunks.
+	out := make([]byte, 3*chunkSize)
+	if _, err := io.ReadFull(io.NewSectionReader(reader, 0, int64(len(out))), out); err != nil {
+		_ = reader.Close()
+		t.Fatalf("ReadFull chunks 0..2 failed: %v", err)
+	}
+	if !bytes.Equal(out, payload[:3*chunkSize]) {
+		_ = reader.Close()
+		t.Fatalf("Chunks 0..2 payload mismatch")
+	}
+
+	reader.chunkBufMu.Lock()
+	hasChunkBuf := reader.s3ChunkBuf != nil && reader.s3ChunkBuf.HasBufferedChunk(0, chunkSize)
+	reader.chunkBufMu.Unlock()
+	if !hasChunkBuf {
+		_ = reader.Close()
+		t.Fatalf("Expected reader.s3ChunkBuf to be active for chunk reads")
+	}
+
+	// Upload chunks 3..4 and complete recomposition.
+	f2, err := os.OpenFile(partPath, os.O_RDWR, 0644)
+	if err != nil {
+		_ = reader.Close()
+		t.Fatalf("OpenFile 2 failed: %v", err)
+	}
+	_, _ = f2.WriteAt(payload[3*chunkSize:], 3*chunkSize)
+	_ = f2.Close()
+	state.RangeSet.Add(3*chunkSize, totalSize)
+	cm.CheckAndTriggerUploads()
+	cm.wg.Wait()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for !cm.IsRecomposed() && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !cm.IsRecomposed() {
+		_ = reader.Close()
+		t.Fatalf("Timed out waiting for chunk recomposition")
+	}
+	_ = os.Remove(partPath)
+
+	// First post-recomposition read triggers monolithic transition & discards s3ChunkBuf.
+	chunk3Buf := make([]byte, chunkSize)
+	if n, err := reader.ReadAt(chunk3Buf, 3*chunkSize); err != nil || n != int(chunkSize) {
+		_ = reader.Close()
+		t.Fatalf("ReadAt chunk 3 post-recomposition failed: n=%d err=%v", n, err)
+	}
+	if !bytes.Equal(chunk3Buf, payload[3*chunkSize:4*chunkSize]) {
+		_ = reader.Close()
+		t.Fatalf("Chunk 3 post-recomposition payload mismatch")
+	}
+
+	// Verify BEFORE reader.Close() that chunk buffer is discarded cleanly with no grace hold.
+	reader.chunkBufMu.Lock()
+	remChunkBuf := reader.s3ChunkBuf
+	reader.chunkBufMu.Unlock()
+	if remChunkBuf != nil {
+		_ = reader.Close()
+		t.Fatalf("Expected reader.s3ChunkBuf == nil after monolithic transition")
+	}
+	if !reader.s3MonolithicActive.Load() {
+		_ = reader.Close()
+		t.Fatalf("Expected reader.s3MonolithicActive == true after monolithic transition")
+	}
+
+	stats := backend.readBuffers.StatsSnapshot()
+	if stats.ActiveHeads != 1 || stats.IdleGraceHeads != 0 {
+		_ = reader.Close()
+		t.Fatalf("Expected ActiveHeads=1 and IdleGraceHeads=0, got %+v", stats)
+	}
+	if telSnap := gt.Snapshot(stats); telSnap.S3ReadBuffers.Overall.HoldsStarted != 0 {
+		_ = reader.Close()
+		t.Fatalf("Expected 0 S3ReadBuffers.Overall.HoldsStarted from internal handoff, got %d", telSnap.S3ReadBuffers.Overall.HoldsStarted)
+	}
+
+	// Subsequent read continues smoothly on monolithic S3 reader.
+	chunk4Buf := make([]byte, chunkSize)
+	if n, err := reader.ReadAt(chunk4Buf, 4*chunkSize); err != nil || n != int(chunkSize) {
+		_ = reader.Close()
+		t.Fatalf("ReadAt chunk 4 failed: n=%d err=%v", n, err)
+	}
+	if !bytes.Equal(chunk4Buf, payload[4*chunkSize:]) {
+		_ = reader.Close()
+		t.Fatalf("Chunk 4 payload mismatch")
+	}
+
 	_ = reader.Close()
 	assertNoPrefetchGoroutinesLeaked(t)
 }

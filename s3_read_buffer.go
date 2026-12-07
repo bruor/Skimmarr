@@ -44,7 +44,7 @@ func makeS3ClientBucketKey(key string, info S3ReadClientInfo) s3ClientBucketKey 
 		Key:       key,
 		ClientIP:  getIPOnly(strings.TrimSpace(info.ClientIP)),
 		UserAgent: ua,
-		Username:  strings.TrimSpace(info.Username),
+		Username:  strings.ToLower(strings.TrimSpace(info.Username)),
 	}
 }
 
@@ -1605,6 +1605,51 @@ func (m *s3ReadBufferManager) Release(b *s3SlidingBuffer) {
 	}
 }
 
+// Discard immediately tears down and removes b without entering LIVE_SESSION_GRACE.
+// Used for internal reader handoffs (e.g. chunked-to-monolithic S3 transition) where
+// the client remains connected on a replacement head.
+func (m *s3ReadBufferManager) Discard(b *s3SlidingBuffer) {
+	if b == nil {
+		return
+	}
+	if b.ephemeral || m == nil {
+		b.mu.Lock()
+		wg := b.detachLocked()
+		b.activeConns = 0
+		b.closed = true
+		b.clearSpansLocked()
+		b.mu.Unlock()
+		if wg != nil {
+			wg.Wait()
+		}
+		return
+	}
+
+	m.mu.Lock()
+	b.mu.Lock()
+	wg := b.detachLocked()
+	if b.activeConns > 0 {
+		b.activeConns--
+	}
+	if b.activeConns == 0 {
+		if b.graceTimer != nil {
+			b.graceTimer.Stop()
+			b.graceTimer = nil
+		}
+		b.closed = true
+		b.clearSpansLocked()
+		b.mu.Unlock()
+		m.removeHeadLocked(b)
+		m.mu.Unlock()
+	} else {
+		b.mu.Unlock()
+		m.mu.Unlock()
+	}
+	if wg != nil {
+		wg.Wait()
+	}
+}
+
 func (m *s3ReadBufferManager) EvictKey(key string) {
 	if m == nil || key == "" {
 		return
@@ -1668,37 +1713,56 @@ func (m *s3ReadBufferManager) SnapshotForSession(key, clientIP, userAgent, usern
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	heads := m.buckets[bKey]
-	if len(heads) == 0 {
-		return S3SessionBufferSnapshot{}, false
+	pickBest := func(candidates []*s3SlidingBuffer) *s3SlidingBuffer {
+		var bestHead *s3SlidingBuffer
+		bestActive := false
+		var bestDist int64 = 1<<62 - 1
+
+		for _, h := range candidates {
+			if h == nil {
+				continue
+			}
+			h.mu.Lock()
+			closed := h.closed
+			active := h.activeConns > 0
+			playhead := h.playhead
+			hasData := len(h.spans) > 0
+			h.mu.Unlock()
+			if closed || (!active && !hasData) {
+				continue
+			}
+			dist := playhead - sessOffset
+			if dist < 0 {
+				dist = -dist
+			}
+			if bestHead == nil || (active && !bestActive) || (active == bestActive && dist < bestDist) {
+				bestHead = h
+				bestActive = active
+				bestDist = dist
+			}
+		}
+		return bestHead
 	}
 
-	var bestHead *s3SlidingBuffer
-	bestActive := false
-	var bestDist int64 = 1<<62 - 1
-
-	for _, h := range heads {
-		if h == nil {
-			continue
+	bestHead := pickBest(m.buckets[bKey])
+	if bestHead == nil {
+		var fallback []*s3SlidingBuffer
+		for k, heads := range m.buckets {
+			if k == bKey || len(heads) == 0 {
+				continue
+			}
+			if k.Key != bKey.Key || k.ClientIP != bKey.ClientIP {
+				continue
+			}
+			if !userAgentsMatch(k.UserAgent, bKey.UserAgent) {
+				continue
+			}
+			if !(k.Username == "" || bKey.Username == "" || k.Username == bKey.Username) {
+				continue
+			}
+			fallback = append(fallback, heads...)
 		}
-		h.mu.Lock()
-		closed := h.closed
-		active := h.activeConns > 0
-		playhead := h.playhead
-		hasData := len(h.spans) > 0
-		h.mu.Unlock()
-		if closed || (!active && !hasData) {
-			continue
-		}
-		dist := playhead - sessOffset
-		if dist < 0 {
-			dist = -dist
-		}
-		if bestHead == nil || (active && !bestActive) || (active == bestActive && dist < bestDist) {
-			bestHead = h
-			bestActive = active
-			bestDist = dist
-		}
+		bestHead = pickBest(fallback)
 	}
 
 	if bestHead == nil {

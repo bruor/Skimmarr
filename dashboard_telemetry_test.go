@@ -290,3 +290,281 @@ func TestDashboardSnapshotIncludesTelemetryFields(t *testing.T) {
 		t.Fatalf("unexpected queued prehydrations list: %+v", snap.QueuedPrehydrationsList)
 	}
 }
+
+func TestS3ReadBufferSnapshotForSession_GenericUAAndUsernameMatching(t *testing.T) {
+	mgr := newS3ReadBufferManager(S3Config{
+		ReadBufferSize:        128 * 1024 * 1024,
+		ReadAheadSize:         32 * 1024 * 1024,
+		ReadBufferMaxBytes:    2 * 1024 * 1024 * 1024,
+		ReadBufferMaxBytesSet: true,
+	}, 2*time.Second)
+
+	addHead := func(key, ip, ua, username string, playhead int64) {
+		info := S3ReadClientInfo{
+			ClientIP:  ip,
+			UserAgent: ua,
+			Username:  username,
+		}
+		bKey := makeS3ClientBucketKey(key, info)
+		buf := newS3SlidingBuffer(
+			mgr,
+			bKey,
+			key,
+			500*1024*1024,
+			64*1024*1024,
+			128*1024*1024,
+			32*1024*1024,
+			96*1024*1024,
+			2*time.Second,
+			playhead,
+			0,
+			false,
+			false,
+			false,
+			func(ctx context.Context, off, length int64) (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(nil)), nil
+			},
+		)
+		sp := newS3BufSpan(playhead-4*1024*1024, 8*1024*1024)
+		sp.appendData(make([]byte, 8*1024*1024))
+		buf.mu.Lock()
+		buf.activeConns = 1
+		buf.playhead = playhead
+		buf.spans = []*s3BufSpan{sp}
+		buf.mu.Unlock()
+
+		mgr.mu.Lock()
+		mgr.buckets[bKey] = append(mgr.buckets[bKey], buf)
+		mgr.mu.Unlock()
+	}
+
+	// 1. Stored under Unknown, queried with Lavf/59.27.100 (and vice versa).
+	addHead("movie.mkv", "172.31.0.12:41234", "Unknown", "emby2", 10*1024*1024)
+	if snap, ok := mgr.SnapshotForSession("movie.mkv", "172.31.0.12:55555", "Lavf/59.27.100", "emby2", 10*1024*1024); !ok || snap.BufferedBytes != 8*1024*1024 {
+		t.Fatalf("expected Unknown head to match Lavf query, got ok=%v snap=%+v", ok, snap)
+	}
+
+	addHead("movie2.mkv", "172.31.0.12:41235", "Lavf/59.27.100", "emby2", 10*1024*1024)
+	if snap, ok := mgr.SnapshotForSession("movie2.mkv", "172.31.0.12:55556", "Unknown", "emby2", 10*1024*1024); !ok || snap.BufferedBytes != 8*1024*1024 {
+		t.Fatalf("expected Lavf head to match Unknown query, got ok=%v snap=%+v", ok, snap)
+	}
+
+	// 2. Case-insensitive username and empty-username merge.
+	addHead("case.mkv", "10.0.0.5:1111", "Unknown", "Emby2", 10*1024*1024)
+	if snap, ok := mgr.SnapshotForSession("case.mkv", "10.0.0.5:2222", "Unknown", "emby2", 10*1024*1024); !ok || snap.BufferedBytes != 8*1024*1024 {
+		t.Fatalf("expected case-insensitive username match, got ok=%v snap=%+v", ok, snap)
+	}
+
+	addHead("empty_user_head.mkv", "10.0.0.6:1111", "Unknown", "", 10*1024*1024)
+	if snap, ok := mgr.SnapshotForSession("empty_user_head.mkv", "10.0.0.6:2222", "Lavf/59.27.100", "emby2", 10*1024*1024); !ok || snap.BufferedBytes != 8*1024*1024 {
+		t.Fatalf("expected empty-username head to match named query, got ok=%v snap=%+v", ok, snap)
+	}
+
+	addHead("named_user_head.mkv", "10.0.0.7:1111", "Unknown", "emby2", 10*1024*1024)
+	if snap, ok := mgr.SnapshotForSession("named_user_head.mkv", "10.0.0.7:2222", "Lavf/59.27.100", "", 10*1024*1024); !ok || snap.BufferedBytes != 8*1024*1024 {
+		t.Fatalf("expected named-username head to match empty-username query, got ok=%v snap=%+v", ok, snap)
+	}
+
+	// 3. Strict isolation across distinct non-empty usernames and distinct non-generic UAs.
+	addHead("shared.mkv", "10.0.0.1:1000", "Unknown", "userA", 10*1024*1024)
+	if snap, ok := mgr.SnapshotForSession("shared.mkv", "10.0.0.1:2000", "Lavf/59.27.100", "userB", 10*1024*1024); ok {
+		t.Fatalf("expected distinct non-empty usernames not to cross-match, got %+v", snap)
+	}
+
+	addHead("nongeneric.mkv", "10.0.0.2:1000", "Infuse/7.7", "", 10*1024*1024)
+	if snap, ok := mgr.SnapshotForSession("nongeneric.mkv", "10.0.0.2:2000", "VLC/3.0.20", "", 10*1024*1024); ok {
+		t.Fatalf("expected distinct non-generic UAs not to cross-match, got %+v", snap)
+	}
+}
+
+func TestDashboardSnapshot_ProbeLavfToUnknownPlaybackSession(t *testing.T) {
+	oldCfg := GlobalConfig
+	oldReg := GlobalRegistry
+	oldStorage := GlobalStorage
+	oldMeta := GlobalVODMetadataCache
+	oldPre := GlobalPrehydrationManager
+	t.Cleanup(func() {
+		GlobalConfig = oldCfg
+		GlobalRegistry = oldReg
+		GlobalStorage = oldStorage
+		GlobalVODMetadataCache = oldMeta
+		GlobalPrehydrationManager = oldPre
+	})
+	setupIsolatedGraceTelemetry(t, "")
+
+	tmpDir := t.TempDir()
+	GlobalConfig = &Config{
+		TmpDir:         tmpDir,
+		CacheDir:       tmpDir,
+		StorageBackend: "s3",
+	}
+	_, backend := newTestS3BackendWithMock(t, func(cfg *S3Config) {
+		cfg.ReadBufferSize = 128 * 1024 * 1024
+		cfg.ReadAheadSize = 32 * 1024 * 1024
+	})
+	GlobalStorage = backend
+	GlobalRegistry = &CacheRegistry{
+		Files:       make(map[string]*FileCacheState),
+		Connections: make(map[string]*ClientConnection),
+		Sessions:    make(map[string]*ClientSession),
+	}
+	GlobalVODMetadataCache = nil
+	GlobalPrehydrationManager = nil
+
+	movieURL := "http://dp:9191/proxy/vod/episode/emby-s3-1"
+	key, ext := getCacheKeyAndExt(movieURL)
+	fullKey := key + ext
+	totalSize := int64(100 * 1024 * 1024)
+
+	// Active S3 buffer registered under Unknown (playback connection's UA).
+	info := S3ReadClientInfo{
+		ClientIP:  "172.31.0.12",
+		UserAgent: "Unknown",
+		Username:  "emby2",
+	}
+	bKey := makeS3ClientBucketKey(fullKey, info)
+	buf := newS3SlidingBuffer(
+		backend.readBuffers,
+		bKey,
+		fullKey,
+		totalSize,
+		64*1024*1024,
+		128*1024*1024,
+		32*1024*1024,
+		96*1024*1024,
+		2*time.Second,
+		10*1024*1024,
+		0,
+		false,
+		false,
+		false,
+		func(ctx context.Context, off, length int64) (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(nil)), nil
+		},
+	)
+	sp := newS3BufSpan(6*1024*1024, 8*1024*1024)
+	sp.appendData(make([]byte, 8*1024*1024))
+	buf.mu.Lock()
+	buf.activeConns = 1
+	buf.playhead = 10 * 1024 * 1024
+	buf.spans = []*s3BufSpan{sp}
+	buf.mu.Unlock()
+	backend.readBuffers.mu.Lock()
+	backend.readBuffers.buckets[bKey] = []*s3SlidingBuffer{buf}
+	backend.readBuffers.mu.Unlock()
+
+	// 1. Lavf probe opens first as PendingProbe, then Unknown playback merges and graduates.
+	GlobalRegistry.RegisterConnection("probe-1", &ClientConnection{
+		ID:           "probe-1",
+		Key:          fullKey,
+		URL:          movieURL,
+		RemoteAddr:   "172.31.0.12:1001",
+		UserAgent:    "Lavf/59.27.100",
+		Username:     "emby2",
+		Offset:       0,
+		TotalSize:    totalSize,
+		StartTime:    time.Now().Unix(),
+		CacheSource:  "s3",
+		ReadSource:   "s3",
+		PendingProbe: true,
+	})
+	GlobalRegistry.RegisterConnection("play-1", &ClientConnection{
+		ID:           "play-1",
+		Key:          fullKey,
+		URL:          movieURL,
+		RemoteAddr:   "172.31.0.12:1002",
+		UserAgent:    "Unknown",
+		Username:     "emby2",
+		Offset:       10 * 1024 * 1024,
+		TotalSize:    totalSize,
+		StartTime:    time.Now().Unix(),
+		CacheSource:  "s3",
+		ReadSource:   "s3",
+		PendingProbe: true,
+	})
+	GlobalRegistry.UnregisterConnectionWithProbe("probe-1", true)
+	GlobalRegistry.UpdateConnectionOffset("play-1", 10*1024*1024)
+	GlobalRegistry.MarkConnectionGraduated("play-1")
+
+	sessions := GlobalRegistry.GetActiveSessions()
+	if len(sessions) != 1 {
+		t.Fatalf("expected 1 active session, got %d", len(sessions))
+	}
+	if sessions[0].UserAgent != "Unknown" {
+		t.Fatalf("expected graduated session UserAgent to update to Unknown, got %q", sessions[0].UserAgent)
+	}
+
+	snap := collectDashboardSnapshot()
+	if len(snap.ActiveSessions) != 1 {
+		t.Fatalf("expected 1 dashboard session, got %d", len(snap.ActiveSessions))
+	}
+	ds := snap.ActiveSessions[0]
+	if ds.BufferKind != "s3_ram" || ds.BufferBytes != 8*1024*1024 {
+		t.Fatalf("expected s3_ram buffer with 8MB buffered, got kind=%q bytes=%d", ds.BufferKind, ds.BufferBytes)
+	}
+
+	// 2. An already-active Lavf session does NOT lose its UA when a second Unknown connection
+	// briefly attaches (< 2s) and then splits off in GetActiveSessions().
+	otherKey := "other_split.mkv"
+	GlobalRegistry.RegisterConnection("orig-lavf", &ClientConnection{
+		ID:          "orig-lavf",
+		Key:         otherKey,
+		URL:         "http://dp:9191/proxy/vod/episode/emby-s3-2",
+		RemoteAddr:  "172.31.0.20:2001",
+		UserAgent:   "Lavf/59.27.100",
+		Username:    "emby2",
+		Offset:      10 * 1024 * 1024,
+		TotalSize:   totalSize,
+		StartTime:   time.Now().Unix(),
+		InCache:     true,
+		CacheSource: "s3",
+		ReadSource:  "s3",
+	})
+	GlobalRegistry.RegisterConnection("second-unknown", &ClientConnection{
+		ID:          "second-unknown",
+		Key:         otherKey,
+		URL:         "http://dp:9191/proxy/vod/episode/emby-s3-2",
+		RemoteAddr:  "172.31.0.20:2002",
+		UserAgent:   "Unknown",
+		Username:    "emby2",
+		Offset:      12 * 1024 * 1024,
+		TotalSize:   totalSize,
+		StartTime:   time.Now().Unix(),
+		InCache:     true,
+		CacheSource: "s3",
+		ReadSource:  "s3",
+	})
+
+	// While briefly attached (<2s), orig-lavf stays the oldest non-probe connection.
+	GlobalRegistry.Lock.RLock()
+	origSess := GlobalRegistry.Sessions["orig-lavf"]
+	var uaWhileAttached string
+	if origSess != nil {
+		uaWhileAttached = origSess.UserAgent
+	}
+	GlobalRegistry.Lock.RUnlock()
+	if uaWhileAttached != "Lavf/59.27.100" {
+		t.Fatalf("expected active Lavf session to retain UA while second conn briefly attached, got %q", uaWhileAttached)
+	}
+
+	// Backdate both connections (keeping orig-lavf oldest) so second-unknown exceeds the 2s split window.
+	GlobalRegistry.Lock.Lock()
+	if origSess != nil {
+		if origSess.Conns["orig-lavf"] != nil {
+			origSess.Conns["orig-lavf"].Opened = time.Now().Add(-5 * time.Second)
+		}
+		if origSess.Conns["second-unknown"] != nil {
+			origSess.Conns["second-unknown"].Opened = time.Now().Add(-3 * time.Second)
+		}
+	}
+	GlobalRegistry.Lock.Unlock()
+
+	splitSessions := GlobalRegistry.GetActiveSessions()
+	uaByID := make(map[string]string)
+	for _, s := range splitSessions {
+		uaByID[s.ID] = s.UserAgent
+	}
+	if uaByID["orig-lavf"] != "Lavf/59.27.100" || uaByID["second-unknown"] != "Unknown" {
+		t.Fatalf("expected split sessions to preserve Lavf and Unknown UAs respectively, got %+v", uaByID)
+	}
+}

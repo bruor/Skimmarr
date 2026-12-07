@@ -1867,7 +1867,7 @@
         }
 
         function parseClientApp(ua) {
-            if (!ua || ua === 'Unknown') return 'Player';
+            if (!ua || ua === 'Unknown') return 'Direct Play';
             const s = ua.toLowerCase();
             if (s.includes('infuse')) return 'Infuse';
             if (s.includes('embyweb') || (s.includes('emby') && s.includes('mozilla'))) return 'Emby Web';

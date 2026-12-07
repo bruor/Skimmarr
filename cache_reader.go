@@ -28,8 +28,9 @@ type CacheReader struct {
 	s3Reader   StorageReadSeeker
 	s3ReaderMu sync.Mutex
 
-	s3ChunkBuf *s3SlidingBuffer
-	chunkBufMu sync.Mutex
+	s3ChunkBuf         *s3SlidingBuffer
+	chunkBufMu         sync.Mutex
+	s3MonolithicActive atomic.Bool
 
 	clientIP         string
 	userAgent        string
@@ -280,6 +281,31 @@ func (r *CacheReader) getS3Reader() (StorageReadSeeker, error) {
 	}
 	r.s3Reader = s3r
 	return r.s3Reader, nil
+}
+
+func (r *CacheReader) discardS3ChunkBuf() {
+	r.chunkBufMu.Lock()
+	cb := r.s3ChunkBuf
+	r.s3ChunkBuf = nil
+	r.chunkBufMu.Unlock()
+	if cb != nil {
+		cb.manager.Discard(cb)
+	}
+}
+
+func (r *CacheReader) closeS3Reader() {
+	r.s3ReaderMu.Lock()
+	s3r := r.s3Reader
+	r.s3Reader = nil
+	r.s3ReaderMu.Unlock()
+	if s3r != nil {
+		_ = s3r.Close()
+	}
+}
+
+func (r *CacheReader) activateMonolithicS3() {
+	r.s3MonolithicActive.Store(true)
+	r.discardS3ChunkBuf()
 }
 
 func (r *CacheReader) recordRead(off int64, n int) {
@@ -787,12 +813,14 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 	// 2. S3 Storage Tier
 	if tier == TierS3 {
 		// A. Recomposed Monolithic Object: If all parts have been stitched and sealed, read via s3ReadSeeker
-		isRecomposed := false
-		if cm != nil {
-			isRecomposed = cm.IsRecomposed()
-		} else if !FileExists(r.state.PartPath) && r.state.RangeSet.IsComplete(r.state.TotalSize) {
-			if idx := getGlobalCacheIndex(); idx == nil || !idx.IsPendingRecompose(r.state.Key) {
-				isRecomposed = true
+		isRecomposed := r.s3MonolithicActive.Load()
+		if !isRecomposed {
+			if cm != nil {
+				isRecomposed = cm.IsRecomposed()
+			} else if !FileExists(r.state.PartPath) && r.state.RangeSet.IsComplete(r.state.TotalSize) {
+				if idx := getGlobalCacheIndex(); idx == nil || !idx.IsPendingRecompose(r.state.Key) {
+					isRecomposed = true
+				}
 			}
 		}
 
@@ -801,6 +829,7 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 			if err == nil {
 				s3N, rerr := s3Reader.ReadAt(p[:toRead], off)
 				if s3N > 0 {
+					r.activateMonolithicS3()
 					return readAttemptResult{n: s3N, inCache: true, readSource: "s3"}
 				}
 				if rerr != nil {
@@ -840,11 +869,15 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 				if s3Err == nil {
 					s3N, rerr := s3Reader.ReadAt(p[:toRead], off)
 					if s3N > 0 {
+						r.activateMonolithicS3()
 						return readAttemptResult{n: s3N, inCache: true, readSource: "s3"}
 					}
 					if rerr != nil {
 						s3Err = rerr
 					}
+				}
+				if !r.s3MonolithicActive.Load() && (cm == nil || !cm.IsRecomposed()) {
+					r.closeS3Reader()
 				}
 				if r.ctx.Err() == nil {
 					if shouldRecordS3ReadHealthFailure(err) {
@@ -1000,8 +1033,11 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 			if s3Reader, s3Err := r.getS3Reader(); s3Err == nil {
 				n, err = s3Reader.ReadAt(p[:readLen], off)
 				if n > 0 {
+					r.activateMonolithicS3()
 					servedInCache = true
 					readSource = "s3"
+				} else if !r.s3MonolithicActive.Load() && (cm == nil || !cm.IsRecomposed()) {
+					r.closeS3Reader()
 				}
 			} else if r.ctx.Err() == nil {
 				RecordS3Failure(cerr)
