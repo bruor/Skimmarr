@@ -176,6 +176,24 @@ func resolveSequentialNASStage(mode, cacheFSType string) bool {
 	}
 }
 
+// isRemoteFSType reports whether a detected Linux filesystem type represents a
+// network/NAS mount (NFS, SMB/CIFS, CephFS, GlusterFS, or remote FUSE backends).
+// Local filesystems, local FUSE pools (e.g. mergerfs, Unraid shfs), block-level
+// SAN/iSCSI mounts (ext4/xfs), and unknown types return false so UI labels fall
+// back conservatively to DISK.
+func isRemoteFSType(fsType string) bool {
+	fs := strings.ToLower(strings.TrimSpace(fsType))
+	switch fs {
+	case "cifs", "smb", "smb2", "smb3",
+		"nfs", "nfs4",
+		"ceph", "glusterfs", "lustre", "afs", "ncpfs",
+		"fuse.sshfs", "fuse.rclone", "fuse.davfs", "fuse.glusterfs",
+		"fuse.ceph", "fuse.s3fs", "fuse.smbnetfs", "fuse.curlftpfs":
+		return true
+	}
+	return strings.HasPrefix(fs, "nfs") || strings.HasPrefix(fs, "smb")
+}
+
 func computeEffectiveLimits(cfgTmpMinFree, cfgTmpFileMax, cfgCacheMinFree int64, tmpMountTotal uint64, usesCacheDir, sameFS bool) (effectiveTmpMinFree, effectiveCacheMinFree int64, tmpClamped, cacheRaised bool) {
 	effectiveTmpMinFree = cfgTmpMinFree
 	if tmpMountTotal > 0 && cfgTmpMinFree > 0 {

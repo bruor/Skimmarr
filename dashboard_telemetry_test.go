@@ -568,3 +568,111 @@ func TestDashboardSnapshot_ProbeLavfToUnknownPlaybackSession(t *testing.T) {
 		t.Fatalf("expected split sessions to preserve Lavf and Unknown UAs respectively, got %+v", uaByID)
 	}
 }
+
+func TestDashboardSnapshotStorageTopologyFields(t *testing.T) {
+	oldCfg := GlobalConfig
+	oldReg := GlobalRegistry
+	oldStorage := GlobalStorage
+	oldCacheIdx := GlobalCacheIndex
+	oldS3Idx := GlobalS3Index
+	oldMeta := GlobalVODMetadataCache
+	oldPre := GlobalPrehydrationManager
+	oldTopo := GetStorageTopology()
+	t.Cleanup(func() {
+		GlobalConfig = oldCfg
+		GlobalRegistry = oldReg
+		GlobalStorage = oldStorage
+		GlobalCacheIndex = oldCacheIdx
+		GlobalS3Index = oldS3Idx
+		GlobalVODMetadataCache = oldMeta
+		GlobalPrehydrationManager = oldPre
+		SetStorageTopology(oldTopo)
+	})
+
+	GlobalRegistry = &CacheRegistry{
+		Files:       make(map[string]*FileCacheState),
+		Connections: make(map[string]*ClientConnection),
+		Sessions:    make(map[string]*ClientSession),
+	}
+	GlobalStorage = nil
+	GlobalCacheIndex = nil
+	GlobalS3Index = nil
+	GlobalVODMetadataCache = nil
+	GlobalPrehydrationManager = nil
+
+	// 1. Hybrid + SameFilesystem=true with local ext4 FS -> shared local DISK bar
+	GlobalConfig = &Config{
+		StorageBackend: "hybrid",
+		TmpDir:         "/var/cache/skimmarr/tmp",
+		CacheDir:       "/var/cache/skimmarr/files",
+	}
+	SetStorageTopology(&StorageTopology{
+		TmpDir:         "/var/cache/skimmarr/tmp",
+		CacheDir:       "/var/cache/skimmarr/files",
+		UsesCacheDir:   true,
+		SameFilesystem: true,
+		TmpFSType:      "ext4",
+		CacheFSType:    "ext4",
+	})
+	snap1 := collectDashboardSnapshot()
+	if !snap1.Storage.SameFilesystem || snap1.Storage.CacheIsRemote || snap1.Storage.CacheFSType != "ext4" || snap1.Storage.TmpFSType != "ext4" {
+		t.Fatalf("case 1 (hybrid local shared): unexpected storage topology fields %+v", snap1.Storage)
+	}
+
+	// 2. Hybrid + SameFilesystem=false with remote nfs4 cache + tmpfs tmp -> separate NAS + TMP rows
+	SetStorageTopology(&StorageTopology{
+		TmpDir:         "/tmp/skimmarr",
+		CacheDir:       "/mnt/nas/cache",
+		UsesCacheDir:   true,
+		SameFilesystem: false,
+		TmpFSType:      "tmpfs",
+		CacheFSType:    "nfs4",
+	})
+	GlobalConfig = &Config{
+		StorageBackend: "hybrid",
+		TmpDir:         "/tmp/skimmarr",
+		CacheDir:       "/mnt/nas/cache",
+	}
+	snap2 := collectDashboardSnapshot()
+	if snap2.Storage.SameFilesystem || !snap2.Storage.CacheIsRemote || snap2.Storage.CacheFSType != "nfs4" || snap2.Storage.TmpFSType != "tmpfs" {
+		t.Fatalf("case 2 (hybrid nfs4 separate): unexpected storage topology fields %+v", snap2.Storage)
+	}
+
+	// 3. Disk-only + SameFilesystem=false with remote cifs cache -> CacheIsRemote=true
+	GlobalConfig = &Config{
+		StorageBackend: "disk",
+		TmpDir:         "/tmp/skimmarr",
+		CacheDir:       "/mnt/smb/cache",
+	}
+	SetStorageTopology(&StorageTopology{
+		TmpDir:         "/tmp/skimmarr",
+		CacheDir:       "/mnt/smb/cache",
+		UsesCacheDir:   true,
+		SameFilesystem: false,
+		TmpFSType:      "ext4",
+		CacheFSType:    "cifs",
+	})
+	snap3 := collectDashboardSnapshot()
+	if snap3.Storage.SameFilesystem || !snap3.Storage.CacheIsRemote || snap3.Storage.CacheFSType != "cifs" || snap3.Storage.TmpFSType != "ext4" {
+		t.Fatalf("case 3 (disk cifs separate): unexpected storage topology fields %+v", snap3.Storage)
+	}
+
+	// 4. S3-only (cache_enabled=false): force SameFilesystem=false, CacheIsRemote=false, CacheFSType=""
+	GlobalConfig = &Config{
+		StorageBackend: "s3",
+		TmpDir:         "/tmp/skimmarr",
+		CacheDir:       "/mnt/nas/cache",
+	}
+	SetStorageTopology(&StorageTopology{
+		TmpDir:         "/tmp/skimmarr",
+		CacheDir:       "/mnt/nas/cache",
+		UsesCacheDir:   true,
+		SameFilesystem: true,
+		TmpFSType:      "tmpfs",
+		CacheFSType:    "nfs4",
+	})
+	snap4 := collectDashboardSnapshot()
+	if snap4.Storage.CacheEnabled || snap4.Storage.SameFilesystem || snap4.Storage.CacheIsRemote || snap4.Storage.CacheFSType != "" || snap4.Storage.TmpFSType != "tmpfs" {
+		t.Fatalf("case 4 (s3-only): unexpected storage topology fields %+v", snap4.Storage)
+	}
+}

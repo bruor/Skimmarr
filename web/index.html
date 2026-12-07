@@ -510,6 +510,20 @@
         .tier-fill.warn { background: var(--amber); }
         .tier-fill.danger { background: var(--red); }
 
+        .tier-fill-rtl {
+            position: absolute;
+            top: 0; bottom: 0;
+            right: 0;
+            width: 0%;
+            border-radius: 999px 0 0 999px;
+            z-index: 2;
+            display: none;
+            transition: width 0.25s ease, right 0.25s ease, background-color 0.25s ease;
+        }
+        .tier-fill-rtl.tmp { background: var(--teal); }
+        .tier-fill-rtl.warn { background: var(--amber); }
+        .tier-fill-rtl.danger { background: var(--red); }
+
         .tier-res {
             position: absolute;
             right: 0; top: 0; bottom: 0;
@@ -1657,6 +1671,27 @@
                     <span class="chev" id="storage-head-hint">Paths & Reserve ›</span>
                 </div>
                 <div class="tier-rows">
+                    <div class="tier-row" id="tier-row-s3" style="display: none;">
+                        <span class="tier-name" id="tier-lbl-s3" style="color: var(--s3-light)"><span class="dot-sm" style="background: var(--s3-mid)"></span>S3</span>
+                        <span class="tier-val" id="tier-val-s3">0 <span>/ ∞</span></span>
+                        <div class="tier-track">
+                            <div class="tier-fill s3" id="tier-fill-s3"></div>
+                        </div>
+                        <span class="tier-avail" id="tier-avail-s3">∞ free</span>
+                    </div>
+                    <div class="tier-row" id="tier-row-disk" style="display: none;">
+                        <span class="tier-name" id="tier-lbl-disk" style="color: var(--emerald)"><span class="dot-sm" style="background: var(--emerald)"></span><span id="tier-lbl-disk-text">DISK</span></span>
+                        <span class="tier-val" id="tier-val-disk">0 <span>/ 0 B</span></span>
+                        <div class="tier-track">
+                            <div class="tier-alloc disk" id="tier-alloc-disk"></div>
+                            <div class="tier-fill disk" id="tier-fill-disk"></div>
+                            <div class="tier-fill-rtl tmp" id="tier-fill-shared-tmp"></div>
+                            <div class="tier-res" id="tier-res-disk"></div>
+                            <div class="tier-cap-tick" id="tier-cap-disk"></div>
+                            <div class="tier-demote-tick" id="tier-demote-disk"></div>
+                        </div>
+                        <span class="tier-avail" id="tier-avail-disk">-- free</span>
+                    </div>
                     <div class="tier-row" id="tier-row-tmp">
                         <span class="tier-name" id="tier-lbl-tmp" style="color: var(--teal)"><span class="dot-sm" style="background: var(--teal)"></span>TMP</span>
                         <span class="tier-val" id="tier-val-tmp">0 <span>/ 0 B</span></span>
@@ -1667,26 +1702,9 @@
                         </div>
                         <span class="tier-avail" id="tier-avail-tmp">-- free</span>
                     </div>
-                    <div class="tier-row" id="tier-row-disk" style="display: none;">
-                        <span class="tier-name" id="tier-lbl-disk" style="color: var(--emerald)"><span class="dot-sm" style="background: var(--emerald)"></span>DISK</span>
-                        <span class="tier-val" id="tier-val-disk">0 <span>/ 0 B</span></span>
-                        <div class="tier-track">
-                            <div class="tier-alloc disk" id="tier-alloc-disk"></div>
-                            <div class="tier-fill disk" id="tier-fill-disk"></div>
-                            <div class="tier-res" id="tier-res-disk"></div>
-                            <div class="tier-cap-tick" id="tier-cap-disk"></div>
-                            <div class="tier-demote-tick" id="tier-demote-disk"></div>
-                        </div>
-                        <span class="tier-avail" id="tier-avail-disk">-- free</span>
-                    </div>
-                    <div class="tier-row" id="tier-row-s3" style="display: none;">
-                        <span class="tier-name" id="tier-lbl-s3" style="color: var(--s3-light)"><span class="dot-sm" style="background: var(--s3-mid)"></span>S3</span>
-                        <span class="tier-val" id="tier-val-s3">0 <span>/ ∞</span></span>
-                        <div class="tier-track">
-                            <div class="tier-fill s3" id="tier-fill-s3"></div>
-                        </div>
-                        <span class="tier-avail" id="tier-avail-s3">∞ free</span>
-                    </div>
+                </div>
+                <div class="kpi-foot" id="storage-shared-foot" style="display: none;">
+                    <span id="storage-shared-sub" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
                 </div>
             </button>
 
@@ -2559,122 +2577,17 @@
             }
             setTextIfChanged(document.getElementById('ratio-sub'), ratioSubText);
 
-            // 3. Storage Tiers Box
+            // 3. Storage Tiers Box (S3 top -> DISK/NAS middle -> TMP bottom)
             let anyTierDanger = false;
             let anyTierWarn = false;
-
-            // TMP tier (always visible)
+            const sameFS = Boolean(st.cache_enabled && st.same_filesystem);
+            const diskLabel = st.cache_is_remote ? 'NAS' : 'DISK';
+            const diskLabelTitle = st.cache_is_remote ? 'NAS' : 'Disk';
             const tmpUsed = st.tmp_used_bytes || 0;
             const tmpFree = st.tmp_free_bytes || 0;
             const tmpMin = st.tmp_min_free_bytes || 0;
-            const tmpAvail = Math.max(0, tmpFree - tmpMin);
-            const tmpPool = tmpUsed + tmpAvail;
-            const tmpLow = tmpMin > 0 && tmpFree <= tmpMin;
-            const tmpTight = !tmpLow && tmpMin > 0 && tmpAvail < tmpMin;
-            if (tmpLow) anyTierDanger = true;
-            else if (tmpTight) anyTierWarn = true;
 
-            const tmpTotal = tmpUsed + tmpFree;
-            const tmpNonRes = Math.max(0, tmpTotal - tmpMin);
-            const tmpFillW = tmpTotal > 0 ? Math.min(100, (tmpUsed / tmpTotal) * 100) : 0;
-            const tmpAllocW = tmpTotal > 0 ? Math.min(100, (tmpNonRes / tmpTotal) * 100) : 0;
-            const tmpResW = (tmpTotal > 0 && tmpMin > 0) ? Math.min(100, (Math.min(tmpMin, tmpTotal) / tmpTotal) * 100) : 0;
-            const tmpPress = tmpPool > 0 ? (tmpUsed / tmpPool) * 100 : (tmpUsed > 0 ? 100 : 0);
-
-            const tmpFrac = formatFractionSameUnit(tmpUsed, tmpPool);
-            const tmpValEl = document.getElementById('tier-val-tmp');
-            if (tmpValEl) {
-                const parts = tmpFrac.text.split(' / ');
-                tmpValEl.innerHTML = parts.length === 2 ? `${escapeHtmlStr(parts[0])} <span>/ ${escapeHtmlStr(parts[1])}</span>` : escapeHtmlStr(tmpFrac.text);
-            }
-            const tmpFillEl = document.getElementById('tier-fill-tmp');
-            if (tmpFillEl) {
-                tmpFillEl.style.width = `${tmpFillW.toFixed(1)}%`;
-                setClassIfChanged(tmpFillEl, `tier-fill ${tmpLow || tmpPress >= 90 ? 'danger' : (tmpTight || tmpPress >= 75 ? 'warn' : 'tmp')}`);
-            }
-            const tmpAllocEl = document.getElementById('tier-alloc-tmp');
-            if (tmpAllocEl) tmpAllocEl.style.width = `${tmpAllocW.toFixed(1)}%`;
-            const tmpResEl = document.getElementById('tier-res-tmp');
-            if (tmpResEl) {
-                tmpResEl.style.width = tmpResW > 0 ? `${tmpResW.toFixed(1)}%` : '0%';
-                setClassIfChanged(tmpResEl, tmpLow ? 'tier-res danger' : 'tier-res');
-            }
-            setTextIfChanged(document.getElementById('tier-avail-tmp'), `${formatCleanBytes(tmpAvail, tmpFrac)} free`);
-
-            // DISK tier
-            const diskRow = document.getElementById('tier-row-disk');
-            if (diskRow) {
-                if (st.cache_enabled) {
-                    diskRow.style.display = '';
-                    const dUsed = st.cache_used_bytes || 0;
-                    const dMax = st.cache_max_bytes || 0;
-                    const dFree = st.cache_free_bytes || 0;
-                    const dMin = st.cache_min_free_bytes || 0;
-                    const dAvail = Math.max(0, dFree - dMin);
-                    const dPool = dUsed + dAvail;
-                    const dBound = dMax > 0 && dPool < dMax;
-                    const effCap = dMax > 0 ? Math.min(dMax, dPool) : dPool;
-                    const dDanger = st.cache_healthy === false || (dMin > 0 && dFree <= dMin);
-                    const dWarn = !dDanger && (dBound || (dMin > 0 && dAvail < dMin));
-                    if (dDanger) anyTierDanger = true;
-                    else if (dWarn) anyTierWarn = true;
-
-                    const dSpan = dUsed + dFree;
-                    const dNonRes = Math.max(0, dSpan - dMin);
-                    const dAlloc = dMax > 0 ? Math.min(dMax, dNonRes) : dNonRes;
-                    const dFillW = dSpan > 0 ? Math.min(100, (dUsed / dSpan) * 100) : 0;
-                    const dAllocW = dSpan > 0 ? Math.min(100, (dAlloc / dSpan) * 100) : 0;
-                    const dResW = (dSpan > 0 && dMin > 0) ? Math.min(100, (Math.min(dMin, dSpan) / dSpan) * 100) : 0;
-                    const dPress = effCap > 0 ? (dUsed / effCap) * 100 : (dUsed > 0 ? 100 : 0);
-
-                    const dFrac = formatFractionSameUnit(dUsed, dMax > 0 ? dMax : effCap);
-                    const dValEl = document.getElementById('tier-val-disk');
-                    if (dValEl) {
-                        const parts = dFrac.text.split(' / ');
-                        dValEl.innerHTML = parts.length === 2 ? `${escapeHtmlStr(parts[0])} <span>/ ${escapeHtmlStr(parts[1])}</span>` : escapeHtmlStr(dFrac.text);
-                    }
-                    const dFillEl = document.getElementById('tier-fill-disk');
-                    if (dFillEl) {
-                        dFillEl.style.width = `${dFillW.toFixed(1)}%`;
-                        setClassIfChanged(dFillEl, `tier-fill ${dDanger || dPress >= 95 ? 'danger' : (dPress >= 80 ? 'warn' : 'disk')}`);
-                    }
-                    const dAllocEl = document.getElementById('tier-alloc-disk');
-                    if (dAllocEl) dAllocEl.style.width = `${dAllocW.toFixed(1)}%`;
-                    const dResEl = document.getElementById('tier-res-disk');
-                    if (dResEl) {
-                        dResEl.style.width = dResW > 0 ? `${dResW.toFixed(1)}%` : '0%';
-                        setClassIfChanged(dResEl, (dDanger || dBound) ? 'tier-res danger' : 'tier-res');
-                    }
-                    const dCapEl = document.getElementById('tier-cap-disk');
-                    if (dCapEl) {
-                        if (dMax > 0 && dSpan > 0) {
-                            const cPos = Math.min(100, (dMax / dSpan) * 100);
-                            dCapEl.style.display = 'block';
-                            dCapEl.style.left = cPos >= 99.5 ? 'calc(100% - 1.5px)' : `${cPos.toFixed(1)}%`;
-                            setClassIfChanged(dCapEl, dBound ? 'tier-cap-tick danger' : 'tier-cap-tick');
-                        } else {
-                            dCapEl.style.display = 'none';
-                        }
-                    }
-                    const dDemoteEl = document.getElementById('tier-demote-disk');
-                    const demotePct = (st.cache_enabled && st.s3_enabled) ? (st.hybrid_demote_threshold_pct || 0) : 0;
-                    if (dDemoteEl) {
-                        if (demotePct > 0 && dAlloc > 0 && dSpan > 0) {
-                            const demotePos = Math.min(100, ((dAlloc * (demotePct / 100)) / dSpan) * 100);
-                            dDemoteEl.style.display = 'block';
-                            dDemoteEl.style.left = demotePos >= 99.5 ? 'calc(100% - 2px)' : `${demotePos.toFixed(1)}%`;
-                        } else {
-                            dDemoteEl.style.display = 'none';
-                        }
-                    }
-                    const dHeadroom = dMax > 0 ? Math.min(dAvail, Math.max(0, dMax - dUsed)) : dAvail;
-                    setTextIfChanged(document.getElementById('tier-avail-disk'), `${formatCleanBytes(dHeadroom, dFrac)} free`);
-                } else {
-                    diskRow.style.display = 'none';
-                }
-            }
-
-            // S3 tier
+            // S3 tier (top)
             const s3Row = document.getElementById('tier-row-s3');
             if (s3Row) {
                 if (st.s3_enabled) {
@@ -2701,6 +2614,211 @@
                     setTextIfChanged(document.getElementById('tier-avail-s3'), sMax > 0 ? `${formatCleanBytes(Math.max(0, sMax - sUsed), sFrac)} free` : '∞ free');
                 } else {
                     s3Row.style.display = 'none';
+                }
+            }
+
+            // DISK / NAS tier (middle — combined single bar with TMP when same_filesystem is true)
+            const diskRow = document.getElementById('tier-row-disk');
+            const sharedTmpFillEl = document.getElementById('tier-fill-shared-tmp');
+            const sharedFootEl = document.getElementById('storage-shared-foot');
+            const sharedSubEl = document.getElementById('storage-shared-sub');
+            if (diskRow) {
+                if (st.cache_enabled) {
+                    diskRow.style.display = '';
+                    setTextIfChanged(document.getElementById('tier-lbl-disk-text'), diskLabel);
+
+                    const dUsed = st.cache_used_bytes || 0;
+                    const dMax = st.cache_max_bytes || 0;
+                    const dFree = st.cache_free_bytes || 0;
+                    const dMin = st.cache_min_free_bytes || 0;
+                    const dAvail = Math.max(0, dFree - dMin);
+                    const dPool = Math.max(0, dUsed + dFree - dMin);
+                    const dBound = dMax > 0 && dPool < dMax;
+                    const effCap = dMax > 0 ? Math.min(dMax, dPool) : dPool;
+                    const dHeadroom = dMax > 0 ? Math.min(dAvail, Math.max(0, dMax - dUsed)) : dAvail;
+                    const dDanger = st.cache_healthy === false || (dMin > 0 && dFree <= dMin);
+                    const dWarn = !dDanger && (dBound || (dMin > 0 && dAvail < dMin));
+                    const dPress = effCap > 0 ? (dUsed / effCap) * 100 : (dUsed > 0 ? 100 : 0);
+                    if (dDanger) anyTierDanger = true;
+                    else if (dWarn) anyTierWarn = true;
+
+                    const demotePct = (st.cache_enabled && st.s3_enabled) ? (st.hybrid_demote_threshold_pct || 0) : 0;
+                    const dValEl = document.getElementById('tier-val-disk');
+                    const dFillEl = document.getElementById('tier-fill-disk');
+                    const dAllocEl = document.getElementById('tier-alloc-disk');
+                    const dResEl = document.getElementById('tier-res-disk');
+                    const dCapEl = document.getElementById('tier-cap-disk');
+                    const dDemoteEl = document.getElementById('tier-demote-disk');
+
+                    if (sameFS) {
+                        const volFree = dFree > 0 ? dFree : tmpFree;
+                        const volAvail = Math.max(0, volFree - tmpMin);
+                        const tmpLowShared = tmpMin > 0 && volFree <= tmpMin;
+                        const tmpTightShared = !tmpLowShared && tmpMin > 0 && volAvail < tmpMin;
+                        if (tmpLowShared) anyTierDanger = true;
+                        else if (tmpTightShared) anyTierWarn = true;
+
+                        const totalSpan = dUsed + tmpUsed + volFree;
+                        const usableSpan = Math.max(0, totalSpan - tmpMin);
+                        const combinedUsed = dUsed + tmpUsed;
+                        const dFillW = totalSpan > 0 ? Math.min(100, (dUsed / totalSpan) * 100) : 0;
+                        const dAllocW = totalSpan > 0 ? Math.min(100, (effCap / totalSpan) * 100) : 0;
+                        const resW = (totalSpan > 0 && tmpMin > 0) ? Math.min(100, (Math.min(tmpMin, totalSpan) / totalSpan) * 100) : 0;
+
+                        const volFrac = formatFractionSameUnit(combinedUsed, usableSpan);
+                        if (dValEl) {
+                            const parts = volFrac.text.split(' / ');
+                            dValEl.innerHTML = parts.length === 2 ? `${escapeHtmlStr(parts[0])} <span>/ ${escapeHtmlStr(parts[1])}</span>` : escapeHtmlStr(volFrac.text);
+                        }
+                        if (dFillEl) {
+                            dFillEl.style.width = `${dFillW.toFixed(1)}%`;
+                            setClassIfChanged(dFillEl, `tier-fill ${dDanger || dPress >= 95 ? 'danger' : (dPress >= 80 ? 'warn' : 'disk')}`);
+                        }
+                        if (dAllocEl) dAllocEl.style.width = `${dAllocW.toFixed(1)}%`;
+                        if (dResEl) {
+                            dResEl.style.width = resW > 0 ? `${resW.toFixed(1)}%` : '0%';
+                            setClassIfChanged(dResEl, tmpLowShared ? 'tier-res danger' : 'tier-res');
+                        }
+                        if (sharedTmpFillEl) {
+                            if (tmpUsed > 0 && totalSpan > 0) {
+                                const sTmpW = Math.min(100, (tmpUsed / totalSpan) * 100);
+                                const sTmpRight = Math.min(resW, Math.max(0, 100 - dFillW - sTmpW));
+                                const tmpPress = (tmpUsed + volAvail) > 0 ? (tmpUsed / (tmpUsed + volAvail)) * 100 : 100;
+                                sharedTmpFillEl.style.display = 'block';
+                                sharedTmpFillEl.style.right = `${sTmpRight.toFixed(1)}%`;
+                                sharedTmpFillEl.style.width = `${sTmpW.toFixed(1)}%`;
+                                setClassIfChanged(sharedTmpFillEl, `tier-fill-rtl ${tmpLowShared || tmpPress >= 90 ? 'danger' : (tmpTightShared || tmpPress >= 75 ? 'warn' : 'tmp')}`);
+                            } else {
+                                sharedTmpFillEl.style.display = 'none';
+                                sharedTmpFillEl.style.width = '0%';
+                            }
+                        }
+                        if (dCapEl) {
+                            if (totalSpan > 0 && (dMax > 0 || dMin > 0)) {
+                                const cPos = Math.min(100, (effCap / totalSpan) * 100);
+                                dCapEl.style.display = 'block';
+                                dCapEl.style.left = cPos >= 99.5 ? 'calc(100% - 1.5px)' : `${cPos.toFixed(1)}%`;
+                                setClassIfChanged(dCapEl, (dDanger || dBound || dUsed > effCap) ? 'tier-cap-tick danger' : 'tier-cap-tick');
+                            } else {
+                                dCapEl.style.display = 'none';
+                            }
+                        }
+                        if (dDemoteEl) {
+                            if (demotePct > 0 && effCap > 0 && totalSpan > 0) {
+                                const demotePos = Math.min(100, ((effCap * (demotePct / 100)) / totalSpan) * 100);
+                                dDemoteEl.style.display = 'block';
+                                dDemoteEl.style.left = demotePos >= 99.5 ? 'calc(100% - 2px)' : `${demotePos.toFixed(1)}%`;
+                            } else {
+                                dDemoteEl.style.display = 'none';
+                            }
+                        }
+                        setTextIfChanged(document.getElementById('tier-avail-disk'), `${formatCleanBytes(volAvail, volFrac)} free`);
+
+                        if (sharedFootEl && sharedSubEl) {
+                            sharedFootEl.style.display = '';
+                            const diskCapText = formatFractionSameUnit(dUsed, effCap).text;
+                            const tmpUsedText = tmpUsed > 0 ? formatBytes(tmpUsed) : '0 B';
+                            const footParts = [`${diskLabelTitle} ${diskCapText}`, `Tmp ${tmpUsedText}`];
+                            if (tmpMin > 0) footParts.push(`Res ${formatCleanBytes(tmpMin)}`);
+                            setTextIfChanged(sharedSubEl, footParts.join(' • '));
+                        }
+                    } else {
+                        if (sharedTmpFillEl) {
+                            sharedTmpFillEl.style.display = 'none';
+                            sharedTmpFillEl.style.width = '0%';
+                        }
+                        if (sharedFootEl) sharedFootEl.style.display = 'none';
+
+                        const dSpan = dUsed + dFree;
+                        const dFillW = dSpan > 0 ? Math.min(100, (dUsed / dSpan) * 100) : 0;
+                        const dAllocW = dSpan > 0 ? Math.min(100, (effCap / dSpan) * 100) : 0;
+                        const dResW = (dSpan > 0 && dMin > 0) ? Math.min(100, (Math.min(dMin, dSpan) / dSpan) * 100) : 0;
+
+                        const dFrac = formatFractionSameUnit(dUsed, effCap);
+                        if (dValEl) {
+                            const parts = dFrac.text.split(' / ');
+                            dValEl.innerHTML = parts.length === 2 ? `${escapeHtmlStr(parts[0])} <span>/ ${escapeHtmlStr(parts[1])}</span>` : escapeHtmlStr(dFrac.text);
+                        }
+                        if (dFillEl) {
+                            dFillEl.style.width = `${dFillW.toFixed(1)}%`;
+                            setClassIfChanged(dFillEl, `tier-fill ${dDanger || dPress >= 95 ? 'danger' : (dPress >= 80 ? 'warn' : 'disk')}`);
+                        }
+                        if (dAllocEl) dAllocEl.style.width = `${dAllocW.toFixed(1)}%`;
+                        if (dResEl) {
+                            dResEl.style.width = dResW > 0 ? `${dResW.toFixed(1)}%` : '0%';
+                            setClassIfChanged(dResEl, (dDanger || dBound) ? 'tier-res danger' : 'tier-res');
+                        }
+                        if (dCapEl) {
+                            if (dMax > 0 && dSpan > 0) {
+                                const cPos = Math.min(100, (dMax / dSpan) * 100);
+                                dCapEl.style.display = 'block';
+                                dCapEl.style.left = cPos >= 99.5 ? 'calc(100% - 1.5px)' : `${cPos.toFixed(1)}%`;
+                                setClassIfChanged(dCapEl, dBound ? 'tier-cap-tick danger' : 'tier-cap-tick');
+                            } else {
+                                dCapEl.style.display = 'none';
+                            }
+                        }
+                        if (dDemoteEl) {
+                            if (demotePct > 0 && effCap > 0 && dSpan > 0) {
+                                const demotePos = Math.min(100, ((effCap * (demotePct / 100)) / dSpan) * 100);
+                                dDemoteEl.style.display = 'block';
+                                dDemoteEl.style.left = demotePos >= 99.5 ? 'calc(100% - 2px)' : `${demotePos.toFixed(1)}%`;
+                            } else {
+                                dDemoteEl.style.display = 'none';
+                            }
+                        }
+                        setTextIfChanged(document.getElementById('tier-avail-disk'), `${formatCleanBytes(dHeadroom, dFrac)} free`);
+                    }
+                } else {
+                    diskRow.style.display = 'none';
+                    if (sharedTmpFillEl) {
+                        sharedTmpFillEl.style.display = 'none';
+                        sharedTmpFillEl.style.width = '0%';
+                    }
+                    if (sharedFootEl) sharedFootEl.style.display = 'none';
+                }
+            }
+
+            // TMP tier (bottom — hidden when merged onto the shared DISK/NAS row)
+            const tmpRow = document.getElementById('tier-row-tmp');
+            if (tmpRow) {
+                if (sameFS) {
+                    tmpRow.style.display = 'none';
+                } else {
+                    tmpRow.style.display = '';
+                    const tmpAvail = Math.max(0, tmpFree - tmpMin);
+                    const tmpTotal = tmpUsed + tmpFree;
+                    const tmpPool = Math.max(0, tmpTotal - tmpMin);
+                    const tmpLow = tmpMin > 0 && tmpFree <= tmpMin;
+                    const tmpTight = !tmpLow && tmpMin > 0 && tmpAvail < tmpMin;
+                    if (tmpLow) anyTierDanger = true;
+                    else if (tmpTight) anyTierWarn = true;
+
+                    const tmpNonRes = tmpPool;
+                    const tmpFillW = tmpTotal > 0 ? Math.min(100, (tmpUsed / tmpTotal) * 100) : 0;
+                    const tmpAllocW = tmpTotal > 0 ? Math.min(100, (tmpNonRes / tmpTotal) * 100) : 0;
+                    const tmpResW = (tmpTotal > 0 && tmpMin > 0) ? Math.min(100, (Math.min(tmpMin, tmpTotal) / tmpTotal) * 100) : 0;
+                    const tmpPress = tmpPool > 0 ? (tmpUsed / tmpPool) * 100 : (tmpUsed > 0 ? 100 : 0);
+
+                    const tmpFrac = formatFractionSameUnit(tmpUsed, tmpPool);
+                    const tmpValEl = document.getElementById('tier-val-tmp');
+                    if (tmpValEl) {
+                        const parts = tmpFrac.text.split(' / ');
+                        tmpValEl.innerHTML = parts.length === 2 ? `${escapeHtmlStr(parts[0])} <span>/ ${escapeHtmlStr(parts[1])}</span>` : escapeHtmlStr(tmpFrac.text);
+                    }
+                    const tmpFillEl = document.getElementById('tier-fill-tmp');
+                    if (tmpFillEl) {
+                        tmpFillEl.style.width = `${tmpFillW.toFixed(1)}%`;
+                        setClassIfChanged(tmpFillEl, `tier-fill ${tmpLow || tmpPress >= 90 ? 'danger' : (tmpTight || tmpPress >= 75 ? 'warn' : 'tmp')}`);
+                    }
+                    const tmpAllocEl = document.getElementById('tier-alloc-tmp');
+                    if (tmpAllocEl) tmpAllocEl.style.width = `${tmpAllocW.toFixed(1)}%`;
+                    const tmpResEl = document.getElementById('tier-res-tmp');
+                    if (tmpResEl) {
+                        tmpResEl.style.width = tmpResW > 0 ? `${tmpResW.toFixed(1)}%` : '0%';
+                        setClassIfChanged(tmpResEl, tmpLow ? 'tier-res danger' : 'tier-res');
+                    }
+                    setTextIfChanged(document.getElementById('tier-avail-tmp'), `${formatCleanBytes(tmpAvail, tmpFrac)} free`);
                 }
             }
 
@@ -3164,54 +3282,12 @@
                 `;
             } else if (activeModal.type === 'storage') {
                 const st = data.storage || {};
+                const sameFS = Boolean(st.cache_enabled && st.same_filesystem);
+                const diskLabel = st.cache_is_remote ? 'NAS' : 'DISK';
                 setTextIfChanged(dialogEyebrow, 'Tiered Storage Health & Paths');
                 setTextIfChanged(dialogTitle, `Backend: ${(st.effective_backend || data.storage_backend || 'disk').toUpperCase()}`);
 
-                const tmpUsed = st.tmp_used_bytes || 0;
-                const tmpFree = st.tmp_free_bytes || 0;
-                const tmpMin = st.tmp_min_free_bytes || 0;
-                const tmpAvail = Math.max(0, tmpFree - tmpMin);
-                const tmpNonRes = Math.max(0, (tmpUsed + tmpFree) - tmpMin);
-
-                let blocks = `
-                    <div class="sub-box">
-                        <div class="kv-row" style="padding:0;border:none;">
-                            <span style="font-family:var(--mono);font-weight:700;color:var(--teal);">TMP SCRATCH</span>
-                            <span class="pill ${tmpFree <= tmpMin && tmpMin > 0 ? 'pill-red' : 'pill-cyan'}">${formatBytes(tmpAvail)} avail</span>
-                        </div>
-                        <div style="font-family:var(--mono);font-size:0.66rem;color:var(--dim);word-break:break-all;">${escapeHtmlStr(st.tmp_dir || '--')} · ${formatFileCount(st.tmp_objects)}${st.tmp_file_max_bytes > 0 ? ` · ${formatBytes(st.tmp_file_max_bytes)}/file max` : ''}</div>
-                        <div style="font-family:var(--mono);font-size:0.68rem;color:var(--muted);display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;">
-                            <span>Used: ${formatBytes(tmpUsed)} / Usable: ${formatBytes(tmpNonRes)}</span>
-                            <span>Free ${formatBytes(tmpFree)} − ${formatBytes(tmpMin)} res</span>
-                        </div>
-                    </div>
-                `;
-
-                if (st.cache_enabled) {
-                    const dUsed = st.cache_used_bytes || 0;
-                    const dMax = st.cache_max_bytes || 0;
-                    const dFree = st.cache_free_bytes || 0;
-                    const dMin = st.cache_min_free_bytes || 0;
-                    const dAvail = Math.max(0, dFree - dMin);
-                    const dHeadroom = dMax > 0 ? Math.min(dAvail, Math.max(0, dMax - dUsed)) : dAvail;
-                    const dHealthCls = st.cache_healthy === false || data.nas_circuit_open ? 'pill-red' : 'pill-green';
-                    const dHealthTxt = data.nas_circuit_open ? 'Circuit Open' : (st.cache_healthy === false ? 'Unhealthy' : `${formatBytes(dHeadroom)} avail`);
-                    blocks += `
-                        <div class="sub-box">
-                            <div class="kv-row" style="padding:0;border:none;">
-                                <span style="font-family:var(--mono);font-weight:700;color:var(--emerald);">DISK CACHE (L1)</span>
-                                <span class="pill ${dHealthCls}">${dHealthTxt}</span>
-                            </div>
-                            <div style="font-family:var(--mono);font-size:0.66rem;color:var(--dim);word-break:break-all;">${escapeHtmlStr(st.cache_dir || '--')} · ${formatFileCount(st.cache_objects)} · ${formatTTLShort(st.cache_max_idle_age_seconds) || 'No TTL'}</div>
-                            <div style="font-family:var(--mono);font-size:0.68rem;color:var(--muted);display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;">
-                                <span>Used: ${formatBytes(dUsed)} / Cap: ${dMax > 0 ? formatBytes(dMax) : 'Unlimited'}</span>
-                                <span>Free ${formatBytes(dFree)} − ${formatBytes(dMin)} res = ${formatBytes(dAvail)}</span>
-                            </div>
-                            ${st.s3_enabled && st.hybrid_demote_threshold_pct > 0 ? `<div style="font-family:var(--mono);font-size:0.67rem;color:var(--s3-light);">S3 Demote Threshold: ${st.hybrid_demote_threshold_pct}% · Eager Backup: ${st.hybrid_eager_s3_backup ? 'ON' : 'OFF'}</div>` : ''}
-                            ${data.nas_last_error ? `<div style="font-family:var(--mono);font-size:0.66rem;color:var(--red);">Last Error: ${escapeHtmlStr(data.nas_last_error)}</div>` : ''}
-                        </div>
-                    `;
-                }
+                let blocks = '';
 
                 if (st.s3_enabled) {
                     const sUsed = st.s3_used_bytes || 0;
@@ -3230,6 +3306,56 @@
                         </div>
                     `;
                 }
+
+                const dUsed = st.cache_used_bytes || 0;
+                if (st.cache_enabled) {
+                    const dMax = st.cache_max_bytes || 0;
+                    const dFree = st.cache_free_bytes || 0;
+                    const dMin = st.cache_min_free_bytes || 0;
+                    const dAvail = Math.max(0, dFree - dMin);
+                    const dPool = Math.max(0, dUsed + dFree - dMin);
+                    const dEffCap = dMax > 0 ? Math.min(dMax, dPool) : dPool;
+                    const dHeadroom = dMax > 0 ? Math.min(dAvail, Math.max(0, dMax - dUsed)) : dAvail;
+                    const dHealthCls = st.cache_healthy === false || data.nas_circuit_open ? 'pill-red' : 'pill-green';
+                    const dHealthTxt = data.nas_circuit_open ? 'Circuit Open' : (st.cache_healthy === false ? 'Unhealthy' : `${formatBytes(dHeadroom)} avail`);
+                    blocks += `
+                        <div class="sub-box">
+                            <div class="kv-row" style="padding:0;border:none;">
+                                <span style="font-family:var(--mono);font-weight:700;color:var(--emerald);">${diskLabel} CACHE (L1)${sameFS ? ' · SHARED VOLUME' : ''}</span>
+                                <span class="pill ${dHealthCls}">${dHealthTxt}</span>
+                            </div>
+                            <div style="font-family:var(--mono);font-size:0.66rem;color:var(--dim);word-break:break-all;">${escapeHtmlStr(st.cache_dir || '--')}${st.cache_fs_type ? ` (${escapeHtmlStr(st.cache_fs_type)})` : ''} · ${formatFileCount(st.cache_objects)} · ${formatTTLShort(st.cache_max_idle_age_seconds) || 'No TTL'}</div>
+                            <div style="font-family:var(--mono);font-size:0.68rem;color:var(--muted);display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;">
+                                <span>Used: ${formatBytes(dUsed)} / Eff Cap: ${formatBytes(dEffCap)}${dMax > 0 ? ` (Max ${formatBytes(dMax)})` : ''}</span>
+                                <span>Free ${formatBytes(dFree)} − ${formatBytes(dMin)} res = ${formatBytes(dAvail)}</span>
+                            </div>
+                            ${st.s3_enabled && st.hybrid_demote_threshold_pct > 0 ? `<div style="font-family:var(--mono);font-size:0.67rem;color:var(--s3-light);">S3 Demote Threshold: ${st.hybrid_demote_threshold_pct}% · Eager Backup: ${st.hybrid_eager_s3_backup ? 'ON' : 'OFF'}</div>` : ''}
+                            ${data.nas_last_error ? `<div style="font-family:var(--mono);font-size:0.66rem;color:var(--red);">Last Error: ${escapeHtmlStr(data.nas_last_error)}</div>` : ''}
+                        </div>
+                    `;
+                }
+
+                const tmpUsed = st.tmp_used_bytes || 0;
+                const tmpFree = st.tmp_free_bytes || 0;
+                const tmpMin = st.tmp_min_free_bytes || 0;
+                const tmpAvail = Math.max(0, tmpFree - tmpMin);
+                const tmpNonRes = sameFS
+                    ? Math.max(0, (tmpUsed + dUsed + tmpFree) - tmpMin)
+                    : Math.max(0, (tmpUsed + tmpFree) - tmpMin);
+
+                blocks += `
+                    <div class="sub-box">
+                        <div class="kv-row" style="padding:0;border:none;">
+                            <span style="font-family:var(--mono);font-weight:700;color:var(--teal);">TMP SCRATCH${sameFS ? ' · SHARED VOLUME' : ''}</span>
+                            <span class="pill ${tmpFree <= tmpMin && tmpMin > 0 ? 'pill-red' : 'pill-cyan'}">${formatBytes(tmpAvail)} avail</span>
+                        </div>
+                        <div style="font-family:var(--mono);font-size:0.66rem;color:var(--dim);word-break:break-all;">${escapeHtmlStr(st.tmp_dir || '--')}${st.tmp_fs_type ? ` (${escapeHtmlStr(st.tmp_fs_type)})` : ''} · ${formatFileCount(st.tmp_objects)}${st.tmp_file_max_bytes > 0 ? ` · ${formatBytes(st.tmp_file_max_bytes)}/file max` : ''}</div>
+                        <div style="font-family:var(--mono);font-size:0.68rem;color:var(--muted);display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;">
+                            <span>Used: ${formatBytes(tmpUsed)} / ${sameFS ? 'Shared Usable' : 'Usable'}: ${formatBytes(tmpNonRes)}</span>
+                            <span>Free ${formatBytes(tmpFree)} − ${formatBytes(tmpMin)} res = ${formatBytes(tmpAvail)}</span>
+                        </div>
+                    </div>
+                `;
 
                 dialogBody.innerHTML = blocks;
             } else if (activeModal.type === 'pipeline') {

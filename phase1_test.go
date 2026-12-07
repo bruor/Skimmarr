@@ -235,6 +235,32 @@ func TestPhase1ConfigAndTopologyAutoDetection(t *testing.T) {
 	}
 }
 
+func TestIsRemoteFSType(t *testing.T) {
+	remoteTypes := []string{
+		"cifs", "smb", "smb2", "smb3",
+		"nfs", "nfs4", " NFS4 ",
+		"ceph", "glusterfs",
+		"fuse.sshfs", "fuse.rclone", "fuse.davfs", "fuse.glusterfs",
+		"fuse.ceph", "fuse.s3fs", "fuse.smbnetfs",
+	}
+	for _, fsType := range remoteTypes {
+		if !isRemoteFSType(fsType) {
+			t.Errorf("isRemoteFSType(%q) = false, want true", fsType)
+		}
+	}
+
+	localTypes := []string{
+		"ext4", "xfs", "btrfs", "zfs", "overlay", "tmpfs",
+		"fuse", "fuse.shfs", "fuse.mergerfs",
+		"unknown", "none", "",
+	}
+	for _, fsType := range localTypes {
+		if isRemoteFSType(fsType) {
+			t.Errorf("isRemoteFSType(%q) = true, want false", fsType)
+		}
+	}
+}
+
 func TestPhase1ActiveFileSafeL1AdmissionAndBypass(t *testing.T) {
 	saveAndRestorePhase1Globals(t)
 

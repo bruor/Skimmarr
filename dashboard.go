@@ -558,6 +558,10 @@ type dashboardStorageInfo struct {
 	EvictedTTLBytes          int64   `json:"evicted_ttl_bytes"`
 	HybridDemoteThresholdPct int     `json:"hybrid_demote_threshold_pct,omitempty"`
 	HybridEagerS3Backup      bool    `json:"hybrid_eager_s3_backup,omitempty"`
+	SameFilesystem           bool    `json:"same_filesystem"`
+	CacheIsRemote            bool    `json:"cache_is_remote"`
+	CacheFSType              string  `json:"cache_fs_type,omitempty"`
+	TmpFSType                string  `json:"tmp_fs_type,omitempty"`
 }
 
 type dashboardSnapshot struct {
@@ -1197,6 +1201,20 @@ func collectDashboardSnapshot() dashboardSnapshot {
 		hybridEagerS3Backup = GlobalConfig.GetHybridEagerS3Backup()
 	}
 
+	sameFS := false
+	cacheFSType := ""
+	tmpFSType := ""
+	if topo != nil {
+		sameFS = cacheEnabled && topo.SameFilesystem
+		if topo.TmpFSType != "" && topo.TmpFSType != "none" {
+			tmpFSType = topo.TmpFSType
+		}
+		if cacheEnabled && topo.CacheFSType != "" && topo.CacheFSType != "none" {
+			cacheFSType = topo.CacheFSType
+		}
+	}
+	cacheIsRemote := cacheEnabled && isRemoteFSType(cacheFSType)
+
 	storageInfo := dashboardStorageInfo{
 		EffectiveBackend:   effBackend,
 		TmpDir:             tmpDir,
@@ -1235,6 +1253,10 @@ func collectDashboardSnapshot() dashboardSnapshot {
 		EvictedTTLBytes:          lifecycleStats.EvictedTTLBytes,
 		HybridDemoteThresholdPct: hybridDemoteThresholdPct,
 		HybridEagerS3Backup:      hybridEagerS3Backup,
+		SameFilesystem:           sameFS,
+		CacheIsRemote:            cacheIsRemote,
+		CacheFSType:              cacheFSType,
+		TmpFSType:                tmpFSType,
 	}
 
 	var totalCacheSize int64
