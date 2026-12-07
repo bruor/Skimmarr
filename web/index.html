@@ -678,7 +678,6 @@
             top: 0;
             left: 0;
             white-space: nowrap;
-            transition: left 0.25s ease;
         }
 
         .bar-lbl-disk { color: var(--emerald); }
@@ -3539,31 +3538,30 @@
                 const mLblOrig = document.getElementById('modal-ratio-lbl-orig');
                 const showMDisk = Boolean(st.cache_enabled);
                 const showMS3 = Boolean(st.s3_enabled);
-                if (rs.totalShare > 0) {
-                    layoutBarLabels(modalRatioLabels, [
-                        { el: mLblDisk, visible: showMDisk, anchorPct: rs.diskW / 2, align: 'center' },
-                        { el: mLblS3, visible: showMS3, anchorPct: rs.diskW + rs.s3W / 2, align: 'center' },
-                        { el: mLblOrig, visible: true, anchorPct: rs.diskW + rs.s3W + rs.origW / 2, align: 'center' },
-                    ], 8);
+                const ratioSpecs = [];
+                if (showMDisk) ratioSpecs.push({ el: mLblDisk, visible: true });
+                else if (mLblDisk) mLblDisk.style.display = 'none';
+                if (showMS3) ratioSpecs.push({ el: mLblS3, visible: true });
+                else if (mLblS3) mLblS3.style.display = 'none';
+                ratioSpecs.push({ el: mLblOrig, visible: true });
+
+                if (ratioSpecs.length === 1) {
+                    ratioSpecs[0].anchorPct = 100;
+                    ratioSpecs[0].align = 'right';
+                } else if (ratioSpecs.length === 2) {
+                    ratioSpecs[0].anchorPct = 0;
+                    ratioSpecs[0].align = 'left';
+                    ratioSpecs[1].anchorPct = 100;
+                    ratioSpecs[1].align = 'right';
                 } else {
-                    const coldSpecs = [];
-                    if (showMDisk) coldSpecs.push({ el: mLblDisk, visible: true });
-                    else if (mLblDisk) mLblDisk.style.display = 'none';
-                    if (showMS3) coldSpecs.push({ el: mLblS3, visible: true });
-                    else if (mLblS3) mLblS3.style.display = 'none';
-                    coldSpecs.push({ el: mLblOrig, visible: true });
-                    if (coldSpecs.length === 1) {
-                        coldSpecs[0].anchorPct = 0; coldSpecs[0].align = 'left';
-                    } else if (coldSpecs.length === 2) {
-                        coldSpecs[0].anchorPct = 0; coldSpecs[0].align = 'left';
-                        coldSpecs[1].anchorPct = 100; coldSpecs[1].align = 'right';
-                    } else {
-                        coldSpecs[0].anchorPct = 0; coldSpecs[0].align = 'left';
-                        coldSpecs[1].anchorPct = 50; coldSpecs[1].align = 'center';
-                        coldSpecs[2].anchorPct = 100; coldSpecs[2].align = 'right';
-                    }
-                    layoutBarLabels(modalRatioLabels, coldSpecs, 8);
+                    ratioSpecs[0].anchorPct = 0;
+                    ratioSpecs[0].align = 'left';
+                    ratioSpecs[1].anchorPct = rs.totalShare > 0 ? (rs.diskW + rs.s3W / 2) : 50;
+                    ratioSpecs[1].align = 'center';
+                    ratioSpecs[2].anchorPct = 100;
+                    ratioSpecs[2].align = 'right';
                 }
+                layoutBarLabels(modalRatioLabels, ratioSpecs, 8);
             } else if (activeModal.type === 'storage') {
                 const st = data.storage || {};
                 const sm = computeStorageMetrics(st, data);
@@ -3609,7 +3607,7 @@
                         <div class="sub-box">
                             <div class="kv-row" style="padding:0;border:none;">
                                 <span style="font-family:var(--mono);font-weight:700;color:var(--emerald);">SHARED VOLUME · ${sm.diskLabel} + TMP</span>
-                                <span class="pill ${sharedPillCls}">${formatBytes(sm.volAvail)} free</span>
+                                <span class="pill ${sharedPillCls}">${formatBytes(sm.volAvail)} avail</span>
                             </div>
                             <div class="tier-track-wrap${showSharedDemote ? ' modal-has-caret' : ''}">
                                 <div class="tier-track modal-lg">
@@ -3630,7 +3628,7 @@
                                 ${showSharedDemote ? `<span style="color:var(--s3-light);">▲ Demote ${sm.demotePct}% (${formatBytes(sm.effCap * (sm.demotePct / 100))})</span>` : ''}
                                 ${showSharedCap ? `<span style="color:var(--emerald);">┃ Eff Max ${formatBytes(sm.effCap)}</span>` : ''}
                                 ${sm.tmpMin > 0 ? `<span style="color:var(--amber);">/// Reserve ${formatBytes(sm.tmpMin)}</span>` : ''}
-                                <span>Usable ${formatBytes(sm.combinedUsed)} / ${formatBytes(sm.usableSpan)}</span>
+                                <span>Used ${formatBytes(sm.combinedUsed)} / ${formatBytes(sm.usableSpan)} available</span>
                             </div>
                         </div>
                     `;
@@ -3699,7 +3697,7 @@
                         ` : ''}
                         <div style="font-family:var(--mono);font-size:0.66rem;color:var(--dim);word-break:break-all;">${escapeHtmlStr(st.tmp_dir || '--')}${st.tmp_fs_type ? ` (${escapeHtmlStr(st.tmp_fs_type)})` : ''} · ${formatFileCount(st.tmp_objects)}${st.tmp_file_max_bytes > 0 ? ` · ${formatBytes(st.tmp_file_max_bytes)}/file max` : ''}</div>
                         <div style="font-family:var(--mono);font-size:0.68rem;color:var(--muted);display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;">
-                            <span>Used: ${formatBytes(sm.tmpUsed)} / ${sm.sameFS ? 'Shared Usable' : 'Usable'}: ${formatBytes(tmpNonRes)}</span>
+                            <span>Used: ${formatBytes(sm.tmpUsed)} / ${sm.sameFS ? 'Shared Available' : 'Available'}: ${formatBytes(tmpNonRes)}</span>
                             <span>Free ${formatBytes(sm.tmpFree)} − ${formatBytes(sm.tmpMin)} res = ${formatBytes(sm.tmpAvail)}</span>
                         </div>
                     </div>
