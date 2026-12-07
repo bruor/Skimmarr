@@ -412,20 +412,25 @@
         }
 
         .ratio-main {
+            display: flex;
+            align-items: baseline;
+            justify-content: space-between;
+            gap: 8px;
             font-family: var(--mono);
             font-size: 0.88rem;
             font-weight: 700;
+            font-variant-numeric: tabular-nums;
             color: var(--text);
             white-space: nowrap;
         }
 
-        .ratio-main span {
-            color: var(--muted);
-            font-weight: 500;
+        .ratio-main .ratio-in {
+            color: var(--cyan);
+            font-weight: 600;
         }
 
         .seg-bar {
-            height: 6px;
+            height: 8px;
             border-radius: 999px;
             background: rgba(255, 255, 255, 0.07);
             overflow: hidden;
@@ -441,8 +446,8 @@
         /* Storage Tier Rows */
         .tier-rows {
             display: grid;
-            grid-template-columns: max-content max-content minmax(44px, 1fr) max-content;
-            row-gap: 6px;
+            grid-template-columns: max-content var(--tier-val-w, 10.5ch) minmax(60px, 1fr);
+            row-gap: 8px;
             column-gap: 8px;
             align-items: center;
         }
@@ -450,7 +455,7 @@
         .tier-row {
             display: grid;
             grid-column: 1 / -1;
-            grid-template-columns: 42px 92px minmax(44px, 1fr) 74px;
+            grid-template-columns: 42px var(--tier-val-w, 10.5ch) minmax(60px, 1fr);
             grid-template-columns: subgrid;
             align-items: center;
             column-gap: 8px;
@@ -471,14 +476,22 @@
             font-weight: 600;
             font-variant-numeric: tabular-nums;
             color: var(--text);
+            text-align: right;
+            justify-self: end;
             white-space: nowrap;
         }
 
         .tier-val span { color: var(--muted); font-weight: 500; }
 
+        .tier-track-wrap {
+            position: relative;
+            width: 100%;
+            min-width: 0;
+        }
+
         .tier-track {
             position: relative;
-            height: 6px;
+            height: 8px;
             border-radius: 999px;
             background: rgba(255, 255, 255, 0.07);
             overflow: hidden;
@@ -531,55 +544,117 @@
             z-index: 3;
             background: repeating-linear-gradient(
                 -45deg,
-                rgba(245, 158, 11, 0.35),
-                rgba(245, 158, 11, 0.35) 2px,
+                rgba(245, 158, 11, 0.42),
+                rgba(245, 158, 11, 0.42) 2px,
                 transparent 2px,
                 transparent 5px
             );
-            border-left: 1px solid rgba(245, 158, 11, 0.6);
+            border-left: 1.5px solid rgba(245, 158, 11, 0.78);
         }
 
         .tier-res.danger {
             background: repeating-linear-gradient(
                 -45deg,
-                rgba(248, 113, 113, 0.45),
-                rgba(248, 113, 113, 0.45) 2px,
+                rgba(248, 113, 113, 0.48),
+                rgba(248, 113, 113, 0.48) 2px,
                 transparent 2px,
                 transparent 5px
             );
-            border-left-color: rgba(248, 113, 113, 0.8);
+            border-left-color: rgba(248, 113, 113, 0.85);
         }
 
         .tier-cap-tick {
             position: absolute;
             top: 0; bottom: 0;
-            width: 1.5px;
-            background: rgba(255, 255, 255, 0.78);
+            width: 2px;
+            background: var(--emerald);
+            box-shadow: 0 0 4px rgba(52, 211, 153, 0.55);
             z-index: 4;
             display: none;
         }
 
-        .tier-cap-tick.danger { background: var(--red); }
+        .tier-cap-tick.warn {
+            background: var(--amber);
+            box-shadow: 0 0 4px rgba(245, 158, 11, 0.65);
+        }
+
+        .tier-cap-tick.danger {
+            background: var(--red);
+            box-shadow: 0 0 4px rgba(248, 113, 113, 0.75);
+        }
 
         .tier-demote-tick {
             position: absolute;
             top: 0; bottom: 0;
             width: 2px;
-            background: var(--s3-light);
-            box-shadow: 0 0 5px rgba(168, 85, 247, 0.8);
+            transform: translateX(-1px);
+            background: var(--s3-mid);
+            box-shadow: 0 0 6px rgba(168, 85, 247, 0.9);
             z-index: 5;
             display: none;
         }
 
-        .tier-avail {
-            font-family: var(--mono);
-            font-size: 0.65rem;
-            font-variant-numeric: tabular-nums;
-            color: var(--muted);
-            justify-self: end;
-            text-align: right;
-            white-space: nowrap;
+        .tier-demote-tick::before {
+            content: '';
+            position: absolute;
+            left: 50%;
+            bottom: calc(100% + 1px);
+            transform: translateX(-50%);
+            width: 0;
+            height: 0;
+            border-left: 3.5px solid transparent;
+            border-right: 3.5px solid transparent;
+            border-bottom: 4px solid var(--s3-mid);
+            filter: drop-shadow(0 0 3px rgba(168, 85, 247, 0.75));
         }
+
+        /* Bar-aligned colored legend labels */
+        .bar-labels-track {
+            position: relative;
+            height: 14px;
+            width: 100%;
+            min-width: 0;
+            font-family: var(--mono);
+            font-size: 0.64rem;
+            font-weight: 600;
+            font-variant-numeric: tabular-nums;
+            line-height: 14px;
+            overflow: hidden;
+        }
+
+        .bar-labels-track.stacked-fallback {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 4px;
+        }
+
+        .bar-labels-track.stacked-fallback .bar-lbl {
+            position: static;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .tier-shared-labels {
+            grid-column: 3;
+            margin-top: -4px;
+        }
+
+        .bar-lbl {
+            position: absolute;
+            top: 0;
+            left: 0;
+            white-space: nowrap;
+            transition: left 0.25s ease;
+        }
+
+        .bar-lbl-disk { color: var(--emerald); }
+        .bar-lbl-s3 { color: var(--s3-light); }
+        .bar-lbl-orig { color: var(--cyan); }
+        .bar-lbl-tmp { color: var(--teal); }
+        .bar-lbl-res { color: var(--amber); }
+        .bar-lbl-warn { color: var(--amber); }
+        .bar-lbl-danger { color: var(--red); }
 
         /* Pipeline Card */
         .pipe-rows {
@@ -680,6 +755,21 @@
             height: 5px;
             border-radius: 2px;
             display: inline-block;
+        }
+
+        .bl-sep {
+            width: 1px;
+            height: 10px;
+            background: var(--border-strong);
+            flex-shrink: 0;
+        }
+
+        .bl-dot {
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            display: inline-block;
+            box-shadow: 0 0 0 1.5px var(--bg);
         }
 
         /* Living Stream Card */
@@ -1510,18 +1600,14 @@
             .ratio-main { font-size: 0.78rem; }
 
             .tier-rows {
-                grid-template-columns: max-content minmax(44px, 1fr) max-content;
-                column-gap: 7px;
+                grid-template-columns: max-content var(--tier-val-w, 10.5ch) minmax(50px, 1fr);
+                column-gap: 6px;
             }
 
             .tier-row {
-                grid-template-columns: 38px minmax(44px, 1fr) 74px;
+                grid-template-columns: 38px var(--tier-val-w, 10.5ch) minmax(50px, 1fr);
                 grid-template-columns: subgrid;
-                column-gap: 7px;
-            }
-
-            .tier-row .tier-val {
-                display: none;
+                column-gap: 6px;
             }
 
             .kpi-card.pipeline-card .kpi-top,
@@ -1650,17 +1736,23 @@
             <button type="button" class="kpi-card ratio-card" id="card-ratio" onclick="openModal('ratio')">
                 <div class="kpi-top">
                     <span class="kpi-label"><span class="dot-sm" style="background: var(--emerald)"></span>CACHE RATIO</span>
-                    <span class="pill pill-neutral" id="ratio-badge">--</span>
+                    <span style="display:inline-flex;align-items:center;gap:5px;"><span class="pill pill-neutral" id="ratio-badge">--</span><span class="chev">›</span></span>
                 </div>
-                <div class="ratio-main" id="ratio-main">0 / 0 B</div>
+                <div class="ratio-main" id="ratio-main">
+                    <span id="ratio-out">0 B</span>
+                    <span class="ratio-in" id="ratio-in">0 B</span>
+                </div>
                 <div class="seg-bar">
                     <div id="ratio-bar-disk" style="background: var(--emerald); width: 0%;"></div>
                     <div id="ratio-bar-s3" style="background: var(--s3-mid); width: 0%;"></div>
                     <div id="ratio-bar-origin" style="background: var(--cyan); width: 0%;"></div>
                 </div>
                 <div class="kpi-foot">
-                    <span id="ratio-sub" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Disk 0% • Orig 0%</span>
-                    <span class="chev">›</span>
+                    <div class="bar-labels-track" id="ratio-labels">
+                        <span class="bar-lbl bar-lbl-disk" id="ratio-lbl-disk">Disk 0%</span>
+                        <span class="bar-lbl bar-lbl-s3" id="ratio-lbl-s3" style="display: none;">S3 0%</span>
+                        <span class="bar-lbl bar-lbl-orig" id="ratio-lbl-orig">Orig 0%</span>
+                    </div>
                 </div>
             </button>
 
@@ -1670,41 +1762,46 @@
                     <span class="kpi-label">STORAGE TIERS</span>
                     <span class="chev" id="storage-head-hint">Paths & Reserve ›</span>
                 </div>
-                <div class="tier-rows">
+                <div class="tier-rows" id="tier-rows">
                     <div class="tier-row" id="tier-row-s3" style="display: none;">
                         <span class="tier-name" id="tier-lbl-s3" style="color: var(--s3-light)"><span class="dot-sm" style="background: var(--s3-mid)"></span>S3</span>
                         <span class="tier-val" id="tier-val-s3">0 <span>/ ∞</span></span>
-                        <div class="tier-track">
-                            <div class="tier-fill s3" id="tier-fill-s3"></div>
+                        <div class="tier-track-wrap">
+                            <div class="tier-track">
+                                <div class="tier-fill s3" id="tier-fill-s3"></div>
+                            </div>
                         </div>
-                        <span class="tier-avail" id="tier-avail-s3">∞ free</span>
                     </div>
                     <div class="tier-row" id="tier-row-disk" style="display: none;">
                         <span class="tier-name" id="tier-lbl-disk" style="color: var(--emerald)"><span class="dot-sm" style="background: var(--emerald)"></span><span id="tier-lbl-disk-text">DISK</span></span>
                         <span class="tier-val" id="tier-val-disk">0 <span>/ 0 B</span></span>
-                        <div class="tier-track">
-                            <div class="tier-alloc disk" id="tier-alloc-disk"></div>
-                            <div class="tier-fill disk" id="tier-fill-disk"></div>
-                            <div class="tier-fill-rtl tmp" id="tier-fill-shared-tmp"></div>
-                            <div class="tier-res" id="tier-res-disk"></div>
-                            <div class="tier-cap-tick" id="tier-cap-disk"></div>
+                        <div class="tier-track-wrap">
+                            <div class="tier-track">
+                                <div class="tier-alloc disk" id="tier-alloc-disk"></div>
+                                <div class="tier-fill disk" id="tier-fill-disk"></div>
+                                <div class="tier-fill-rtl tmp" id="tier-fill-shared-tmp"></div>
+                                <div class="tier-res" id="tier-res-disk"></div>
+                                <div class="tier-cap-tick" id="tier-cap-disk"></div>
+                            </div>
                             <div class="tier-demote-tick" id="tier-demote-disk"></div>
                         </div>
-                        <span class="tier-avail" id="tier-avail-disk">-- free</span>
+                    </div>
+                    <div class="bar-labels-track tier-shared-labels" id="storage-shared-labels" style="display: none;">
+                        <span class="bar-lbl bar-lbl-disk" id="storage-lbl-disk"></span>
+                        <span class="bar-lbl bar-lbl-tmp" id="storage-lbl-tmp"></span>
+                        <span class="bar-lbl bar-lbl-res" id="storage-lbl-res"></span>
                     </div>
                     <div class="tier-row" id="tier-row-tmp">
                         <span class="tier-name" id="tier-lbl-tmp" style="color: var(--teal)"><span class="dot-sm" style="background: var(--teal)"></span>TMP</span>
                         <span class="tier-val" id="tier-val-tmp">0 <span>/ 0 B</span></span>
-                        <div class="tier-track">
-                            <div class="tier-alloc tmp" id="tier-alloc-tmp"></div>
-                            <div class="tier-fill tmp" id="tier-fill-tmp"></div>
-                            <div class="tier-res" id="tier-res-tmp"></div>
+                        <div class="tier-track-wrap">
+                            <div class="tier-track">
+                                <div class="tier-alloc tmp" id="tier-alloc-tmp"></div>
+                                <div class="tier-fill tmp" id="tier-fill-tmp"></div>
+                                <div class="tier-res" id="tier-res-tmp"></div>
+                            </div>
                         </div>
-                        <span class="tier-avail" id="tier-avail-tmp">-- free</span>
                     </div>
-                </div>
-                <div class="kpi-foot" id="storage-shared-foot" style="display: none;">
-                    <span id="storage-shared-sub" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
                 </div>
             </button>
 
@@ -1744,6 +1841,10 @@
                     <span class="bl-item"><span class="bl-sw" style="background: var(--amber)"></span>Wk Retry</span>
                     <span class="bl-item"><span class="bl-sw" style="background: var(--s3-light)"></span>S3 Upload</span>
                     <span class="bl-item"><span class="bl-sw" style="background: var(--s3-dark)"></span>S3 Recompose</span>
+                    <span class="bl-sep" aria-hidden="true"></span>
+                    <span class="bl-item"><span class="bl-dot" style="background: var(--cyan)"></span>Playing</span>
+                    <span class="bl-item"><span class="bl-dot" style="background: var(--amber)"></span>Idle</span>
+                    <span class="bl-item"><span class="bl-dot" style="background: var(--red)"></span>Starving</span>
                 </div>
             </div>
             <div id="streams-container">
@@ -1807,6 +1908,63 @@
             if (el && el.className !== cls) el.className = cls;
         }
 
+        function layoutBarLabels(trackEl, specs, gap = 6) {
+            if (!trackEl) return;
+            for (const s of specs) {
+                if (s.el) s.el.style.display = s.visible ? '' : 'none';
+            }
+            const active = specs.filter(s => s.visible && s.el);
+            if (active.length === 0) return;
+
+            trackEl.classList.remove('stacked-fallback');
+            const trackW = trackEl.clientWidth || 0;
+            let sumW = 0;
+            for (const s of active) {
+                s.w = s.el.offsetWidth || 0;
+                sumW += s.w;
+            }
+            if (trackW <= 0 || sumW > trackW) {
+                trackEl.classList.add('stacked-fallback');
+                for (const s of active) s.el.style.left = '';
+                return;
+            }
+
+            const effGap = active.length <= 1
+                ? 0
+                : Math.min(gap, Math.max(2, Math.floor((trackW - sumW) / (active.length - 1))));
+            if (sumW + effGap * (active.length - 1) > trackW) {
+                trackEl.classList.add('stacked-fallback');
+                for (const s of active) s.el.style.left = '';
+                return;
+            }
+
+            const xs = active.map(s => {
+                let raw;
+                if (s.align === 'right') raw = (s.anchorPct / 100) * trackW - s.w;
+                else if (s.align === 'left') raw = (s.anchorPct / 100) * trackW;
+                else raw = (s.anchorPct / 100) * trackW - s.w / 2;
+                return Math.max(0, Math.min(trackW - s.w, raw));
+            });
+
+            for (let i = 1; i < xs.length; i++) {
+                const minX = xs[i - 1] + active[i - 1].w + effGap;
+                if (xs[i] < minX) xs[i] = minX;
+            }
+            const last = xs.length - 1;
+            if (xs[last] > trackW - active[last].w) {
+                xs[last] = trackW - active[last].w;
+            }
+            for (let i = last - 1; i >= 0; i--) {
+                const maxX = xs[i + 1] - effGap - active[i].w;
+                if (xs[i] > maxX) xs[i] = maxX;
+            }
+            if (xs[0] < 0) xs[0] = 0;
+
+            for (let i = 0; i < active.length; i++) {
+                active[i].el.style.left = `${xs[i].toFixed(1)}px`;
+            }
+        }
+
         function formatBytes(bytes) {
             if (!bytes || bytes <= 0) return '0 B';
             const k = 1024;
@@ -1839,6 +1997,39 @@
             }
             const u = pickUnit(used || 0);
             return { text: `${formatDenom(used, u.div)} ${u.unit} / ∞`, unit: u.unit, div: u.div };
+        }
+
+        function formatWholeBytes(bytes) {
+            if (!bytes || bytes <= 0) return '0 B';
+            const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+            let i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+            let val = Math.round(bytes / Math.pow(1024, i));
+            if (val >= 1024 && i < units.length - 1) {
+                i += 1;
+                val = Math.round(bytes / Math.pow(1024, i));
+            }
+            return `${val} ${units[i]}`;
+        }
+
+        function formatWholeFractionSameUnit(used, limit) {
+            const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+            if (limit > 0) {
+                let i = Math.min(units.length - 1, Math.floor(Math.log(limit) / Math.log(1024)));
+                let div = Math.pow(1024, i);
+                if (Math.round(limit / div) >= 1024 && i < units.length - 1) {
+                    i += 1;
+                    div = Math.pow(1024, i);
+                }
+                const uUsed = Math.round(Math.max(0, used || 0) / div);
+                const uLimit = Math.round(limit / div);
+                const denomDigits = Math.max(1, String(uLimit).length);
+                const maxNumDigits = Math.max(denomDigits, String(uUsed).length);
+                const maxChars = maxNumDigits + 3 + denomDigits + 1 + units[i].length;
+                return { text: `${uUsed} / ${uLimit} ${units[i]}`, maxChars, unit: units[i], div };
+            }
+            const uStr = formatWholeBytes(used || 0);
+            const text = `${uStr} / ∞`;
+            return { text, maxChars: Math.max(9, text.length), unit: pickUnit(used || 0).unit, div: pickUnit(used || 0).div };
         }
 
         function formatCompactBuf(bytes) {
@@ -2016,6 +2207,12 @@
             return '#6ee7b7';
         }
 
+        function workerColorTransparent(status) {
+            if (status === 'stalled') return 'rgba(248, 113, 113, 0)';
+            if (status === 'connecting' || status === 'retrying') return 'rgba(245, 158, 11, 0)';
+            return 'rgba(110, 231, 183, 0)';
+        }
+
         // Render sleek single-track progress bar with leading-edge worker fade & 2-tone S3
         function renderStreamBar(canvas, opts) {
             if (!canvas || !opts) return;
@@ -2123,7 +2320,7 @@
                             const tipStart = Math.max(rStart, rEnd - tipSpan);
                             if (rEnd > tipStart) {
                                 const grad = ctx.createLinearGradient(tipStart, 0, rEnd, 0);
-                                grad.addColorStop(0, 'rgba(0, 0, 0, 0)');
+                                grad.addColorStop(0, workerColorTransparent(wk.status));
                                 grad.addColorStop(1, wCol);
                                 ctx.fillStyle = grad;
                                 ctx.fillRect(tipStart, trackY, rEnd - tipStart, trackHeight);
@@ -2537,14 +2734,15 @@
             setTextIfChanged(ratioBadgeEl, ratioLabel);
             setClassIfChanged(ratioBadgeEl, ratioCls);
 
-            const ratioMainEl = document.getElementById('ratio-main');
-            if (ratioMainEl) {
-                if (dl > 0 || sv > 0) {
-                    const u = pickUnit(Math.max(sv, dl));
-                    ratioMainEl.innerHTML = `${formatDenom(sv, u.div)} <span>/ ${formatDenom(dl, u.div)} ${u.unit}</span>`;
-                } else {
-                    ratioMainEl.innerHTML = `0 <span>/ 0 B</span>`;
-                }
+            const ratioOutEl = document.getElementById('ratio-out');
+            const ratioInEl = document.getElementById('ratio-in');
+            if (ratioOutEl) {
+                setTextIfChanged(ratioOutEl, formatBytes(sv));
+                ratioOutEl.title = `Served Out · ${formatBytes(sv)}`;
+            }
+            if (ratioInEl) {
+                setTextIfChanged(ratioInEl, formatBytes(dl));
+                ratioInEl.title = `Origin In · ${formatBytes(dl)}`;
             }
 
             const totalShare = sDisk + sS3 + dl;
@@ -2558,28 +2756,75 @@
             if (barS3) barS3.style.width = `${s3W.toFixed(1)}%`;
             if (barOrig) barOrig.style.width = `${origW.toFixed(1)}%`;
 
-            let ratioSubText = `Orig ${totalShare > 0 ? 100 : 0}%`;
-            if (st.cache_enabled && st.s3_enabled) {
-                if (totalShare > 0) {
-                    const dP = Math.round((sDisk / totalShare) * 100);
-                    let sP = Math.round((sS3 / totalShare) * 100);
+            let dP = 0, sP = 0, oP = totalShare > 0 ? 100 : 0;
+            if (totalShare > 0) {
+                if (st.cache_enabled && st.s3_enabled) {
+                    dP = Math.round((sDisk / totalShare) * 100);
+                    sP = Math.round((sS3 / totalShare) * 100);
                     if (dP + sP > 100) sP = 100 - dP;
-                    ratioSubText = `Disk ${dP}% • S3 ${sP}% • Orig ${100 - dP - sP}%`;
-                } else {
-                    ratioSubText = 'Disk 0% • S3 0% • Orig 0%';
+                    oP = 100 - dP - sP;
+                } else if (st.cache_enabled) {
+                    dP = Math.min(100, Math.round((sDisk / totalShare) * 100));
+                    oP = 100 - dP;
+                } else if (st.s3_enabled) {
+                    sP = Math.min(100, Math.round((sS3 / totalShare) * 100));
+                    oP = 100 - sP;
                 }
-            } else if (st.cache_enabled) {
-                const dP = totalShare > 0 ? Math.min(100, Math.round((sDisk / totalShare) * 100)) : 0;
-                ratioSubText = `Disk ${dP}% • Orig ${100 - dP}%`;
-            } else if (st.s3_enabled) {
-                const sP = totalShare > 0 ? Math.min(100, Math.round((sS3 / totalShare) * 100)) : 0;
-                ratioSubText = `S3 ${sP}% • Orig ${100 - sP}%`;
             }
-            setTextIfChanged(document.getElementById('ratio-sub'), ratioSubText);
+
+            if (barDisk) barDisk.title = `Served from Disk · ${formatBytes(sDisk)} (${dP}%)`;
+            if (barS3) barS3.title = `Served from S3 · ${formatBytes(sS3)} (${sP}%)`;
+            if (barOrig) barOrig.title = `Fetched from Origin · ${formatBytes(dl)} (${oP}%)`;
+
+            const ratioLblDisk = document.getElementById('ratio-lbl-disk');
+            const ratioLblS3 = document.getElementById('ratio-lbl-s3');
+            const ratioLblOrig = document.getElementById('ratio-lbl-orig');
+            setTextIfChanged(ratioLblDisk, `Disk ${dP}%`);
+            setTextIfChanged(ratioLblS3, `S3 ${sP}%`);
+            setTextIfChanged(ratioLblOrig, `Orig ${oP}%`);
+
+            const ratioLabelsEl = document.getElementById('ratio-labels');
+            const showRatioDisk = Boolean(st.cache_enabled);
+            const showRatioS3 = Boolean(st.s3_enabled);
+            if (totalShare > 0) {
+                layoutBarLabels(ratioLabelsEl, [
+                    { el: ratioLblDisk, visible: showRatioDisk, anchorPct: diskW / 2, align: 'center' },
+                    { el: ratioLblS3, visible: showRatioS3, anchorPct: diskW + s3W / 2, align: 'center' },
+                    { el: ratioLblOrig, visible: true, anchorPct: diskW + s3W + origW / 2, align: 'center' },
+                ], 6);
+            } else {
+                const coldSpecs = [];
+                if (showRatioDisk) coldSpecs.push({ el: ratioLblDisk, visible: true });
+                else if (ratioLblDisk) ratioLblDisk.style.display = 'none';
+                if (showRatioS3) coldSpecs.push({ el: ratioLblS3, visible: true });
+                else if (ratioLblS3) ratioLblS3.style.display = 'none';
+                coldSpecs.push({ el: ratioLblOrig, visible: true });
+                if (coldSpecs.length === 1) {
+                    coldSpecs[0].anchorPct = 0;
+                    coldSpecs[0].align = 'left';
+                } else if (coldSpecs.length === 2) {
+                    coldSpecs[0].anchorPct = 0; coldSpecs[0].align = 'left';
+                    coldSpecs[1].anchorPct = 100; coldSpecs[1].align = 'right';
+                } else {
+                    coldSpecs[0].anchorPct = 0; coldSpecs[0].align = 'left';
+                    coldSpecs[1].anchorPct = 50; coldSpecs[1].align = 'center';
+                    coldSpecs[2].anchorPct = 100; coldSpecs[2].align = 'right';
+                }
+                layoutBarLabels(ratioLabelsEl, coldSpecs, 6);
+            }
 
             // 3. Storage Tiers Box (S3 top -> DISK/NAS middle -> TMP bottom)
             let anyTierDanger = false;
             let anyTierWarn = false;
+            let maxTierValChars = 8;
+            const tierRowsEl = document.getElementById('tier-rows');
+            const applyTierValWidth = () => {
+                if (!tierRowsEl) return;
+                const valW = `${(maxTierValChars + 0.5).toFixed(1)}ch`;
+                if (tierRowsEl.style.getPropertyValue('--tier-val-w') !== valW) {
+                    tierRowsEl.style.setProperty('--tier-val-w', valW);
+                }
+            };
             const sameFS = Boolean(st.cache_enabled && st.same_filesystem);
             const diskLabel = st.cache_is_remote ? 'NAS' : 'DISK';
             const diskLabelTitle = st.cache_is_remote ? 'NAS' : 'Disk';
@@ -2587,7 +2832,7 @@
             const tmpFree = st.tmp_free_bytes || 0;
             const tmpMin = st.tmp_min_free_bytes || 0;
 
-            // S3 tier (top)
+            // S3 tier (top — rotating cache stays purple up to 100%; red only on health/circuit fault)
             const s3Row = document.getElementById('tier-row-s3');
             if (s3Row) {
                 if (st.s3_enabled) {
@@ -2595,12 +2840,11 @@
                     const sUsed = st.s3_used_bytes || 0;
                     const sMax = st.s3_max_bytes || 0;
                     const sPct = sMax > 0 ? Math.min(100, (sUsed / sMax) * 100) : 0;
-                    const sDanger = st.s3_healthy === false || (sMax > 0 && sPct >= 95);
-                    const sWarn = !sDanger && sMax > 0 && sPct >= 80;
+                    const sDanger = st.s3_healthy === false || Boolean(data.s3_circuit_open);
                     if (sDanger) anyTierDanger = true;
-                    else if (sWarn) anyTierWarn = true;
 
-                    const sFrac = formatFractionSameUnit(sUsed, sMax);
+                    const sFrac = formatWholeFractionSameUnit(sUsed, sMax);
+                    maxTierValChars = Math.max(maxTierValChars, sFrac.maxChars);
                     const sValEl = document.getElementById('tier-val-s3');
                     if (sValEl) {
                         const parts = sFrac.text.split(' / ');
@@ -2609,9 +2853,9 @@
                     const sFillEl = document.getElementById('tier-fill-s3');
                     if (sFillEl) {
                         sFillEl.style.width = `${sPct.toFixed(1)}%`;
-                        setClassIfChanged(sFillEl, `tier-fill ${sDanger ? 'danger' : (sWarn ? 'warn' : 's3')}`);
+                        sFillEl.title = `S3 Cache · ${formatBytes(sUsed)}${sMax > 0 ? ` / ${formatBytes(sMax)}` : ''}`;
+                        setClassIfChanged(sFillEl, `tier-fill ${sDanger ? 'danger' : 's3'}`);
                     }
-                    setTextIfChanged(document.getElementById('tier-avail-s3'), sMax > 0 ? `${formatCleanBytes(Math.max(0, sMax - sUsed), sFrac)} free` : '∞ free');
                 } else {
                     s3Row.style.display = 'none';
                 }
@@ -2620,8 +2864,10 @@
             // DISK / NAS tier (middle — combined single bar with TMP when same_filesystem is true)
             const diskRow = document.getElementById('tier-row-disk');
             const sharedTmpFillEl = document.getElementById('tier-fill-shared-tmp');
-            const sharedFootEl = document.getElementById('storage-shared-foot');
-            const sharedSubEl = document.getElementById('storage-shared-sub');
+            const sharedLabelsEl = document.getElementById('storage-shared-labels');
+            const sharedLblDisk = document.getElementById('storage-lbl-disk');
+            const sharedLblTmp = document.getElementById('storage-lbl-tmp');
+            const sharedLblRes = document.getElementById('storage-lbl-res');
             if (diskRow) {
                 if (st.cache_enabled) {
                     diskRow.style.display = '';
@@ -2631,14 +2877,12 @@
                     const dMax = st.cache_max_bytes || 0;
                     const dFree = st.cache_free_bytes || 0;
                     const dMin = st.cache_min_free_bytes || 0;
-                    const dAvail = Math.max(0, dFree - dMin);
                     const dPool = Math.max(0, dUsed + dFree - dMin);
                     const dBound = dMax > 0 && dPool < dMax;
                     const effCap = dMax > 0 ? Math.min(dMax, dPool) : dPool;
-                    const dHeadroom = dMax > 0 ? Math.min(dAvail, Math.max(0, dMax - dUsed)) : dAvail;
-                    const dDanger = st.cache_healthy === false || (dMin > 0 && dFree <= dMin);
-                    const dWarn = !dDanger && (dBound || (dMin > 0 && dAvail < dMin));
-                    const dPress = effCap > 0 ? (dUsed / effCap) * 100 : (dUsed > 0 ? 100 : 0);
+                    // Rotating cache stays emerald under normal LRU/demotion cycling; alert only on health faults, reserve breach, or CACHE_MAX_BYTES > usable disk.
+                    const dDanger = st.cache_healthy === false || Boolean(data.nas_circuit_open) || (dMin > 0 && dFree < dMin);
+                    const dWarn = !dDanger && dBound;
                     if (dDanger) anyTierDanger = true;
                     else if (dWarn) anyTierWarn = true;
 
@@ -2665,42 +2909,49 @@
                         const dAllocW = totalSpan > 0 ? Math.min(100, (effCap / totalSpan) * 100) : 0;
                         const resW = (totalSpan > 0 && tmpMin > 0) ? Math.min(100, (Math.min(tmpMin, totalSpan) / totalSpan) * 100) : 0;
 
-                        const volFrac = formatFractionSameUnit(combinedUsed, usableSpan);
+                        const volFrac = formatWholeFractionSameUnit(combinedUsed, usableSpan);
+                        maxTierValChars = Math.max(maxTierValChars, volFrac.maxChars);
                         if (dValEl) {
                             const parts = volFrac.text.split(' / ');
                             dValEl.innerHTML = parts.length === 2 ? `${escapeHtmlStr(parts[0])} <span>/ ${escapeHtmlStr(parts[1])}</span>` : escapeHtmlStr(volFrac.text);
                         }
                         if (dFillEl) {
                             dFillEl.style.width = `${dFillW.toFixed(1)}%`;
-                            setClassIfChanged(dFillEl, `tier-fill ${dDanger || dPress >= 95 ? 'danger' : (dPress >= 80 ? 'warn' : 'disk')}`);
+                            dFillEl.title = `${diskLabelTitle} Used · ${formatBytes(dUsed)}`;
+                            setClassIfChanged(dFillEl, `tier-fill ${dDanger ? 'danger' : 'disk'}`);
                         }
                         if (dAllocEl) dAllocEl.style.width = `${dAllocW.toFixed(1)}%`;
                         if (dResEl) {
                             dResEl.style.width = resW > 0 ? `${resW.toFixed(1)}%` : '0%';
+                            dResEl.title = tmpMin > 0 ? `TMP Reserve · ${formatBytes(tmpMin)}` : '';
                             setClassIfChanged(dResEl, tmpLowShared ? 'tier-res danger' : 'tier-res');
                         }
+                        const tmpPress = (tmpUsed + volAvail) > 0 ? (tmpUsed / (tmpUsed + volAvail)) * 100 : (tmpUsed > 0 ? 100 : 0);
                         if (sharedTmpFillEl) {
                             if (tmpUsed > 0 && totalSpan > 0) {
                                 const sTmpW = Math.min(100, (tmpUsed / totalSpan) * 100);
                                 const sTmpRight = Math.min(resW, Math.max(0, 100 - dFillW - sTmpW));
-                                const tmpPress = (tmpUsed + volAvail) > 0 ? (tmpUsed / (tmpUsed + volAvail)) * 100 : 100;
                                 sharedTmpFillEl.style.display = 'block';
                                 sharedTmpFillEl.style.right = `${sTmpRight.toFixed(1)}%`;
                                 sharedTmpFillEl.style.width = `${sTmpW.toFixed(1)}%`;
+                                sharedTmpFillEl.title = `TMP Scratch · ${formatBytes(tmpUsed)}`;
                                 setClassIfChanged(sharedTmpFillEl, `tier-fill-rtl ${tmpLowShared || tmpPress >= 90 ? 'danger' : (tmpTightShared || tmpPress >= 75 ? 'warn' : 'tmp')}`);
                             } else {
                                 sharedTmpFillEl.style.display = 'none';
                                 sharedTmpFillEl.style.width = '0%';
+                                sharedTmpFillEl.title = '';
                             }
                         }
                         if (dCapEl) {
                             if (totalSpan > 0 && (dMax > 0 || dMin > 0)) {
                                 const cPos = Math.min(100, (effCap / totalSpan) * 100);
                                 dCapEl.style.display = 'block';
-                                dCapEl.style.left = cPos >= 99.5 ? 'calc(100% - 1.5px)' : `${cPos.toFixed(1)}%`;
-                                setClassIfChanged(dCapEl, (dDanger || dBound || dUsed > effCap) ? 'tier-cap-tick danger' : 'tier-cap-tick');
+                                dCapEl.style.left = cPos >= 99.5 ? 'calc(100% - 2px)' : `${cPos.toFixed(1)}%`;
+                                dCapEl.title = `${diskLabelTitle} Effective Max · ${formatBytes(effCap)}${dMax > 0 ? ` (Configured ${formatBytes(dMax)})` : ''}`;
+                                setClassIfChanged(dCapEl, (dDanger || dUsed > effCap) ? 'tier-cap-tick danger' : (dBound ? 'tier-cap-tick warn' : 'tier-cap-tick'));
                             } else {
                                 dCapEl.style.display = 'none';
+                                dCapEl.title = '';
                             }
                         }
                         if (dDemoteEl) {
@@ -2708,54 +2959,72 @@
                                 const demotePos = Math.min(100, ((effCap * (demotePct / 100)) / totalSpan) * 100);
                                 dDemoteEl.style.display = 'block';
                                 dDemoteEl.style.left = demotePos >= 99.5 ? 'calc(100% - 2px)' : `${demotePos.toFixed(1)}%`;
+                                dDemoteEl.title = `S3 Demote Threshold · ${demotePct}% (${formatBytes(effCap * (demotePct / 100))})`;
                             } else {
                                 dDemoteEl.style.display = 'none';
+                                dDemoteEl.title = '';
                             }
                         }
-                        setTextIfChanged(document.getElementById('tier-avail-disk'), `${formatCleanBytes(volAvail, volFrac)} free`);
 
-                        if (sharedFootEl && sharedSubEl) {
-                            sharedFootEl.style.display = '';
-                            const diskCapText = formatFractionSameUnit(dUsed, effCap).text;
-                            const tmpUsedText = tmpUsed > 0 ? formatBytes(tmpUsed) : '0 B';
-                            const footParts = [`${diskLabelTitle} ${diskCapText}`, `Tmp ${tmpUsedText}`];
-                            if (tmpMin > 0) footParts.push(`Res ${formatCleanBytes(tmpMin)}`);
-                            setTextIfChanged(sharedSubEl, footParts.join(' • '));
+                        applyTierValWidth();
+                        if (sharedLabelsEl) {
+                            sharedLabelsEl.style.display = '';
+                            const diskStr = `${diskLabelTitle} ${formatWholeBytes(dUsed)}`;
+                            const tmpStr = `Tmp ${formatWholeBytes(tmpUsed)}`;
+                            const resStr = tmpMin > 0 ? `Res ${formatWholeBytes(tmpMin)}` : '';
+                            setTextIfChanged(sharedLblDisk, diskStr);
+                            setClassIfChanged(sharedLblDisk, `bar-lbl ${dDanger ? 'bar-lbl-danger' : 'bar-lbl-disk'}`);
+                            setTextIfChanged(sharedLblTmp, tmpStr);
+                            setClassIfChanged(sharedLblTmp, `bar-lbl ${tmpLowShared || tmpPress >= 90 ? 'bar-lbl-danger' : (tmpTightShared || tmpPress >= 75 ? 'bar-lbl-warn' : 'bar-lbl-tmp')}`);
+                            setTextIfChanged(sharedLblRes, resStr);
+                            setClassIfChanged(sharedLblRes, `bar-lbl ${tmpLowShared ? 'bar-lbl-danger' : 'bar-lbl-res'}`);
+
+                            layoutBarLabels(sharedLabelsEl, [
+                                { el: sharedLblDisk, visible: true, anchorPct: dFillW / 2, align: 'center' },
+                                { el: sharedLblTmp, visible: true, anchorPct: Math.max(0, 100 - resW), align: 'right' },
+                                { el: sharedLblRes, visible: tmpMin > 0, anchorPct: 100, align: 'right' },
+                            ], 6);
                         }
                     } else {
                         if (sharedTmpFillEl) {
                             sharedTmpFillEl.style.display = 'none';
                             sharedTmpFillEl.style.width = '0%';
+                            sharedTmpFillEl.title = '';
                         }
-                        if (sharedFootEl) sharedFootEl.style.display = 'none';
+                        if (sharedLabelsEl) sharedLabelsEl.style.display = 'none';
 
                         const dSpan = dUsed + dFree;
                         const dFillW = dSpan > 0 ? Math.min(100, (dUsed / dSpan) * 100) : 0;
                         const dAllocW = dSpan > 0 ? Math.min(100, (effCap / dSpan) * 100) : 0;
                         const dResW = (dSpan > 0 && dMin > 0) ? Math.min(100, (Math.min(dMin, dSpan) / dSpan) * 100) : 0;
 
-                        const dFrac = formatFractionSameUnit(dUsed, effCap);
+                        const dFrac = formatWholeFractionSameUnit(dUsed, effCap);
+                        maxTierValChars = Math.max(maxTierValChars, dFrac.maxChars);
                         if (dValEl) {
                             const parts = dFrac.text.split(' / ');
                             dValEl.innerHTML = parts.length === 2 ? `${escapeHtmlStr(parts[0])} <span>/ ${escapeHtmlStr(parts[1])}</span>` : escapeHtmlStr(dFrac.text);
                         }
                         if (dFillEl) {
                             dFillEl.style.width = `${dFillW.toFixed(1)}%`;
-                            setClassIfChanged(dFillEl, `tier-fill ${dDanger || dPress >= 95 ? 'danger' : (dPress >= 80 ? 'warn' : 'disk')}`);
+                            dFillEl.title = `${diskLabelTitle} Used · ${formatBytes(dUsed)}`;
+                            setClassIfChanged(dFillEl, `tier-fill ${dDanger ? 'danger' : 'disk'}`);
                         }
                         if (dAllocEl) dAllocEl.style.width = `${dAllocW.toFixed(1)}%`;
                         if (dResEl) {
                             dResEl.style.width = dResW > 0 ? `${dResW.toFixed(1)}%` : '0%';
-                            setClassIfChanged(dResEl, (dDanger || dBound) ? 'tier-res danger' : 'tier-res');
+                            dResEl.title = dMin > 0 ? `${diskLabelTitle} Reserve · ${formatBytes(dMin)}` : '';
+                            setClassIfChanged(dResEl, dDanger ? 'tier-res danger' : 'tier-res');
                         }
                         if (dCapEl) {
                             if (dMax > 0 && dSpan > 0) {
-                                const cPos = Math.min(100, (dMax / dSpan) * 100);
+                                const cPos = Math.min(100, (effCap / dSpan) * 100);
                                 dCapEl.style.display = 'block';
-                                dCapEl.style.left = cPos >= 99.5 ? 'calc(100% - 1.5px)' : `${cPos.toFixed(1)}%`;
-                                setClassIfChanged(dCapEl, dBound ? 'tier-cap-tick danger' : 'tier-cap-tick');
+                                dCapEl.style.left = cPos >= 99.5 ? 'calc(100% - 2px)' : `${cPos.toFixed(1)}%`;
+                                dCapEl.title = `${diskLabelTitle} Effective Max · ${formatBytes(effCap)} (Configured ${formatBytes(dMax)})`;
+                                setClassIfChanged(dCapEl, (dDanger || dUsed > effCap) ? 'tier-cap-tick danger' : (dBound ? 'tier-cap-tick warn' : 'tier-cap-tick'));
                             } else {
                                 dCapEl.style.display = 'none';
+                                dCapEl.title = '';
                             }
                         }
                         if (dDemoteEl) {
@@ -2763,19 +3032,21 @@
                                 const demotePos = Math.min(100, ((effCap * (demotePct / 100)) / dSpan) * 100);
                                 dDemoteEl.style.display = 'block';
                                 dDemoteEl.style.left = demotePos >= 99.5 ? 'calc(100% - 2px)' : `${demotePos.toFixed(1)}%`;
+                                dDemoteEl.title = `S3 Demote Threshold · ${demotePct}% (${formatBytes(effCap * (demotePct / 100))})`;
                             } else {
                                 dDemoteEl.style.display = 'none';
+                                dDemoteEl.title = '';
                             }
                         }
-                        setTextIfChanged(document.getElementById('tier-avail-disk'), `${formatCleanBytes(dHeadroom, dFrac)} free`);
                     }
                 } else {
                     diskRow.style.display = 'none';
                     if (sharedTmpFillEl) {
                         sharedTmpFillEl.style.display = 'none';
                         sharedTmpFillEl.style.width = '0%';
+                        sharedTmpFillEl.title = '';
                     }
-                    if (sharedFootEl) sharedFootEl.style.display = 'none';
+                    if (sharedLabelsEl) sharedLabelsEl.style.display = 'none';
                 }
             }
 
@@ -2800,7 +3071,8 @@
                     const tmpResW = (tmpTotal > 0 && tmpMin > 0) ? Math.min(100, (Math.min(tmpMin, tmpTotal) / tmpTotal) * 100) : 0;
                     const tmpPress = tmpPool > 0 ? (tmpUsed / tmpPool) * 100 : (tmpUsed > 0 ? 100 : 0);
 
-                    const tmpFrac = formatFractionSameUnit(tmpUsed, tmpPool);
+                    const tmpFrac = formatWholeFractionSameUnit(tmpUsed, tmpPool);
+                    maxTierValChars = Math.max(maxTierValChars, tmpFrac.maxChars);
                     const tmpValEl = document.getElementById('tier-val-tmp');
                     if (tmpValEl) {
                         const parts = tmpFrac.text.split(' / ');
@@ -2809,6 +3081,7 @@
                     const tmpFillEl = document.getElementById('tier-fill-tmp');
                     if (tmpFillEl) {
                         tmpFillEl.style.width = `${tmpFillW.toFixed(1)}%`;
+                        tmpFillEl.title = `TMP Scratch · ${formatBytes(tmpUsed)}`;
                         setClassIfChanged(tmpFillEl, `tier-fill ${tmpLow || tmpPress >= 90 ? 'danger' : (tmpTight || tmpPress >= 75 ? 'warn' : 'tmp')}`);
                     }
                     const tmpAllocEl = document.getElementById('tier-alloc-tmp');
@@ -2816,11 +3089,12 @@
                     const tmpResEl = document.getElementById('tier-res-tmp');
                     if (tmpResEl) {
                         tmpResEl.style.width = tmpResW > 0 ? `${tmpResW.toFixed(1)}%` : '0%';
+                        tmpResEl.title = tmpMin > 0 ? `TMP Reserve · ${formatBytes(tmpMin)}` : '';
                         setClassIfChanged(tmpResEl, tmpLow ? 'tier-res danger' : 'tier-res');
                     }
-                    setTextIfChanged(document.getElementById('tier-avail-tmp'), `${formatCleanBytes(tmpAvail, tmpFrac)} free`);
                 }
             }
+            applyTierValWidth();
 
             const storageCard = document.getElementById('card-storage');
             if (storageCard) {
@@ -4123,9 +4397,12 @@
         window.addEventListener('resize', () => {
             clearTimeout(resizeTimer);
             resizeTimer = setTimeout(() => {
-                if (latestServerState && (latestServerState.active_downloads || latestServerState.active_connections)) {
+                if (latestServerState) {
                     const part = partitionDashboardData(latestServerState);
-                    updateStreamsListDOM(latestServerState, part);
+                    updateTelemetryStrip(latestServerState, part);
+                    if (latestServerState.active_downloads || latestServerState.active_connections) {
+                        updateStreamsListDOM(latestServerState, part);
+                    }
                 }
             }, 90);
         });
