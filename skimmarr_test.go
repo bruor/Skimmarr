@@ -4344,9 +4344,10 @@ func TestLiveReaderDeadZoneZeroFill(t *testing.T) {
 }
 
 func TestExponentialDeadZoneProbe(t *testing.T) {
+	_ = getDeadZoneTelemetry().Reset()
 	// Corrupt sector from byte 0 to byte 300,000.
 	// First probe at +256KB (262,144) will fail (HTTP 500).
-	// Second probe at +1MB (1,048,576) will succeed (HTTP 206).
+	// Second probe at +1MB (1,048,576) will succeed (HTTP 206), then binary-search refines <= 512KB.
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rangeHeader := r.Header.Get("Range")
 		var start, end int64
@@ -4372,9 +4373,19 @@ func TestExponentialDeadZoneProbe(t *testing.T) {
 		t.Fatalf("Expected probe to find readable offset, got error: %v", err)
 	}
 
-	// +1MB hop from 0 is 1048576
-	if readableOffset != 1024*1024 {
-		t.Fatalf("Expected readable offset at +1MB (%d), got %d", 1024*1024, readableOffset)
+	if readableOffset < 300000 || readableOffset > 512*1024 {
+		t.Fatalf("Expected binary-search refined offset in [300000, %d], got %d", 512*1024, readableOffset)
+	}
+
+	snap := getDeadZoneTelemetry().Snapshot()
+	if snap.Overall.ProbesFound != 1 {
+		t.Fatalf("Expected ProbesFound=1, got %d", snap.Overall.ProbesFound)
+	}
+	if snap.Overall.CoarseHopHits["256KB-1MB"] != 1 {
+		t.Fatalf("Expected coarse hop hit in 256KB-1MB bucket, got %+v", snap.Overall.CoarseHopHits)
+	}
+	if snap.Overall.BytesSavedByRefinement <= 0 {
+		t.Fatalf("Expected positive BytesSavedByRefinement, got %d", snap.Overall.BytesSavedByRefinement)
 	}
 }
 

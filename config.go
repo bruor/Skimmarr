@@ -36,6 +36,7 @@ type Config struct {
 	MaxUpstreamRetries            int
 	StarvationStallTimeout        time.Duration
 	StallTeardownCooldown         time.Duration
+	StallAbandonTimeout           time.Duration
 	LogVerbose                    bool
 	WritebackBufferSize           int64
 	StorageBackend                string
@@ -339,26 +340,50 @@ func (c *Config) GetMaxUpstreamRetries() int {
 	return c.MaxUpstreamRetries
 }
 
-func (c *Config) GetStarvationStallTimeout() time.Duration {
+func (c *Config) GetUpstreamStallTimeout() time.Duration {
 	if c == nil {
-		return 35 * time.Second
+		return 10 * time.Second
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if c.StarvationStallTimeout <= 0 {
-		return 35 * time.Second
+		return 10 * time.Second
 	}
 	return c.StarvationStallTimeout
 }
 
+func (c *Config) GetStarvationStallTimeout() time.Duration {
+	return c.GetUpstreamStallTimeout()
+}
+
+func (c *Config) GetProactiveStallTimeout() time.Duration {
+	return 2 * c.GetUpstreamStallTimeout()
+}
+
+func (c *Config) GetPrehydrateStallTimeout() time.Duration {
+	return 3 * c.GetUpstreamStallTimeout()
+}
+
+func (c *Config) GetStallAbandonTimeout() time.Duration {
+	if c == nil {
+		return 5 * time.Minute
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.StallAbandonTimeout <= 0 {
+		return 5 * time.Minute
+	}
+	return c.StallAbandonTimeout
+}
+
 func (c *Config) GetStallTeardownCooldown() time.Duration {
 	if c == nil {
-		return 5 * time.Second
+		return 2 * time.Second
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if c.StallTeardownCooldown <= 0 {
-		return 5 * time.Second
+		return 2 * time.Second
 	}
 	return c.StallTeardownCooldown
 }
@@ -962,7 +987,7 @@ func (c *Config) SetMaxProbeBuffers(val int) {
 
 func (c *Config) GetLiveSessionGrace() time.Duration {
 	if c == nil {
-		return 5 * time.Minute
+		return 2 * time.Minute
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -1029,6 +1054,13 @@ func parseConfigFromEnv() *Config {
 		maxUpstreamConns = 0
 	}
 
+	upstreamStallTimeout := 10 * time.Second
+	if rawStall, ok := os.LookupEnv("UPSTREAM_STALL_TIMEOUT"); ok && strings.TrimSpace(rawStall) != "" {
+		upstreamStallTimeout = getEnvDuration("UPSTREAM_STALL_TIMEOUT", 10*time.Second)
+	} else if rawLegacy, ok := os.LookupEnv("STARVATION_STALL_TIMEOUT"); ok && strings.TrimSpace(rawLegacy) != "" {
+		upstreamStallTimeout = getEnvDuration("STARVATION_STALL_TIMEOUT", 10*time.Second)
+	}
+
 	cfg := &Config{
 		Port:                    getEnv("PORT", ":8080"),
 		CacheDir:                getEnv("CACHE_DIR", "./cache/files"),
@@ -1050,8 +1082,9 @@ func parseConfigFromEnv() *Config {
 		UpstreamUserAgent:       getEnv("UPSTREAM_USER_AGENT", "VLC/3.0.20 LibVLC/3.0.20"),
 		UpstreamUserAgentMode:   getEnv("UPSTREAM_USER_AGENT_MODE", "smart"),
 		MaxUpstreamRetries:      getEnvInt("MAX_UPSTREAM_RETRIES", 0),
-		StarvationStallTimeout:  getEnvDuration("STARVATION_STALL_TIMEOUT", 35*time.Second),
-		StallTeardownCooldown:   getEnvDuration("STALL_TEARDOWN_COOLDOWN", 5*time.Second),
+		StarvationStallTimeout:  upstreamStallTimeout,
+		StallTeardownCooldown:   getEnvDuration("STALL_TEARDOWN_COOLDOWN", 2*time.Second),
+		StallAbandonTimeout:     getEnvDuration("STALL_ABANDON_TIMEOUT", 5*time.Minute),
 		LogVerbose:              getEnvBool("LOG_VERBOSE", false),
 		WritebackBufferSize:     getEnvSize("WRITEBACK_BUFFER_SIZE", 64*1024*1024), // 64MB
 		StorageBackend:          getEnv("STORAGE_BACKEND", "disk"),
@@ -1094,7 +1127,7 @@ func parseConfigFromEnv() *Config {
 		EnableEpisodePrehydration:     getEnvBool("ENABLE_EPISODE_PREHYDRATION", true),
 		MinReadThresholdBytes:         getEnvSize("MIN_READ_THRESHOLD_BYTES", 5*1024*1024), // 5MB
 		MaxProbeBuffers:               getEnvInt("MAX_PROBE_BUFFERS", 128),
-		LiveSessionGrace:              getEnvDuration("LIVE_SESSION_GRACE", 5*time.Minute),
+		LiveSessionGrace:              getEnvDuration("LIVE_SESSION_GRACE", 2*time.Minute),
 		LogMaxBytes:                   getEnvSize("LOG_MAX_BYTES", 10*1024*1024), // 10MB
 	}
 
@@ -1213,7 +1246,7 @@ func LoadConfig() {
 	GlobalConfig = cfg
 	s3Cfg := cfg.GetS3Config()
 	_, s3Ahead, s3Lookback, s3BufMax := effectiveS3ReadBufferConfig(s3Cfg)
-	log.Printf("[Config] Loaded configuration: Port=%s, CacheDir=%s, TmpDir=%s, StateDir=%s, StorageBackend=%s (Effective=%s), NASSequentialStage=%s, HybridDemoteThreshold=%d%%, HybridEagerS3Backup=%v, DispatcharrURL=%s, MaxCache=%dGB, CacheMaxItemPct=%d%%, CacheMinDiskFree=%dGB, TmpFileMax=%dMB, TmpMinDiskFree=%dMB, CacheMaxIdleAge=%s, CacheEvictInterval=%s, S3MaxBytes=%s, S3ReadBuffer=%dMB (Ahead=%dMB, Lookback=%dMB, GlobalCap=%s), S3UploadConcurrency=%d, S3RecomposeConcurrency=%d, UpstreamReadTimeout=%s, MaxUpstreamRetries=%d, MaxUpstreamWorkers=%d, MaxUpstreamConns=%d, PrehydrateReservation=%d (explicit=%v), EnableTailPrefetch=%v, ClientHydrationWait=%s, ProbeFailureCooldown=%s, ProbeTransientCooldown=%s, SchedulerMinTime=%s, UpstreamUserAgent=%q, UpstreamUserAgentMode=%s, MinReadThreshold=%dMB, MaxProbeBuffers=%d, LiveSessionGrace=%s, LogMaxBytes=%s",
+	log.Printf("[Config] Loaded configuration: Port=%s, CacheDir=%s, TmpDir=%s, StateDir=%s, StorageBackend=%s (Effective=%s), NASSequentialStage=%s, HybridDemoteThreshold=%d%%, HybridEagerS3Backup=%v, DispatcharrURL=%s, MaxCache=%dGB, CacheMaxItemPct=%d%%, CacheMinDiskFree=%dGB, TmpFileMax=%dMB, TmpMinDiskFree=%dMB, CacheMaxIdleAge=%s, CacheEvictInterval=%s, S3MaxBytes=%s, S3ReadBuffer=%dMB (Ahead=%dMB, Lookback=%dMB, GlobalCap=%s), S3UploadConcurrency=%d, S3RecomposeConcurrency=%d, UpstreamReadTimeout=%s, MaxUpstreamRetries=%d, UpstreamStallTimeout=%s, StallTeardownCooldown=%s, StallAbandonTimeout=%s, MaxUpstreamWorkers=%d, MaxUpstreamConns=%d, PrehydrateReservation=%d (explicit=%v), EnableTailPrefetch=%v, ClientHydrationWait=%s, ProbeFailureCooldown=%s, ProbeTransientCooldown=%s, SchedulerMinTime=%s, UpstreamUserAgent=%q, UpstreamUserAgentMode=%s, MinReadThreshold=%dMB, MaxProbeBuffers=%d, LiveSessionGrace=%s, LogMaxBytes=%s",
 		cfg.Port,
 		cfg.CacheDir,
 		cfg.TmpDir,
@@ -1240,6 +1273,9 @@ func LoadConfig() {
 		s3Cfg.RecomposeConcurrency,
 		cfg.UpstreamReadTimeout,
 		cfg.MaxUpstreamRetries,
+		cfg.GetUpstreamStallTimeout(),
+		cfg.GetStallTeardownCooldown(),
+		cfg.GetStallAbandonTimeout(),
 		cfg.MaxUpstreamWorkers,
 		cfg.GetMaxUpstreamConnections(),
 		cfg.GetPrehydrateCapacityReservation(),

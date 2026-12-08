@@ -68,8 +68,9 @@ services:
       # - ENABLE_TAIL_PREFETCH=false # Speculatively spawn a parallel worker for MP4 moov / MKV Cues tail when MAX_UPSTREAM_WORKERS >= 2
       # - MAX_UPSTREAM_RETRIES=0 # 0 = unlimited retries; set e.g. 8 to cap
       # - UPSTREAM_READ_TIMEOUT=0s # 0s = unlimited; set e.g. 30s or 90s to bound stalled reads
-      # - STARVATION_STALL_TIMEOUT=35s
-      # - STALL_TEARDOWN_COOLDOWN=5s
+      # - UPSTREAM_STALL_TIMEOUT=10s # 1x urgent (at edge), 2x proactive (buffered), 3x prehydration (legacy alias: STARVATION_STALL_TIMEOUT)
+      # - STALL_TEARDOWN_COOLDOWN=2s
+      # - STALL_ABANDON_TIMEOUT=5m # Overall 0-progress abandonment timeout after live/grace ends
       - CLIENT_HYDRATION_WAIT=2s
       - SCHEDULER_MIN_TIME=2s
 
@@ -89,4 +90,4 @@ services:
       # - PREHYDRATE_CAPACITY_RESERVATION=1
       # - PREHYDRATE_YIELD_BACKOFF=30s
       # - EVICT_YIELDED_PARTS=false
-      # - LIVE_SESSION_GRACE=5m # Hold live hydration priority for bursty/paused sessions before downshifting to prehydration; 0s disables
+      # - LIVE_SESSION_GRACE=2m # Hold live hydration priority for bursty/paused sessions before downshifting to prehydration; 0s disables

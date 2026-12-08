@@ -1851,7 +1851,8 @@
                 <div class="bar-legend">
                     <span class="bl-item"><span class="bl-sw" style="background: var(--cyan)"></span>TMP</span>
                     <span class="bl-item"><span class="bl-sw" style="background: var(--emerald)"></span>Disk / Wk OK</span>
-                    <span class="bl-item"><span class="bl-sw" style="background: var(--amber)"></span>Wk Retry</span>
+                    <span class="bl-item"><span class="bl-sw" style="background: var(--amber)"></span>Wk Retry / Gap</span>
+                    <span class="bl-item"><span class="bl-sw" style="background: var(--red)"></span>Zero-Fill Gap</span>
                     <span class="bl-item"><span class="bl-sw" style="background: var(--s3-light)"></span>S3 Upload</span>
                     <span class="bl-item"><span class="bl-sw" style="background: var(--s3-dark)"></span>S3 Recompose</span>
                     <span class="bl-sep" aria-hidden="true"></span>
@@ -2307,6 +2308,35 @@
                         const sx = (sr[0] / total) * displayWidth;
                         const ex = (sr[1] / total) * displayWidth;
                         ctx.fillRect(sx, trackY, Math.max(1.5, ex - sx), trackHeight);
+                    }
+                }
+
+                // 2b. Tracked stalled/quarantined/zero-fill gaps awaiting backfill
+                if (!isTransfer && file.gaps && file.gaps.length > 0) {
+                    for (let i = 0; i < file.gaps.length; i++) {
+                        const g = file.gaps[i];
+                        const sx = Math.max(0, (g.start / total) * displayWidth);
+                        const ex = Math.min(displayWidth, (g.end / total) * displayWidth);
+                        const gw = Math.max(2.5, ex - sx);
+                        const drawX = Math.min(Math.max(0, displayWidth - gw), sx);
+                        const isDead = g.status === 'dead';
+
+                        ctx.fillStyle = isDead ? 'rgba(248, 113, 113, 0.88)' : 'rgba(245, 158, 11, 0.80)';
+                        ctx.fillRect(drawX, trackY, gw, trackHeight);
+
+                        ctx.save();
+                        ctx.beginPath();
+                        ctx.rect(drawX, trackY, gw, trackHeight);
+                        ctx.clip();
+                        ctx.strokeStyle = 'rgba(9, 12, 18, 0.45)';
+                        ctx.lineWidth = 1;
+                        for (let hx = drawX - trackHeight; hx < drawX + gw + trackHeight; hx += 4) {
+                            ctx.beginPath();
+                            ctx.moveTo(hx, trackY + trackHeight);
+                            ctx.lineTo(hx + trackHeight, trackY);
+                            ctx.stroke();
+                        }
+                        ctx.restore();
                     }
                 }
 
@@ -3976,6 +4006,25 @@
                     `;
                 }
 
+                let gapsHtml = '';
+                if (file && file.gaps && file.gaps.length > 0) {
+                    gapsHtml = `
+                        <div>
+                            <div class="sec-lbl">Tracked Gaps (${file.gaps.length})</div>
+                            <div class="wk-table">
+                                ${file.gaps.map((g, idx) => {
+                                    const isDead = g.status === 'dead';
+                                    const gCls = isDead ? 'pill-red' : 'pill-amber';
+                                    const gLbl = isDead ? 'ZERO-FILL' : 'RETRYING';
+                                    const spanBytes = Math.max(0, (g.end || 0) - (g.start || 0));
+                                    const retryStr = g.retry_in_sec > 0 ? `retry ${g.retry_in_sec}s` : 'due now';
+                                    return `<div class="wk-row"><span style="font-weight:700;color:${isDead ? 'var(--red)' : 'var(--amber)'}">G${idx + 1}</span><span class="pill ${gCls}" style="justify-content:center;">${gLbl}</span><span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${formatBytes(g.start)} → ${formatBytes(g.end)} (${formatBytes(spanBytes)})</span><span style="text-align:right;color:var(--muted);">#${g.attempts || 1} · ${retryStr}</span></div>`;
+                                }).join('')}
+                            </div>
+                        </div>
+                    `;
+                }
+
                 let viewersHtml = '';
                 if (attached.length > 0) {
                     viewersHtml = `
@@ -4020,6 +4069,7 @@
                     </div>
                     ${telemetryGrid}
                     ${workersHtml}
+                    ${gapsHtml}
                     ${viewersHtml}
                     ${nextUrlsHtml}
                     <div>

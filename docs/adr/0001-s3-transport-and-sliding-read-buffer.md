@@ -32,7 +32,7 @@ Unify all three S3 read paths (`s3ReadSeeker`, `s3ChunkReadSeeker`, and `CacheRe
   - Bounded/metadata probes (`HEAD` or `<= 256 KB`) bypass head registration and free immediately on `Close()`.
   - Active heads (`activeConns > 0`) are never hijacked. On reconnect, only idle heads (`activeConns == 0`) covering `startOffset` or within `[playhead - lookbackBytes, playhead + 16MB]` reattach—protecting multi-head Emby and shared-WAN IPTVDeck viewers on distant timestamps from colliding.
   - Overlapping skip-backs or same-timestamp multi-viewer opens shallow-share immutable completed spans via refcounting (`refCount`), avoiding duplicate S3 fetches and duplicate RAM.
-  - Disconnecting pauses prefetch immediately. Only heads that served at least `MIN_READ_THRESHOLD_BYTES` (`5 MB`) enter `LIVE_SESSION_GRACE` (`5m` default, `120s` fallback when `0s`); sub-threshold forward scrub hops free immediately.
+  - Disconnecting pauses prefetch immediately. Only heads that served at least `MIN_READ_THRESHOLD_BYTES` (`5 MB`) enter `LIVE_SESSION_GRACE` (`2m` default, `120s` fallback when `0s`); sub-threshold forward scrub hops free immediately.
   - Under `S3_READ_BUFFER_MAX_BYTES`, idle grace heads evict oldest-idle first before trimming lookback from active heads.
 
 ### 3. `NASStagingTarget` File Descriptor Reuse (`nas_staging_target.go`)

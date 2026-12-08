@@ -483,6 +483,7 @@ type dashboardFile struct {
 	LiveHoldRemainingSec int                  `json:"live_hold_remaining_sec,omitempty"`
 	TransferKind         string               `json:"transfer_kind,omitempty"`
 	Workers              []dashboardWorker    `json:"workers,omitempty"`
+	Gaps                 []DashboardGap       `json:"gaps,omitempty"`
 }
 
 type dashboardProbeBuffer struct {
@@ -668,9 +669,9 @@ func collectDashboardSnapshot() dashboardSnapshot {
 	var tmpObjects int
 	var inFlightDiskBytes int64
 	var unsyncedDL, unsyncedSV, unsyncedSVDisk, unsyncedSVS3 int64
-	stallTimeout := 35 * time.Second
+	stallTimeout := 10 * time.Second
 	if GlobalConfig != nil {
-		stallTimeout = GlobalConfig.GetStarvationStallTimeout()
+		stallTimeout = GlobalConfig.GetUpstreamStallTimeout()
 	}
 	for _, fileState := range files {
 		fileDL, fileSV := fileState.UnsyncedTransferBytes()
@@ -909,6 +910,8 @@ func collectDashboardSnapshot() dashboardSnapshot {
 			}
 		}
 
+		gaps := fileState.Gaps.Snapshot(time.Now())
+
 		seenActiveKeys[k] = true
 		fileTitle, fileMediaType := resolveMetadataForDashboard(fileState.URL, &missingMetaURLs)
 		activeFiles = append(activeFiles, dashboardFile{
@@ -950,6 +953,7 @@ func collectDashboardSnapshot() dashboardSnapshot {
 			DiskWrittenBytes:     diskWrittenBytes,
 			LiveHoldRemainingSec: liveHoldRemainingSec,
 			Workers:              workerInfos,
+			Gaps:                 gaps,
 		})
 		fileState.Lock.Unlock()
 	}

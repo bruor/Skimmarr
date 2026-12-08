@@ -419,14 +419,19 @@ func TestPhase2HybridAdmissionBypassAndSingleStatHIT(t *testing.T) {
 	}
 
 	// Warm L1 HIT on small.mp4 => 0 S3 HEAD calls, active session CacheSource == "disk"
+	// Use a deterministic mid-file Range (64KB > MinReadThresholdBytes=1KB, < 120KB TotalSize)
+	// so the session graduates without hitting EOF and remains in grace deterministically.
 	headCount.Store(0)
-	hitSmallResp, err := http.Get(proxySrv.URL + "/stream?url=" + url.QueryEscape(upstream.URL+"/small.mp4"))
+	hitSmallReq1, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/stream?url="+url.QueryEscape(upstream.URL+"/small.mp4"), nil)
+	hitSmallReq1.Header.Set("Range", "bytes=0-65535")
+	hitSmallResp1, err := http.DefaultClient.Do(hitSmallReq1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	oneByte := make([]byte, 1)
-	if _, rerr := io.ReadFull(hitSmallResp.Body, oneByte); rerr != nil {
-		t.Fatal(rerr)
+	smallPart1, _ := io.ReadAll(hitSmallResp1.Body)
+	_ = hitSmallResp1.Body.Close()
+	if hitSmallResp1.StatusCode != http.StatusPartialContent || hitSmallResp1.Header.Get("X-Cache") != "HIT" || !bytes.Equal(smallPart1, smallData[:65536]) {
+		t.Fatalf("small.mp4 HIT part1 mismatch: status=%d X-Cache=%q len=%d", hitSmallResp1.StatusCode, hitSmallResp1.Header.Get("X-Cache"), len(smallPart1))
 	}
 	var diskSourceSeen string
 	for _, s := range GlobalRegistry.GetActiveSessions() {
@@ -434,13 +439,23 @@ func TestPhase2HybridAdmissionBypassAndSingleStatHIT(t *testing.T) {
 			diskSourceSeen = s.CacheSource
 		}
 	}
-	restSmall, _ := io.ReadAll(hitSmallResp.Body)
-	_ = hitSmallResp.Body.Close()
-	if hitSmallResp.Header.Get("X-Cache") != "HIT" || !bytes.Equal(append(oneByte, restSmall...), smallData) {
-		t.Fatalf("small.mp4 HIT mismatch: X-Cache=%q", hitSmallResp.Header.Get("X-Cache"))
-	}
 	if diskSourceSeen != string(TierDisk) {
 		t.Errorf("Expected L1 HIT CacheSource='disk', got %q", diskSourceSeen)
+	}
+	if headCount.Load() != 0 {
+		t.Errorf("Expected 0 S3 HEAD calls on warm L1 HIT part1, got %d", headCount.Load())
+	}
+
+	hitSmallReq2, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/stream?url="+url.QueryEscape(upstream.URL+"/small.mp4"), nil)
+	hitSmallReq2.Header.Set("Range", "bytes=65536-")
+	hitSmallResp2, err := http.DefaultClient.Do(hitSmallReq2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	smallPart2, _ := io.ReadAll(hitSmallResp2.Body)
+	_ = hitSmallResp2.Body.Close()
+	if hitSmallResp2.StatusCode != http.StatusPartialContent || hitSmallResp2.Header.Get("X-Cache") != "HIT" || !bytes.Equal(smallPart2, smallData[65536:]) {
+		t.Fatalf("small.mp4 HIT part2 mismatch: status=%d X-Cache=%q len=%d", hitSmallResp2.StatusCode, hitSmallResp2.Header.Get("X-Cache"), len(smallPart2))
 	}
 	if headCount.Load() != 0 {
 		t.Errorf("Expected 0 S3 HEAD calls on warm L1 HIT, got %d", headCount.Load())
@@ -483,24 +498,23 @@ func TestPhase2HybridAdmissionBypassAndSingleStatHIT(t *testing.T) {
 	time.Sleep(5 * time.Millisecond)
 	headCount.Store(0)
 
-	hitS3Resp, err := http.Get(proxySrv.URL + "/stream?url=" + url.QueryEscape(upstream.URL+"/oversized.mp4"))
+	hitS3Req1, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/stream?url="+url.QueryEscape(upstream.URL+"/oversized.mp4"), nil)
+	hitS3Req1.Header.Set("Range", "bytes=0-65535")
+	hitS3Resp1, err := http.DefaultClient.Do(hitS3Req1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, rerr := io.ReadFull(hitS3Resp.Body, oneByte); rerr != nil {
-		t.Fatal(rerr)
+	overPart1, _ := io.ReadAll(hitS3Resp1.Body)
+	_ = hitS3Resp1.Body.Close()
+
+	if hitS3Resp1.StatusCode != http.StatusPartialContent || hitS3Resp1.Header.Get("X-Cache") != "HIT" || !bytes.Equal(overPart1, oversizedData[:65536]) {
+		t.Fatalf("oversized.mp4 S3 HIT part1 mismatch: status=%d X-Cache=%q len=%d", hitS3Resp1.StatusCode, hitS3Resp1.Header.Get("X-Cache"), len(overPart1))
 	}
 	var s3SourceSeen string
 	for _, s := range GlobalRegistry.GetActiveSessions() {
 		if s.Key == overKey {
 			s3SourceSeen = s.CacheSource
 		}
-	}
-	restOver, _ := io.ReadAll(hitS3Resp.Body)
-	_ = hitS3Resp.Body.Close()
-
-	if hitS3Resp.Header.Get("X-Cache") != "HIT" || !bytes.Equal(append(oneByte, restOver...), oversizedData) {
-		t.Fatalf("oversized.mp4 S3 HIT mismatch: X-Cache=%q", hitS3Resp.Header.Get("X-Cache"))
 	}
 	if s3SourceSeen != string(TierS3) {
 		t.Errorf("Expected S3 HIT CacheSource='s3', got %q", s3SourceSeen)
@@ -510,6 +524,18 @@ func TestPhase2HybridAdmissionBypassAndSingleStatHIT(t *testing.T) {
 	}
 	if FileExists(filepath.Join(cacheDir, overKey+".json")) {
 		t.Errorf("Expected S3 HIT revalidation in hybrid mode NOT to write stray %s.json in CACHE_DIR", overKey)
+	}
+
+	hitS3Req2, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/stream?url="+url.QueryEscape(upstream.URL+"/oversized.mp4"), nil)
+	hitS3Req2.Header.Set("Range", "bytes=65536-")
+	hitS3Resp2, err := http.DefaultClient.Do(hitS3Req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	overPart2, _ := io.ReadAll(hitS3Resp2.Body)
+	_ = hitS3Resp2.Body.Close()
+	if hitS3Resp2.StatusCode != http.StatusPartialContent || hitS3Resp2.Header.Get("X-Cache") != "HIT" || !bytes.Equal(overPart2, oversizedData[65536:]) {
+		t.Fatalf("oversized.mp4 S3 HIT part2 mismatch: status=%d X-Cache=%q len=%d", hitS3Resp2.StatusCode, hitS3Resp2.Header.Get("X-Cache"), len(overPart2))
 	}
 
 	// Also verify Range HIT on S3 item uses exactly 1 S3 HEAD

@@ -16,8 +16,9 @@ func main() {
 	// 3. Initialize Log Broker (redirects standard logs to console and SSE listeners)
 	InitLogBroker()
 
-	// 3b. Initialize persistent grace-gap telemetry
+	// 3b. Initialize persistent grace-gap and dead-zone telemetry
 	InitGraceTelemetry()
+	InitDeadZoneTelemetry()
 
 	// 4. Initialize Storage Backend (Local filesystem or S3)
 	if err := InitStorage(); err != nil {

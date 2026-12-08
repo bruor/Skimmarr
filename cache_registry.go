@@ -141,7 +141,7 @@ type FileCacheState struct {
 	DiskMaterialized     bool
 	LastProgressTimeNano int64            // Unix nano timestamp of last net-new unique byte added to RangeSet (atomic)
 	ringFloorOffset      int64            // Lowest un-punched byte offset for forward workers (atomic)
-	StalledGaps          map[int64]int64  // Map of [corruptStartOffset]readableGoodOffset for zero-fill synthesis
+	Gaps                 *GapTracker      // Tracked stalled/quarantined/dead gaps awaiting backfill
 	ClientOffsets        map[string]int64 // Per-client current/requested byte offsets guarded by Lock
 	coordMu              sync.Mutex
 	coordGen             uint64
@@ -291,7 +291,7 @@ func NewFileCacheState(key, targetURL, cacheFilePath, partPath, metaPath, conten
 		PendingTailPrefetchOffset: -1,
 		LiveBuffer:                NewLiveBuffer(bufSize),
 		LastProgressTimeNano:      time.Now().UnixNano(),
-		StalledGaps:               make(map[int64]int64),
+		Gaps:                      NewGapTracker(),
 	}
 	targetTier := TierDisk
 	useScratch := false
@@ -778,32 +778,73 @@ func (s *FileCacheState) UsesScratchManager() bool {
 // Any unreadable or missing span larger than 16MB is treated as an error, never synthesized as zeroes.
 const MaxDeadZoneSkip = 16 * 1024 * 1024
 
-// CheckStalledGap checks if offset falls within any recorded dead zone [gapStart, gapEnd).
-// Returns the gapEnd offset if true, or 0 if not stalled or if the gap exceeds MaxDeadZoneSkip.
+// CheckStalledGap checks if offset falls within any recorded dead (zero-fillable) zone [gapStart, gapEnd).
+// Returns the gapEnd offset if true, or 0 if not dead/zero-fillable or if the gap exceeds MaxDeadZoneSkip.
 func (s *FileCacheState) CheckStalledGap(offset int64) int64 {
-	s.Lock.Lock()
-	defer s.Lock.Unlock()
-	for gStart, gEnd := range s.StalledGaps {
-		if offset >= gStart && offset < gEnd {
-			if (gEnd - gStart) <= MaxDeadZoneSkip {
-				return gEnd
-			}
-		}
+	if s == nil {
+		return 0
 	}
-	return 0
+	gt := s.getGapTracker()
+	if gt == nil {
+		return 0
+	}
+	gapEnd, ok := gt.CheckZeroFill(offset)
+	if !ok {
+		return 0
+	}
+	return gapEnd
 }
 
-// RecordStalledGap records an unreadable sector [start, end), strictly capped at MaxDeadZoneSkip.
+// RecordStalledGap records an unreadable sector [start, end) as immediately zero-fillable (GapDeadZeroFill),
+// strictly capped at MaxDeadZoneSkip.
 func (s *FileCacheState) RecordStalledGap(start, end int64) {
-	if start >= end || (end-start) > MaxDeadZoneSkip {
+	if s == nil {
 		return
 	}
-	s.Lock.Lock()
-	defer s.Lock.Unlock()
-	if s.StalledGaps == nil {
-		s.StalledGaps = make(map[int64]int64)
+	gt := s.getGapTracker()
+	if gt == nil {
+		return
 	}
-	s.StalledGaps[start] = end
+	gt.Record(start, end, GapDeadZeroFill, time.Now())
+}
+
+// RecordQuarantinedGap records a stalled sector [start, end) as quarantined (skipped by workers,
+// retried on cooldown/proximity, NOT zero-filled for readers yet).
+func (s *FileCacheState) RecordQuarantinedGap(start, end int64) (created bool) {
+	if s == nil {
+		return false
+	}
+	gt := s.getGapTracker()
+	if gt == nil {
+		return false
+	}
+	created, _ = gt.Record(start, end, GapQuarantined, time.Now())
+	return created
+}
+
+// PromoteGapToDead upgrades an existing quarantined gap containing offset to GapDeadZeroFill.
+func (s *FileCacheState) PromoteGapToDead(offset int64) (int64, bool) {
+	if s == nil {
+		return 0, false
+	}
+	gt := s.getGapTracker()
+	if gt == nil {
+		return 0, false
+	}
+	return gt.PromoteToDead(offset)
+}
+
+func (s *FileCacheState) getGapTracker() *GapTracker {
+	if s == nil {
+		return nil
+	}
+	s.Lock.Lock()
+	if s.Gaps == nil {
+		s.Gaps = NewGapTracker()
+	}
+	gt := s.Gaps
+	s.Lock.Unlock()
+	return gt
 }
 
 type ConnectionInfo struct {

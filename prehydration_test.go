@@ -2099,9 +2099,23 @@ func TestYieldProgressiveBackoff(t *testing.T) {
 func TestZeroProgressSuspensionAndBatonPass(t *testing.T) {
 	oldTimeout := zeroProgressSuspensionTimeout
 	zeroProgressSuspensionTimeout = 50 * time.Millisecond
+	oldStorage := GlobalStorage
 	defer func() {
 		zeroProgressSuspensionTimeout = oldTimeout
+		GlobalStorage = oldStorage
 	}()
+
+	tmpDir := t.TempDir()
+	deletedCh := make(chan string, 1)
+	GlobalStorage = &mockChunkCleanupStorage{
+		StorageBackend: NewLocalStorageBackend(tmpDir, tmpDir),
+		onDeleteChunks: func(key string) {
+			select {
+			case deletedCh <- key:
+			default:
+			}
+		},
+	}
 
 	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
@@ -2114,19 +2128,24 @@ func TestZeroProgressSuspensionAndBatonPass(t *testing.T) {
 	state := NewFileCacheState(
 		"ep1_stalled",
 		"http://upstream/ep1.mp4",
-		"/tmp/ep1_stalled.mp4",
-		"/tmp/ep1_stalled.part",
-		"/tmp/ep1_stalled.json",
+		filepath.Join(tmpDir, "ep1_stalled.mp4"),
+		filepath.Join(tmpDir, "ep1_stalled.part"),
+		filepath.Join(tmpDir, "ep1_stalled.json"),
 		"video/mp4",
 		"",
 		"",
 		10000,
 	)
+	_ = os.WriteFile(state.PartPath, []byte("partial"), 0644)
+	_ = os.WriteFile(state.MetaPath, []byte("{}"), 0644)
 	state.IsPrehydrating = true
 	state.WriterActive = true
 	state.RangeSet.Add(0, 1000) // 10% downloaded, then hit corrupt block
 	state.LastProgressTimeNano = time.Now().Add(-200 * time.Millisecond).UnixNano()
 	state.NextURLs = []string{"http://upstream/ep2.mp4", "http://upstream/ep3.mp4"}
+
+	partPath := state.PartPath
+	metaPath := state.MetaPath
 
 	GlobalRegistry.Lock.Lock()
 	GlobalRegistry.Files[state.Key] = state
@@ -2137,23 +2156,41 @@ func TestZeroProgressSuspensionAndBatonPass(t *testing.T) {
 		GlobalRegistry.Lock.Unlock()
 	}()
 
-	// Execute zero progress suspension check
+	// Execute zero progress abandonment check (Option 2 cleanup + baton pass)
 	pm.checkZeroProgressSuspension()
 
 	state.Lock.Lock()
-	isYielding := state.IsYielding
+	upstreamStatus := state.UpstreamStatus
 	writerActive := state.WriterActive
 	chainCleared := len(state.NextURLs) == 0
 	state.Lock.Unlock()
 
-	if !isYielding {
-		t.Fatalf("Expected stalled prehydration to transition to IsYielding=true")
+	if upstreamStatus != "Abandoned" {
+		t.Fatalf("Expected stalled prehydration status to transition to Abandoned, got %q", upstreamStatus)
 	}
 	if writerActive {
-		t.Fatalf("Expected WriterActive=false after zero-progress suspension")
+		t.Fatalf("Expected WriterActive=false after zero-progress abandonment")
 	}
 	if !chainCleared {
-		t.Fatalf("Expected NextURLs to be cleared on stalled episode")
+		t.Fatalf("Expected NextURLs to be cleared on abandoned episode")
+	}
+	if FileExists(partPath) || FileExists(metaPath) {
+		t.Fatalf("Expected .part and .json files to be removed on Option 2 abandonment cleanup")
+	}
+	GlobalRegistry.Lock.RLock()
+	_, stillRegistered := GlobalRegistry.Files[state.Key]
+	GlobalRegistry.Lock.RUnlock()
+	if stillRegistered {
+		t.Fatalf("Expected abandoned asset %s to be deleted from GlobalRegistry.Files", state.Key)
+	}
+
+	select {
+	case delKey := <-deletedCh:
+		if delKey != state.Key {
+			t.Fatalf("Expected DeleteChunks(%s), got %s", state.Key, delKey)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Timed out waiting for async DeleteChunks cleanup on Option 2 abandonment")
 	}
 
 	// Verify baton was passed to NextURLs[0] (ep2) with ep3 as remaining chain
@@ -2169,6 +2206,22 @@ func TestZeroProgressSuspensionAndBatonPass(t *testing.T) {
 	if len(task.NextURLs) != 1 || task.NextURLs[0] != "http://upstream/ep3.mp4" {
 		t.Fatalf("Expected remaining chain [ep3], got %v", task.NextURLs)
 	}
+}
+
+type mockChunkCleanupStorage struct {
+	StorageBackend
+	onDeleteChunks func(key string)
+}
+
+func (m *mockChunkCleanupStorage) DeleteChunks(ctx context.Context, key string) error {
+	if m.onDeleteChunks != nil {
+		m.onDeleteChunks(key)
+	}
+	return nil
+}
+
+func (m *mockChunkCleanupStorage) SweepStaleChunks(ctx context.Context, maxAge time.Duration) (int, error) {
+	return 0, nil
 }
 
 func TestYieldSortingPrioritizesStalledFiles(t *testing.T) {

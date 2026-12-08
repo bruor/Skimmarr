@@ -253,8 +253,9 @@ See [`integrations/dispatcharr/README.md`](integrations/dispatcharr/README.md) f
 | `ENABLE_TAIL_PREFETCH` | `false` | Speculatively prefetch trailing MP4 `moov` / MKV `Cues` headers when `MAX_UPSTREAM_WORKERS >= 2`. |
 | `CLIENT_HYDRATION_WAIT` | `2s` | Wait time for an approaching worker to catch up to a seek offset before opening a new socket. |
 | `SCHEDULER_MIN_TIME` | `2s` | Minimum run time before preempting a worker (`0`/`none` disables). Prevents rapid seek churn. |
-| `STARVATION_STALL_TIMEOUT` | `35s` | How long an active worker can stay stalled before a starving player triggers socket teardown & reconnect. |
-| `STALL_TEARDOWN_COOLDOWN` | `5s` | Cooldown between repeated stall-breakout socket teardowns on the same worker/offset. |
+| `UPSTREAM_STALL_TIMEOUT` | `10s` | Base upstream stall threshold (`1×` urgent at edge, `2×` proactive while buffered, `3×` background prehydration; legacy alias: `STARVATION_STALL_TIMEOUT`). |
+| `STALL_TEARDOWN_COOLDOWN` | `2s` | Base cooldown between repeated stall-breakout socket teardowns when dead-zone probing finds no readable offset ahead. |
+| `STALL_ABANDON_TIMEOUT` | `5m` | Overall zero-progress timeout (after clients disconnect and `LIVE_SESSION_GRACE` expires) before abandoning an unhealed file, purging `.part` & S3/NAS staged chunks, and passing the binge baton. |
 | `UPSTREAM_READ_TIMEOUT` | `0s` (`unlimited`) | Inactivity read timeout on upstream sockets (`0s` tolerates burst/pause IPTV throttling). |
 | `MAX_UPSTREAM_RETRIES` | `0` (`unlimited`) | Consecutive retry limit per worker before termination (`0` retries with exponential backoff). |
 
@@ -288,7 +289,7 @@ See [`integrations/dispatcharr/README.md`](integrations/dispatcharr/README.md) f
 | `PREHYDRATE_CAPACITY_RESERVATION` | `1` (with `DISPATCHARR_URL`), `0` (standalone) | Free provider slots reserved for live viewers; background prehydration waits until `available >= reservation + 1`. |
 | `PREHYDRATE_YIELD_BACKOFF` | `30s` | Stabilization cooldown after prehydration yields a slot to live traffic. |
 | `EVICT_YIELDED_PARTS` | `false` | When `false`, preserves yielded partial prehydration files so they resume cleanly later. |
-| `LIVE_SESSION_GRACE` | `5m` | Duration to hold live playback priority after sockets disconnect (`0s` disables). |
+| `LIVE_SESSION_GRACE` | `2m` | Duration to hold live playback priority after sockets disconnect (`0s` disables). |
 
 </details>
 

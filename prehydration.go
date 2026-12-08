@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-var zeroProgressSuspensionTimeout = 15 * time.Minute
+var zeroProgressSuspensionTimeout = 5 * time.Minute
 
 type ProviderProfileDetail struct {
 	ProfileID        int    `json:"profile_id"`
@@ -675,11 +675,11 @@ func (pm *PrehydrationManager) checkExpiredLiveHolds() {
 	}
 }
 
-// checkZeroProgressSuspension inspects active prehydrations that have 0 connected clients.
-// If an active prehydration has made 0 net-new media bytes progress for >= zeroProgressSuspensionTimeout (default 15m):
-// 1. Suspend upstream coordinator/workers (state.WriterActive = false) to free provider connections.
-// 2. Preserve .part file on disk for future playback deduplication & sector healing.
-// 3. Pass the chaining baton: if state.NextURLs has queued episodes, pop NextURLs[0],
+// checkZeroProgressSuspension inspects active prehydrations that have 0 connected clients
+// and no active live grace hold.
+// If an active prehydration has made 0 net-new media bytes progress for >= STALL_ABANDON_TIMEOUT (default 5m):
+// 1. Abandon upstream coordinator/workers and purge incomplete .part + staged S3/NAS chunks (Option 2).
+// 2. Pass the chaining baton: if state.NextURLs has queued episodes, pop NextURLs[0],
 //    enqueue it for prehydration, and clear state.NextURLs so bingewatching continues!
 func (pm *PrehydrationManager) checkZeroProgressSuspension() {
 	GlobalRegistry.Lock.RLock()
@@ -690,6 +690,9 @@ func (pm *PrehydrationManager) checkZeroProgressSuspension() {
 	GlobalRegistry.Lock.RUnlock()
 
 	timeout := zeroProgressSuspensionTimeout
+	if timeout == 5*time.Minute && GlobalConfig != nil {
+		timeout = GlobalConfig.GetStallAbandonTimeout()
+	}
 	nowNano := time.Now().UnixNano()
 
 	for _, fs := range files {
@@ -711,7 +714,7 @@ func (pm *PrehydrationManager) checkZeroProgressSuspension() {
 				continue
 			}
 
-			// Probe buffer expired after 15m without playback!
+			// Probe buffer expired without playback!
 			log.Printf("[Probe] Probe buffer %s made ZERO progress for %s (>= %s). Evicting probe and cancelling chain.",
 				fs.Key, stallDuration.Round(time.Second), timeout)
 
@@ -749,7 +752,7 @@ func (pm *PrehydrationManager) checkZeroProgressSuspension() {
 			continue
 		}
 
-		if !fs.IsPrehydrating || len(fs.Clients) > 0 || fs.IsYielding || fs.IsCommitting || !fs.WriterActive {
+		if !fs.IsPrehydrating || len(fs.Clients) > 0 || !fs.LiveHoldUntil.IsZero() || fs.IsYielding || fs.IsCommitting || !fs.WriterActive {
 			fs.Lock.Unlock()
 			continue
 		}
@@ -767,7 +770,7 @@ func (pm *PrehydrationManager) checkZeroProgressSuspension() {
 			continue
 		}
 
-		log.Printf("[Prehydration] Prehydration %s made ZERO net-new byte progress for %s (>= %s). Suspending upstream workers; preserving .part on disk.",
+		log.Printf("[Prehydration] Prehydration %s made ZERO net-new byte progress for %s (>= %s). Abandoning stalled download and purging incomplete cache.",
 			fs.Key, stallDuration.Round(time.Second), timeout)
 
 		var nextURL string
@@ -781,13 +784,110 @@ func (pm *PrehydrationManager) checkZeroProgressSuspension() {
 		}
 		fs.Lock.Unlock()
 
-		pm.YieldState(fs, "15-minute zero progress inactivity suspension")
+		pm.AbandonStalledState(fs, fmt.Sprintf("%s zero progress inactivity abandonment", timeout))
 
 		if nextURL != "" {
-			log.Printf("[Prehydration] Passing baton from stalled episode %s to next episode: %s (remaining chain: %d)",
+			log.Printf("[Prehydration] Passing baton from abandoned episode %s to next episode: %s (remaining chain: %d)",
 				fs.Key, nextURL, len(remainingNextURLs))
 			pm.Enqueue(nextURL, remainingNextURLs)
 		}
+	}
+}
+
+// AbandonStalledState terminates an unrecoverable background prehydration after zero-progress
+// timeout, removing local .part scratch, registry entries, and any staged S3/NAS chunks.
+func (pm *PrehydrationManager) AbandonStalledState(state *FileCacheState, reason string) {
+	if state == nil {
+		return
+	}
+
+	state.Lock.Lock()
+	if state.IsCommitting || state.UpstreamStatus == "Completed" || state.UpstreamStatus == "Committing" || state.RangeSet.IsComplete(state.TotalSize) {
+		state.Lock.Unlock()
+		return
+	}
+	if len(state.Clients) > 0 || (!state.LiveHoldUntil.IsZero() && time.Now().Before(state.LiveHoldUntil)) {
+		state.Lock.Unlock()
+		return
+	}
+	cancel := state.Cancel
+	state.Cancel = nil
+	state.WriterActive = false
+	state.IsPrehydrating = false
+	state.IsYielding = false
+	state.LiveHoldUntil = time.Time{}
+	state.LiveHoldStartedAt = time.Time{}
+	state.UpstreamStatus = "Abandoned"
+	state.coordGen++
+	if state.LiveBuffer != nil {
+		state.LiveBuffer.Clear()
+		state.LiveBuffer = nil
+	}
+	fileToClose := state.File
+	state.File = nil
+	pipelineToClose := state.Pipeline
+	state.Pipeline = nil
+	cmToClose := state.ChunkManager
+	state.ChunkManager = nil
+	partPath := state.PartPath
+	metaPath := state.MetaPath
+	key := state.Key
+	targetURL := state.URL
+	gapCount := 0
+	if state.Gaps != nil {
+		gapCount = state.Gaps.Count()
+	}
+	state.Lock.Unlock()
+
+	if gapCount > 0 {
+		getDeadZoneTelemetry().RecordGapAbandoned(targetURL, gapCount)
+	}
+
+	if cancel != nil {
+		cancel()
+	}
+	if pipelineToClose != nil {
+		_ = pipelineToClose.FlushAndClose()
+	}
+	if cmToClose != nil {
+		cmToClose.Close()
+	}
+	if fileToClose != nil {
+		FadviseDontNeed(fileToClose.Fd(), 0, 0)
+		_ = fileToClose.Close()
+	}
+	if partPath != "" {
+		_ = os.Remove(partPath)
+	}
+	if metaPath != "" {
+		_ = os.Remove(metaPath)
+	}
+	releaseAccountedCacheBytes(state)
+	triggerAsyncTargetCleanup(cmToClose, GlobalStorage, key, "[Prehydration]")
+
+	if GlobalRegistry != nil {
+		GlobalRegistry.Lock.Lock()
+		if cur, exists := GlobalRegistry.Files[key]; exists && (cur == state || cur == nil) {
+			delete(GlobalRegistry.Files, key)
+		}
+		GlobalRegistry.Lock.Unlock()
+	}
+
+	if pm != nil {
+		pm.mu.Lock()
+		if pm.activePrehydrations[key] {
+			delete(pm.activePrehydrations, key)
+			if pm.prehydrationsStartedSinceLastPoll > 0 {
+				pm.prehydrationsStartedSinceLastPoll--
+			}
+		}
+		pm.mu.Unlock()
+	}
+
+	log.Printf("[Prehydration] Abandoned stalled asset %s (%s); purged .part and staged target chunks.", key, reason)
+
+	if GlobalLogBroker != nil {
+		go GlobalLogBroker.BroadcastStateUpdate()
 	}
 }
 

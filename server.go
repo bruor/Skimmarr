@@ -106,6 +106,7 @@ func StartServer() {
 	// Live Diagnostics Suite
 	mux.HandleFunc("/debug/state", handleDebugState)
 	mux.HandleFunc("/debug/grace-telemetry/reset", handleDebugGraceTelemetryReset)
+	mux.HandleFunc("/debug/dead-zone-telemetry/reset", handleDebugDeadZoneTelemetryReset)
 	mux.HandleFunc("/debug/pprof/", pprof.Index)
 	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
 	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
@@ -555,6 +556,7 @@ func handleDebugState(w http.ResponseWriter, r *http.Request) {
 		s3Live = s3b.readBuffers.StatsSnapshot()
 	}
 	data["grace_telemetry"] = getGraceTelemetry().Snapshot(s3Live)
+	data["dead_zone_telemetry"] = getDeadZoneTelemetry().Snapshot()
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(data)

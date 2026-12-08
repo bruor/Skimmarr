@@ -2,17 +2,21 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
+	"reflect"
 	"runtime"
 	"runtime/debug"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,21 +26,46 @@ const (
 	workerStateConnecting  int32 = 0
 	workerStateDownloading int32 = 1
 	workerStateRetrying    int32 = 2
+
+	defaultPostGapRunwayBytes int64 = 64 * 1024 * 1024
+	readerSafetyRunwayBytes   int64 = 64 * 1024 * 1024
+	gapProximityHealBytes     int64 = 32 * 1024 * 1024
+	gapApproachingMinSpacing        = 10 * time.Second
 )
 
 var (
 	coordinatorSleepMu sync.RWMutex
 	coordinatorSleepFn func(time.Duration)
 
-	probeNextReadableOffsetFn = probeNextReadableOffset
+	probeNextReadableOffsetFn          = probeNextReadableOffset
+	probeNextReadableOffsetWithStateFn = defaultProbeNextReadableOffsetWithState
 )
 
-// probeNextReadableOffset probes forward exponentially from stallOffset (+256KB, +1MB, +2MB, +4MB, +8MB, +16MB)
-// with a fast 2-second timeout per hop to find the next readable byte offset.
+func defaultProbeNextReadableOffsetWithState(ctx context.Context, state *FileCacheState, stallOffset int64) (int64, error) {
+	if reflect.ValueOf(probeNextReadableOffsetFn).Pointer() != reflect.ValueOf(probeNextReadableOffset).Pointer() {
+		return probeNextReadableOffsetFn(ctx, state.URL, stallOffset, state.TotalSize, state.UpstreamUserAgent)
+	}
+	goodOffset, _, err := probeNextReadableOffsetDetailed(ctx, state.URL, stallOffset, state.TotalSize, state.UpstreamUserAgent, state.RangeSet)
+	return goodOffset, err
+}
+
 func probeNextReadableOffset(ctx context.Context, targetURL string, stallOffset int64, totalSize int64, userAgent string) (int64, error) {
+	goodOffset, _, err := probeNextReadableOffsetDetailed(ctx, targetURL, stallOffset, totalSize, userAgent, nil)
+	return goodOffset, err
+}
+
+// probeNextReadableOffsetDetailed probes forward exponentially (+256KB..+16MB) using a bounded
+// 2s per-hop context, strict HTTP 206 Partial Content validation, and 4KB payload verification,
+// then runs bounded binary-search refinement down to 256KB granularity and records telemetry.
+func probeNextReadableOffsetDetailed(ctx context.Context, targetURL string, stallOffset int64, totalSize int64, userAgent string, rs *RangeSet) (int64, deadZoneProbeRecord, error) {
+	startTime := time.Now()
+	rec := deadZoneProbeRecord{
+		TargetURL: targetURL,
+	}
 	if stallOffset < 0 {
 		stallOffset = 0
 	}
+
 	hops := []int64{
 		256 * 1024,
 		1 * 1024 * 1024,
@@ -46,59 +75,231 @@ func probeNextReadableOffset(ctx context.Context, targetURL string, stallOffset 
 		16 * 1024 * 1024,
 	}
 
-	client := &http.Client{
-		Timeout: 2 * time.Second,
+	var cachedBound int64
+	hasCachedBound := false
+	if rs != nil && totalSize > 0 {
+		if gs, ge, found := rs.FindNextGap(stallOffset, totalSize); found && gs == stallOffset && ge < totalSize && (ge-stallOffset) <= MaxDeadZoneSkip {
+			cachedBound = ge
+			hasCachedBound = true
+		}
 	}
+
+	probeClient := &http.Client{Timeout: 0}
+	if UpstreamHTTPClient != nil {
+		probeClient.Transport = UpstreamHTTPClient.Transport
+		probeClient.Jar = UpstreamHTTPClient.Jar
+		probeClient.CheckRedirect = UpstreamHTTPClient.CheckRedirect
+	} else {
+		probeClient.Transport = &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		}
+	}
+
+	var srcHeader http.Header
+	if strings.TrimSpace(userAgent) != "" {
+		srcHeader = make(http.Header)
+		srcHeader.Set("User-Agent", userAgent)
+	}
+
+	probeAt := func(probeStart int64) (ok bool, canceled bool) {
+		if ctx != nil && ctx.Err() != nil {
+			return false, true
+		}
+		probeEnd := probeStart + 4096 - 1
+		if totalSize > 0 && probeEnd >= totalSize {
+			probeEnd = totalSize - 1
+		}
+		expected := probeEnd - probeStart + 1
+		if expected <= 0 {
+			return false, false
+		}
+
+		hopCtx, hopCancel := context.WithTimeout(ctx, 2*time.Second)
+		defer hopCancel()
+
+		req, err := http.NewRequestWithContext(hopCtx, "GET", targetURL, nil)
+		if err != nil {
+			return false, false
+		}
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", probeStart, probeEnd))
+		CopySafeHeaders(srcHeader, req.Header)
+
+		rec.ProbeRequests++
+		resp, err := probeClient.Do(req)
+		if err != nil {
+			if ctx != nil && ctx.Err() != nil {
+				return false, true
+			}
+			var ne net.Error
+			if errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) || (errors.As(err, &ne) && ne.Timeout()) {
+				rec.ProbeTimeouts++
+			}
+			log.Printf("[DeadZoneProbe] Probe at offset %d failed: %v", probeStart, err)
+			return false, false
+		}
+
+		if resp.StatusCode == http.StatusPartialContent {
+			buf := make([]byte, expected)
+			n, rerr := io.ReadFull(resp.Body, buf)
+			_ = resp.Body.Close()
+			if rerr == nil || (rerr == io.EOF && n > 0 && totalSize > 0 && probeEnd == totalSize-1) {
+				return true, false
+			}
+			if ctx != nil && ctx.Err() != nil {
+				return false, true
+			}
+			var ne net.Error
+			if errors.Is(rerr, context.DeadlineExceeded) || os.IsTimeout(rerr) || (errors.As(rerr, &ne) && ne.Timeout()) {
+				rec.ProbeTimeouts++
+			}
+			log.Printf("[DeadZoneProbe] Probe body read at offset %d failed: %v", probeStart, rerr)
+			return false, false
+		}
+
+		_ = resp.Body.Close()
+		log.Printf("[DeadZoneProbe] Probe at offset %d returned HTTP %d (expected 206)", probeStart, resp.StatusCode)
+		return false, false
+	}
+
+	lo := stallOffset
+	var hi int64 = -1
+	var coarseHopSize int64
 
 	for _, hop := range hops {
 		if ctx != nil && ctx.Err() != nil {
-			return 0, ctx.Err()
+			rec.Canceled = true
+			rec.Duration = time.Since(startTime)
+			getDeadZoneTelemetry().RecordProbe(rec)
+			return 0, rec, ctx.Err()
 		}
 
 		probeStart := stallOffset + hop
+		if hasCachedBound && probeStart >= cachedBound {
+			hi = cachedBound
+			coarseHopSize = cachedBound - stallOffset
+			break
+		}
 		if totalSize > 0 && probeStart >= totalSize {
 			break
 		}
 
-		probeEnd := probeStart + 1024 - 1
-		if totalSize > 0 && probeEnd >= totalSize {
-			probeEnd = totalSize - 1
+		ok, canceled := probeAt(probeStart)
+		if canceled {
+			rec.Canceled = true
+			rec.Duration = time.Since(startTime)
+			getDeadZoneTelemetry().RecordProbe(rec)
+			return 0, rec, ctx.Err()
 		}
-
-		req, err := http.NewRequestWithContext(ctx, "GET", targetURL, nil)
-		if err != nil {
-			continue
+		if ok {
+			hi = probeStart
+			coarseHopSize = hop
+			break
 		}
+		lo = probeStart
+	}
 
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", probeStart, probeEnd))
-		if userAgent != "" {
-			req.Header.Set("User-Agent", userAgent)
-		} else {
-			req.Header.Set("User-Agent", "Skimmarr/1.0")
-		}
+	if hi < 0 && hasCachedBound {
+		hi = cachedBound
+		coarseHopSize = cachedBound - stallOffset
+	}
 
-		resp, err := client.Do(req)
-		if err != nil {
-			log.Printf("[DeadZoneProbe] Probe at offset %d failed: %v", probeStart, err)
-			continue
-		}
+	if hi < 0 {
+		rec.Found = false
+		rec.CoarseHopSize = 16*1024*1024 + 1
+		rec.Duration = time.Since(startTime)
+		getDeadZoneTelemetry().RecordProbe(rec)
+		return 0, rec, fmt.Errorf("no readable offset found within 16MB probe window")
+	}
 
-		if resp.StatusCode == http.StatusPartialContent || resp.StatusCode == http.StatusOK {
-			buf := make([]byte, 1)
-			_, rerr := io.ReadFull(resp.Body, buf)
-			resp.Body.Close()
-			if rerr == nil {
-				log.Printf("[DeadZoneProbe] Found readable byte at offset %d (+%d KB from stalled %d)",
-					probeStart, hop/1024, stallOffset)
-				return probeStart, nil
+	refined := hi
+	if (hi - lo) > 512*1024 {
+		refineDeadline := time.Now().Add(4 * time.Second)
+		for iter := 0; iter < 3 && (hi-lo) > 256*1024 && time.Now().Before(refineDeadline); iter++ {
+			if ctx != nil && ctx.Err() != nil {
+				break
 			}
-		} else {
-			resp.Body.Close()
-			log.Printf("[DeadZoneProbe] Probe at offset %d returned HTTP %d", probeStart, resp.StatusCode)
+			mid := lo + (hi-lo)/2
+			mid = (mid / 4096) * 4096
+			if mid <= lo || mid >= hi {
+				break
+			}
+			ok, canceled := probeAt(mid)
+			if canceled {
+				break
+			}
+			if ok {
+				hi = mid
+				refined = mid
+			} else {
+				lo = mid
+			}
 		}
 	}
 
-	return 0, fmt.Errorf("no readable offset found within 16MB probe window")
+	rec.Found = true
+	rec.CoarseHopSize = coarseHopSize
+	rec.RefinedSize = refined - stallOffset
+	if coarseHopSize > rec.RefinedSize {
+		rec.BytesSaved = coarseHopSize - rec.RefinedSize
+	}
+	rec.Duration = time.Since(startTime)
+	getDeadZoneTelemetry().RecordProbe(rec)
+
+	log.Printf("[DeadZoneProbe] Found readable bytes at offset %d (+%d KB from stalled %d, coarse +%d KB, saved %d KB)",
+		refined, rec.RefinedSize/1024, stallOffset, coarseHopSize/1024, rec.BytesSaved/1024)
+
+	return refined, rec, nil
+}
+
+func sleepCoordinator(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx == nil || ctx.Err() == nil
+	}
+	coordinatorSleepMu.RLock()
+	sleepFn := coordinatorSleepFn
+	coordinatorSleepMu.RUnlock()
+	if sleepFn != nil {
+		done := make(chan struct{})
+		go func() {
+			sleepFn(d)
+			close(done)
+		}()
+		select {
+		case <-done:
+			return ctx == nil || ctx.Err() == nil
+		case <-ctx.Done():
+			return false
+		}
+	}
+	timer := time.NewTimer(d)
+	select {
+	case <-timer.C:
+		return ctx == nil || ctx.Err() == nil
+	case <-ctx.Done():
+		timer.Stop()
+		return false
+	}
+}
+
+func calcPostGapRunwayEnd(state *FileCacheState, goodOffset int64) int64 {
+	if state == nil || state.TotalSize <= 0 {
+		return goodOffset + defaultPostGapRunwayBytes
+	}
+	if cm := state.GetChunkManager(); cm != nil && cm.ChunkSize() > 0 {
+		cs := cm.ChunkSize()
+		end := ((goodOffset / cs) + 2) * cs
+		if end > state.TotalSize {
+			end = state.TotalSize
+		}
+		if end > goodOffset {
+			return end
+		}
+	}
+	end := goodOffset + defaultPostGapRunwayBytes
+	if end > state.TotalSize {
+		end = state.TotalSize
+	}
+	return end
 }
 
 // StartCoordinator spawns the manager goroutine for a given file
@@ -224,19 +425,29 @@ func CancelCoordinator(state *FileCacheState) {
 }
 
 type Worker struct {
-	id                int
-	startOffset       int64
-	cancel            context.CancelFunc
-	done              chan struct{}
-	doneOnce          sync.Once
-	currentOffset     int64 // guarded atomically
-	targetEndOffset   int64 // guarded atomically
-	speed             int64 // estimated speed (bytes/sec)
-	spawnTimeNano     int64 // Unix nano timestamp of worker spawn
-	connStartTimeNano int64 // Unix nano timestamp of connection start, guarded atomically
-	connBytesWritten  int64 // bytes read on this connection, guarded atomically
-	lastByteTimeNano  int64 // Unix nano timestamp of last byte received from upstream, guarded atomically
-	state             int32 // workerState* guarded atomically
+	id                  int
+	startOffset         int64
+	cancel              context.CancelFunc
+	done                chan struct{}
+	doneOnce            sync.Once
+	currentOffset       int64 // guarded atomically
+	targetEndOffset     int64 // guarded atomically
+	speed               int64 // estimated speed (bytes/sec)
+	spawnTimeNano       int64 // Unix nano timestamp of worker spawn
+	connStartTimeNano   int64 // Unix nano timestamp of connection start, guarded atomically
+	connBytesWritten    int64 // bytes read on this connection, guarded atomically
+	lastByteTimeNano    int64 // Unix nano timestamp of last byte received from upstream, guarded atomically
+	lastPayloadByteNano int64 // Unix nano timestamp of last net-new payload byte written, guarded atomically
+	hadPayloadOnConn    int32 // 1 once current connection wrote >= 1 payload byte, guarded atomically
+	isHealingGap        int32 // 1 when worker is specifically attempting to heal a tracked gap, guarded atomically
+	state               int32 // workerState* guarded atomically
+}
+
+type workerSpawnOpts struct {
+	startOffset          int64
+	targetEndOverride    int64
+	allowPrehydrateMulti bool
+	isHealingGap         bool
 }
 
 func (w *Worker) signalDone() {
@@ -250,6 +461,24 @@ func (w *Worker) signalDone() {
 	})
 }
 
+func (w *Worker) stallDuration() time.Duration {
+	if w == nil {
+		return 0
+	}
+	lastPayloadNano := atomic.LoadInt64(&w.lastPayloadByteNano)
+	if lastPayloadNano > 0 {
+		return time.Since(time.Unix(0, lastPayloadNano))
+	}
+	lastByteNano := atomic.LoadInt64(&w.lastByteTimeNano)
+	if lastByteNano > 0 {
+		return time.Since(time.Unix(0, lastByteNano))
+	}
+	if w.spawnTimeNano > 0 {
+		return time.Since(time.Unix(0, w.spawnTimeNano))
+	}
+	return 0
+}
+
 // StatusString returns the worker's live state: connecting, downloading, retrying, or stalled.
 func (w *Worker) StatusString(stallTimeout time.Duration) string {
 	if w == nil {
@@ -259,13 +488,7 @@ func (w *Worker) StatusString(stallTimeout time.Duration) string {
 	case workerStateRetrying:
 		return "retrying"
 	case workerStateDownloading:
-		lastByteNano := atomic.LoadInt64(&w.lastByteTimeNano)
-		var stallDuration time.Duration
-		if lastByteNano > 0 {
-			stallDuration = time.Since(time.Unix(0, lastByteNano))
-		} else if w.spawnTimeNano > 0 {
-			stallDuration = time.Since(time.Unix(0, w.spawnTimeNano))
-		}
+		stallDuration := w.stallDuration()
 		if stallTimeout > 0 && stallDuration >= stallTimeout {
 			return "stalled"
 		}
@@ -374,9 +597,11 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			state.Pipeline = nil
 			tier := state.targetTierLocked()
 			pm := GlobalPrehydrationManager
-			canSuspendToYield := tier != TierTmp && state.DiskMaterialized && state.UpstreamStatus != "Cancelled" && pm != nil && (GlobalConfig == nil || (GlobalConfig.GetEnableEpisodePrehydration() && !GlobalConfig.GetEvictYieldedParts()))
-			shouldSuspendToYield := isCurrentGen && len(state.Clients) == 0 && !state.IsYielding && (state.IsPrehydrating || canSuspendToYield)
-			shouldCleanUpIncomplete := isCurrentGen && len(state.Clients) == 0 && !state.IsYielding && (!state.IsPrehydrating || tier == TierTmp) && !shouldSuspendToYield
+			liveHoldActive := !state.LiveHoldUntil.IsZero() && time.Now().Before(state.LiveHoldUntil)
+			abandoned := state.UpstreamStatus == "Abandoned"
+			canSuspendToYield := !abandoned && tier != TierTmp && state.DiskMaterialized && state.UpstreamStatus != "Cancelled" && pm != nil && (GlobalConfig == nil || (GlobalConfig.GetEnableEpisodePrehydration() && !GlobalConfig.GetEvictYieldedParts()))
+			shouldSuspendToYield := isCurrentGen && !abandoned && len(state.Clients) == 0 && !liveHoldActive && !state.IsYielding && (state.IsPrehydrating || canSuspendToYield)
+			shouldCleanUpIncomplete := isCurrentGen && !abandoned && len(state.Clients) == 0 && !liveHoldActive && !state.IsYielding && (!state.IsPrehydrating || tier == TierTmp) && !shouldSuspendToYield
 			if shouldCleanUpIncomplete {
 				fileToClose = state.File
 				state.File = nil
@@ -448,7 +673,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 		w.signalDone()
 	}
 
-	spawnWorkerAt := func(startOffset int64, allowPrehydrateMulti bool) {
+	spawnWorkerWithOpts := func(opts workerSpawnOpts) {
 		state.WorkersLock.Lock()
 		defer state.WorkersLock.Unlock()
 
@@ -463,28 +688,45 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 		}
 		state.Lock.Unlock()
 
-		if !allowPrehydrateMulti && isPrehydrating && !hasStarving && len(state.ActiveWorkers) >= 1 {
+		if !opts.allowPrehydrateMulti && isPrehydrating && !hasStarving && len(state.ActiveWorkers) >= 1 {
 			return
 		}
 
+		startOffset := opts.startOffset
+		nowNano := time.Now().UnixNano()
 		workerIdGen++
 		wCtx, wCancel := context.WithCancel(parentCtx)
 		w := &Worker{
-			id:               workerIdGen,
-			startOffset:      startOffset,
-			cancel:           wCancel,
-			done:             make(chan struct{}),
-			currentOffset:    startOffset,
-			targetEndOffset:  state.TotalSize,
-			spawnTimeNano:    time.Now().UnixNano(),
-			lastByteTimeNano: time.Now().UnixNano(),
-			state:            workerStateConnecting,
+			id:                  workerIdGen,
+			startOffset:         startOffset,
+			cancel:              wCancel,
+			done:                make(chan struct{}),
+			currentOffset:       startOffset,
+			targetEndOffset:     state.TotalSize,
+			spawnTimeNano:       nowNano,
+			lastByteTimeNano:    nowNano,
+			lastPayloadByteNano: nowNano,
+			state:               workerStateConnecting,
+		}
+		if opts.isHealingGap {
+			atomic.StoreInt32(&w.isHealingGap, 1)
+			if state.Gaps != nil {
+				state.Gaps.MarkAttemptStarted(startOffset, time.Now())
+			}
 		}
 
-		// Find next downstream boundary (next cached chunk or downstream worker)
+		// Find next downstream boundary (next cached chunk, tracked gap, or downstream worker)
 		gapStart, gapEnd, found := state.RangeSet.FindNextGap(startOffset, state.TotalSize)
 		if found && gapStart == startOffset && gapEnd > startOffset {
 			w.targetEndOffset = gapEnd
+		}
+		if opts.targetEndOverride > startOffset && opts.targetEndOverride < w.targetEndOffset {
+			w.targetEndOffset = opts.targetEndOverride
+		}
+		if !opts.isHealingGap && state.Gaps != nil && state.Gaps.HasAny() {
+			if tg, hasTG := state.Gaps.NextGapIntersecting(startOffset, w.targetEndOffset); hasTG && tg.Start > startOffset && tg.Start < w.targetEndOffset {
+				w.targetEndOffset = tg.Start
+			}
 		}
 		for _, other := range state.ActiveWorkers {
 			otherCur := atomic.LoadInt64(&other.currentOffset)
@@ -497,13 +739,15 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 		}
 
 		// Immediately clamp any trailing active workers running behind startOffset
-		for _, other := range state.ActiveWorkers {
-			otherCur := atomic.LoadInt64(&other.currentOffset)
-			if otherCur < startOffset {
-				otherTarget := atomic.LoadInt64(&other.targetEndOffset)
-				if otherTarget <= 0 || otherTarget > startOffset {
-					atomic.StoreInt64(&other.targetEndOffset, startOffset)
-					log.Printf("[Coord] Immediately clamped Worker %d target boundary to %d (handed off to Worker %d)", other.id, startOffset, w.id)
+		if !opts.isHealingGap {
+			for _, other := range state.ActiveWorkers {
+				otherCur := atomic.LoadInt64(&other.currentOffset)
+				if otherCur < startOffset {
+					otherTarget := atomic.LoadInt64(&other.targetEndOffset)
+					if otherTarget <= 0 || otherTarget > startOffset {
+						atomic.StoreInt64(&other.targetEndOffset, startOffset)
+						log.Printf("[Coord] Immediately clamped Worker %d target boundary to %d (handed off to Worker %d)", other.id, startOffset, w.id)
+					}
 				}
 			}
 		}
@@ -514,6 +758,13 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			defer workersWg.Done()
 			runDownloadWorker(wCtx, w, state, initialHeader, file, pipeline, removeWorker, parentCancel)
 		}()
+	}
+
+	spawnWorkerAt := func(startOffset int64, allowPrehydrateMulti bool) {
+		spawnWorkerWithOpts(workerSpawnOpts{
+			startOffset:          startOffset,
+			allowPrehydrateMulti: allowPrehydrateMulti,
+		})
 	}
 
 	spawnWorker := func(startOffset int64) {
@@ -541,18 +792,23 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 		}
 		spawnWorker(initialTargetOffset)
 	} else {
-		gapStart, _, found := state.RangeSet.FindNextGap(state.GetRingFloorOffset(), state.TotalSize)
+		gapStart, gapEnd, isHeal, found := state.findNextUnclaimedGap(0, state.GetRingFloorOffset())
 		if found {
 			if !initialIsPrehydrating {
 				PrepareForLiveUpstreamRequest(parentCtx, state.URL, state.Key)
 			}
-			spawnWorker(gapStart)
+			spawnWorkerWithOpts(workerSpawnOpts{
+				startOffset:       gapStart,
+				targetEndOverride: gapEnd,
+				isHealingGap:      isHeal,
+			})
 		}
 	}
 
 	consecutiveStallBreakouts := 0
 	lastTotalBytesDownloaded := atomic.LoadInt64(&state.TotalBytesDownloaded)
 	prehydrateTailChecked := false
+	stallReconnectTried := make(map[int64]time.Time)
 
 	// Main Coordinator Orchestration Loop
 	for {
@@ -560,6 +816,18 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 		if currentTotalBytes > lastTotalBytesDownloaded {
 			consecutiveStallBreakouts = 0
 			lastTotalBytesDownloaded = currentTotalBytes
+		}
+		if len(stallReconnectTried) > 0 {
+			maxTriedAge := 2 * GlobalConfig.GetPrehydrateStallTimeout()
+			if maxTriedAge < time.Minute {
+				maxTriedAge = time.Minute
+			}
+			nowClean := time.Now()
+			for off, triedAt := range stallReconnectTried {
+				if state.RangeSet.Contains(off) || nowClean.Sub(triedAt) > maxTriedAge {
+					delete(stallReconnectTried, off)
+				}
+			}
 		}
 		// Sniff check for container optimization (skip PendingTailPrefetch scheduling during prehydration)
 		state.Lock.Lock()
@@ -596,36 +864,32 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			}
 		}
 
-		// Keep-alive check: if no workers are running, start one at first gap
+		// Keep-alive check: if no workers are running, start one at next due gap (or wait on cooling-down gaps)
 		state.WorkersLock.Lock()
 		activeCount := len(state.ActiveWorkers)
 		state.WorkersLock.Unlock()
 
 		if activeCount == 0 {
-			var keepAliveTarget int64 = -1
-			state.Lock.Lock()
-			for _, sb := range state.Starving {
-				if !state.RangeSet.Contains(sb) {
-					keepAliveTarget = sb
-					break
+			gapStart, gapEnd, isHeal, found := state.findNextUnclaimedGap(0, state.GetRingFloorOffset())
+			if found {
+				if gapStart < state.GetRingFloorOffset() {
+					state.LowerRingFloorOffset(gapStart)
 				}
-			}
-			state.Lock.Unlock()
-
-			if keepAliveTarget != -1 {
-				if keepAliveTarget < state.GetRingFloorOffset() {
-					state.LowerRingFloorOffset(keepAliveTarget)
+				state.Lock.Lock()
+				coordIsPrehydrating := state.IsPrehydrating
+				state.Lock.Unlock()
+				if !coordIsPrehydrating {
+					PrepareForLiveUpstreamRequest(parentCtx, state.URL, state.Key)
 				}
-			} else {
-				gapStart, _, found := state.RangeSet.FindNextGap(state.GetRingFloorOffset(), state.TotalSize)
-				if found {
-					keepAliveTarget = gapStart
-				}
-			}
-
-			if keepAliveTarget != -1 {
-				log.Printf("[Coord] No active workers but hydration incomplete. Spawning worker at offset %d", keepAliveTarget)
-				spawnWorker(keepAliveTarget)
+				log.Printf("[Coord] No active workers but hydration incomplete. Spawning worker at offset %d", gapStart)
+				spawnWorkerWithOpts(workerSpawnOpts{
+					startOffset:       gapStart,
+					targetEndOverride: gapEnd,
+					isHealingGap:      isHeal,
+				})
+			} else if state.Gaps != nil && state.Gaps.HasAny() {
+				// All remaining uncached ranges are tracked gaps cooling down; stay alive with 0 sockets.
+				state.SetUpstreamStatus("Retrying")
 			}
 		}
 
@@ -672,6 +936,10 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			}
 		}
 
+		now := time.Now()
+		hasClients := len(state.Clients) > 0
+		hasLiveHold := !state.LiveHoldUntil.IsZero() && now.Before(state.LiveHoldUntil)
+
 		// Find all starving offsets that are not covered
 		var starvingOffsets []int64
 		for _, sb := range state.Starving {
@@ -690,20 +958,75 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 		}
 		state.Lock.Unlock()
 
+		baseStallTimeout := GlobalConfig.GetUpstreamStallTimeout()
+		proactiveStallTimeout := GlobalConfig.GetProactiveStallTimeout()
+		prehydrateStallTimeout := GlobalConfig.GetPrehydrateStallTimeout()
+		minReadAhead, hasUnfinishedReader := state.MinReaderReadAhead()
+		handledWorkerIDs := make(map[int]bool)
+
+		removeWorkerLocked := func(wID int) {
+			for i, aw := range state.ActiveWorkers {
+				if aw.id == wID {
+					state.ActiveWorkers = append(state.ActiveWorkers[:i], state.ActiveWorkers[i+1:]...)
+					break
+				}
+			}
+		}
+
+		spawnPostGapWorker := func(goodOffset int64) {
+			state.Lock.Lock()
+			active := state.WriterActive
+			isYielding := state.IsYielding
+			state.Lock.Unlock()
+			if !active || isYielding || parentCtx.Err() != nil {
+				return
+			}
+			maxWorkers := GlobalConfig.GetMaxUpstreamWorkers()
+			state.WorkersLock.Lock()
+			curActive := len(state.ActiveWorkers)
+			state.WorkersLock.Unlock()
+			useMultiScout := maxWorkers >= 2 && curActive < maxWorkers && CanAcquireUpstreamSlot(SlotPriorityBoost, state.URL)
+			if useMultiScout {
+				spawnWorkerWithOpts(workerSpawnOpts{startOffset: goodOffset})
+			} else {
+				runwayEnd := calcPostGapRunwayEnd(state, goodOffset)
+				spawnWorkerWithOpts(workerSpawnOpts{
+					startOffset:       goodOffset,
+					targetEndOverride: runwayEnd,
+				})
+			}
+		}
+
 		if len(starvingOffsets) > 0 {
 			for _, sb := range starvingOffsets {
-				stallTimeout := GlobalConfig.GetStarvationStallTimeout()
-
-				state.WorkersLock.Lock()
-
-				removeWorkerLocked := func(wID int) {
-					for i, aw := range state.ActiveWorkers {
-						if aw.id == wID {
-							state.ActiveWorkers = append(state.ActiveWorkers[:i], state.ActiveWorkers[i+1:]...)
-							break
+				if state.Gaps != nil {
+					if tg, inGap := state.Gaps.Contains(sb); inGap {
+						if tg.Status == GapDeadZeroFill {
+							state.Lock.Lock()
+							for _, ch := range state.Clients {
+								safeSignal(ch)
+							}
+							state.Lock.Unlock()
+							continue
+						}
+						// GapQuarantined: promote to zero-fill if already retried or very recently tried.
+						if tg.Attempts >= 2 || (!tg.LastAttemptAt.IsZero() && now.Sub(tg.LastAttemptAt) < gapApproachingMinSpacing) {
+							if _, promoted := state.PromoteGapToDead(sb); promoted {
+								getDeadZoneTelemetry().RecordGapPromotedDead(state.URL)
+								log.Printf("[Coord] Starving reader hit quarantined gap [%d, %d) (attempts=%d). Promoting to zero-fill dead zone.",
+									tg.Start, tg.End, tg.Attempts)
+							}
+							state.Lock.Lock()
+							for _, ch := range state.Clients {
+								safeSignal(ch)
+							}
+							state.Lock.Unlock()
+							continue
 						}
 					}
 				}
+
+				state.WorkersLock.Lock()
 
 				// 1. Classify workers covering sb into healthy vs. stalled
 				var healthyWorkers []*Worker
@@ -711,19 +1034,8 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 
 				for _, w := range state.ActiveWorkers {
 					wCurrent := atomic.LoadInt64(&w.currentOffset)
-					wTargetEnd := atomic.LoadInt64(&w.targetEndOffset)
-					if wTargetEnd <= 0 || wTargetEnd > state.TotalSize {
-						wTargetEnd = state.TotalSize
-					}
-
-					lastByteNano := atomic.LoadInt64(&w.lastByteTimeNano)
-					var workerStallDuration time.Duration
-					if lastByteNano > 0 {
-						workerStallDuration = time.Since(time.Unix(0, lastByteNano))
-					} else if w.spawnTimeNano > 0 {
-						workerStallDuration = time.Since(time.Unix(0, w.spawnTimeNano))
-					}
-					isWorkerStalled := stallTimeout > 0 && workerStallDuration >= stallTimeout
+					workerStallDuration := w.stallDuration()
+					isWorkerStalled := baseStallTimeout > 0 && workerStallDuration >= baseStallTimeout
 
 					covers := false
 
@@ -760,6 +1072,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 					}
 
 					if covers {
+						handledWorkerIDs[w.id] = true
 						if isWorkerStalled {
 							stalledWorkers = append(stalledWorkers, w)
 						} else {
@@ -774,7 +1087,6 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 						log.Printf("[Coord] [Verbose] Client Hydration Wait active for offset %d (worker %d is at %d). Suppressing jump.",
 							sb, healthyWorkers[0].id, atomic.LoadInt64(&healthyWorkers[0].currentOffset))
 					}
-					// Clean up any superseded stalled workers on this same offset
 					for _, sw := range stalledWorkers {
 						log.Printf("[Coord] Reaping redundant stalled worker %d (at offset %d) superseded by active worker %d",
 							sw.id, atomic.LoadInt64(&sw.currentOffset), healthyWorkers[0].id)
@@ -785,18 +1097,11 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 					continue
 				}
 
-				// Case 2: All workers covering sb are stalled (True Stall Breakout!)
+				// Case 2: All workers covering sb are stalled (Urgent Stall Breakout!)
 				if len(stalledWorkers) > 0 {
 					primaryStalled := stalledWorkers[0]
-					lastByteNano := atomic.LoadInt64(&primaryStalled.lastByteTimeNano)
-					var stallDuration time.Duration
-					if lastByteNano > 0 {
-						stallDuration = time.Since(time.Unix(0, lastByteNano))
-					} else if primaryStalled.spawnTimeNano > 0 {
-						stallDuration = time.Since(time.Unix(0, primaryStalled.spawnTimeNano))
-					}
-					log.Printf("[Coord] Worker %d starved of incoming bytes for %s (>= %s threshold) with client starving at %d. Probing forward for dead-zone bypass...",
-						primaryStalled.id, stallDuration.Round(time.Millisecond), stallTimeout, sb)
+					stallDuration := primaryStalled.stallDuration()
+					wasHealing := atomic.LoadInt32(&primaryStalled.isHealingGap) == 1
 
 					for _, sw := range stalledWorkers {
 						sw.cancel()
@@ -804,14 +1109,69 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 					}
 					state.WorkersLock.Unlock()
 
-					// Run exponential dead-zone probe forward (outside of locks!)
-					goodOffset, perr := probeNextReadableOffsetFn(parentCtx, state.URL, sb, state.TotalSize, state.UpstreamUserAgent)
+					if wasHealing && state.Gaps != nil {
+						if _, inGap := state.Gaps.Contains(sb); inGap {
+							_, _ = state.Gaps.MarkAttemptFailed(sb, now)
+							if _, promoted := state.PromoteGapToDead(sb); promoted {
+								getDeadZoneTelemetry().RecordGapPromotedDead(state.URL)
+							}
+							state.Lock.Lock()
+							for _, ch := range state.Clients {
+								safeSignal(ch)
+							}
+							state.Lock.Unlock()
+							continue
+						}
+					}
+
+					if _, alreadyTried := stallReconnectTried[sb]; !alreadyTried {
+						// Step 1: Fast reconnect once before declaring a dead zone.
+						stallReconnectTried[sb] = now
+						log.Printf("[Coord] Worker %d stalled for %s (>= %s urgent threshold) with client starving at %d. Attempting quick reconnect...",
+							primaryStalled.id, stallDuration.Round(time.Millisecond), baseStallTimeout, sb)
+
+						state.Lock.Lock()
+						for clientID, starveOff := range state.Starving {
+							if starveOff == sb {
+								state.StarvingSince[clientID] = time.Now()
+							}
+						}
+						state.Lock.Unlock()
+
+						if view := SnapshotUpstreamCapacity(state.URL); view.Known && view.MaxSlots > 0 {
+							effectiveAvail := view.Available
+							if !view.FromDispatcharr {
+								effectiveAvail--
+							}
+							if effectiveAvail <= 0 {
+								WaitForWorkerDone(primaryStalled, parentCtx, arbiterPreemptWaitTime)
+							}
+						}
+
+						state.Lock.Lock()
+						active := state.WriterActive
+						isYielding := state.IsYielding
+						state.Lock.Unlock()
+						if !active || isYielding || parentCtx.Err() != nil {
+							continue
+						}
+						spawnWorker(sb)
+						continue
+					}
+
+					// Step 2: Quick reconnect at sb also stalled -> probe forward and authorize dead-zone zero-fill!
+					log.Printf("[Coord] Worker %d stalled again at starving offset %d for %s (>= %s threshold). Probing forward for dead-zone bypass...",
+						primaryStalled.id, sb, stallDuration.Round(time.Millisecond), baseStallTimeout)
+
+					goodOffset, perr := probeNextReadableOffsetWithStateFn(parentCtx, state, sb)
 					spawnTarget := sb
 					if perr == nil && goodOffset > sb {
-						log.Printf("[Coord] Live dead zone detected [%d, %d). Synthesizing zeroes and launching scout at %d.",
+						log.Printf("[Coord] Live dead zone detected [%d, %d). Authorizing zero-fill and advancing worker to %d.",
 							sb, goodOffset, goodOffset)
 						state.RecordStalledGap(sb, goodOffset)
+						getDeadZoneTelemetry().RecordGapPromotedDead(state.URL)
 						spawnTarget = goodOffset
+						delete(stallReconnectTried, sb)
 					}
 
 					state.Lock.Lock()
@@ -820,55 +1180,44 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 							state.StarvingSince[clientID] = time.Now()
 						}
 					}
-					// Wake client readers immediately so CacheReader synthesizes zeroes if gap detected!
 					for _, ch := range state.Clients {
 						safeSignal(ch)
 					}
 					state.Lock.Unlock()
 
-					// If probe found a good offset, skip teardown cooldown to give live viewer 0ms buffering!
 					if spawnTarget == sb {
-						stallCooldown := 5 * time.Second
+						stallCooldown := 2 * time.Second
 						if GlobalConfig != nil {
 							stallCooldown = GlobalConfig.GetStallTeardownCooldown()
 						}
 						consecutiveStallBreakouts++
 						multiplier := consecutiveStallBreakouts
-						if multiplier > 3 {
-							multiplier = 3
+						if multiplier > 4 {
+							multiplier = 4
 						}
 						actualCooldown := stallCooldown * time.Duration(multiplier)
+						if actualCooldown > 15*time.Second {
+							actualCooldown = 15 * time.Second
+						}
 						log.Printf("[Coord] Starvation breakout teardown cooldown (%s, consecutive #%d) for %s before fresh upstream reconnect",
 							actualCooldown, consecutiveStallBreakouts, state.Key)
 
-						coordinatorSleepMu.RLock()
-						sleepFn := coordinatorSleepFn
-						coordinatorSleepMu.RUnlock()
-						if sleepFn != nil {
-							sleepFn(actualCooldown)
-						} else {
-							timer := time.NewTimer(actualCooldown)
-							select {
-							case <-timer.C:
-							case <-parentCtx.Done():
-								timer.Stop()
-								return
-							}
+						if !sleepCoordinator(parentCtx, actualCooldown) {
+							return
 						}
-					} else {
-						// Dead zone leaped: reset stall breakout counter
-						consecutiveStallBreakouts = 0
-					}
-
-					state.Lock.Lock()
-					active := state.WriterActive
-					isYielding := state.IsYielding
-					state.Lock.Unlock()
-					if !active || isYielding || parentCtx.Err() != nil {
+						state.Lock.Lock()
+						active := state.WriterActive
+						isYielding := state.IsYielding
+						state.Lock.Unlock()
+						if !active || isYielding || parentCtx.Err() != nil {
+							continue
+						}
+						spawnWorker(sb)
 						continue
 					}
 
-					spawnWorker(spawnTarget)
+					consecutiveStallBreakouts = 0
+					spawnPostGapWorker(spawnTarget)
 					continue
 				}
 
@@ -892,8 +1241,12 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 						if sb < state.GetRingFloorOffset() {
 							state.LowerRingFloorOffset(sb)
 						}
+						_, isHealTarget := state.Gaps.Contains(sb)
 						log.Printf("[Coord] Spawning new worker starting at starving offset %d (Active: %d/%d)", sb, activeCount+1, maxWorkers)
-						spawnWorker(sb)
+						spawnWorkerWithOpts(workerSpawnOpts{
+							startOffset:  sb,
+							isHealingGap: isHealTarget,
+						})
 						continue
 					}
 					state.WorkersLock.Lock()
@@ -902,8 +1255,12 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 						if sb < state.GetRingFloorOffset() {
 							state.LowerRingFloorOffset(sb)
 						}
+						_, isHealTarget := state.Gaps.Contains(sb)
 						log.Printf("[Coord] Spawning new worker starting at starving offset %d (Active: 1/%d)", sb, maxWorkers)
-						spawnWorker(sb)
+						spawnWorkerWithOpts(workerSpawnOpts{
+							startOffset:  sb,
+							isHealingGap: isHealTarget,
+						})
 						continue
 					}
 				}
@@ -912,14 +1269,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 				// Priority 1: Pick any worker in ActiveWorkers that is stalled
 				var workerToPreempt *Worker
 				for _, w := range state.ActiveWorkers {
-					lastByteNano := atomic.LoadInt64(&w.lastByteTimeNano)
-					var wStall time.Duration
-					if lastByteNano > 0 {
-						wStall = time.Since(time.Unix(0, lastByteNano))
-					} else if w.spawnTimeNano > 0 {
-						wStall = time.Since(time.Unix(0, w.spawnTimeNano))
-					}
-					if stallTimeout > 0 && wStall >= stallTimeout {
+					if baseStallTimeout > 0 && w.stallDuration() >= baseStallTimeout {
 						workerToPreempt = w
 						break
 					}
@@ -984,9 +1334,267 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 					if sb < state.GetRingFloorOffset() {
 						state.LowerRingFloorOffset(sb)
 					}
-					spawnWorker(sb)
+					_, isHealTarget := state.Gaps.Contains(sb)
+					spawnWorkerWithOpts(workerSpawnOpts{
+						startOffset:  sb,
+						isHealingGap: isHealTarget,
+					})
 				} else {
 					state.WorkersLock.Unlock()
+				}
+			}
+		}
+
+		// Proactive stall sweep across all remaining workers (even when reader still has buffer!).
+		type stalledWorkerAction struct {
+			worker    *Worker
+			offset    int64
+			duration  time.Duration
+			threshold time.Duration
+			isHealing bool
+		}
+		var proactiveStalled []stalledWorkerAction
+
+		state.WorkersLock.Lock()
+		for _, w := range state.ActiveWorkers {
+			if handledWorkerIDs[w.id] {
+				continue
+			}
+			isHealing := atomic.LoadInt32(&w.isHealingGap) == 1
+			threshold := prehydrateStallTimeout
+			if isHealing {
+				threshold = baseStallTimeout
+			} else if hasClients && (!hasUnfinishedReader || minReadAhead < gapProximityHealBytes) {
+				threshold = baseStallTimeout
+			} else if hasClients || hasLiveHold {
+				threshold = proactiveStallTimeout
+			}
+			if threshold <= 0 {
+				continue
+			}
+			dur := w.stallDuration()
+			if dur >= threshold {
+				proactiveStalled = append(proactiveStalled, stalledWorkerAction{
+					worker:    w,
+					offset:    atomic.LoadInt64(&w.currentOffset),
+					duration:  dur,
+					threshold: threshold,
+					isHealing: isHealing,
+				})
+			}
+		}
+		for _, act := range proactiveStalled {
+			act.worker.cancel()
+			removeWorkerLocked(act.worker.id)
+		}
+		state.WorkersLock.Unlock()
+
+		for _, act := range proactiveStalled {
+			if parentCtx.Err() != nil {
+				return
+			}
+			if act.isHealing {
+				if state.Gaps != nil {
+					b, found := state.Gaps.MarkAttemptFailed(act.offset, time.Now())
+					if found {
+						log.Printf("[Coord] Healing worker %d stalled at %d for %s; backing off %s",
+							act.worker.id, act.offset, act.duration.Round(time.Millisecond), b)
+					}
+				}
+				continue
+			}
+
+			S := act.offset
+			if state.RangeSet.Contains(S) {
+				continue
+			}
+
+			if _, alreadyTried := stallReconnectTried[S]; !alreadyTried {
+				stallReconnectTried[S] = time.Now()
+				log.Printf("[Coord] Proactive stall detected on worker %d at offset %d (%s >= %s). Quick reconnect...",
+					act.worker.id, S, act.duration.Round(time.Millisecond), act.threshold)
+
+				if act.threshold >= proactiveStallTimeout {
+					pause := GlobalConfig.GetStallTeardownCooldown()
+					if pause > 2*time.Second {
+						pause = 2 * time.Second
+					}
+					if !sleepCoordinator(parentCtx, pause) {
+						return
+					}
+				}
+
+				if view := SnapshotUpstreamCapacity(state.URL); view.Known && view.MaxSlots > 0 {
+					effectiveAvail := view.Available
+					if !view.FromDispatcharr {
+						effectiveAvail--
+					}
+					if effectiveAvail <= 0 {
+						WaitForWorkerDone(act.worker, parentCtx, arbiterPreemptWaitTime)
+					}
+				}
+
+				state.Lock.Lock()
+				active := state.WriterActive
+				isYielding := state.IsYielding
+				state.Lock.Unlock()
+				if active && !isYielding && parentCtx.Err() == nil {
+					spawnWorker(S)
+				}
+				continue
+			}
+
+			log.Printf("[Coord] Worker %d stalled again at offset %d (%s >= %s). Probing forward for quarantine bypass...",
+				act.worker.id, S, act.duration.Round(time.Millisecond), act.threshold)
+
+			goodOffset, perr := probeNextReadableOffsetWithStateFn(parentCtx, state, S)
+			if perr == nil && goodOffset > S {
+				delete(stallReconnectTried, S)
+				consecutiveStallBreakouts = 0
+
+				starvingHere := false
+				state.Lock.Lock()
+				for _, sbOff := range state.Starving {
+					if sbOff >= S && sbOff < goodOffset {
+						starvingHere = true
+						break
+					}
+				}
+				state.Lock.Unlock()
+
+				if starvingHere {
+					state.RecordStalledGap(S, goodOffset)
+					getDeadZoneTelemetry().RecordGapPromotedDead(state.URL)
+					state.Lock.Lock()
+					for _, ch := range state.Clients {
+						safeSignal(ch)
+					}
+					state.Lock.Unlock()
+				} else {
+					if created := state.RecordQuarantinedGap(S, goodOffset); created {
+						getDeadZoneTelemetry().RecordGapQuarantined(state.URL)
+					}
+					log.Printf("[Coord] Quarantined gap [%d, %d); jumping worker ahead to %d for post-gap runway.", S, goodOffset, goodOffset)
+				}
+
+				spawnPostGapWorker(goodOffset)
+				continue
+			}
+
+			// Probe failed (full outage or >16MB unreadable): backoff teardown before retrying S
+			stallCooldown := 2 * time.Second
+			if GlobalConfig != nil {
+				stallCooldown = GlobalConfig.GetStallTeardownCooldown()
+			}
+			consecutiveStallBreakouts++
+			multiplier := consecutiveStallBreakouts
+			if multiplier > 4 {
+				multiplier = 4
+			}
+			actualCooldown := stallCooldown * time.Duration(multiplier)
+			if actualCooldown > 15*time.Second {
+				actualCooldown = 15 * time.Second
+			}
+			log.Printf("[Coord] Proactive stall probe failed at %d (%s cooldown, consecutive #%d) for %s",
+				S, actualCooldown, consecutiveStallBreakouts, state.Key)
+			if !sleepCoordinator(parentCtx, actualCooldown) {
+				return
+			}
+			state.Lock.Lock()
+			active := state.WriterActive
+			isYielding := state.IsYielding
+			state.Lock.Unlock()
+			if active && !isYielding && parentCtx.Err() == nil {
+				spawnWorker(S)
+			}
+		}
+
+		// Proactive gap healing & single-worker return clamping when no starving seek is pending.
+		if len(starvingOffsets) == 0 && state.Gaps != nil && state.Gaps.HasAny() && !state.RangeSet.IsComplete(state.TotalSize) {
+			_, _, readerOffsets, _ := state.GetReaderOffsetBounds()
+			nowHeal := time.Now()
+
+			state.WorkersLock.Lock()
+			type wfSpan struct{ s, e int64 }
+			var inFlightSpans []wfSpan
+			activeCnt := len(state.ActiveWorkers)
+			var soleWorker *Worker
+			if activeCnt == 1 {
+				soleWorker = state.ActiveWorkers[0]
+			}
+			for _, aw := range state.ActiveWorkers {
+				c := atomic.LoadInt64(&aw.currentOffset)
+				e := atomic.LoadInt64(&aw.targetEndOffset)
+				if e <= 0 || e > state.TotalSize {
+					e = state.TotalSize
+				}
+				if c < e {
+					inFlightSpans = append(inFlightSpans, wfSpan{s: c, e: e})
+				}
+			}
+			state.WorkersLock.Unlock()
+
+			isSpanClaimed := func(gs, ge int64) bool {
+				for _, sp := range inFlightSpans {
+					if gs < sp.e && ge > sp.s {
+						return true
+					}
+				}
+				return false
+			}
+
+			gStart, gEnd, foundHeal := state.Gaps.NextApproachingQuarantinedGap(readerOffsets, gapProximityHealBytes, nowHeal, gapApproachingMinSpacing)
+			isQuarantinedTarget := foundHeal
+			if foundHeal && isSpanClaimed(gStart, gEnd) {
+				foundHeal = false
+				isQuarantinedTarget = false
+			}
+			if !foundHeal {
+				gStart, gEnd, foundHeal = state.Gaps.NextDueGap(nowHeal, GapQuarantined, isSpanClaimed)
+				isQuarantinedTarget = foundHeal
+			}
+			maxWorkers := GlobalConfig.GetMaxUpstreamWorkers()
+			if !foundHeal && activeCnt < maxWorkers {
+				gStart, gEnd, foundHeal = state.Gaps.NextDueGap(nowHeal, GapDeadZeroFill, isSpanClaimed)
+			}
+
+			if foundHeal {
+				floor := state.GetRingFloorOffset()
+				if gStart < floor {
+					gStart = floor
+				}
+				if gEnd > gStart {
+					gapS, gapE, ok := state.RangeSet.FindNextGap(gStart, gEnd)
+					if ok && !isSpanClaimed(gapS, gapE) {
+						if activeCnt < maxWorkers && (activeCnt == 0 || CanAcquireUpstreamSlot(SlotPriorityBoost, state.URL)) {
+							if activeCnt == 0 && !isPrehydrating {
+								PrepareForLiveUpstreamRequest(parentCtx, state.URL, state.Key)
+							}
+							log.Printf("[Coord] Spawning gap-healing worker for [%d, %d) (Active: %d/%d)", gapS, gapE, activeCnt+1, maxWorkers)
+							spawnWorkerWithOpts(workerSpawnOpts{
+								startOffset:       gapS,
+								targetEndOverride: gapE,
+								isHealingGap:      true,
+							})
+						} else if isQuarantinedTarget && soleWorker != nil && atomic.LoadInt32(&soleWorker.isHealingGap) == 0 &&
+							(!hasClients || !hasUnfinishedReader || minReadAhead >= readerSafetyRunwayBytes || state.RangeSet.AvailableFrom(gapE) >= readerSafetyRunwayBytes) {
+							wCur := atomic.LoadInt64(&soleWorker.currentOffset)
+							wTarget := atomic.LoadInt64(&soleWorker.targetEndOffset)
+							if wTarget <= 0 || wTarget > state.TotalSize {
+								wTarget = state.TotalSize
+							}
+							clampAt := wCur + 4*1024*1024
+							if clampAt > state.TotalSize {
+								clampAt = state.TotalSize
+							}
+							if wCur > gapE && wTarget > clampAt {
+								if atomic.CompareAndSwapInt64(&soleWorker.targetEndOffset, wTarget, clampAt) {
+									log.Printf("[Coord] Clamping forward worker %d at %d to circle back for due gap [%d, %d)",
+										soleWorker.id, clampAt, gapS, gapE)
+								}
+							}
+						}
+					}
 				}
 			}
 		}
@@ -1133,6 +1741,62 @@ func runDownloadWorker(
 	backoff := 2 * time.Second
 	currentOffset := w.startOffset
 
+	var activeRespBody io.ReadCloser
+	var skipPrefix int64
+	connID := ""
+	hadFailure := false
+
+	closeConnection := func() {
+		skipPrefix = 0
+		if activeRespBody != nil {
+			_ = activeRespBody.Close()
+			activeRespBody = nil
+			log.Printf("[Worker-%d] Closed active upstream connection", w.id)
+			if connID != "" {
+				state.RecordConnEnd(connID)
+				connID = ""
+			}
+		}
+	}
+	defer closeConnection()
+
+	assignGap := func(gapStart, gapEnd int64, isHeal bool) {
+		currentOffset = gapStart
+		atomic.StoreInt64(&w.currentOffset, currentOffset)
+		atomic.StoreInt64(&w.targetEndOffset, gapEnd)
+		if isHeal {
+			atomic.StoreInt32(&w.isHealingGap, 1)
+			if state.Gaps != nil {
+				state.Gaps.MarkAttemptStarted(currentOffset, time.Now())
+			}
+		} else {
+			atomic.StoreInt32(&w.isHealingGap, 0)
+		}
+		nowNano := time.Now().UnixNano()
+		atomic.StoreInt64(&w.lastByteTimeNano, nowNano)
+		atomic.StoreInt64(&w.lastPayloadByteNano, nowNano)
+		consecutiveFailures = 0
+		backoff = 2 * time.Second
+	}
+
+	finishHealingAttemptFailure := func(reason string) bool {
+		closeConnection()
+		if state.Gaps != nil {
+			if b, found := state.Gaps.MarkAttemptFailed(currentOffset, time.Now()); found {
+				log.Printf("[Worker-%d] Gap heal attempt at %d failed (%s); scheduled cooldown %s",
+					w.id, currentOffset, reason, b)
+			}
+		}
+		atomic.StoreInt32(&w.isHealingGap, 0)
+		gapStart, gapEnd, nextIsHeal, found := state.findNextUnclaimedGap(w.id, currentOffset)
+		if !found {
+			log.Printf("[Worker-%d] No remaining immediately-actionable gaps; releasing healing worker.", w.id)
+			return true
+		}
+		assignGap(gapStart, gapEnd, nextIsHeal)
+		return false
+	}
+
 	handleFailure := func(isPermanent bool, errFormat string, args ...interface{}) bool {
 		if ctx.Err() != nil {
 			log.Printf("[Worker-%d] Context canceled. Exiting worker.", w.id)
@@ -1151,22 +1815,56 @@ func runDownloadWorker(
 		default:
 		}
 
+		if atomic.LoadInt32(&w.isHealingGap) == 1 {
+			return finishHealingAttemptFailure("upstream error")
+		}
+
 		consecutiveFailures++
 
-		// Background Prehydration Dead-Zone Skip: If worker fails 3 consecutive retries at the exact same offset,
-		// probe forward to bypass the dead sector and continue downloading downstream video!
+		// Dead-Zone Skip: After 3 consecutive failures at the exact same offset without payload bytes,
+		// probe forward to bypass the dead sector and establish post-gap runway!
 		if consecutiveFailures >= 3 && currentOffset < state.TotalSize {
 			log.Printf("[Worker-%d] Worker reached %d consecutive failures at offset %d. Probing forward for dead zone...",
 				w.id, consecutiveFailures, currentOffset)
-			goodOffset, err := probeNextReadableOffsetFn(ctx, state.URL, currentOffset, state.TotalSize, state.UpstreamUserAgent)
+			goodOffset, err := probeNextReadableOffsetWithStateFn(ctx, state, currentOffset)
 			if err == nil && goodOffset > currentOffset {
 				log.Printf("[Worker-%d] Dead zone bypassed [%d, %d). Leapfrogging worker to %d.",
 					w.id, currentOffset, goodOffset, goodOffset)
-				state.RecordStalledGap(currentOffset, goodOffset)
-				currentOffset = goodOffset
-				atomic.StoreInt64(&w.currentOffset, currentOffset)
-				consecutiveFailures = 0
-				backoff = 2 * time.Second
+				starvingHere := false
+				state.Lock.Lock()
+				for _, sbOff := range state.Starving {
+					if sbOff >= currentOffset && sbOff < goodOffset {
+						starvingHere = true
+						break
+					}
+				}
+				state.Lock.Unlock()
+
+				if starvingHere {
+					state.RecordStalledGap(currentOffset, goodOffset)
+					getDeadZoneTelemetry().RecordGapPromotedDead(state.URL)
+					state.Lock.Lock()
+					for _, ch := range state.Clients {
+						safeSignal(ch)
+					}
+					state.Lock.Unlock()
+				} else {
+					if created := state.RecordQuarantinedGap(currentOffset, goodOffset); created {
+						getDeadZoneTelemetry().RecordGapQuarantined(state.URL)
+					}
+				}
+
+				newTarget := state.TotalSize
+				if gs, ge, ok := state.RangeSet.FindNextGap(goodOffset, state.TotalSize); ok && gs == goodOffset && ge > goodOffset {
+					newTarget = ge
+				}
+				if GlobalConfig != nil && GlobalConfig.GetMaxUpstreamWorkers() <= 1 {
+					runway := calcPostGapRunwayEnd(state, goodOffset)
+					if runway > goodOffset && runway < newTarget {
+						newTarget = runway
+					}
+				}
+				assignGap(goodOffset, newTarget, false)
 				return false
 			}
 		}
@@ -1194,40 +1892,9 @@ func runDownloadWorker(
 		atomic.StoreInt32(&w.state, workerStateRetrying)
 		state.SetUpstreamStatus("Retrying")
 
-		coordinatorSleepMu.RLock()
-		sleepFn := coordinatorSleepFn
-		coordinatorSleepMu.RUnlock()
-
-		if sleepFn == nil {
-			timer := time.NewTimer(backoff)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				log.Printf("[Worker-%d] Context canceled during retry backoff. Exiting worker.", w.id)
-				return true
-			case <-timer.C:
-				if ctx.Err() != nil {
-					log.Printf("[Worker-%d] Context canceled during retry backoff. Exiting worker.", w.id)
-					return true
-				}
-			}
-		} else {
-			done := make(chan struct{})
-			go func() {
-				sleepFn(backoff)
-				close(done)
-			}()
-
-			select {
-			case <-ctx.Done():
-				log.Printf("[Worker-%d] Context canceled during retry backoff. Exiting worker.", w.id)
-				return true
-			case <-done:
-				if ctx.Err() != nil {
-					log.Printf("[Worker-%d] Context canceled during retry backoff. Exiting worker.", w.id)
-					return true
-				}
-			}
+		if !sleepCoordinator(ctx, backoff) {
+			log.Printf("[Worker-%d] Context canceled during retry backoff. Exiting worker.", w.id)
+			return true
 		}
 
 		backoff *= 2
@@ -1237,35 +1904,14 @@ func runDownloadWorker(
 		return false
 	}
 
-	connID := ""
-	hadFailure := false
-
-	var activeRespBody io.ReadCloser
-	var skipPrefix int64
-	closeConnection := func() {
-		skipPrefix = 0
-		if activeRespBody != nil {
-			_ = activeRespBody.Close()
-			activeRespBody = nil
-			log.Printf("[Worker-%d] Closed active upstream connection", w.id)
-			if connID != "" {
-				state.RecordConnEnd(connID)
-				connID = ""
-			}
-		}
-	}
-	defer closeConnection()
-
 	// Pre-flight check: if the assigned start offset is already satisfied on disk, find next unclaimed gap
 	if state.RangeSet.Contains(currentOffset) {
-		gapStart, gapEnd, found := state.FindNextUnclaimedGap(w.id, currentOffset)
+		gapStart, gapEnd, isHeal, found := state.findNextUnclaimedGap(w.id, currentOffset)
 		if !found {
 			log.Printf("[Worker-%d] Start offset %d already satisfied and no unclaimed gaps remain. Exiting.", w.id, currentOffset)
 			return
 		}
-		currentOffset = gapStart
-		atomic.StoreInt64(&w.currentOffset, currentOffset)
-		atomic.StoreInt64(&w.targetEndOffset, gapEnd)
+		assignGap(gapStart, gapEnd, isHeal)
 	}
 
 	buf := make([]byte, 128*1024)
@@ -1280,7 +1926,7 @@ func runDownloadWorker(
 		// Check if current offset is already covered or past target end
 		targetEnd := atomic.LoadInt64(&w.targetEndOffset)
 		if targetEnd <= currentOffset || state.RangeSet.Contains(currentOffset) {
-			gapStart, gapEnd, found := state.FindNextUnclaimedGap(w.id, currentOffset)
+			gapStart, gapEnd, isHeal, found := state.findNextUnclaimedGap(w.id, currentOffset)
 			if !found {
 				log.Printf("[Worker-%d] All remaining gaps completed or in-flight. Worker coalescing and exiting.", w.id)
 				closeConnection()
@@ -1288,10 +1934,7 @@ func runDownloadWorker(
 			}
 			log.Printf("[Worker-%d] Reached completed range or boundary at %d. Leapfrogging to next unclaimed gap at [%d, %d)", w.id, currentOffset, gapStart, gapEnd)
 			closeConnection()
-			currentOffset = gapStart
-			atomic.StoreInt64(&w.currentOffset, currentOffset)
-			atomic.StoreInt64(&w.targetEndOffset, gapEnd)
-			atomic.StoreInt64(&w.lastByteTimeNano, time.Now().UnixNano())
+			assignGap(gapStart, gapEnd, isHeal)
 		}
 
 		if currentOffset >= state.TotalSize {
@@ -1348,6 +1991,13 @@ func runDownloadWorker(
 						GlobalPrehydrationManager.YieldState(state, fmt.Sprintf("HTTP %d upstream backpressure", resp.StatusCode))
 					}
 					return
+				}
+
+				if atomic.LoadInt32(&w.isHealingGap) == 1 {
+					if finishHealingAttemptFailure(fmt.Sprintf("HTTP %d", resp.StatusCode)) {
+						return
+					}
+					continue
 				}
 
 				if resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden {
@@ -1417,15 +2067,12 @@ func runDownloadWorker(
 				log.Printf("[Worker-%d] Offset %d satisfied during connect handshake. Cleanly aborting connection.", w.id, currentOffset)
 				skipPrefix = 0
 				_ = resp.Body.Close()
-				gapStart, gapEnd, found := state.FindNextUnclaimedGap(w.id, currentOffset)
+				gapStart, gapEnd, isHeal, found := state.findNextUnclaimedGap(w.id, currentOffset)
 				if !found {
 					log.Printf("[Worker-%d] All remaining gaps completed or in-flight. Worker coalescing and exiting.", w.id)
 					return
 				}
-				currentOffset = gapStart
-				atomic.StoreInt64(&w.currentOffset, currentOffset)
-				atomic.StoreInt64(&w.targetEndOffset, gapEnd)
-				atomic.StoreInt64(&w.lastByteTimeNano, time.Now().UnixNano())
+				assignGap(gapStart, gapEnd, isHeal)
 				continue
 			}
 
@@ -1433,12 +2080,11 @@ func runDownloadWorker(
 			atomic.StoreInt32(&w.state, workerStateDownloading)
 			state.SetUpstreamStatus("Downloading")
 
-			consecutiveFailures = 0
-			backoff = 2 * time.Second
-
+			// Never reset consecutiveFailures, backoff, or lastPayloadByteNano on headers alone:
+			// payload-less 206 hangs/EOFs must still accumulate failures and stall time.
 			atomic.StoreInt64(&w.connStartTimeNano, time.Now().UnixNano())
-			atomic.StoreInt64(&w.lastByteTimeNano, time.Now().UnixNano())
 			atomic.StoreInt64(&w.connBytesWritten, 0)
+			atomic.StoreInt32(&w.hadPayloadOnConn, 0)
 
 			connID = fmt.Sprintf("worker-%d-%d", w.id, time.Now().UnixNano())
 			state.RecordConnStart(connID)
@@ -1477,7 +2123,9 @@ func runDownloadWorker(
 		if n > 0 {
 			chunk := buf[:n]
 			if skipPrefix > 0 {
-				atomic.StoreInt64(&w.lastByteTimeNano, time.Now().UnixNano())
+				nowNano := time.Now().UnixNano()
+				atomic.StoreInt64(&w.lastByteTimeNano, nowNano)
+				atomic.StoreInt64(&w.lastPayloadByteNano, nowNano)
 				if int64(len(chunk)) <= skipPrefix {
 					skipPrefix -= int64(len(chunk))
 					chunk = nil
@@ -1533,10 +2181,23 @@ func runDownloadWorker(
 					continue
 				}
 
-				// Add to RangeSet and wake waiting readers immediately!
+				if atomic.CompareAndSwapInt32(&w.hadPayloadOnConn, 0, 1) {
+					consecutiveFailures = 0
+					backoff = 2 * time.Second
+				}
+
+				// Add to RangeSet, reconcile tracked gaps, and wake waiting readers immediately!
 				newMediaBytes := state.RangeSet.AddAndCount(currentOffset, currentOffset+int64(len(chunk)))
 				if newMediaBytes > 0 {
 					atomic.StoreInt64(&state.LastProgressTimeNano, time.Now().UnixNano())
+					if state.Gaps != nil && state.Gaps.HasAny() {
+						healedEvents := state.Gaps.ReconcileWithRangeSet(state.RangeSet, time.Now())
+						for _, ev := range healedEvents {
+							getDeadZoneTelemetry().RecordGapHealed(state.URL, ev)
+							log.Printf("[Worker-%d] Healed tracked gap [%d, %d) (was_dead=%v, time_to_heal=%s)",
+								w.id, ev.Start, ev.End, ev.WasDead, ev.TimeToHeal.Round(time.Millisecond))
+						}
+					}
 				}
 				if cm != nil {
 					if newMediaBytes > 0 {
@@ -1560,7 +2221,9 @@ func runDownloadWorker(
 				currentOffset += chunkLen
 				atomic.StoreInt64(&w.currentOffset, currentOffset)
 				atomic.AddInt64(&w.connBytesWritten, chunkLen)
-				atomic.StoreInt64(&w.lastByteTimeNano, time.Now().UnixNano())
+				nowNano := time.Now().UnixNano()
+				atomic.StoreInt64(&w.lastByteTimeNano, nowNano)
+				atomic.StoreInt64(&w.lastPayloadByteNano, nowNano)
 				atomic.StoreInt32(&w.state, workerStateDownloading)
 
 				recordDownloadedBytes(state, chunkLen)
@@ -1576,15 +2239,12 @@ func runDownloadWorker(
 				if currentOffset >= targetEnd || state.RangeSet.Contains(currentOffset) {
 					log.Printf("[Worker-%d] Reached target boundary %d at offset %d. Leapfrogging to next unclaimed gap...", w.id, targetEnd, currentOffset)
 					closeConnection()
-					gapStart, gapEnd, found := state.FindNextUnclaimedGap(w.id, currentOffset)
+					gapStart, gapEnd, isHeal, found := state.findNextUnclaimedGap(w.id, currentOffset)
 					if !found {
 						log.Printf("[Worker-%d] All remaining gaps completed or in-flight. Worker coalescing and exiting.", w.id)
 						return
 					}
-					currentOffset = gapStart
-					atomic.StoreInt64(&w.currentOffset, currentOffset)
-					atomic.StoreInt64(&w.targetEndOffset, gapEnd)
-					atomic.StoreInt64(&w.lastByteTimeNano, time.Now().UnixNano())
+					assignGap(gapStart, gapEnd, isHeal)
 					continue
 				}
 			}
@@ -1606,15 +2266,12 @@ func runDownloadWorker(
 				targetEnd := atomic.LoadInt64(&w.targetEndOffset)
 				if currentOffset >= targetEnd || state.RangeSet.Contains(currentOffset) {
 					log.Printf("[Worker-%d] Bounded upstream stream completed cleanly to %d. Leapfrogging to next unclaimed gap...", w.id, currentOffset)
-					gapStart, gapEnd, found := state.FindNextUnclaimedGap(w.id, currentOffset)
+					gapStart, gapEnd, isHeal, found := state.findNextUnclaimedGap(w.id, currentOffset)
 					if !found {
 						log.Printf("[Worker-%d] All remaining gaps completed or in-flight. Worker coalescing and exiting.", w.id)
 						return
 					}
-					currentOffset = gapStart
-					atomic.StoreInt64(&w.currentOffset, currentOffset)
-					atomic.StoreInt64(&w.targetEndOffset, gapEnd)
-					atomic.StoreInt64(&w.lastByteTimeNano, time.Now().UnixNano())
+					assignGap(gapStart, gapEnd, isHeal)
 					continue
 				}
 			}
@@ -1630,11 +2287,21 @@ func runDownloadWorker(
 // FindNextUnclaimedGap searches for the next un-downloaded byte gap that is NOT currently
 // being downloaded in-flight by any other active worker.
 func (s *FileCacheState) FindNextUnclaimedGap(workerID int, fromOffset int64) (start, end int64, found bool) {
-	if s.TotalSize <= 0 {
-		return 0, 0, false
+	start, end, _, found = s.findNextUnclaimedGap(workerID, fromOffset)
+	return start, end, found
+}
+
+// findNextUnclaimedGap selects the highest-priority unclaimed gap using a 5-level priority order:
+//  1. Uncovered starving offset (not marked GapDeadZeroFill).
+//  2. Reader-ahead safety runway (< 64MB ahead of any active reader).
+//  3. Due or reader-approaching GapQuarantined gap.
+//  4. Normal forward uncached gaps (skipping tracked gaps).
+//  5. Due GapDeadZeroFill gap (EOF backfill until healed or abandoned).
+func (s *FileCacheState) findNextUnclaimedGap(workerID int, fromOffset int64) (start, end int64, isHealing bool, found bool) {
+	if s == nil || s.TotalSize <= 0 {
+		return 0, 0, false, false
 	}
 
-	// 1. Gather all in-flight ranges claimed by other active workers
 	type inFlightRange struct {
 		start int64
 		end   int64
@@ -1655,55 +2322,54 @@ func (s *FileCacheState) FindNextUnclaimedGap(workerID int, fromOffset int64) (s
 	}
 	s.WorkersLock.Unlock()
 
-	// Sort in-flight ranges ascending by start offset
 	sort.Slice(inFlight, func(i, j int) bool {
 		return inFlight[i].start < inFlight[j].start
 	})
 
 	isClaimed := func(gStart, gEnd int64) (bool, int64, int64) {
 		for _, ifr := range inFlight {
-			// If gap overlaps with an in-flight worker range:
 			if gStart < ifr.end && gEnd > ifr.start {
 				if gStart < ifr.start {
-					// There is an un-claimed segment before ifr begins!
 					return false, gStart, ifr.start
 				}
-				// Otherwise this gap is claimed at gStart; un-claimed resumes at ifr.end
 				return true, gStart, ifr.end
 			}
 		}
 		return false, gStart, gEnd
 	}
+	isAnyClaimed := func(gStart, gEnd int64) bool {
+		for _, ifr := range inFlight {
+			if gStart < ifr.end && gEnd > ifr.start {
+				return true
+			}
+		}
+		return false
+	}
 
-	// 2. Search forward from max(fromOffset, ringFloorOffset) to TotalSize
 	floor := s.GetRingFloorOffset()
-	curr := fromOffset
-	if curr < floor {
-		curr = floor
-	}
-	for curr < s.TotalSize {
-		gStart, gEnd, ok := s.RangeSet.FindNextGap(curr, s.TotalSize)
-		if !ok {
-			break
-		}
-		claimed, freeStart, freeEnd := isClaimed(gStart, gEnd)
-		if !claimed && freeEnd > freeStart {
-			return freeStart, freeEnd, true
-		}
-		if freeEnd > curr {
-			curr = freeEnd
-		} else {
-			curr = gEnd
-		}
-	}
+	gt := s.Gaps
+	now := time.Now()
 
-	// 3. Wrap around from ringFloorOffset to fromOffset for unfulfilled backfill gaps
-	if fromOffset > floor {
-		curr = floor
-		for curr < fromOffset {
-			gStart, gEnd, ok := s.RangeSet.FindNextGap(curr, fromOffset)
+	scanUncooled := func(scanStart, scanEnd int64) (int64, int64, bool) {
+		curr := scanStart
+		for curr < scanEnd {
+			gStart, gEnd, ok := s.RangeSet.FindNextGap(curr, scanEnd)
 			if !ok {
 				break
+			}
+			if gt != nil && gt.HasAny() {
+				if tg, hasTG := gt.NextGapIntersecting(gStart, gEnd); hasTG {
+					if tg.Start > gStart {
+						gEnd = tg.Start
+					} else {
+						next := tg.End
+						if next <= curr {
+							next = gEnd
+						}
+						curr = next
+						continue
+					}
+				}
 			}
 			claimed, freeStart, freeEnd := isClaimed(gStart, gEnd)
 			if !claimed && freeEnd > freeStart {
@@ -1715,9 +2381,140 @@ func (s *FileCacheState) FindNextUnclaimedGap(workerID int, fromOffset int64) (s
 				curr = gEnd
 			}
 		}
+		return 0, 0, false
 	}
 
-	return 0, 0, false
+	s.Lock.Lock()
+	starvingCopy := make([]int64, 0, len(s.Starving))
+	for _, sb := range s.Starving {
+		starvingCopy = append(starvingCopy, sb)
+	}
+	s.Lock.Unlock()
+	sort.Slice(starvingCopy, func(i, j int) bool { return starvingCopy[i] < starvingCopy[j] })
+
+	// Level 1: Uncovered starving offset (skipping dead gaps where reader zero-fills).
+	for _, sb := range starvingCopy {
+		if sb < 0 || sb >= s.TotalSize || s.RangeSet.Contains(sb) {
+			continue
+		}
+		if gt != nil {
+			if tg, inGap := gt.Contains(sb); inGap {
+				if tg.Status == GapDeadZeroFill {
+					continue
+				}
+				gs := tg.Start
+				if gs < floor {
+					gs = floor
+				}
+				if gs < tg.End {
+					if gapS, gapE, ok := s.RangeSet.FindNextGap(gs, tg.End); ok && !isAnyClaimed(gapS, gapE) {
+						if now.Sub(tg.LastAttemptAt) >= gapApproachingMinSpacing || !now.Before(tg.RetryAfter) {
+							return gapS, gapE, true, true
+						}
+					}
+				}
+				continue
+			}
+		}
+		if gs, ge, ok := scanUncooled(sb, s.TotalSize); ok && gs == sb {
+			return gs, ge, false, true
+		}
+	}
+
+	// Level 2: Reader-ahead safety runway (< 64MB contiguous buffer ahead of any live reader).
+	_, _, readerOffsets, hasReaders := s.GetReaderOffsetBounds()
+	if hasReaders {
+		for _, rOff := range readerOffsets {
+			if rOff < floor {
+				rOff = floor
+			}
+			if rOff >= s.TotalSize {
+				continue
+			}
+			avail := s.RangeSet.AvailableFrom(rOff)
+			if avail >= readerSafetyRunwayBytes {
+				continue
+			}
+			scanFrom := rOff + avail
+			if gt != nil {
+				for scanFrom < s.TotalSize {
+					tg, inGap := gt.Contains(scanFrom)
+					if !inGap || tg.Status != GapDeadZeroFill {
+						break
+					}
+					scanFrom = tg.End
+					scanFrom += s.RangeSet.AvailableFrom(scanFrom)
+				}
+			}
+			windowEnd := rOff + readerSafetyRunwayBytes
+			if windowEnd > s.TotalSize {
+				windowEnd = s.TotalSize
+			}
+			if scanFrom < windowEnd {
+				if _, _, ok := scanUncooled(scanFrom, windowEnd); ok {
+					if gs, ge, fullOK := scanUncooled(scanFrom, s.TotalSize); fullOK {
+						return gs, ge, false, true
+					}
+				}
+			}
+		}
+	}
+
+	// Level 3: Due or reader-approaching GapQuarantined gap.
+	if gt != nil && gt.HasAny() {
+		if gStart, gEnd, ok := gt.NextApproachingQuarantinedGap(readerOffsets, gapProximityHealBytes, now, gapApproachingMinSpacing); ok {
+			if gStart < floor {
+				gStart = floor
+			}
+			if gStart < gEnd {
+				if gapS, gapE, gapOK := s.RangeSet.FindNextGap(gStart, gEnd); gapOK && !isAnyClaimed(gapS, gapE) {
+					return gapS, gapE, true, true
+				}
+			}
+		}
+		if gStart, gEnd, ok := gt.NextDueGap(now, GapQuarantined, isAnyClaimed); ok {
+			if gStart < floor {
+				gStart = floor
+			}
+			if gStart < gEnd {
+				if gapS, gapE, gapOK := s.RangeSet.FindNextGap(gStart, gEnd); gapOK && !isAnyClaimed(gapS, gapE) {
+					return gapS, gapE, true, true
+				}
+			}
+		}
+	}
+
+	// Level 4: Normal forward uncached gaps from max(fromOffset, floor) to TotalSize, then wrap [floor, fromOffset).
+	startFrom := fromOffset
+	if startFrom < floor {
+		startFrom = floor
+	}
+	if startFrom < s.TotalSize {
+		if gs, ge, ok := scanUncooled(startFrom, s.TotalSize); ok {
+			return gs, ge, false, true
+		}
+	}
+	if fromOffset > floor {
+		if gs, ge, ok := scanUncooled(floor, fromOffset); ok {
+			return gs, ge, false, true
+		}
+	}
+
+	// Level 5: Due GapDeadZeroFill gap (EOF backfill until healed or abandoned).
+	if gt != nil && gt.HasAny() {
+		if gStart, gEnd, ok := gt.NextDueGap(now, GapDeadZeroFill, isAnyClaimed); ok {
+			if gStart < floor {
+				gStart = floor
+			}
+			if gStart < gEnd {
+				if gapS, gapE, gapOK := s.RangeSet.FindNextGap(gStart, gEnd); gapOK && !isAnyClaimed(gapS, gapE) {
+					return gapS, gapE, true, true
+				}
+			}
+		}
+	}
+
+	return 0, 0, false, false
 }
 
 func safeSignal(ch chan struct{}) {

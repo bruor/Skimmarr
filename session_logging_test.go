@@ -41,8 +41,8 @@ func TestConfigLiveSessionGraceAndLogMaxBytesDefaults(t *testing.T) {
 	_ = os.Unsetenv("LOG_MAX_BYTES")
 
 	cfg := parseConfigFromEnv()
-	if cfg.GetLiveSessionGrace() != 5*time.Minute {
-		t.Fatalf("Expected default LiveSessionGrace=5m, got %s", cfg.GetLiveSessionGrace())
+	if cfg.GetLiveSessionGrace() != 2*time.Minute {
+		t.Fatalf("Expected default LiveSessionGrace=2m, got %s", cfg.GetLiveSessionGrace())
 	}
 	if cfg.GetLogMaxBytes() != 10*1024*1024 {
 		t.Fatalf("Expected default LogMaxBytes=10MB, got %d", cfg.GetLogMaxBytes())

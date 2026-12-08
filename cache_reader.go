@@ -421,11 +421,13 @@ func (r *CacheReader) Close() error {
 
 	tier := r.state.targetTierLocked()
 	cm := r.state.ChunkManager
+	liveHoldActive := !r.state.LiveHoldUntil.IsZero() && time.Now().Before(r.state.LiveHoldUntil)
+	preserveGappedGrace := r.state.Gaps != nil && r.state.Gaps.HasAny() && HasHealthyPersistentTier(GlobalConfig, GlobalStorage) && GlobalConfig != nil && GlobalConfig.GetLiveSessionGrace() > 0 && GlobalPrehydrationManager != nil
 	alreadyCommitted := (cm != nil && cm.IsRecomposed()) || (tier == TierDisk && r.state.Path != "" && FileExists(r.state.Path))
 	pendingRecomposeExit := tier == TierS3 && remainingClients == 0 && isCompleted && !r.state.WriterActive && !r.state.IsCommitting && !alreadyCommitted && r.state.UpstreamStatus == "Pending Recompose" && !IsS3Healthy()
 	shouldFinalize := tier != TierTmp && remainingClients == 0 && isCompleted && !r.state.WriterActive && !r.state.IsCommitting && !alreadyCommitted && !pendingRecomposeExit
 	shouldCleanUpTmp := tier == TierTmp && remainingClients == 0 && !isProbe && !r.state.IsCommitting
-	shouldCleanUpIncomplete := tier != TierTmp && remainingClients == 0 && !isCompleted && !r.state.WriterActive && !r.state.IsCommitting && !isPrehydrating && (!HasHealthyPersistentTier(GlobalConfig, GlobalStorage) || (GlobalConfig != nil && GlobalConfig.GetEvictYieldedParts()))
+	shouldCleanUpIncomplete := tier != TierTmp && remainingClients == 0 && !isCompleted && !r.state.WriterActive && !r.state.IsCommitting && !isPrehydrating && !liveHoldActive && !preserveGappedGrace && (!HasHealthyPersistentTier(GlobalConfig, GlobalStorage) || (GlobalConfig != nil && GlobalConfig.GetEvictYieldedParts()))
 
 	if shouldFinalize {
 		r.state.IsCommitting = true
@@ -694,7 +696,7 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 			break
 		}
 
-		// Check if off falls within an unreadable dead zone (capped at MaxDeadZoneSkip = 16MB); if so, synthesize zeroes immediately!
+		// Check if off falls within a zero-fillable dead zone (GapDeadZeroFill, capped at MaxDeadZoneSkip = 16MB); if so, synthesize zeroes immediately!
 		if gapEnd := r.state.CheckStalledGap(off); gapEnd > off && (gapEnd-off) <= MaxDeadZoneSkip {
 			toZero := int64(len(p))
 			if toZero > (gapEnd - off) {
@@ -703,6 +705,7 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 			for i := int64(0); i < toZero; i++ {
 				p[i] = 0
 			}
+			getDeadZoneTelemetry().RecordReaderZeroFill(r.state.URL, toZero)
 			r.state.Lock.Lock()
 			delete(r.state.Starving, r.clientID)
 			delete(r.state.StarvingSince, r.clientID)
