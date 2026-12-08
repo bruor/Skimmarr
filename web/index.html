@@ -219,8 +219,14 @@
         /* 4-Box Unified Telemetry Strip */
         .telemetry-strip {
             display: grid;
-            grid-template-columns: 1.05fr 0.92fr 1.55fr 1.18fr;
+            grid-template-columns: minmax(184px, 0.62fr) 0.98fr 1.80fr 1.30fr;
             gap: 11px;
+        }
+
+        @media (min-width: 1081px) {
+            .telemetry-strip:has(.capacity-card.has-providers) {
+                grid-template-columns: 1.05fr 0.92fr 1.55fr 1.18fr;
+            }
         }
 
         .kpi-card {
@@ -453,7 +459,7 @@
         /* Storage Tier Rows */
         .tier-rows {
             display: grid;
-            grid-template-columns: max-content var(--tier-val-w, 10.2ch) minmax(60px, 1fr);
+            grid-template-columns: max-content var(--tier-val-w, 6.8ch) minmax(60px, 1fr);
             font-family: var(--mono);
             font-size: 0.68rem;
             row-gap: 10px;
@@ -465,7 +471,7 @@
         .tier-row {
             display: grid;
             grid-column: 1 / -1;
-            grid-template-columns: 42px var(--tier-val-w, 10.2ch) minmax(60px, 1fr);
+            grid-template-columns: 42px var(--tier-val-w, 6.8ch) minmax(60px, 1fr);
             grid-template-columns: subgrid;
             align-items: center;
             column-gap: 8px;
@@ -1627,12 +1633,12 @@
             .ratio-main { font-size: 0.78rem; }
 
             .tier-rows {
-                grid-template-columns: max-content var(--tier-val-w, 10.2ch) minmax(50px, 1fr);
+                grid-template-columns: max-content var(--tier-val-w, 6.8ch) minmax(50px, 1fr);
                 column-gap: 6px;
             }
 
             .tier-row {
-                grid-template-columns: 38px var(--tier-val-w, 10.2ch) minmax(50px, 1fr);
+                grid-template-columns: 38px var(--tier-val-w, 6.8ch) minmax(50px, 1fr);
                 grid-template-columns: subgrid;
                 column-gap: 6px;
             }
@@ -1737,7 +1743,7 @@
             <button type="button" class="kpi-card capacity-card" id="card-capacity" onclick="openModal('capacity')">
                 <div class="kpi-top">
                     <span class="kpi-label"><span class="dot-sm" style="background: var(--cyan)"></span>CAPACITY</span>
-                    <span class="chev" id="cap-head-hint" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Standalone ›</span>
+                    <span class="chev" id="cap-head-hint" aria-hidden="true">›</span>
                 </div>
                 <div class="cap-main">
                     <div class="cap-grid">
@@ -1783,7 +1789,7 @@
                 <div class="tier-rows" id="tier-rows">
                     <div class="tier-row" id="tier-row-s3" style="display: none;">
                         <span class="tier-name" id="tier-lbl-s3" style="color: var(--s3-light)"><span class="dot-sm" style="background: var(--s3-mid)"></span>S3</span>
-                        <span class="tier-val" id="tier-val-s3">0 <span>/ ∞</span></span>
+                        <span class="tier-val" id="tier-val-s3">0 B</span>
                         <div class="tier-track-wrap">
                             <div class="tier-track">
                                 <div class="tier-fill s3" id="tier-fill-s3"></div>
@@ -1792,7 +1798,7 @@
                     </div>
                     <div class="tier-row" id="tier-row-disk" style="display: none;">
                         <span class="tier-name" id="tier-lbl-disk" style="color: var(--emerald)"><span class="dot-sm" style="background: var(--emerald)"></span><span id="tier-lbl-disk-text">DISK</span></span>
-                        <span class="tier-val" id="tier-val-disk">0 <span>/ 0 B</span></span>
+                        <span class="tier-val" id="tier-val-disk">0 B</span>
                         <div class="tier-track-wrap">
                             <div class="tier-track">
                                 <div class="tier-alloc disk" id="tier-alloc-disk"></div>
@@ -1806,7 +1812,7 @@
                     </div>
                     <div class="tier-row" id="tier-row-tmp">
                         <span class="tier-name" id="tier-lbl-tmp" style="color: var(--cyan)"><span class="dot-sm" style="background: var(--cyan)"></span>TMP</span>
-                        <span class="tier-val" id="tier-val-tmp">0 <span>/ 0 B</span></span>
+                        <span class="tier-val" id="tier-val-tmp">0 B</span>
                         <div class="tier-track-wrap">
                             <div class="tier-track">
                                 <div class="tier-alloc tmp" id="tier-alloc-tmp"></div>
@@ -2830,7 +2836,11 @@
                 }
             }
 
-            setTextIfChanged(document.getElementById('cap-head-hint'), `${capFootMeta} ›`);
+            const capCardEl = document.getElementById('card-capacity');
+            if (capCardEl) {
+                if (capCardEl.title !== capFootMeta) capCardEl.title = capFootMeta;
+                capCardEl.classList.toggle('has-providers', Boolean(provBoxesHtml));
+            }
             const vodValsEl = document.getElementById('cap-vod-vals');
             if (vodValsEl) vodValsEl.innerHTML = `${vodUp}<span>↑</span> · ${vodClients}<span>↓</span>`;
             const liveValsEl = document.getElementById('cap-live-vals');
@@ -2888,7 +2898,7 @@
             const sm = computeStorageMetrics(st, data);
             let anyTierDanger = false;
             let anyTierWarn = false;
-            let maxTierValChars = 8;
+            let maxTierValChars = 6;
             const tierRowsEl = document.getElementById('tier-rows');
             const applyTierValWidth = () => {
                 if (!tierRowsEl) return;
@@ -2904,12 +2914,12 @@
                 if (st.s3_enabled) {
                     s3Row.style.display = '';
                     if (sm.sDanger) anyTierDanger = true;
-                    const sFrac = formatWholeFractionSameUnit(sm.sUsed, sm.sMax);
-                    maxTierValChars = Math.max(maxTierValChars, sFrac.maxChars);
+                    const sUsedStr = formatBytes(sm.sUsed);
+                    maxTierValChars = Math.max(maxTierValChars, sUsedStr.length);
                     const sValEl = document.getElementById('tier-val-s3');
                     if (sValEl) {
-                        const parts = sFrac.text.split(' / ');
-                        sValEl.innerHTML = parts.length === 2 ? `${escapeHtmlStr(parts[0])} <span>/ ${escapeHtmlStr(parts[1])}</span>` : escapeHtmlStr(sFrac.text);
+                        setTextIfChanged(sValEl, sUsedStr);
+                        sValEl.title = `S3 Cache · ${sUsedStr}${sm.sMax > 0 ? ` / ${formatBytes(sm.sMax)}` : ' / ∞'}`;
                     }
                     const sFillEl = document.getElementById('tier-fill-s3');
                     if (sFillEl) {
@@ -2943,11 +2953,11 @@
                         if (sm.tmpLowShared) anyTierDanger = true;
                         else if (sm.tmpTightShared) anyTierWarn = true;
 
-                        const volFrac = formatWholeFractionSameUnit(sm.combinedUsed, sm.usableSpan);
-                        maxTierValChars = Math.max(maxTierValChars, volFrac.maxChars);
+                        const volUsedStr = formatBytes(sm.combinedUsed);
+                        maxTierValChars = Math.max(maxTierValChars, volUsedStr.length);
                         if (dValEl) {
-                            const parts = volFrac.text.split(' / ');
-                            dValEl.innerHTML = parts.length === 2 ? `${escapeHtmlStr(parts[0])} <span>/ ${escapeHtmlStr(parts[1])}</span>` : escapeHtmlStr(volFrac.text);
+                            setTextIfChanged(dValEl, volUsedStr);
+                            dValEl.title = `${sm.diskLabelTitle} + TMP Used · ${volUsedStr}${sm.usableSpan > 0 ? ` / ${formatBytes(sm.usableSpan)}` : ''}`;
                         }
                         if (dFillEl) {
                             dFillEl.style.width = `${sm.sharedDFillW.toFixed(1)}%`;
@@ -3003,11 +3013,11 @@
                             sharedTmpFillEl.style.width = '0%';
                             sharedTmpFillEl.title = '';
                         }
-                        const dFrac = formatWholeFractionSameUnit(sm.dUsed, sm.effCap);
-                        maxTierValChars = Math.max(maxTierValChars, dFrac.maxChars);
+                        const dUsedStr = formatBytes(sm.dUsed);
+                        maxTierValChars = Math.max(maxTierValChars, dUsedStr.length);
                         if (dValEl) {
-                            const parts = dFrac.text.split(' / ');
-                            dValEl.innerHTML = parts.length === 2 ? `${escapeHtmlStr(parts[0])} <span>/ ${escapeHtmlStr(parts[1])}</span>` : escapeHtmlStr(dFrac.text);
+                            setTextIfChanged(dValEl, dUsedStr);
+                            dValEl.title = `${sm.diskLabelTitle} Used · ${dUsedStr}${sm.effCap > 0 ? ` / ${formatBytes(sm.effCap)}` : ''}`;
                         }
                         if (dFillEl) {
                             dFillEl.style.width = `${sm.sepDFillW.toFixed(1)}%`;
@@ -3064,12 +3074,12 @@
                     if (sm.tmpLow) anyTierDanger = true;
                     else if (sm.tmpTight) anyTierWarn = true;
 
-                    const tmpFrac = formatWholeFractionSameUnit(sm.tmpUsed, sm.tmpPool);
-                    maxTierValChars = Math.max(maxTierValChars, tmpFrac.maxChars);
+                    const tmpUsedStr = formatBytes(sm.tmpUsed);
+                    maxTierValChars = Math.max(maxTierValChars, tmpUsedStr.length);
                     const tmpValEl = document.getElementById('tier-val-tmp');
                     if (tmpValEl) {
-                        const parts = tmpFrac.text.split(' / ');
-                        tmpValEl.innerHTML = parts.length === 2 ? `${escapeHtmlStr(parts[0])} <span>/ ${escapeHtmlStr(parts[1])}</span>` : escapeHtmlStr(tmpFrac.text);
+                        setTextIfChanged(tmpValEl, tmpUsedStr);
+                        tmpValEl.title = `TMP Scratch · ${tmpUsedStr}${sm.tmpPool > 0 ? ` / ${formatBytes(sm.tmpPool)}` : ''}`;
                     }
                     const tmpFillEl = document.getElementById('tier-fill-tmp');
                     if (tmpFillEl) {
