@@ -46,6 +46,7 @@ type CacheIndexEntry struct {
 	FirstServedAt        int64    `json:"first_served_at,omitempty"`
 	LastServedAt         int64    `json:"last_served_at,omitempty"`
 	DemotedAt            int64    `json:"demoted_at,omitempty"`
+	MaxCompletionPct     float64  `json:"max_completion_pct,omitempty"`
 	Title                string   `json:"title,omitempty"`
 	MediaType            string   `json:"media_type,omitempty"`
 	SeriesID             string   `json:"series_id,omitempty"`
@@ -690,6 +691,24 @@ func (idx *CacheIndex) MarkDemoted(key string) {
 	idx.mu.Unlock()
 }
 
+// RecordPlaybackCompletion updates MaxCompletionPct (clamped 0..100) for a tracked item.
+func (idx *CacheIndex) RecordPlaybackCompletion(key string, completionPct float64) {
+	if idx == nil || key == "" || completionPct <= 0 {
+		return
+	}
+	if completionPct > 100 {
+		completionPct = 100
+	}
+	idx.mu.Lock()
+	if e, ok := idx.entries[key]; ok && e != nil {
+		if completionPct > e.MaxCompletionPct {
+			e.MaxCompletionPct = completionPct
+			idx.dirty = true
+		}
+	}
+	idx.mu.Unlock()
+}
+
 // RecordPlaybackSession records a graduated playback session onto a tracked entry
 // (optionally creating an entry on Cache HIT when missing) and returns
 // (recorded, firstPrehydrateWatch).
@@ -990,10 +1009,12 @@ func (idx *CacheIndex) RecordTransferBytesForTier(key, tier string, downloadedDe
 		return
 	}
 
+	var dlDelta, sdDelta, ssDelta int64
 	idx.mu.Lock()
 	if e, ok := idx.entries[key]; ok && e != nil {
 		if downloadedDelta > 0 {
 			e.BytesDownloaded += downloadedDelta
+			dlDelta = downloadedDelta
 		}
 		if servedDelta > 0 {
 			e.BytesServed += servedDelta
@@ -1008,13 +1029,18 @@ func (idx *CacheIndex) RecordTransferBytesForTier(key, tier string, downloadedDe
 			switch effectiveTier {
 			case IndexTierS3:
 				e.BytesServedS3 += servedDelta
+				ssDelta = servedDelta
 			case IndexTierDisk:
 				e.BytesServedDisk += servedDelta
+				sdDelta = servedDelta
 			}
 		}
 		idx.dirty = true
 	}
 	idx.mu.Unlock()
+	if ca := getCacheAnalytics(); ca != nil && (dlDelta > 0 || sdDelta > 0 || ssDelta > 0) {
+		ca.RecordTransferDelta(dlDelta, sdDelta, ssDelta)
+	}
 }
 
 // RecordCacheHitServeBytes adds client served bytes for an existing tracked entry and attributes
@@ -1024,18 +1050,24 @@ func (idx *CacheIndex) RecordCacheHitServeBytes(key, tier string, servedDelta in
 		return
 	}
 
+	var sdDelta, ssDelta int64
 	idx.mu.Lock()
 	if e, ok := idx.entries[key]; ok && e != nil {
 		e.BytesServed += servedDelta
 		switch tier {
 		case IndexTierDisk:
 			e.BytesServedDisk += servedDelta
+			sdDelta = servedDelta
 		case IndexTierS3:
 			e.BytesServedS3 += servedDelta
+			ssDelta = servedDelta
 		}
 		idx.dirty = true
 	}
 	idx.mu.Unlock()
+	if ca := getCacheAnalytics(); ca != nil && (sdDelta > 0 || ssDelta > 0) {
+		ca.RecordTransferDelta(0, sdDelta, ssDelta)
+	}
 }
 
 // TransferStats returns lifetime upstream downloaded bytes (with eager Size fallback for pre-existing
@@ -1573,6 +1605,15 @@ func (idx *CacheIndex) SweepExpired(ctx context.Context, storage StorageBackend,
 		}
 
 		idx.mu.Lock()
+		var evictedEntry CacheIndexEntry
+		hasEvictedEntry := false
+		if cur, stillExists := idx.entries[cand.Key]; stillExists && cur != nil {
+			evictedEntry = cloneIndexEntry(cur)
+			hasEvictedEntry = true
+		} else {
+			evictedEntry = cand
+			hasEvictedEntry = true
+		}
 		delete(idx.entries, cand.Key)
 		idx.dirty = true
 		idx.lifecycle.EvictedTTL++
@@ -1581,6 +1622,12 @@ func (idx *CacheIndex) SweepExpired(ctx context.Context, storage StorageBackend,
 		}
 		idx.statsDirty = true
 		idx.mu.Unlock()
+
+		if hasEvictedEntry {
+			if ca := getCacheAnalytics(); ca != nil {
+				ca.RecordEviction(evictedEntry, "idle_ttl", 0)
+			}
+		}
 
 		idle := idx.now().Sub(time.Unix(cand.LastAccessed, 0)).Round(time.Second)
 		evicted++
@@ -1683,11 +1730,15 @@ func (idx *CacheIndex) SweepS3OverCapacity(ctx context.Context, storage StorageB
 		RecordS3Success()
 
 		idx.mu.Lock()
+		var evictedEntry CacheIndexEntry
+		hasFullEvict := false
 		if cur, stillExists := idx.entries[cand.Key]; stillExists && cur != nil {
 			if cur.Tier == IndexTierBoth {
 				cur.Tier = IndexTierDisk
 				cur.PendingRecompose = false
 			} else {
+				evictedEntry = cloneIndexEntry(cur)
+				hasFullEvict = true
 				delete(idx.entries, cand.Key)
 				idx.lifecycle.EvictedCapacity++
 				if cand.Size > 0 {
@@ -1698,6 +1749,12 @@ func (idx *CacheIndex) SweepS3OverCapacity(ctx context.Context, storage StorageB
 			idx.dirty = true
 		}
 		idx.mu.Unlock()
+
+		if hasFullEvict {
+			if ca := getCacheAnalytics(); ca != nil {
+				ca.RecordEviction(evictedEntry, "s3_capacity", 0)
+			}
+		}
 
 		totalS3Bytes -= cand.Size
 		evicted++

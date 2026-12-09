@@ -102,11 +102,13 @@ func StartServer() {
 	mux.HandleFunc("/api/hydration/cancel", handleCancelHydration)
 	mux.HandleFunc("/api/hydration/add-worker", handleAddWorker)
 	mux.HandleFunc("/api/sessions", handleAPISessions)
+	mux.HandleFunc("/api/cache/analytics", handleAPICacheAnalytics)
 
 	// Live Diagnostics Suite
 	mux.HandleFunc("/debug/state", handleDebugState)
 	mux.HandleFunc("/debug/grace-telemetry/reset", handleDebugGraceTelemetryReset)
 	mux.HandleFunc("/debug/dead-zone-telemetry/reset", handleDebugDeadZoneTelemetryReset)
+	mux.HandleFunc("/debug/cache-analytics/reset", handleDebugCacheAnalyticsReset)
 	mux.HandleFunc("/debug/pprof/", pprof.Index)
 	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
 	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
@@ -600,9 +602,46 @@ func handleDebugState(w http.ResponseWriter, r *http.Request) {
 	}
 	data["grace_telemetry"] = getGraceTelemetry().Snapshot(s3Live)
 	data["dead_zone_telemetry"] = getDeadZoneTelemetry().Snapshot()
+	if ca := getCacheAnalytics(); ca != nil {
+		data["cache_analytics_summary"] = ca.SummarySnapshot()
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(data)
+}
+
+func handleAPICacheAnalytics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	tier := r.URL.Query().Get("tier")
+	ca := getCacheAnalytics()
+	idx := getGlobalCacheIndex()
+	resp := ca.BuildAnalyticsResponse(idx, tier)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func handleDebugCacheAnalyticsReset(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	ca := getCacheAnalytics()
+	if ca != nil {
+		if err := ca.Reset(); err != nil {
+			http.Error(w, fmt.Sprintf("Failed to reset cache analytics: %v", err), http.StatusInternalServerError)
+			return
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"status":   "ok",
+		"reset_at": time.Now().UTC().Format(time.RFC3339),
+	})
 }
 
 func handleAPIVersion(w http.ResponseWriter, r *http.Request) {

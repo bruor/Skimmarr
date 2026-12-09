@@ -1252,6 +1252,14 @@
             overflow: hidden;
         }
 
+        dialog.detail-dialog.wide {
+            width: min(920px, calc(100vw - 28px));
+        }
+
+        dialog:modal {
+            overscroll-behavior: contain;
+        }
+
         dialog.detail-dialog[open] {
             display: flex;
             flex-direction: column;
@@ -1260,6 +1268,8 @@
         dialog.detail-dialog::backdrop {
             background: rgba(3, 5, 10, 0.76);
             backdrop-filter: blur(4px);
+            overflow: hidden;
+            overscroll-behavior: contain;
         }
 
         .sheet-grabber {
@@ -1597,6 +1607,209 @@
         .diag-link:hover { border-color: var(--cyan); }
         .diag-link span { font-family: var(--font); font-size: 0.7rem; color: var(--muted); }
 
+        /* Efficiency & Lifecycle Tabbed Modal */
+        .ratio-toolbar {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .ratio-tier-group {
+            display: inline-flex;
+            background: var(--surface-sub);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 2px;
+            gap: 2px;
+        }
+
+        .ratio-tier-btn {
+            border: none;
+            background: transparent;
+            color: var(--muted);
+            font-family: var(--mono);
+            font-size: 0.7rem;
+            font-weight: 600;
+            padding: 4px 10px;
+            border-radius: 6px;
+            cursor: pointer;
+        }
+
+        .ratio-tier-btn[aria-pressed="true"] {
+            background: var(--surface-2);
+            color: var(--text);
+            box-shadow: inset 0 0 0 1px var(--border-strong);
+        }
+
+        .ratio-tablist {
+            display: flex;
+            overflow-x: auto;
+            gap: 6px;
+            border-bottom: 1px solid var(--border);
+            scrollbar-width: none;
+        }
+
+        .ratio-tablist::-webkit-scrollbar { display: none; }
+
+        .ratio-tab {
+            flex: none;
+            position: relative;
+            border: none;
+            background: transparent;
+            color: var(--muted);
+            font-family: var(--font);
+            font-size: 0.78rem;
+            font-weight: 600;
+            padding: 9px 12px;
+            cursor: pointer;
+            white-space: nowrap;
+        }
+
+        .ratio-tab[aria-selected="true"] {
+            color: var(--text);
+        }
+
+        .ratio-tab[aria-selected="true"]::after {
+            content: "";
+            position: absolute;
+            inset: auto 0 0;
+            border-block-end: 2.5px solid var(--emerald);
+        }
+
+        .ratio-panel-inner {
+            display: flex;
+            flex-direction: column;
+            gap: 14px;
+            padding-top: 12px;
+        }
+
+        .window-grid {
+            display: grid;
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+            gap: 8px;
+        }
+
+        @media (max-width: 720px) {
+            .window-grid {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
+        }
+
+        .dist-grid {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 10px;
+        }
+
+        @media (max-width: 700px) {
+            .dist-grid {
+                grid-template-columns: 1fr;
+            }
+        }
+
+        .dist-row {
+            display: grid;
+            grid-template-columns: minmax(90px, auto) 1fr auto;
+            align-items: center;
+            gap: 8px;
+            font-size: 0.72rem;
+            font-family: var(--mono);
+        }
+
+        .dist-bar-track {
+            height: 7px;
+            background: var(--surface-sub);
+            border: 1px solid var(--border);
+            border-radius: 999px;
+            overflow: hidden;
+        }
+
+        .dist-bar-fill {
+            height: 100%;
+            border-radius: 999px;
+            background: var(--cyan);
+        }
+
+        .table-wrapper {
+            overflow: auto;
+            max-inline-size: 100%;
+            max-block-size: 320px;
+            container-type: inline-size;
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            background: var(--surface-sub);
+        }
+
+        .analytics-table {
+            width: 100%;
+            border-collapse: separate;
+            border-spacing: 0;
+            font-size: 0.73rem;
+            font-family: var(--mono);
+        }
+
+        .analytics-table thead th {
+            position: sticky;
+            inset-block-start: 0;
+            z-index: 1;
+            background: var(--surface-2);
+            color: var(--muted);
+            text-align: left;
+            font-weight: 600;
+            padding: 8px 10px;
+            border-bottom: 1px solid var(--border);
+            white-space: nowrap;
+        }
+
+        .analytics-table tbody td {
+            padding: 7px 10px;
+            border-bottom: 1px solid var(--border);
+            color: var(--text);
+            vertical-align: middle;
+        }
+
+        .analytics-table tbody tr:last-child td {
+            border-bottom: none;
+        }
+
+        @container (width < 600px) {
+            .analytics-table,
+            .analytics-table thead,
+            .analytics-table tbody,
+            .analytics-table tr,
+            .analytics-table th,
+            .analytics-table td {
+                display: block;
+            }
+            .analytics-table thead {
+                display: none;
+            }
+            .analytics-table tbody tr {
+                margin: 8px;
+                border: 1px solid var(--border);
+                border-radius: 8px;
+                padding: 4px 8px;
+                background: var(--surface);
+            }
+            .analytics-table tbody td {
+                display: flex;
+                justify-content: space-between;
+                gap: 10px;
+                padding: 4px 2px;
+                border-bottom: 1px dashed var(--border);
+            }
+            .analytics-table tbody td:last-child {
+                border-bottom: none;
+            }
+            .analytics-table tbody td::before {
+                content: attr(data-label);
+                color: var(--muted);
+                font-weight: 600;
+            }
+        }
+
         /* Responsive Breakpoints */
         @media (max-width: 1080px) {
             .telemetry-strip {
@@ -1699,7 +1912,8 @@
                 padding: 0 10px 8px;
             }
 
-            dialog.detail-dialog {
+            dialog.detail-dialog,
+            dialog.detail-dialog.wide {
                 margin: auto 0 0 0;
                 width: 100vw;
                 max-width: 100vw;
@@ -2518,6 +2732,7 @@
                 activeModal = null;
                 isPointerDownInDialog = false;
                 modalRenderDeferred = false;
+                detailDialog.classList.remove('wide');
                 if (dialogBody) dialogBody._lastStaticKey = '';
                 if (dialogFootActions) dialogFootActions._lastHtml = '';
             });
@@ -2541,8 +2756,11 @@
             modalRenderDeferred = false;
             if (dialogBody) dialogBody._lastStaticKey = '';
             if (dialogFootActions) dialogFootActions._lastHtml = '';
-            if (detailDialog && !detailDialog.open) {
-                detailDialog.showModal();
+            if (detailDialog) {
+                detailDialog.classList.toggle('wide', type === 'ratio');
+                if (!detailDialog.open) {
+                    detailDialog.showModal();
+                }
             }
             renderActiveModal(true);
         }
@@ -2551,8 +2769,11 @@
             activeModal = null;
             isPointerDownInDialog = false;
             modalRenderDeferred = false;
-            if (detailDialog && detailDialog.open) {
-                detailDialog.close();
+            if (detailDialog) {
+                detailDialog.classList.remove('wide');
+                if (detailDialog.open) {
+                    detailDialog.close();
+                }
             }
         }
 
@@ -3456,6 +3677,500 @@
             }
         }
 
+        const RATIO_ANALYTICS_TTL_MS = 10000;
+        const ratioModalState = {
+            tab: 'overview',
+            tier: 'all',
+            cache: {},
+            loading: {},
+            error: {},
+        };
+
+        function fmtRatioVal(ratio, dl, sv) {
+            if (dl > 0) return `${Number((ratio || (sv / dl)).toFixed(2))}×`;
+            if (sv > 0) return '∞×';
+            return '--';
+        }
+
+        function fmtTimeAgo(unixTs) {
+            if (!unixTs || unixTs <= 0) return '--';
+            const delta = Math.max(0, Math.floor(Date.now() / 1000 - unixTs));
+            if (delta < 60) return `${delta}s ago`;
+            if (delta < 3600) return `${Math.floor(delta / 60)}m ago`;
+            if (delta < 86400) return `${(delta / 3600).toFixed(1)}h ago`;
+            return `${(delta / 86400).toFixed(1)}d ago`;
+        }
+
+        function renderDistBars(entries, totalBytes, colorVar = 'var(--cyan)', orderKeys = null) {
+            const map = entries || {};
+            const keys = orderKeys ? orderKeys.filter(k => map[k] && map[k].count > 0) : Object.keys(map).sort((a, b) => (map[b].bytes || 0) - (map[a].bytes || 0));
+            if (keys.length === 0) {
+                return '<div style="font-size:0.72rem;color:var(--dim);font-family:var(--mono);">No tracked items in filter</div>';
+            }
+            const denom = totalBytes > 0 ? totalBytes : keys.reduce((acc, k) => acc + (map[k].bytes || 0), 0);
+            return keys.map(k => {
+                const b = map[k];
+                const pct = denom > 0 ? Math.min(100, ((b.bytes || 0) / denom) * 100) : 0;
+                const hitSuffix = b.avg_hits > 0 ? ` · ${Number(b.avg_hits).toFixed(1)} hits/item` : '';
+                return `
+                    <div class="dist-row">
+                        <span style="color:var(--text);">${escapeHtmlStr(k)}</span>
+                        <div class="dist-bar-track"><div class="dist-bar-fill" style="width:${pct.toFixed(1)}%;background:${colorVar};"></div></div>
+                        <span style="color:var(--muted);">${b.count} (${pct.toFixed(0)}%)${escapeHtmlStr(hitSuffix)}</span>
+                    </div>
+                `;
+            }).join('');
+        }
+
+        async function fetchCacheAnalytics(tier, force = false) {
+            const t = tier || 'all';
+            const cached = ratioModalState.cache[t];
+            if (!force && cached && (Date.now() - cached.fetchedAt) < RATIO_ANALYTICS_TTL_MS) {
+                return cached.data;
+            }
+            if (ratioModalState.loading[t]) return null;
+            ratioModalState.loading[t] = true;
+            ratioModalState.error[t] = '';
+            updateRatioAnalyticsStatus();
+            try {
+                const resp = await fetch(`/api/cache/analytics?tier=${encodeURIComponent(t)}`);
+                if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+                const data = await resp.json();
+                ratioModalState.cache[t] = { fetchedAt: Date.now(), data };
+                ratioModalState.error[t] = '';
+                return data;
+            } catch (err) {
+                ratioModalState.error[t] = String(err && err.message ? err.message : err);
+                return null;
+            } finally {
+                ratioModalState.loading[t] = false;
+                if (activeModal && activeModal.type === 'ratio' && ratioModalState.tier === t) {
+                    renderRatioAnalyticsPanels();
+                }
+            }
+        }
+
+        function updateRatioAnalyticsStatus() {
+            const statusEl = document.getElementById('ratio-analytics-status');
+            if (!statusEl) return;
+            const t = ratioModalState.tier;
+            if (ratioModalState.loading[t]) {
+                setTextIfChanged(statusEl, 'Loading lifecycle analytics…');
+            } else if (ratioModalState.error[t]) {
+                setTextIfChanged(statusEl, `Analytics error: ${ratioModalState.error[t]}`);
+            } else if (ratioModalState.cache[t]) {
+                const ts = ratioModalState.cache[t].data.tracking_since ? ratioModalState.cache[t].data.tracking_since.slice(0, 10) : '--';
+                setTextIfChanged(statusEl, `Since ${ts}`);
+            } else {
+                setTextIfChanged(statusEl, 'No data yet');
+            }
+        }
+
+        function switchRatioTab(tabName, moveFocus = false) {
+            ratioModalState.tab = tabName;
+            const tabs = document.querySelectorAll('#ratio-modal-shell [role="tab"]');
+            tabs.forEach(tab => {
+                const selected = tab.dataset.ratioTab === tabName;
+                tab.setAttribute('aria-selected', selected ? 'true' : 'false');
+                tab.setAttribute('tabindex', selected ? '0' : '-1');
+                if (selected) {
+                    tab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+                    if (moveFocus) tab.focus();
+                }
+            });
+            ['overview', 'composition', 'cycling'].forEach(name => {
+                const panel = document.getElementById(`ratio-panel-${name}`);
+                if (!panel) return;
+                const isSel = name === tabName;
+                if (isSel) {
+                    panel.removeAttribute('hidden');
+                    panel.setAttribute('tabindex', '0');
+                } else {
+                    panel.setAttribute('hidden', '');
+                    panel.removeAttribute('tabindex');
+                }
+            });
+            if (tabName === 'overview' && latestServerState) {
+                updateRatioLivePanels(latestServerState.storage || {});
+            }
+        }
+
+        function updateRatioLivePanels(st) {
+            const rs = computeRatioStats(st);
+            const ratio = rs.dl > 0 ? (rs.sv / rs.dl) : (st.cache_ratio || 0);
+            const ratioStr = fmtRatioVal(ratio, rs.dl, rs.sv);
+            const diskSrcLabel = st.cache_is_remote ? 'NAS Cache (L1)' : 'Local Disk (L1)';
+            setTextIfChanged(dialogTitle, `Cache Ratio · ${ratioStr}`);
+
+            const svTop = document.getElementById('ratio-live-sv-top');
+            const dlTop = document.getElementById('ratio-live-dl-top');
+            if (svTop) setTextIfChanged(svTop, `Served Out · ${formatBytes(rs.sv)}`);
+            if (dlTop) setTextIfChanged(dlTop, `Origin In · ${formatBytes(rs.dl)}`);
+
+            const bDisk = document.getElementById('modal-ratio-bar-disk');
+            const bS3 = document.getElementById('modal-ratio-bar-s3');
+            const bOrig = document.getElementById('modal-ratio-bar-origin');
+            if (bDisk) { bDisk.style.width = `${rs.diskW.toFixed(1)}%`; bDisk.title = `Served from Disk · ${formatBytes(rs.sDisk)} (${rs.dP}%)`; }
+            if (bS3) { bS3.style.width = `${rs.s3W.toFixed(1)}%`; bS3.title = `Served from S3 · ${formatBytes(rs.sS3)} (${rs.sP}%)`; }
+            if (bOrig) { bOrig.style.width = `${rs.origW.toFixed(1)}%`; bOrig.title = `Fetched from Origin · ${formatBytes(rs.dl)} (${rs.oP}%)`; }
+
+            const mLblDisk = document.getElementById('modal-ratio-lbl-disk');
+            const mLblS3 = document.getElementById('modal-ratio-lbl-s3');
+            const mLblOrig = document.getElementById('modal-ratio-lbl-orig');
+            if (mLblDisk) setTextIfChanged(mLblDisk, `Disk ${rs.dP}%`);
+            if (mLblS3) setTextIfChanged(mLblS3, `S3 ${rs.sP}%`);
+            if (mLblOrig) setTextIfChanged(mLblOrig, `Orig ${rs.oP}%`);
+
+            const svVal = document.getElementById('ratio-live-sv');
+            const hitPctEl = document.getElementById('ratio-live-hit-pct');
+            const dlVal = document.getElementById('ratio-live-dl');
+            const multVal = document.getElementById('ratio-live-mult');
+            if (svVal) setTextIfChanged(svVal, formatBytes(rs.sv));
+            if (hitPctEl) setTextIfChanged(hitPctEl, `Hit ratio ${(st.cache_hit_ratio_pct || 0).toFixed(1)}%`);
+            if (dlVal) setTextIfChanged(dlVal, formatBytes(rs.dl));
+            if (multVal) setTextIfChanged(multVal, ratioStr);
+
+            const diskLblEl = document.getElementById('ratio-live-disk-lbl');
+            const diskRow = document.getElementById('ratio-live-disk-row');
+            const s3Row = document.getElementById('ratio-live-s3-row');
+            const origRow = document.getElementById('ratio-live-orig-row');
+            if (diskLblEl) setTextIfChanged(diskLblEl, `Served from ${diskSrcLabel}`);
+            if (diskRow) setTextIfChanged(diskRow, `${formatBytes(rs.sDisk)} (${rs.dP}%)`);
+            if (s3Row) setTextIfChanged(s3Row, `${formatBytes(rs.sS3)} (${rs.sP}%)`);
+            if (origRow) setTextIfChanged(origRow, `${formatBytes(rs.dl)} (${rs.oP}%)`);
+
+            const demRow = document.getElementById('ratio-live-demote');
+            const evCapRow = document.getElementById('ratio-live-evict-cap');
+            const evTtlRow = document.getElementById('ratio-live-evict-ttl');
+            if (demRow) setTextIfChanged(demRow, `${st.demoted_disk_to_s3 || 0} objects (${formatBytes(st.demoted_disk_to_s3_bytes || 0)})`);
+            if (evCapRow) setTextIfChanged(evCapRow, `${st.evicted_capacity || 0} objects (${formatBytes(st.evicted_capacity_bytes || 0)})`);
+            if (evTtlRow) setTextIfChanged(evTtlRow, `${st.evicted_ttl || 0} objects (${formatBytes(st.evicted_ttl_bytes || 0)})`);
+
+            const modalRatioLabels = document.getElementById('modal-ratio-labels');
+            const ratioSpecs = [];
+            if (st.cache_enabled && mLblDisk) { mLblDisk.style.display = ''; ratioSpecs.push({ el: mLblDisk, visible: true }); }
+            else if (mLblDisk) mLblDisk.style.display = 'none';
+            if (st.s3_enabled && mLblS3) { mLblS3.style.display = ''; ratioSpecs.push({ el: mLblS3, visible: true }); }
+            else if (mLblS3) mLblS3.style.display = 'none';
+            if (mLblOrig) ratioSpecs.push({ el: mLblOrig, visible: true });
+
+            if (ratioSpecs.length === 1) {
+                ratioSpecs[0].anchorPct = 100;
+                ratioSpecs[0].align = 'right';
+            } else if (ratioSpecs.length === 2) {
+                ratioSpecs[0].anchorPct = 0;
+                ratioSpecs[0].align = 'left';
+                ratioSpecs[1].anchorPct = 100;
+                ratioSpecs[1].align = 'right';
+            } else if (ratioSpecs.length >= 3) {
+                ratioSpecs[0].anchorPct = 0;
+                ratioSpecs[0].align = 'left';
+                ratioSpecs[1].anchorPct = rs.totalShare > 0 ? (rs.diskW + rs.s3W / 2) : 50;
+                ratioSpecs[1].align = 'center';
+                ratioSpecs[2].anchorPct = 100;
+                ratioSpecs[2].align = 'right';
+            }
+            if (modalRatioLabels && ratioSpecs.length > 0 && ratioModalState.tab === 'overview') {
+                layoutBarLabels(modalRatioLabels, ratioSpecs, 8);
+            }
+        }
+
+        function renderRatioAnalyticsPanels() {
+            updateRatioAnalyticsStatus();
+            const tier = ratioModalState.tier;
+            document.querySelectorAll('#ratio-modal-shell [data-ratio-tier]').forEach(btn => {
+                btn.setAttribute('aria-pressed', btn.dataset.ratioTier === tier ? 'true' : 'false');
+            });
+
+            const cached = ratioModalState.cache[tier];
+            const d = cached ? cached.data : null;
+            const histEl = document.getElementById('ratio-overview-hist');
+            const compEl = document.getElementById('ratio-composition-body');
+            const cycEl = document.getElementById('ratio-cycling-body');
+            if (!histEl || !compEl || !cycEl) return;
+
+            if (!d) {
+                const msg = ratioModalState.error[tier]
+                    ? `<div class="sub-box" style="color:var(--red);font-family:var(--mono);font-size:0.75rem;">Failed to load analytics: ${escapeHtmlStr(ratioModalState.error[tier])}</div>`
+                    : `<div class="sub-box" style="color:var(--muted);font-family:var(--mono);font-size:0.75rem;">Fetching cache efficiency and lifecycle history…</div>`;
+                histEl.innerHTML = msg;
+                compEl.innerHTML = msg;
+                cycEl.innerHTML = msg;
+                return;
+            }
+
+            const w = d.windows || {};
+            const w7 = w['7d'] || {};
+            const w30 = w['30d'] || {};
+            const wAll = w.all_time || {};
+            const liv = d.living_ratio || {};
+            const lc = d.lifecycle || {};
+            const out = lc.eviction_outcomes || {};
+            const pre = lc.prehydration_roi || {};
+            const rem = d.remiss || {};
+
+            const outTotalCount = (out.never_watched?.count || 0) + (out.abandoned?.count || 0) + (out.one_and_done?.count || 0) + (out.multi_hit?.count || 0);
+            const pctC = (n) => outTotalCount > 0 ? ((n / outTotalCount) * 100) : 0;
+
+            histEl.innerHTML = `
+                <div>
+                    <div class="sec-lbl">Living vs. Historical Windows</div>
+                    <div class="window-grid">
+                        <div class="stat-box"><span class="stat-k">Living</span><span class="stat-v" style="color:var(--emerald)">${fmtRatioVal(liv.ratio, liv.bytes_downloaded, liv.bytes_served_total)}</span><span class="stat-s">${formatBytes(liv.bytes_served_total)} / ${formatBytes(liv.bytes_downloaded)}</span></div>
+                        <div class="stat-box"><span class="stat-k">7-Day</span><span class="stat-v" style="color:var(--cyan)">${fmtRatioVal(w7.ratio, w7.bytes_downloaded, w7.bytes_served_total)}</span><span class="stat-s">${w7.commits || 0} commits · ${w7.evictions || 0} evicts</span></div>
+                        <div class="stat-box"><span class="stat-k">30-Day</span><span class="stat-v" style="color:var(--cyan)">${fmtRatioVal(w30.ratio, w30.bytes_downloaded, w30.bytes_served_total)}</span><span class="stat-s">${w30.remisses || 0} re-misses · ${formatBytes(w30.uncommitted_origin_bytes)} lost</span></div>
+                        <div class="stat-box"><span class="stat-k">All-Time</span><span class="stat-v">${fmtRatioVal(wAll.ratio, wAll.bytes_downloaded, wAll.bytes_served_total)}</span><span class="stat-s">${wAll.abandons || 0} abandons (${formatBytes(wAll.uncommitted_origin_bytes)})</span></div>
+                    </div>
+                </div>
+                <div>
+                    <div class="sec-lbl">Eviction Outcomes (${outTotalCount} total evictions)</div>
+                    <div class="sub-box" style="gap:8px;">
+                        <div class="seg-bar modal-lg">
+                            <div style="background:var(--red);width:${pctC(out.never_watched?.count || 0).toFixed(1)}%;" title="Never Watched: ${out.never_watched?.count || 0} (${formatBytes(out.never_watched?.bytes)})"></div>
+                            <div style="background:var(--amber);width:${pctC(out.abandoned?.count || 0).toFixed(1)}%;" title="Abandoned (<25%): ${out.abandoned?.count || 0} (${formatBytes(out.abandoned?.bytes)})"></div>
+                            <div style="background:var(--cyan);width:${pctC(out.one_and_done?.count || 0).toFixed(1)}%;" title="One-and-Done: ${out.one_and_done?.count || 0} (${formatBytes(out.one_and_done?.bytes)})"></div>
+                            <div style="background:var(--emerald);width:${pctC(out.multi_hit?.count || 0).toFixed(1)}%;" title="Multi-Hit: ${out.multi_hit?.count || 0} (${formatBytes(out.multi_hit?.bytes)})"></div>
+                        </div>
+                        <div class="kv-list">
+                            <div class="kv-row"><span style="color:var(--red)">Never Watched (0 plays)</span><span>${out.never_watched?.count || 0} (${formatBytes(out.never_watched?.bytes)})</span></div>
+                            <div class="kv-row"><span style="color:var(--amber)">Abandoned (&lt;25% completion)</span><span>${out.abandoned?.count || 0} (${formatBytes(out.abandoned?.bytes)})</span></div>
+                            <div class="kv-row"><span style="color:var(--cyan)">One-and-Done (1 play)</span><span>${out.one_and_done?.count || 0} (${formatBytes(out.one_and_done?.bytes)})</span></div>
+                            <div class="kv-row"><span style="color:var(--emerald)">Multi-Hit (&ge;2 plays)</span><span>${out.multi_hit?.count || 0} (${formatBytes(out.multi_hit?.bytes)})</span></div>
+                        </div>
+                    </div>
+                </div>
+                <div class="dist-grid">
+                    <div class="sub-box" style="gap:6px;">
+                        <div class="sec-lbl">Prehydration ROI</div>
+                        <div class="kv-list">
+                            <div class="kv-row"><span>Committed Speculative</span><span>${pre.committed_count || 0} (${formatBytes(pre.committed_bytes)})</span></div>
+                            <div class="kv-row"><span>Evicted Watched</span><span style="color:var(--emerald)">${pre.evicted_watched_count || 0} (${formatBytes(pre.evicted_watched_bytes)})</span></div>
+                            <div class="kv-row"><span>Evicted Unwatched</span><span style="color:var(--red)">${pre.evicted_unwatched_count || 0} (${formatBytes(pre.evicted_unwatched_bytes)})</span></div>
+                            <div class="kv-row"><span>Watched Rate</span><span>${(pre.watched_rate_pct || 0).toFixed(1)}%</span></div>
+                        </div>
+                    </div>
+                    <div class="sub-box" style="gap:6px;">
+                        <div class="sec-lbl">Re-Miss ("Regret") Ghost Cache</div>
+                        <div class="kv-list">
+                            <div class="kv-row"><span>Ghost Memory Pool</span><span>${rem.ghost_cache_entries || 0} / ${rem.ghost_cache_cap || 3000}</span></div>
+                            <div class="kv-row"><span>24h Re-Misses</span><span style="color:var(--amber)">${rem.count_24h || 0} (${formatBytes(rem.bytes_24h)})</span></div>
+                            <div class="kv-row"><span>7d Re-Misses</span><span>${rem.count_7d || 0} (${formatBytes(rem.bytes_7d)})</span></div>
+                            <div class="kv-row"><span>All-Time Re-Misses</span><span>${rem.count_total || 0} (${formatBytes(rem.bytes_total)})</span></div>
+                        </div>
+                    </div>
+                </div>
+            `;
+
+            const comp = d.live_composition || {};
+            const cov = comp.metadata_coverage || {};
+            const topHits = Array.isArray(comp.top_hit_items) ? comp.top_hit_items : [];
+            compEl.innerHTML = `
+                <div class="stat-grid">
+                    <div class="stat-box"><span class="stat-k">Resident Items (${escapeHtmlStr(tier.toUpperCase())})</span><span class="stat-v">${comp.total_items || 0}</span><span class="stat-s">${formatBytes(comp.total_bytes)} tracked</span></div>
+                    <div class="stat-box"><span class="stat-k">Metadata Resolved</span><span class="stat-v" style="color:var(--emerald)">${(cov.coverage_pct || 0).toFixed(1)}%</span><span class="stat-s">${cov.resolved || 0} enriched · ${cov.inferred || 0} inferred · ${cov.missing || 0} raw</span></div>
+                    <div class="stat-box"><span class="stat-k">L1 / L2 Objects</span><span class="stat-v">${comp.disk_items || 0} / ${comp.s3_items || 0}</span><span class="stat-s">${formatBytes(comp.disk_bytes)} L1 · ${formatBytes(comp.s3_bytes)} L2</span></div>
+                </div>
+                <div class="dist-grid">
+                    <div class="sub-box" style="gap:6px;"><div class="sec-lbl">By Media Type</div>${renderDistBars(comp.by_media_type, comp.total_bytes, 'var(--cyan)', ['movie', 'series', 'unknown'])}</div>
+                    <div class="sub-box" style="gap:6px;"><div class="sec-lbl">By File Size</div>${renderDistBars(comp.by_size_bucket, comp.total_bytes, 'var(--emerald)', ['<500MB', '500MB-2GB', '2-5GB', '5-15GB', '>15GB'])}</div>
+                    <div class="sub-box" style="gap:6px;"><div class="sec-lbl">By Release Era</div>${renderDistBars(comp.by_release_era, comp.total_bytes, 'var(--s3-mid)', ['new (<1y)', 'recent (1-3y)', 'catalog (3-10y)', 'classic (>10y)', 'unknown'])}</div>
+                    <div class="sub-box" style="gap:6px;"><div class="sec-lbl">By Origin Source</div>${renderDistBars(comp.by_origin, comp.total_bytes, 'var(--amber)', ['live', 'prehydrate', 'unknown'])}</div>
+                </div>
+                <div>
+                    <div class="sec-lbl">Top-Hit Resident Items</div>
+                    <div class="table-wrapper" tabindex="0" role="region" aria-label="Top-hit resident cache items">
+                        <table class="analytics-table">
+                            <thead><tr><th>Title</th><th>Type</th><th>Tier</th><th>Size</th><th>Hits</th><th>Viewers</th><th>Served</th></tr></thead>
+                            <tbody>
+                                ${topHits.length === 0 ? '<tr><td colspan="7" style="color:var(--dim);">No resident items yet</td></tr>' : topHits.map(it => `
+                                    <tr>
+                                        <td data-label="Title" title="${escapeHtmlStr(it.key)}">${escapeHtmlStr(it.title || it.key)}</td>
+                                        <td data-label="Type">${escapeHtmlStr(it.media_type || 'unknown')}</td>
+                                        <td data-label="Tier">${escapeHtmlStr(it.tier || '--')}</td>
+                                        <td data-label="Size">${formatBytes(it.size)}</td>
+                                        <td data-label="Hits">${it.access_count || 0}</td>
+                                        <td data-label="Viewers">${it.distinct_viewers || 0}</td>
+                                        <td data-label="Served">${formatBytes(it.bytes_served_total)}</td>
+                                    </tr>
+                                `).join('')}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            `;
+
+            const age = lc.age_at_eviction || {};
+            const recEv = Array.isArray(d.recent_evictions) ? d.recent_evictions : [];
+            const recRem = Array.isArray(d.recent_remisses) ? d.recent_remisses : [];
+            cycEl.innerHTML = `
+                <div class="stat-grid">
+                    <div class="stat-box"><span class="stat-k">Median Age @ Evict</span><span class="stat-v">${(age.p50_hours || 0).toFixed(1)}h</span><span class="stat-s">p90: ${(age.p90_hours || 0).toFixed(1)}h · p95: ${(age.p95_hours || 0).toFixed(1)}h</span></div>
+                    <div class="stat-box"><span class="stat-k">Average / Max Age</span><span class="stat-v">${(age.avg_hours || 0).toFixed(1)}h</span><span class="stat-s">Max: ${(age.max_hours || 0).toFixed(1)}h (${age.total_count || 0} evicts)</span></div>
+                    <div class="stat-box"><span class="stat-k">Event Ledger</span><span class="stat-v">${d.event_log?.enabled ? formatBytes((d.event_log.current_bytes || 0) + (d.event_log.rotated_bytes || 0)) : 'Disabled'}</span><span class="stat-s">Cap: ${formatBytes(d.event_log?.max_bytes)} · Dropped: ${d.event_log?.dropped_events || 0}</span></div>
+                </div>
+                <div class="dist-grid">
+                    <div class="sub-box" style="gap:6px;"><div class="sec-lbl">Age at Eviction Distribution</div>${renderDistBars(age.buckets, 0, 'var(--cyan)', ['<6h', '6-24h', '1-3d', '3-7d', '7-14d', '14-30d', '>30d'])}</div>
+                    <div class="sub-box" style="gap:6px;"><div class="sec-lbl">Evicted by Media Type &amp; Reason</div>${renderDistBars(lc.evicted_by_reason, 0, 'var(--amber)')}</div>
+                </div>
+                <div id="ratio-eviction-preview"></div>
+                <div>
+                    <div class="sec-lbl">Recent Evictions (Latest ${recEv.length})</div>
+                    <div class="table-wrapper" tabindex="0" role="region" aria-label="Recent cache evictions">
+                        <table class="analytics-table">
+                            <thead><tr><th>Item</th><th>Tier</th><th>Reason</th><th>Outcome</th><th>Size</th><th>Hits</th><th>Age</th><th>When</th></tr></thead>
+                            <tbody>
+                                ${recEv.length === 0 ? '<tr><td colspan="8" style="color:var(--dim);">No evictions recorded yet</td></tr>' : recEv.slice(0, 20).map(ev => `
+                                    <tr>
+                                        <td data-label="Item" title="${escapeHtmlStr(ev.key)}">${escapeHtmlStr(ev.title || ev.key)}</td>
+                                        <td data-label="Tier">${escapeHtmlStr(ev.tier || '--')}</td>
+                                        <td data-label="Reason">${escapeHtmlStr(ev.reason || '--')}</td>
+                                        <td data-label="Outcome">${escapeHtmlStr(ev.outcome || '--')}</td>
+                                        <td data-label="Size">${formatBytes(ev.size)}</td>
+                                        <td data-label="Hits">${ev.access_count || 0}</td>
+                                        <td data-label="Age">${(ev.age_hours || 0).toFixed(1)}h</td>
+                                        <td data-label="When">${fmtTimeAgo(ev.ts)}</td>
+                                    </tr>
+                                `).join('')}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+                <div>
+                    <div class="sec-lbl">Recent Re-Misses ("Regrets", Latest ${recRem.length})</div>
+                    <div class="table-wrapper" tabindex="0" role="region" aria-label="Recent cache re-misses">
+                        <table class="analytics-table">
+                            <thead><tr><th>Item</th><th>Evicted Tier</th><th>Evict Reason</th><th>Re-Fetched</th><th>Gap After Evict</th><th>Prior Hits</th><th>When</th></tr></thead>
+                            <tbody>
+                                ${recRem.length === 0 ? '<tr><td colspan="7" style="color:var(--dim);">No re-misses recorded yet</td></tr>' : recRem.slice(0, 20).map(rm => `
+                                    <tr>
+                                        <td data-label="Item" title="${escapeHtmlStr(rm.key)}">${escapeHtmlStr(rm.title || rm.key)}</td>
+                                        <td data-label="Evicted Tier">${escapeHtmlStr(rm.evicted_tier || '--')}</td>
+                                        <td data-label="Evict Reason">${escapeHtmlStr(rm.evict_reason || '--')}</td>
+                                        <td data-label="Re-Fetched">${formatBytes(rm.size)}</td>
+                                        <td data-label="Gap">${(rm.time_since_evicted_hours || 0).toFixed(1)}h</td>
+                                        <td data-label="Prior Hits">${rm.prior_access_count || 0}</td>
+                                        <td data-label="When">${fmtTimeAgo(rm.ts)}</td>
+                                    </tr>
+                                `).join('')}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            `;
+        }
+
+        function mountRatioModalShell(st) {
+            const diskSrcLabel = st.cache_is_remote ? 'NAS Cache (L1)' : 'Local Disk (L1)';
+            const tabDefs = [
+                { id: 'overview', label: 'Overview & Lifecycle' },
+                { id: 'composition', label: 'Composition' },
+                { id: 'cycling', label: 'Cycling & Queue' },
+            ];
+            dialogBody.innerHTML = `
+                <div id="ratio-modal-shell" style="display:flex;flex-direction:column;gap:10px;">
+                    <div class="ratio-toolbar">
+                        <div class="ratio-tier-group" role="group" aria-label="Filter analytics by storage tier">
+                            <button type="button" class="ratio-tier-btn" data-ratio-tier="all" aria-pressed="${ratioModalState.tier === 'all'}">All</button>
+                            <button type="button" class="ratio-tier-btn" data-ratio-tier="disk" aria-pressed="${ratioModalState.tier === 'disk'}">L1 Disk</button>
+                            <button type="button" class="ratio-tier-btn" data-ratio-tier="s3" aria-pressed="${ratioModalState.tier === 's3'}">L2 S3</button>
+                        </div>
+                        <div style="display:flex;align-items:center;gap:8px;">
+                            <span id="ratio-analytics-status" style="font-family:var(--mono);font-size:0.68rem;color:var(--muted);">--</span>
+                            <button type="button" id="ratio-refresh-btn" class="btn-action" style="padding:4px 9px;font-size:0.7rem;">Refresh</button>
+                        </div>
+                    </div>
+                    <div class="ratio-tablist" role="tablist" aria-label="Cache efficiency sections">
+                        ${tabDefs.map(t => `<button type="button" role="tab" class="ratio-tab" id="ratio-tab-${t.id}" data-ratio-tab="${t.id}" aria-selected="${ratioModalState.tab === t.id}" tabindex="${ratioModalState.tab === t.id ? 0 : -1}">${t.label}</button>`).join('')}
+                    </div>
+                    <div role="tabpanel" id="ratio-panel-overview" aria-labelledby="ratio-tab-overview" ${ratioModalState.tab === 'overview' ? 'tabindex="0"' : 'hidden'}>
+                        <div class="ratio-panel-inner">
+                            <div class="sub-box" style="gap:8px;">
+                                <div style="display:flex;justify-content:space-between;align-items:baseline;font-family:var(--mono);font-size:0.78rem;font-weight:700;">
+                                    <span id="ratio-live-sv-top" style="color:var(--text);">Served Out</span>
+                                    <span id="ratio-live-dl-top" style="color:var(--cyan);">Origin In</span>
+                                </div>
+                                <div class="seg-bar modal-lg">
+                                    <div id="modal-ratio-bar-disk" style="background:var(--emerald);width:0%;"></div>
+                                    <div id="modal-ratio-bar-s3" style="background:var(--s3-mid);width:0%;"></div>
+                                    <div id="modal-ratio-bar-origin" style="background:var(--cyan);width:0%;"></div>
+                                </div>
+                                <div class="bar-labels-track" id="modal-ratio-labels">
+                                    <span class="bar-lbl bar-lbl-disk" id="modal-ratio-lbl-disk">Disk 0%</span>
+                                    <span class="bar-lbl bar-lbl-s3" id="modal-ratio-lbl-s3">S3 0%</span>
+                                    <span class="bar-lbl bar-lbl-orig" id="modal-ratio-lbl-orig">Orig 0%</span>
+                                </div>
+                            </div>
+                            <div class="stat-grid">
+                                <div class="stat-box"><span class="stat-k">Served Out</span><span class="stat-v" id="ratio-live-sv" style="color:var(--emerald)">--</span><span class="stat-s" id="ratio-live-hit-pct">--</span></div>
+                                <div class="stat-box"><span class="stat-k">Origin In</span><span class="stat-v" id="ratio-live-dl" style="color:var(--cyan)">--</span><span class="stat-s">Upstream fetched</span></div>
+                                <div class="stat-box"><span class="stat-k">Multiplier</span><span class="stat-v" id="ratio-live-mult">--</span><span class="stat-s">Served / Origin</span></div>
+                            </div>
+                            <div>
+                                <div class="sec-lbl">Serve Source Breakdown</div>
+                                <div class="kv-list">
+                                    <div class="kv-row"><span id="ratio-live-disk-lbl">Served from ${diskSrcLabel}</span><span id="ratio-live-disk-row" style="color:var(--emerald)">--</span></div>
+                                    <div class="kv-row"><span>Served from S3 Object Tier (L2)</span><span id="ratio-live-s3-row" style="color:var(--s3-light)">--</span></div>
+                                    <div class="kv-row"><span>Fetched from Upstream Origin</span><span id="ratio-live-orig-row" style="color:var(--cyan)">--</span></div>
+                                </div>
+                            </div>
+                            <div>
+                                <div class="sec-lbl">Lifecycle Transitions &amp; Evictions</div>
+                                <div class="kv-list">
+                                    <div class="kv-row"><span>Disk → S3 Demotions</span><span id="ratio-live-demote" style="color:var(--s3-light)">--</span></div>
+                                    <div class="kv-row"><span>Capacity Evictions</span><span id="ratio-live-evict-cap">--</span></div>
+                                    <div class="kv-row"><span>Idle TTL Evictions</span><span id="ratio-live-evict-ttl">--</span></div>
+                                </div>
+                            </div>
+                            <div id="ratio-overview-hist" style="display:flex;flex-direction:column;gap:12px;"></div>
+                        </div>
+                    </div>
+                    <div role="tabpanel" id="ratio-panel-composition" aria-labelledby="ratio-tab-composition" ${ratioModalState.tab === 'composition' ? 'tabindex="0"' : 'hidden'}>
+                        <div class="ratio-panel-inner" id="ratio-composition-body"></div>
+                    </div>
+                    <div role="tabpanel" id="ratio-panel-cycling" aria-labelledby="ratio-tab-cycling" ${ratioModalState.tab === 'cycling' ? 'tabindex="0"' : 'hidden'}>
+                        <div class="ratio-panel-inner" id="ratio-cycling-body"></div>
+                    </div>
+                </div>
+            `;
+
+            const shell = document.getElementById('ratio-modal-shell');
+            const tablist = shell ? shell.querySelector('[role="tablist"]') : null;
+            if (shell) {
+                shell.addEventListener('click', (ev) => {
+                    const tabBtn = ev.target.closest('[data-ratio-tab]');
+                    if (tabBtn) {
+                        switchRatioTab(tabBtn.dataset.ratioTab, false);
+                        return;
+                    }
+                    const tierBtn = ev.target.closest('[data-ratio-tier]');
+                    if (tierBtn) {
+                        ratioModalState.tier = tierBtn.dataset.ratioTier || 'all';
+                        renderRatioAnalyticsPanels();
+                        fetchCacheAnalytics(ratioModalState.tier, false);
+                        return;
+                    }
+                    if (ev.target.closest('#ratio-refresh-btn')) {
+                        fetchCacheAnalytics(ratioModalState.tier, true);
+                    }
+                });
+            }
+            if (tablist) {
+                tablist.addEventListener('keydown', (ev) => {
+                    const order = ['overview', 'composition', 'cycling'];
+                    const idx = order.indexOf(ratioModalState.tab);
+                    let next = -1;
+                    if (ev.key === 'ArrowRight') next = (idx + 1) % order.length;
+                    else if (ev.key === 'ArrowLeft') next = (idx - 1 + order.length) % order.length;
+                    else if (ev.key === 'Home') next = 0;
+                    else if (ev.key === 'End') next = order.length - 1;
+                    if (next >= 0) {
+                        ev.preventDefault();
+                        switchRatioTab(order[next], true);
+                    }
+                });
+            }
+        }
+
         function renderActiveModal(resetScroll = false) {
             if (!activeModal || !detailDialog) return;
             const prevScroll = resetScroll ? 0 : dialogBody.scrollTop;
@@ -3525,83 +4240,16 @@
                 `;
             } else if (activeModal.type === 'ratio') {
                 const st = data.storage || {};
-                const rs = computeRatioStats(st);
-                const ratio = rs.dl > 0 ? (rs.sv / rs.dl) : (st.cache_ratio || 0);
-                const ratioStr = rs.dl > 0 ? `${Number(ratio.toFixed(2))}×` : (rs.sv > 0 ? '∞×' : '--');
-                const diskSrcLabel = st.cache_is_remote ? 'NAS Cache (L1)' : 'Local Disk (L1)';
-
                 setTextIfChanged(dialogEyebrow, 'Efficiency & Lifecycle');
-                setTextIfChanged(dialogTitle, `Cache Ratio · ${ratioStr}`);
-                dialogBody.innerHTML = `
-                    <div class="sub-box" style="gap:8px;">
-                        <div style="display:flex;justify-content:space-between;align-items:baseline;font-family:var(--mono);font-size:0.78rem;font-weight:700;">
-                            <span style="color:var(--text);">Served Out · ${formatBytes(rs.sv)}</span>
-                            <span style="color:var(--cyan);">Origin In · ${formatBytes(rs.dl)}</span>
-                        </div>
-                        <div class="seg-bar modal-lg">
-                            <div id="modal-ratio-bar-disk" style="background:var(--emerald);width:${rs.diskW.toFixed(1)}%;" title="Served from Disk · ${formatBytes(rs.sDisk)} (${rs.dP}%)"></div>
-                            <div id="modal-ratio-bar-s3" style="background:var(--s3-mid);width:${rs.s3W.toFixed(1)}%;" title="Served from S3 · ${formatBytes(rs.sS3)} (${rs.sP}%)"></div>
-                            <div id="modal-ratio-bar-origin" style="background:var(--cyan);width:${rs.origW.toFixed(1)}%;" title="Fetched from Origin · ${formatBytes(rs.dl)} (${rs.oP}%)"></div>
-                        </div>
-                        <div class="bar-labels-track" id="modal-ratio-labels">
-                            <span class="bar-lbl bar-lbl-disk" id="modal-ratio-lbl-disk">Disk ${rs.dP}%</span>
-                            <span class="bar-lbl bar-lbl-s3" id="modal-ratio-lbl-s3">S3 ${rs.sP}%</span>
-                            <span class="bar-lbl bar-lbl-orig" id="modal-ratio-lbl-orig">Orig ${rs.oP}%</span>
-                        </div>
-                    </div>
-                    <div class="stat-grid">
-                        <div class="stat-box"><span class="stat-k">Served Out</span><span class="stat-v" style="color:var(--emerald)">${formatBytes(rs.sv)}</span><span class="stat-s">Hit ratio ${(st.cache_hit_ratio_pct || 0).toFixed(1)}%</span></div>
-                        <div class="stat-box"><span class="stat-k">Origin In</span><span class="stat-v" style="color:var(--cyan)">${formatBytes(rs.dl)}</span><span class="stat-s">Upstream fetched</span></div>
-                        <div class="stat-box"><span class="stat-k">Multiplier</span><span class="stat-v">${ratioStr}</span><span class="stat-s">Served / Origin</span></div>
-                    </div>
-                    <div>
-                        <div class="sec-lbl">Serve Source Breakdown</div>
-                        <div class="kv-list">
-                            <div class="kv-row"><span>Served from ${diskSrcLabel}</span><span style="color:var(--emerald)">${formatBytes(rs.sDisk)} (${rs.dP}%)</span></div>
-                            <div class="kv-row"><span>Served from S3 Object Tier (L2)</span><span style="color:var(--s3-light)">${formatBytes(rs.sS3)} (${rs.sP}%)</span></div>
-                            <div class="kv-row"><span>Fetched from Upstream Origin</span><span style="color:var(--cyan)">${formatBytes(rs.dl)} (${rs.oP}%)</span></div>
-                        </div>
-                    </div>
-                    <div>
-                        <div class="sec-lbl">Lifecycle Transitions &amp; Evictions</div>
-                        <div class="kv-list">
-                            <div class="kv-row"><span>Disk → S3 Demotions</span><span style="color:var(--s3-light)">${st.demoted_disk_to_s3 || 0} objects (${formatBytes(st.demoted_disk_to_s3_bytes || 0)})</span></div>
-                            <div class="kv-row"><span>Capacity Evictions</span><span>${st.evicted_capacity || 0} objects (${formatBytes(st.evicted_capacity_bytes || 0)})</span></div>
-                            <div class="kv-row"><span>Idle TTL Evictions</span><span>${st.evicted_ttl || 0} objects (${formatBytes(st.evicted_ttl_bytes || 0)})</span></div>
-                        </div>
-                    </div>
-                `;
-
-                const modalRatioLabels = document.getElementById('modal-ratio-labels');
-                const mLblDisk = document.getElementById('modal-ratio-lbl-disk');
-                const mLblS3 = document.getElementById('modal-ratio-lbl-s3');
-                const mLblOrig = document.getElementById('modal-ratio-lbl-orig');
-                const showMDisk = Boolean(st.cache_enabled);
-                const showMS3 = Boolean(st.s3_enabled);
-                const ratioSpecs = [];
-                if (showMDisk) ratioSpecs.push({ el: mLblDisk, visible: true });
-                else if (mLblDisk) mLblDisk.style.display = 'none';
-                if (showMS3) ratioSpecs.push({ el: mLblS3, visible: true });
-                else if (mLblS3) mLblS3.style.display = 'none';
-                ratioSpecs.push({ el: mLblOrig, visible: true });
-
-                if (ratioSpecs.length === 1) {
-                    ratioSpecs[0].anchorPct = 100;
-                    ratioSpecs[0].align = 'right';
-                } else if (ratioSpecs.length === 2) {
-                    ratioSpecs[0].anchorPct = 0;
-                    ratioSpecs[0].align = 'left';
-                    ratioSpecs[1].anchorPct = 100;
-                    ratioSpecs[1].align = 'right';
+                if (dialogBody._lastStaticKey !== 'ratio-shell') {
+                    dialogBody._lastStaticKey = 'ratio-shell';
+                    mountRatioModalShell(st);
+                    updateRatioLivePanels(st);
+                    renderRatioAnalyticsPanels();
+                    fetchCacheAnalytics(ratioModalState.tier, false);
                 } else {
-                    ratioSpecs[0].anchorPct = 0;
-                    ratioSpecs[0].align = 'left';
-                    ratioSpecs[1].anchorPct = rs.totalShare > 0 ? (rs.diskW + rs.s3W / 2) : 50;
-                    ratioSpecs[1].align = 'center';
-                    ratioSpecs[2].anchorPct = 100;
-                    ratioSpecs[2].align = 'right';
+                    updateRatioLivePanels(st);
                 }
-                layoutBarLabels(modalRatioLabels, ratioSpecs, 8);
             } else if (activeModal.type === 'storage') {
                 const st = data.storage || {};
                 const sm = computeStorageMetrics(st, data);
@@ -4217,6 +4865,10 @@
                             <a href="/debug/pprof/" target="_blank" rel="noopener" class="diag-link">
                                 GET /debug/pprof/
                                 <span>Go runtime CPU, goroutine, and heap memory profiler</span>
+                            </a>
+                            <a href="/api/cache/analytics" target="_blank" rel="noopener" class="diag-link">
+                                GET /api/cache/analytics
+                                <span>Cache efficiency rollups, composition cohorts, Ghost Cache re-misses &amp; lifecycle history (?tier=all|disk|s3)</span>
                             </a>
                             <a href="/api/sessions" target="_blank" rel="noopener" class="diag-link">
                                 GET /api/sessions

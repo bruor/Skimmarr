@@ -602,11 +602,19 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			canSuspendToYield := !abandoned && tier != TierTmp && state.DiskMaterialized && state.UpstreamStatus != "Cancelled" && pm != nil && (GlobalConfig == nil || (GlobalConfig.GetEnableEpisodePrehydration() && !GlobalConfig.GetEvictYieldedParts()))
 			shouldSuspendToYield := isCurrentGen && !abandoned && len(state.Clients) == 0 && !liveHoldActive && !state.IsYielding && (state.IsPrehydrating || canSuspendToYield)
 			shouldCleanUpIncomplete := isCurrentGen && !abandoned && len(state.Clients) == 0 && !liveHoldActive && !state.IsYielding && (!state.IsPrehydrating || tier == TierTmp) && !shouldSuspendToYield
+			var abandonedBytes int64
+			var abandonOrigin string
+			var abandonMeta VODMetadata
 			if shouldCleanUpIncomplete {
 				fileToClose = state.File
 				state.File = nil
 				cmToClose = state.ChunkManager
 				state.ChunkManager = nil
+				if state.RangeSet != nil {
+					abandonedBytes = state.RangeSet.TotalBytes()
+				}
+				abandonOrigin = state.OriginSource
+				abandonMeta = state.MetaHint
 			}
 			if isCurrentGen {
 				state.WriterActive = false
@@ -637,6 +645,11 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 				GlobalRegistry.Lock.RUnlock()
 
 				if shouldDeleteReg {
+					if abandonedBytes > 0 {
+						if ca := getCacheAnalytics(); ca != nil {
+							ca.RecordAbandon(state.Key, abandonOrigin, abandonedBytes, abandonMeta)
+						}
+					}
 					releaseAccountedCacheBytes(state)
 					_ = os.Remove(state.PartPath)
 					if state.MetaPath != "" {
@@ -2918,6 +2931,9 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 				idx.RecordCommitWithContext(state.Key, meta, IndexTierS3, originSrc, metaHint, pendingPlays, pendingViewers)
 				state.FlushTransferToIndex(idx)
 			}
+			if ca := getCacheAnalytics(); ca != nil {
+				ca.RecordCommit(state.Key, meta, IndexTierS3, originSrc, metaHint)
+			}
 		}
 
 		if !earlyPrehydrateRelease && commitErr == nil && GlobalPrehydrationManager != nil {
@@ -3081,6 +3097,9 @@ func recordLocalCommitToIndexAndDemoter(state *FileCacheState, meta FileMeta) {
 	if idx := getGlobalCacheIndex(); idx != nil {
 		idx.RecordCommitWithContext(state.Key, meta, IndexTierDisk, originSrc, metaHint, pendingPlays, pendingViewers)
 		state.FlushTransferToIndex(idx)
+	}
+	if ca := getCacheAnalytics(); ca != nil {
+		ca.RecordCommit(state.Key, meta, IndexTierDisk, originSrc, metaHint)
 	}
 	if demoter := getGlobalHybridDemoter(); demoter != nil {
 		demoter.EnqueueEagerBackup(state.Key)

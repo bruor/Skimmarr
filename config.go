@@ -58,6 +58,7 @@ type Config struct {
 	MaxProbeBuffers               int
 	LiveSessionGrace              time.Duration
 	LogMaxBytes                   int64
+	CacheEventLogMaxBytes         int64
 }
 
 func (c *Config) Lock() {
@@ -1027,6 +1028,27 @@ func (c *Config) SetLogMaxBytes(val int64) {
 	c.LogMaxBytes = val
 }
 
+func (c *Config) GetCacheEventLogMaxBytes() int64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.CacheEventLogMaxBytes <= 0 {
+		return 0
+	}
+	return c.CacheEventLogMaxBytes
+}
+
+func (c *Config) SetCacheEventLogMaxBytes(val int64) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.CacheEventLogMaxBytes = val
+}
+
 var GlobalConfig *Config
 
 func parseConfigFromEnv() *Config {
@@ -1128,7 +1150,8 @@ func parseConfigFromEnv() *Config {
 		MinReadThresholdBytes:         getEnvSize("MIN_READ_THRESHOLD_BYTES", 5*1024*1024), // 5MB
 		MaxProbeBuffers:               getEnvInt("MAX_PROBE_BUFFERS", 128),
 		LiveSessionGrace:              getEnvDuration("LIVE_SESSION_GRACE", 2*time.Minute),
-		LogMaxBytes:                   getEnvSize("LOG_MAX_BYTES", 10*1024*1024), // 10MB
+		LogMaxBytes:                   getEnvSize("LOG_MAX_BYTES", 10*1024*1024),              // 10MB
+		CacheEventLogMaxBytes:         parseOptionalDisableSizeEnv("CACHE_EVENT_LOG_MAX_BYTES", 25*1024*1024), // 25MB
 	}
 
 	// Format port if missing colon
@@ -1227,6 +1250,16 @@ func formatS3ReadBufferCapLog(val int64) string {
 	return formatS3MaxBytesLog(val)
 }
 
+func parseOptionalDisableSizeEnv(key string, defaultVal int64) int64 {
+	if raw, ok := os.LookupEnv(key); ok {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "0", "off", "false", "no", "none", "disabled":
+			return 0
+		}
+	}
+	return getEnvSize(key, defaultVal)
+}
+
 func formatLogMaxBytesLog(maxBytes int64) string {
 	if maxBytes <= 0 {
 		return "disabled"
@@ -1246,7 +1279,7 @@ func LoadConfig() {
 	GlobalConfig = cfg
 	s3Cfg := cfg.GetS3Config()
 	_, s3Ahead, s3Lookback, s3BufMax := effectiveS3ReadBufferConfig(s3Cfg)
-	log.Printf("[Config] Loaded configuration: Port=%s, CacheDir=%s, TmpDir=%s, StateDir=%s, StorageBackend=%s (Effective=%s), NASSequentialStage=%s, HybridDemoteThreshold=%d%%, HybridEagerS3Backup=%v, DispatcharrURL=%s, MaxCache=%dGB, CacheMaxItemPct=%d%%, CacheMinDiskFree=%dGB, TmpFileMax=%dMB, TmpMinDiskFree=%dMB, CacheMaxIdleAge=%s, CacheEvictInterval=%s, S3MaxBytes=%s, S3ReadBuffer=%dMB (Ahead=%dMB, Lookback=%dMB, GlobalCap=%s), S3UploadConcurrency=%d, S3RecomposeConcurrency=%d, UpstreamReadTimeout=%s, MaxUpstreamRetries=%d, UpstreamStallTimeout=%s, StallTeardownCooldown=%s, StallAbandonTimeout=%s, MaxUpstreamWorkers=%d, MaxUpstreamConns=%d, PrehydrateReservation=%d (explicit=%v), EnableTailPrefetch=%v, ClientHydrationWait=%s, ProbeFailureCooldown=%s, ProbeTransientCooldown=%s, SchedulerMinTime=%s, UpstreamUserAgent=%q, UpstreamUserAgentMode=%s, MinReadThreshold=%dMB, MaxProbeBuffers=%d, LiveSessionGrace=%s, LogMaxBytes=%s",
+	log.Printf("[Config] Loaded configuration: Port=%s, CacheDir=%s, TmpDir=%s, StateDir=%s, StorageBackend=%s (Effective=%s), NASSequentialStage=%s, HybridDemoteThreshold=%d%%, HybridEagerS3Backup=%v, DispatcharrURL=%s, MaxCache=%dGB, CacheMaxItemPct=%d%%, CacheMinDiskFree=%dGB, TmpFileMax=%dMB, TmpMinDiskFree=%dMB, CacheMaxIdleAge=%s, CacheEvictInterval=%s, S3MaxBytes=%s, S3ReadBuffer=%dMB (Ahead=%dMB, Lookback=%dMB, GlobalCap=%s), S3UploadConcurrency=%d, S3RecomposeConcurrency=%d, UpstreamReadTimeout=%s, MaxUpstreamRetries=%d, UpstreamStallTimeout=%s, StallTeardownCooldown=%s, StallAbandonTimeout=%s, MaxUpstreamWorkers=%d, MaxUpstreamConns=%d, PrehydrateReservation=%d (explicit=%v), EnableTailPrefetch=%v, ClientHydrationWait=%s, ProbeFailureCooldown=%s, ProbeTransientCooldown=%s, SchedulerMinTime=%s, UpstreamUserAgent=%q, UpstreamUserAgentMode=%s, MinReadThreshold=%dMB, MaxProbeBuffers=%d, LiveSessionGrace=%s, LogMaxBytes=%s, CacheEventLogMaxBytes=%s",
 		cfg.Port,
 		cfg.CacheDir,
 		cfg.TmpDir,
@@ -1291,6 +1324,7 @@ func LoadConfig() {
 		cfg.GetMaxProbeBuffers(),
 		cfg.GetLiveSessionGrace(),
 		formatLogMaxBytesLog(cfg.GetLogMaxBytes()),
+		formatLogMaxBytesLog(cfg.GetCacheEventLogMaxBytes()),
 	)
 	if w := detectHybridThresholdWarning(cfg); w != "" {
 		log.Printf("[Config] WARNING: %s", w)

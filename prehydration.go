@@ -847,6 +847,12 @@ func (pm *PrehydrationManager) AbandonStalledState(state *FileCacheState, reason
 	metaPath := state.MetaPath
 	key := state.Key
 	targetURL := state.URL
+	var abandonedBytes int64
+	if state.RangeSet != nil {
+		abandonedBytes = state.RangeSet.TotalBytes()
+	}
+	abandonOrigin := state.OriginSource
+	abandonMeta := state.MetaHint
 	gapCount := 0
 	if state.Gaps != nil {
 		gapCount = state.Gaps.Count()
@@ -855,6 +861,11 @@ func (pm *PrehydrationManager) AbandonStalledState(state *FileCacheState, reason
 
 	if gapCount > 0 {
 		getDeadZoneTelemetry().RecordGapAbandoned(targetURL, gapCount)
+	}
+	if abandonedBytes > 0 {
+		if ca := getCacheAnalytics(); ca != nil {
+			ca.RecordAbandon(key, abandonOrigin, abandonedBytes, abandonMeta)
+		}
 	}
 
 	if cancel != nil {

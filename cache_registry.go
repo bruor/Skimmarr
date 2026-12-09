@@ -146,6 +146,7 @@ type FileCacheState struct {
 	NextMetaHints        []VODMetadata // Metadata aligned with NextURLs
 	PendingPlaybackCount int64         // Graduated playbacks buffered before commit
 	PendingViewers       []string      // Distinct viewer hashes buffered before commit
+	remissChecked        atomic.Bool   // Ensures live non-probe miss triggers Ghost Cache check at most once
 	DiskMaterialized     bool
 	LastProgressTimeNano int64            // Unix nano timestamp of last net-new unique byte added to RangeSet (atomic)
 	ringFloorOffset      int64            // Lowest un-punched byte offset for forward workers (atomic)
@@ -1777,12 +1778,62 @@ type lateReconnectTelemetry struct {
 	openedAt   time.Time
 }
 
+type playbackEndEvent struct {
+	key           string
+	url           string
+	tier          string
+	size          int64
+	servedBytes   int64
+	completionPct float64
+	isHit         bool
+}
+
 type expiredSessionRecord struct {
-	key        string
-	remoteAddr string
-	userAgent  string
-	username   string
-	idleSince  time.Time
+	graceExpired bool
+	key          string
+	remoteAddr   string
+	userAgent    string
+	username     string
+	idleSince    time.Time
+	playbackEnd  *playbackEndEvent
+}
+
+func computeSessionCompletionPct(session *ClientSession, completed bool) float64 {
+	if session == nil {
+		return 0
+	}
+	if completed {
+		return 100
+	}
+	if session.TotalSize <= 0 || session.MaxOffset <= 0 {
+		return 0
+	}
+	pct := (float64(session.MaxOffset) / float64(session.TotalSize)) * 100
+	if pct > 100 {
+		pct = 100
+	}
+	if pct < 0 {
+		pct = 0
+	}
+	return pct
+}
+
+func recordPlaybackEndEvent(pe *playbackEndEvent) {
+	if pe == nil || pe.key == "" {
+		return
+	}
+	var metaHint VODMetadata
+	if GlobalVODMetadataCache != nil {
+		if m, ok := GlobalVODMetadataCache.LookupByKeyOrURL(pe.key, pe.url); ok {
+			metaHint = m
+		}
+	}
+	if idx := getGlobalCacheIndex(); idx != nil {
+		idx.RecordPlaybackCompletion(pe.key, pe.completionPct)
+	}
+	if ca := getCacheAnalytics(); ca != nil {
+		ca.RecordPlaybackEnd(pe.key, pe.tier, pe.size, pe.servedBytes, pe.completionPct, metaHint, pe.isHit)
+	}
 }
 
 func effectiveSessionIdleTTL() time.Duration {
@@ -1808,14 +1859,26 @@ func (r *CacheRegistry) sweepExpiredSessionsLocked(now time.Time) []expiredSessi
 		completed := isSessionCompleted(session.Offset, session.TotalSize, session.TailMetaOffset)
 		idleExpired := !session.LastActive.IsZero() && now.Sub(session.LastActive) > sessionIdleTTL
 		if session.PendingProbe || completed || idleExpired {
-			if !session.PendingProbe && !completed && idleExpired && !session.IdleSince.IsZero() {
-				expired = append(expired, expiredSessionRecord{
-					key:        session.Key,
-					remoteAddr: session.RemoteAddr,
-					userAgent:  session.UserAgent,
-					username:   session.Username,
-					idleSince:  session.IdleSince,
-				})
+			if !session.PendingProbe {
+				isGraceExpired := !completed && idleExpired && !session.IdleSince.IsZero()
+				rec := expiredSessionRecord{
+					graceExpired: isGraceExpired,
+					key:          session.Key,
+					remoteAddr:   session.RemoteAddr,
+					userAgent:    session.UserAgent,
+					username:     session.Username,
+					idleSince:    session.IdleSince,
+					playbackEnd: &playbackEndEvent{
+						key:           session.Key,
+						url:           session.URL,
+						tier:          session.CacheSource,
+						size:          session.TotalSize,
+						servedBytes:   session.BytesServed,
+						completionPct: computeSessionCompletionPct(session, completed),
+						isHit:         session.InCache,
+					},
+				}
+				expired = append(expired, rec)
 			}
 			delete(r.Sessions, id)
 		}
@@ -1829,7 +1892,12 @@ func recordExpiredSessionTelemetry(records []expiredSessionRecord) {
 	}
 	gt := getGraceTelemetry()
 	for _, rec := range records {
-		gt.RecordSessionExpired(rec.key, rec.remoteAddr, rec.userAgent, rec.username, rec.idleSince)
+		if rec.graceExpired {
+			gt.RecordSessionExpired(rec.key, rec.remoteAddr, rec.userAgent, rec.username, rec.idleSince)
+		}
+		if rec.playbackEnd != nil {
+			recordPlaybackEndEvent(rec.playbackEnd)
+		}
 	}
 }
 
@@ -1872,6 +1940,14 @@ func (r *CacheRegistry) recordGraduatedPlayback(ev *graduatedPlaybackEvent) {
 	}
 	if fs != nil && fs.GetTargetTier() == TierTmp {
 		return
+	}
+
+	if !ev.isHit {
+		if fs == nil || fs.remissChecked.CompareAndSwap(false, true) {
+			if ca := getCacheAnalytics(); ca != nil {
+				ca.CheckAndRecordRemiss(ev.key, metaHint.Title, metaHint.MediaType, ev.size)
+			}
+		}
 	}
 
 	if idx := getGlobalCacheIndex(); idx != nil {
@@ -2221,6 +2297,7 @@ func (r *CacheRegistry) UnregisterConnectionWithProbe(connID string, isProbe boo
 	purgedCompleted := false
 	var holdEvent *sessionTelemetryRef
 	var completedEvent *sessionTelemetryRef
+	var playbackEnd *playbackEndEvent
 	now := time.Now()
 
 	r.Lock.Lock()
@@ -2252,6 +2329,15 @@ func (r *CacheRegistry) UnregisterConnectionWithProbe(connID string, isProbe boo
 							if session.IdleSince.IsZero() {
 								completedEvent = &sessionTelemetryRef{ua: session.UserAgent, username: session.Username}
 							}
+							playbackEnd = &playbackEndEvent{
+								key:           session.Key,
+								url:           session.URL,
+								tier:          session.CacheSource,
+								size:          session.TotalSize,
+								servedBytes:   session.BytesServed,
+								completionPct: computeSessionCompletionPct(session, isSessionCompleted(session.Offset, session.TotalSize, tailMeta)),
+								isHit:         session.InCache,
+							}
 						}
 						delete(r.Sessions, sessID)
 					}
@@ -2268,8 +2354,19 @@ func (r *CacheRegistry) UnregisterConnectionWithProbe(connID string, isProbe boo
 					}
 				}
 				if len(session.Conns) == 0 && isSessionCompleted(session.Offset, session.TotalSize, tailMeta) {
-					if session.IdleSince.IsZero() && !session.PendingProbe {
-						completedEvent = &sessionTelemetryRef{ua: session.UserAgent, username: session.Username}
+					if !session.PendingProbe {
+						if session.IdleSince.IsZero() {
+							completedEvent = &sessionTelemetryRef{ua: session.UserAgent, username: session.Username}
+						}
+						playbackEnd = &playbackEndEvent{
+							key:           session.Key,
+							url:           session.URL,
+							tier:          session.CacheSource,
+							size:          session.TotalSize,
+							servedBytes:   session.BytesServed,
+							completionPct: 100,
+							isHit:         session.InCache,
+						}
 					}
 					delete(r.Sessions, sessID)
 					purgedCompleted = true
@@ -2291,6 +2388,9 @@ func (r *CacheRegistry) UnregisterConnectionWithProbe(connID string, isProbe boo
 	}
 	if holdEvent != nil {
 		getGraceTelemetry().RecordSessionHoldStarted(holdEvent.ua, holdEvent.username)
+	}
+	if playbackEnd != nil {
+		recordPlaybackEndEvent(playbackEnd)
 	}
 	if purgedCompleted && GlobalLogBroker != nil {
 		go GlobalLogBroker.BroadcastStateUpdate()
@@ -2976,6 +3076,12 @@ func (r *CacheRegistry) tryAdmitHybridL1Locked(totalSize int64, idx *CacheIndex)
 			idx.MarkAddedToTier(cand.Name, IndexTierS3)
 			idx.MarkRemovedFromTier(cand.Name, IndexTierDisk)
 			idx.RecordDemotionDiskToS3(1, cand.Size)
+			idx.MarkDemoted(cand.Name)
+			if ca := getCacheAnalytics(); ca != nil {
+				demEntry := *curEntry
+				demEntry.Tier = IndexTierS3
+				ca.RecordDemotion(demEntry, IndexTierDisk, IndexTierS3, "l1_reclaim")
+			}
 			reclaimed += cand.Size
 			reclaimedCount++
 			log.Printf("[Admission] Instant Tier=both reclaim of %s (%.2f MB)", cand.Name, float64(cand.Size)/(1024*1024))
@@ -3329,12 +3435,41 @@ func (r *CacheRegistry) evictInactiveFiles(bytesToFree int64) {
 
 		r.UpdateSize(-file.Size)
 		if idx != nil {
+			var evictedEntry CacheIndexEntry
+			if ent, hasEntry := idx.Get(baseKey); hasEntry && ent != nil {
+				evictedEntry = cloneIndexEntry(ent)
+			} else {
+				evictedEntry = CacheIndexEntry{
+					Key:          baseKey,
+					Size:         file.Size,
+					Tier:         IndexTierDisk,
+					CreatedAt:    file.AccessTime.Unix(),
+					LastAccessed: file.AccessTime.Unix(),
+				}
+			}
 			idx.MarkRemovedFromTier(baseKey, IndexTierDisk)
 			if backedOnS3 {
 				idx.RecordDemotionDiskToS3(1, file.Size)
+				idx.MarkDemoted(baseKey)
+				if ca := getCacheAnalytics(); ca != nil {
+					demCopy := evictedEntry
+					demCopy.Tier = IndexTierS3
+					ca.RecordDemotion(demCopy, IndexTierDisk, IndexTierS3, "l1_reclaim")
+				}
 			} else {
 				idx.RecordCapacityEviction(1, file.Size)
+				if ca := getCacheAnalytics(); ca != nil {
+					ca.RecordEviction(evictedEntry, "l1_capacity", 0)
+				}
 			}
+		} else if ca := getCacheAnalytics(); ca != nil && !backedOnS3 {
+			ca.RecordEviction(CacheIndexEntry{
+				Key:          baseKey,
+				Size:         file.Size,
+				Tier:         IndexTierDisk,
+				CreatedAt:    file.AccessTime.Unix(),
+				LastAccessed: file.AccessTime.Unix(),
+			}, "l1_capacity", 0)
 		}
 
 		freedBytes += file.Size

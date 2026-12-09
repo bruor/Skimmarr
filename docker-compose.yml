@@ -19,6 +19,7 @@ services:
       # - ALLOWED_HOSTS=cdn.example.com
       # - LOG_VERBOSE=false
       # - LOG_MAX_BYTES=10MB # Capped persistent log in STATE_DIR/skimmarr.log (+ .1); 0/off disables
+      # - CACHE_EVENT_LOG_MAX_BYTES=25MB # Capped cache lifecycle JSONL in STATE_DIR/cache_events.jsonl (+ .1); 0/off disables
 
       # --- Storage Topology & Directories ---
       - STORAGE_BACKEND=disk # Valid options: tmp, disk, s3, hybrid

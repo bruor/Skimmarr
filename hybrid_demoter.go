@@ -629,6 +629,24 @@ func (d *HybridDemoter) RunDemotionPass(ctx context.Context) (int, int64, error)
 				d.index.MarkAddedToTier(cand.Key, IndexTierS3)
 				d.index.MarkRemovedFromTier(cand.Key, IndexTierDisk)
 				d.index.RecordDemotionDiskToS3(1, cand.Size)
+				d.index.MarkDemoted(cand.Key)
+			}
+			if ca := getCacheAnalytics(); ca != nil {
+				var demotedEntry CacheIndexEntry
+				if d.index != nil {
+					if ent, ok := d.index.Get(cand.Key); ok && ent != nil {
+						demotedEntry = *ent
+					}
+				}
+				if demotedEntry.Key == "" {
+					demotedEntry = CacheIndexEntry{
+						Key:          cand.Key,
+						Size:         cand.Size,
+						Tier:         IndexTierS3,
+						LastAccessed: cand.LastAccessed.Unix(),
+					}
+				}
+				ca.RecordDemotion(demotedEntry, IndexTierDisk, IndexTierS3, "hybrid_demote")
 			}
 
 			localTotalBytes -= cand.Size
