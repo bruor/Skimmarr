@@ -2,6 +2,15 @@
 
 **Skimmarr** is a high-performance HTTP VOD caching proxy written in Go that turns slow, bursty, or connection-limited IPTV and HTTP video streams into instant-seeking, locally or S3-cached playback — complete with sequential next-episode prehydration and a real-time web dashboard.
 
+## Why Skimmarr?
+
+Streaming remote VOD libraries directly from IPTV or HTTP providers introduces latency, fragility, and unnecessary connection overhead. Skimmarr sits in front of your upstream sources to solve four everyday pain points:
+
+- **Faster Emby & Jellyfin Startup:** Media servers routinely probe a stream with `ffprobe` before launching `ffmpeg` or direct playback, causing redundant upstream round-trips and sluggish start times. Skimmarr caches the probed header and container metadata in memory so the immediate playback handoff hits cache instead of re-fetching from origin, making startup and seeking noticeably faster.
+- **Resilient Movies & Binge Sessions:** Provider hiccups, throttling, or mid-evening outages don't have to kill a movie halfway through or stall a series marathon. Skimmarr buffers the active file ahead of the playback position as quickly as the upstream allows and proactively prehydrates upcoming episodes in the background so playback continues smoothly even if the provider drops.
+- **Surviving Corrupt or Unreadable Segments:** Upstream providers occasionally fail to serve a damaged byte range mid-file, causing normal players to stall indefinitely or abort playback. Skimmarr detects dead zones, leapfrogs past unreadable segments to keep buffering ahead, and gracefully zero-fills unrecoverable gaps so clients glide past bad blocks instead of choking.
+- **Deduplicated Upstream Activity:** When multiple users watch a hot new release or popular episode at the same time — or replay it later — Skimmarr collapses concurrent viewers onto a single upstream connection and serves repeat plays directly from disk or S3, preserving tight provider slot limits and cutting upstream bandwidth.
+
 ---
 
 ## How Skimmarr Fits Into the Ecosystem
