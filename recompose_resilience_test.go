@@ -859,6 +859,9 @@ func TestDashboardSnapshotIncludesStorageTiers(t *testing.T) {
 		},
 	}
 	InitRegistry()
+	if GlobalCacheIndex != nil {
+		GlobalCacheIndex.Stop()
+	}
 	idx := NewCacheIndex(filepath.Join(stateDir, "s3_index.json"))
 	idx.RecordCommitForTier("s3_item.mkv", FileMeta{TotalSize: 12345, URL: "http://origin/s3.mkv"}, IndexTierS3)
 	idx.RecordCommitForTier("disk_item.mkv", FileMeta{TotalSize: 6789, URL: "http://origin/disk.mkv"}, IndexTierDisk)

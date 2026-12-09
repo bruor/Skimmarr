@@ -1309,6 +1309,16 @@ func TestConcurrentYieldedReactivation(t *testing.T) {
 		for _, fs := range []*FileCacheState{fs1, fs2, fs3} {
 			fs.coordMu.Lock()
 			fs.coordMu.Unlock()
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				fs.Lock.Lock()
+				committing := fs.IsCommitting
+				fs.Lock.Unlock()
+				if !committing {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
 		}
 		GlobalRegistry.Lock.Lock()
 		delete(GlobalRegistry.Files, fs1.Key)

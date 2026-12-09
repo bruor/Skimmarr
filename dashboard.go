@@ -624,18 +624,53 @@ func (s dashboardSnapshot) toBaseMap() map[string]interface{} {
 	return data
 }
 
-func resolveMetadataForDashboard(rawURL string, missingURLs *[]string) (title, mediaType string) {
+func resolveMetadataForDashboard(cacheKey, rawURL string, fallbackHint *VODMetadata, missingURLs *[]string) (title, mediaType string) {
 	mediaType = inferFallbackMediaType(rawURL)
-	if GlobalVODMetadataCache == nil || rawURL == "" {
-		return "", mediaType
-	}
-	if meta, ok := GlobalVODMetadataCache.Lookup(rawURL); ok {
-		if meta.MediaType != "" {
-			mediaType = meta.MediaType
+	var resolved VODMetadata
+	hasResolved := false
+
+	if GlobalVODMetadataCache != nil {
+		if meta, ok := GlobalVODMetadataCache.LookupByKeyOrURL(cacheKey, rawURL); ok {
+			resolved = meta
+			hasResolved = true
 		}
-		return meta.Title, mediaType
 	}
-	if missingURLs != nil {
+	if fallbackHint != nil && HasAnyMetadata(*fallbackHint) {
+		if hasResolved {
+			resolved = MergeVODMetadata(resolved, *fallbackHint)
+		} else {
+			resolved = *fallbackHint
+			hasResolved = true
+		}
+	}
+	if idx := getGlobalCacheIndex(); idx != nil && cacheKey != "" {
+		if entry, ok := idx.Get(cacheKey); ok && entry != nil {
+			em := vodMetadataFromEntry(entry)
+			if HasAnyMetadata(em) {
+				if hasResolved {
+					resolved = MergeVODMetadata(resolved, em)
+				} else {
+					resolved = em
+					hasResolved = true
+				}
+			}
+		}
+	}
+
+	if hasResolved {
+		if resolved.MediaType != "" {
+			mediaType = resolved.MediaType
+		}
+		title = strings.TrimSpace(resolved.Title)
+		if title == "" {
+			title = FormatDisplayTitle(resolved)
+		}
+		if title != "" {
+			return title, mediaType
+		}
+	}
+
+	if missingURLs != nil && rawURL != "" {
 		*missingURLs = append(*missingURLs, rawURL)
 	}
 	return "", mediaType
@@ -741,7 +776,8 @@ func collectDashboardSnapshot() dashboardSnapshot {
 			if lastProg > 0 {
 				idleSec = int(time.Since(time.Unix(0, lastProg)).Seconds())
 			}
-			probeTitle, probeMediaType := resolveMetadataForDashboard(fileState.URL, &missingMetaURLs)
+			probeHint := fileState.MetaHint
+			probeTitle, probeMediaType := resolveMetadataForDashboard(fileState.Key, fileState.URL, &probeHint, &missingMetaURLs)
 			probeBuffers = append(probeBuffers, dashboardProbeBuffer{
 				Key:            fileState.Key,
 				URL:            fileState.URL,
@@ -913,7 +949,8 @@ func collectDashboardSnapshot() dashboardSnapshot {
 		gaps := fileState.Gaps.Snapshot(time.Now())
 
 		seenActiveKeys[k] = true
-		fileTitle, fileMediaType := resolveMetadataForDashboard(fileState.URL, &missingMetaURLs)
+		fileHint := fileState.MetaHint
+		fileTitle, fileMediaType := resolveMetadataForDashboard(k, fileState.URL, &fileHint, &missingMetaURLs)
 		activeFiles = append(activeFiles, dashboardFile{
 			Key:                  k,
 			URL:                  fileState.URL,
@@ -985,7 +1022,7 @@ func collectDashboardSnapshot() dashboardSnapshot {
 			if transferURL == "" {
 				transferURL = tr.Key
 			}
-			trTitle, trMediaType := resolveMetadataForDashboard(transferURL, &missingMetaURLs)
+			trTitle, trMediaType := resolveMetadataForDashboard(tr.Key, transferURL, nil, &missingMetaURLs)
 			activeFiles = append(activeFiles, dashboardFile{
 				Key:              tr.Key,
 				URL:              transferURL,
@@ -1048,7 +1085,7 @@ func collectDashboardSnapshot() dashboardSnapshot {
 
 	dashSessions := make([]dashboardSession, 0, len(liveSessions))
 	for _, sess := range liveSessions {
-		sTitle, sMediaType := resolveMetadataForDashboard(sess.URL, &missingMetaURLs)
+		sTitle, sMediaType := resolveMetadataForDashboard(sess.Key, sess.URL, nil, &missingMetaURLs)
 		ds := dashboardSession{
 			ClientSession: sess,
 			Title:         sTitle,
@@ -1109,7 +1146,8 @@ func collectDashboardSnapshot() dashboardSnapshot {
 	if GlobalPrehydrationManager != nil {
 		for _, qt := range GlobalPrehydrationManager.SnapshotQueue() {
 			qKey, qExt := getCacheKeyAndExt(qt.TargetURL)
-			qTitle, qMediaType := resolveMetadataForDashboard(qt.TargetURL, &missingMetaURLs)
+			qtHint := qt.MetaHint
+			qTitle, qMediaType := resolveMetadataForDashboard(qKey+qExt, qt.TargetURL, &qtHint, &missingMetaURLs)
 			var notBeforeUnix int64
 			if !qt.NotBefore.IsZero() {
 				notBeforeUnix = qt.NotBefore.Unix()

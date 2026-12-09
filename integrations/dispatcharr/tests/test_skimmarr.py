@@ -1079,7 +1079,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
         self.assertEqual(manifest.get("manifest_version"), 2)
         self.assertEqual(manifest.get("name"), "Skimmarr")
         self.assertEqual(manifest.get("name"), self.plugin.name)
-        self.assertEqual(manifest.get("version"), "1.2.1")
+        self.assertEqual(manifest.get("version"), "1.3.0")
         self.assertEqual(manifest.get("version"), self.plugin.version)
         self.assertEqual(manifest.get("help_url"), self.plugin.help_url)
         caps = set(manifest.get("capabilities", []))
@@ -1453,11 +1453,16 @@ class TestSkimmarrPlugin(unittest.TestCase):
 
     def test_vod_metadata_view_resolves_movies_and_episodes(self):
         """Verify vod-metadata endpoint formats movies and series episodes cleanly by UUID."""
+        from datetime import date, datetime, timezone
         mock_vod_models = types.ModuleType("apps.vod.models")
         movie_row = types.SimpleNamespace(
             uuid="11111111-1111-1111-1111-111111111111",
             name="Dune: Part Two",
             year=2024,
+            duration_secs=9960,
+            genre="Sci-Fi",
+            rating="8.6",
+            created_at=datetime(2025, 1, 15, 12, 0, tzinfo=timezone.utc),
         )
         movie_no_year = types.SimpleNamespace(
             uuid="22222222-2222-2222-2222-222222222222",
@@ -1474,13 +1479,29 @@ class TestSkimmarrPlugin(unittest.TestCase):
             name="The We We Are",
             season_number=1,
             episode_number=9,
-            series=types.SimpleNamespace(name="Severance"),
+            air_date=date(2022, 4, 8),
+            duration_secs=2820,
+            rating="9.4",
+            created_at=datetime(2025, 2, 1, 8, 30, tzinfo=timezone.utc),
+            series=types.SimpleNamespace(
+                uuid="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                name="Severance",
+                year=2022,
+                genre="Drama, Thriller",
+            ),
+        )
+        ep_minimal = types.SimpleNamespace(
+            uuid="55555555-5555-5555-5555-555555555555",
+            name="Pilot",
+            season_number=1,
+            episode_number=1,
+            series=types.SimpleNamespace(id=77, name="Fallback Show", year=2020),
         )
 
         mock_movie_mgr = MagicMock()
         mock_movie_mgr.filter.return_value = [movie_row, movie_no_year, movie_dup_year]
         mock_ep_qs = MagicMock()
-        mock_ep_qs.filter.return_value = [ep_row]
+        mock_ep_qs.filter.return_value = [ep_row, ep_minimal]
         mock_ep_mgr = MagicMock()
         mock_ep_mgr.select_related.return_value = mock_ep_qs
 
@@ -1494,6 +1515,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
                 "movie:22222222-2222-2222-2222-222222222222,"
                 "movie:44444444-4444-4444-4444-444444444444,"
                 "episode:33333333-3333-3333-3333-333333333333,"
+                "episode:55555555-5555-5555-5555-555555555555,"
                 "invalid:999,"
                 "movie:"
             )
@@ -1509,12 +1531,26 @@ class TestSkimmarrPlugin(unittest.TestCase):
         items = payload["items"]
         self.assertEqual(items["movie:11111111-1111-1111-1111-111111111111"]["title"], "Dune: Part Two (2024)")
         self.assertEqual(items["movie:11111111-1111-1111-1111-111111111111"]["media_type"], "movie")
+        self.assertEqual(items["movie:11111111-1111-1111-1111-111111111111"]["duration_secs"], 9960)
+        self.assertEqual(items["movie:11111111-1111-1111-1111-111111111111"]["genre"], "Sci-Fi")
+        self.assertEqual(items["movie:11111111-1111-1111-1111-111111111111"]["rating"], "8.6")
+        self.assertEqual(items["movie:11111111-1111-1111-1111-111111111111"]["catalog_added_at"], int(datetime(2025, 1, 15, 12, 0, tzinfo=timezone.utc).timestamp()))
         self.assertEqual(items["movie:22222222-2222-2222-2222-222222222222"]["title"], "Untitled Preview")
         self.assertEqual(items["movie:44444444-4444-4444-4444-444444444444"]["title"], "Furiosa (2024)")
-        self.assertEqual(items["episode:33333333-3333-3333-3333-333333333333"]["title"], "Severance · S01E09")
-        self.assertEqual(items["episode:33333333-3333-3333-3333-333333333333"]["media_type"], "series")
-        self.assertEqual(items["episode:33333333-3333-3333-3333-333333333333"]["season_number"], 1)
-        self.assertEqual(items["episode:33333333-3333-3333-3333-333333333333"]["episode_number"], 9)
+        ep_item = items["episode:33333333-3333-3333-3333-333333333333"]
+        self.assertEqual(ep_item["title"], "Severance · S01E09")
+        self.assertEqual(ep_item["media_type"], "series")
+        self.assertEqual(ep_item["season_number"], 1)
+        self.assertEqual(ep_item["episode_number"], 9)
+        self.assertEqual(ep_item["series_id"], "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+        self.assertEqual(ep_item["air_date"], "2022-04-08")
+        self.assertEqual(ep_item["year"], 2022)
+        self.assertEqual(ep_item["duration_secs"], 2820)
+        self.assertEqual(ep_item["genre"], "Drama, Thriller")
+        self.assertEqual(ep_item["rating"], "9.4")
+        ep_min_item = items["episode:55555555-5555-5555-5555-555555555555"]
+        self.assertEqual(ep_min_item["series_id"], "dp:77")
+        self.assertEqual(ep_min_item["year"], 2020)
 
     def test_parse_stream_byte_bounds(self):
         """Verify _parse_stream_byte_bounds handles 206 Content-Range, wildcard totals, 200 Content-Length, and malformed inputs."""

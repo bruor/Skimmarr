@@ -643,6 +643,7 @@ func (r *CacheReader) ReadAt(p []byte, off int64) (int, error) {
 				r.state.SetClientOffset(r.clientID, off+int64(res.n))
 				if !res.synthetic {
 					GlobalRegistry.UpdateConnectionOffset(r.clientID, off+int64(res.n))
+					GlobalRegistry.AddConnectionBytesServed(r.clientID, int64(res.n))
 					r.recordRead(off, res.n)
 					if res.readSource != "" {
 						GlobalRegistry.UpdateConnectionReadSource(r.clientID, res.readSource)

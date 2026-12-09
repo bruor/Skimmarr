@@ -654,8 +654,54 @@ def _valid_uuid_subset(raw_ids: list) -> list:
     return valid
 
 
+def _clean_meta_attr(obj, attr: str):
+    if obj is None:
+        return None
+    val = getattr(obj, attr, None)
+    if val is None or type(val).__name__.startswith("MagicMock"):
+        return None
+    return val
+
+
+def _extract_unix_ts(dt_val) -> int:
+    if dt_val is None or type(dt_val).__name__.startswith("MagicMock"):
+        return 0
+    if hasattr(dt_val, "timestamp"):
+        try:
+            ts = int(dt_val.timestamp())
+            return ts if ts > 0 else 0
+        except Exception:
+            return 0
+    if isinstance(dt_val, (int, float)) and dt_val > 0:
+        return int(dt_val)
+    return 0
+
+
+def _extract_air_date_and_year(air_date_val):
+    if air_date_val is None or type(air_date_val).__name__.startswith("MagicMock"):
+        return "", 0
+    iso = ""
+    yr = 0
+    if hasattr(air_date_val, "isoformat"):
+        try:
+            iso = str(air_date_val.isoformat())[:10]
+        except Exception:
+            iso = ""
+    elif isinstance(air_date_val, str):
+        iso = air_date_val.strip()[:10]
+    raw_yr = getattr(air_date_val, "year", None)
+    if raw_yr is not None and not type(raw_yr).__name__.startswith("MagicMock"):
+        try:
+            yr = int(raw_yr)
+        except (TypeError, ValueError):
+            yr = 0
+    elif len(iso) >= 4 and iso[:4].isdigit():
+        yr = int(iso[:4])
+    return iso, yr
+
+
 def get_vod_metadata(items: list) -> dict:
-    """Resolve movie and episode titles by UUID from Dispatcharr's VOD catalog."""
+    """Resolve movie and episode metadata by UUID from Dispatcharr's VOD catalog."""
     movie_ids = []
     episode_ids = []
     seen = set()
@@ -704,11 +750,11 @@ def get_vod_metadata(items: list) -> dict:
                 except Exception:
                     movies = []
         for m in movies:
-            m_uuid = str(getattr(m, "uuid", "") or "").strip().lower()
-            name = str(getattr(m, "name", "") or "").strip()
+            m_uuid = str(_clean_meta_attr(m, "uuid") or "").strip().lower()
+            name = str(_clean_meta_attr(m, "name") or "").strip()
             if not m_uuid or not name:
                 continue
-            year = getattr(m, "year", None)
+            year = _clean_meta_attr(m, "year")
             title = f"{name} ({year})" if (year and f"({year})" not in name) else name
             entry = {
                 "title": title,
@@ -719,6 +765,22 @@ def get_vod_metadata(items: list) -> dict:
                     entry["year"] = int(year)
                 except (TypeError, ValueError):
                     pass
+            dur = _clean_meta_attr(m, "duration_secs")
+            if dur is not None:
+                try:
+                    if int(dur) > 0:
+                        entry["duration_secs"] = int(dur)
+                except (TypeError, ValueError):
+                    pass
+            genre = str(_clean_meta_attr(m, "genre") or "").strip()
+            if genre:
+                entry["genre"] = genre
+            rating = str(_clean_meta_attr(m, "rating") or "").strip()
+            if rating:
+                entry["rating"] = rating
+            added_ts = _extract_unix_ts(_clean_meta_attr(m, "created_at"))
+            if added_ts > 0:
+                entry["catalog_added_at"] = added_ts
             resolved[f"movie:{m_uuid}"] = entry
 
     if Episode is not None and episode_ids:
@@ -733,14 +795,14 @@ def get_vod_metadata(items: list) -> dict:
                 except Exception:
                     episodes = []
         for ep in episodes:
-            ep_uuid = str(getattr(ep, "uuid", "") or "").strip().lower()
+            ep_uuid = str(_clean_meta_attr(ep, "uuid") or "").strip().lower()
             if not ep_uuid:
                 continue
-            ep_name = str(getattr(ep, "name", "") or "").strip()
-            series = getattr(ep, "series", None)
-            series_name = str(getattr(series, "name", "") or "").strip() if series is not None else ""
-            s_num = getattr(ep, "season_number", None)
-            e_num = getattr(ep, "episode_number", None)
+            ep_name = str(_clean_meta_attr(ep, "name") or "").strip()
+            series = _clean_meta_attr(ep, "series")
+            series_name = str(_clean_meta_attr(series, "name") or "").strip() if series is not None else ""
+            s_num = _clean_meta_attr(ep, "season_number")
+            e_num = _clean_meta_attr(ep, "episode_number")
 
             if series_name and s_num is not None and e_num is not None:
                 try:
@@ -772,6 +834,48 @@ def get_vod_metadata(items: list) -> dict:
                     entry["episode_number"] = int(e_num)
                 except (TypeError, ValueError):
                     pass
+            s_uuid = str(_clean_meta_attr(series, "uuid") or "").strip().lower() if series is not None else ""
+            if s_uuid:
+                entry["series_id"] = s_uuid
+            else:
+                s_pk = _clean_meta_attr(series, "id") if series is not None else None
+                if s_pk is not None:
+                    entry["series_id"] = f"dp:{s_pk}"
+
+            air_date_iso, ep_year = _extract_air_date_and_year(_clean_meta_attr(ep, "air_date"))
+            if air_date_iso:
+                entry["air_date"] = air_date_iso
+            if ep_year <= 0 and series is not None:
+                s_year = _clean_meta_attr(series, "year")
+                if s_year:
+                    try:
+                        ep_year = int(s_year)
+                    except (TypeError, ValueError):
+                        ep_year = 0
+            if ep_year > 0:
+                entry["year"] = ep_year
+
+            dur = _clean_meta_attr(ep, "duration_secs")
+            if dur is not None:
+                try:
+                    if int(dur) > 0:
+                        entry["duration_secs"] = int(dur)
+                except (TypeError, ValueError):
+                    pass
+            genre = str(_clean_meta_attr(series, "genre") or "").strip() if series is not None else ""
+            if genre:
+                entry["genre"] = genre
+            rating = str(_clean_meta_attr(ep, "rating") or "").strip()
+            if not rating and series is not None:
+                rating = str(_clean_meta_attr(series, "rating") or "").strip()
+            if rating:
+                entry["rating"] = rating
+            added_ts = _extract_unix_ts(_clean_meta_attr(ep, "created_at"))
+            if added_ts <= 0 and series is not None:
+                added_ts = _extract_unix_ts(_clean_meta_attr(series, "created_at"))
+            if added_ts > 0:
+                entry["catalog_added_at"] = added_ts
+
             resolved[f"episode:{ep_uuid}"] = entry
 
     return {"status": "ok", "items": resolved}
@@ -788,7 +892,7 @@ def vod_metadata_view(request):
 
 class Plugin:
     name = "Skimmarr"
-    version = "1.2.1"
+    version = "1.3.0"
     description = "Intercepts Xtream Codes (XC) VOD playback requests and proxies players through Skimmarr using canonical Dispatcharr playback URLs."
     author = "bruor"
     help_url = "https://github.com/bruor/Skimmarr"

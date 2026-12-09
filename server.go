@@ -202,6 +202,35 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 		cacheFilePath = filepath.Join(GlobalConfig.GetCacheDir(), cacheFileName)
 	}
 
+	metaHint, nextEps := ParseRequestMetadataHints(r.URL.Query())
+	var nextMetaHints []VODMetadata
+	if len(nextURLs) > 0 {
+		nextMetaHints = make([]VODMetadata, len(nextURLs))
+		for i, nu := range nextURLs {
+			var coord *EpisodeCoord
+			if i < len(nextEps) {
+				c := nextEps[i]
+				coord = &c
+			} else if len(nextEps) == 0 && (metaHint.MediaType == "series") && (metaHint.SeasonNumber > 0 || metaHint.EpisodeNumber > 0) {
+				if _, _, _, isDP := parseDispatcharrVODItem(nu); !isDP {
+					coord = &EpisodeCoord{
+						Season:  metaHint.SeasonNumber,
+						Episode: metaHint.EpisodeNumber + i + 1,
+					}
+				}
+			}
+			nm := BuildNextEpisodeMetadata(metaHint, coord)
+			nextMetaHints[i] = nm
+			if HasAnyMetadata(nm) && GlobalVODMetadataCache != nil {
+				nk, nextExt := getCacheKeyAndExt(nu)
+				GlobalVODMetadataCache.SetByCacheKey(nk+nextExt, nm)
+			}
+		}
+	}
+	if HasAnyMetadata(metaHint) && GlobalVODMetadataCache != nil {
+		GlobalVODMetadataCache.SetByCacheKey(cacheFileName, metaHint)
+	}
+
 	// 3. Cache HIT Path with Revalidation
 	var cacheHit bool
 	var cacheMeta *FileMeta
@@ -233,6 +262,11 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if cacheHit {
+		if HasAnyMetadata(metaHint) {
+			if idx := getGlobalCacheIndex(); idx != nil {
+				idx.ApplyMetadata(cacheFileName, metaHint, HasRichMetadata(metaHint))
+			}
+		}
 		valid, updatedMeta, err := RevalidateWithMeta(cacheFileName, targetURL, r.Header, cacheMeta, hitTier)
 		if updatedMeta != nil {
 			cacheMeta = updatedMeta
@@ -345,6 +379,9 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 					onRead: func(off int64, n int) {
 						if !skipSessionReg {
 							GlobalRegistry.UpdateConnectionOffset(connID, off+int64(n))
+							if r.Method != http.MethodHead && n > 0 {
+								GlobalRegistry.AddConnectionBytesServed(connID, int64(n))
+							}
 						}
 						if r.Method != http.MethodHead && n > 0 {
 							if idx := getGlobalCacheIndex(); idx != nil {
@@ -366,7 +403,7 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 										}
 									}
 									if GlobalPrehydrationManager != nil && len(nextURLs) > 0 {
-										GlobalPrehydrationManager.OnCacheHit(targetURL, nextURLs)
+										GlobalPrehydrationManager.OnCacheHitWithMeta(targetURL, nextURLs, nextMetaHints)
 									}
 								})
 							}
@@ -460,6 +497,8 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 		// Construct candidate outside GlobalRegistry.Lock because NewFileCacheState calls CanAdmitToDiskL1.
 		candidate := NewFileCacheState(cacheFileName, targetURL, cacheFilePath, partPath, metaPath, probeContentType, etag, lastMod, totalSize)
 		candidate.NextURLs = nextURLs
+		candidate.MetaHint = metaHint
+		candidate.NextMetaHints = nextMetaHints
 
 		// Double-check if another concurrent request created FileCacheState during probe or admission check
 		GlobalRegistry.Lock.Lock()
@@ -504,6 +543,10 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 		state.Lock.Lock()
 		if len(nextURLs) > 0 {
 			state.NextURLs = nextURLs
+			state.NextMetaHints = nextMetaHints
+		}
+		if HasAnyMetadata(metaHint) {
+			state.MetaHint = MergeVODMetadata(state.MetaHint, metaHint)
 		}
 		state.Lock.Unlock()
 	}

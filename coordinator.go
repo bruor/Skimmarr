@@ -2906,8 +2906,16 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 		} else {
 			state.SetUpstreamStatus("Completed")
 			log.Printf("%s Cached file finalized and committed to S3: %s", logPrefix, state.Key)
+			state.Lock.Lock()
+			originSrc := state.OriginSource
+			metaHint := state.MetaHint
+			pendingPlays := state.PendingPlaybackCount
+			pendingViewers := append([]string(nil), state.PendingViewers...)
+			state.PendingPlaybackCount = 0
+			state.PendingViewers = nil
+			state.Lock.Unlock()
 			if idx := getGlobalCacheIndex(); idx != nil {
-				idx.RecordCommitForTier(state.Key, meta, IndexTierS3)
+				idx.RecordCommitWithContext(state.Key, meta, IndexTierS3, originSrc, metaHint, pendingPlays, pendingViewers)
 				state.FlushTransferToIndex(idx)
 			}
 		}
@@ -3062,8 +3070,16 @@ func recordLocalCommitToIndexAndDemoter(state *FileCacheState, meta FileMeta) {
 	if state == nil {
 		return
 	}
+	state.Lock.Lock()
+	originSrc := state.OriginSource
+	metaHint := state.MetaHint
+	pendingPlays := state.PendingPlaybackCount
+	pendingViewers := append([]string(nil), state.PendingViewers...)
+	state.PendingPlaybackCount = 0
+	state.PendingViewers = nil
+	state.Lock.Unlock()
 	if idx := getGlobalCacheIndex(); idx != nil {
-		idx.RecordCommitForTier(state.Key, meta, IndexTierDisk)
+		idx.RecordCommitWithContext(state.Key, meta, IndexTierDisk, originSrc, metaHint, pendingPlays, pendingViewers)
 		state.FlushTransferToIndex(idx)
 	}
 	if demoter := getGlobalHybridDemoter(); demoter != nil {

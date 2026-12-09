@@ -44,29 +44,32 @@ type ClientConnection struct {
 	StarvingOffset int64  `json:"starving_offset"` // -1 if not starving
 	PendingProbe   bool   `json:"-"`
 	TailMetaOffset int64  `json:"-"`
+	BytesServed    int64  `json:"-"`
 }
 
 type ClientSession struct {
-	ID             string                      `json:"id"`
-	Key            string                      `json:"key"`
-	URL            string                      `json:"url"`
-	RemoteAddr     string                      `json:"remote_addr"`
-	UserAgent      string                      `json:"user_agent"`
-	Username       string                      `json:"username,omitempty"`
-	Offset         int64                       `json:"offset"`
-	MaxOffset      int64                       `json:"max_offset"`
-	TotalSize      int64                       `json:"total_size"`
-	StartTime      int64                       `json:"start_time"` // Unix timestamp
-	LastActive     time.Time                   `json:"last_active"`
-	InCache        bool                        `json:"in_cache"`
-	CacheSource    string                      `json:"cache_source,omitempty"`
-	ReadSource     string                      `json:"read_source,omitempty"`
-	StarvingOffset int64                       `json:"starving_offset"` // -1 if not starving
-	ActiveConns    int                         `json:"active_conns"`
-	PendingProbe   bool                        `json:"-"`
-	TailMetaOffset int64                       `json:"-"`
-	IdleSince      time.Time                   `json:"-"`
-	Conns          map[string]*SessionConnInfo `json:"-"`
+	ID               string                      `json:"id"`
+	Key              string                      `json:"key"`
+	URL              string                      `json:"url"`
+	RemoteAddr       string                      `json:"remote_addr"`
+	UserAgent        string                      `json:"user_agent"`
+	Username         string                      `json:"username,omitempty"`
+	Offset           int64                       `json:"offset"`
+	MaxOffset        int64                       `json:"max_offset"`
+	TotalSize        int64                       `json:"total_size"`
+	StartTime        int64                       `json:"start_time"` // Unix timestamp
+	LastActive       time.Time                   `json:"last_active"`
+	InCache          bool                        `json:"in_cache"`
+	CacheSource      string                      `json:"cache_source,omitempty"`
+	ReadSource       string                      `json:"read_source,omitempty"`
+	StarvingOffset   int64                       `json:"starving_offset"` // -1 if not starving
+	ActiveConns      int                         `json:"active_conns"`
+	PendingProbe     bool                        `json:"-"`
+	TailMetaOffset   int64                       `json:"-"`
+	IdleSince        time.Time                   `json:"-"`
+	PlaybackRecorded bool                        `json:"-"`
+	BytesServed      int64                       `json:"-"`
+	Conns            map[string]*SessionConnInfo `json:"-"`
 }
 
 type SessionConnInfo struct {
@@ -138,6 +141,11 @@ type FileCacheState struct {
 	YieldCount           int
 	LastYieldTime        time.Time
 	NextURLs             []string
+	OriginSource         string        // "live" or "prehydrate"
+	MetaHint             VODMetadata   // Inline or resolved VOD metadata
+	NextMetaHints        []VODMetadata // Metadata aligned with NextURLs
+	PendingPlaybackCount int64         // Graduated playbacks buffered before commit
+	PendingViewers       []string      // Distinct viewer hashes buffered before commit
 	DiskMaterialized     bool
 	LastProgressTimeNano int64            // Unix nano timestamp of last net-new unique byte added to RangeSet (atomic)
 	ringFloorOffset      int64            // Lowest un-punched byte offset for forward workers (atomic)
@@ -289,6 +297,7 @@ func NewFileCacheState(key, targetURL, cacheFilePath, partPath, metaPath, conten
 		ManualAddWorkerChan:       make(chan struct{}, 1),
 		UpstreamStatus:            "Idle",
 		PendingTailPrefetchOffset: -1,
+		OriginSource:              "live",
 		LiveBuffer:                NewLiveBuffer(bufSize),
 		LastProgressTimeNano:      time.Now().UnixNano(),
 		Gaps:                      NewGapTracker(),
@@ -1835,11 +1844,71 @@ func (r *CacheRegistry) SweepExpiredSessions() {
 	recordExpiredSessionTelemetry(expired)
 }
 
+type graduatedPlaybackEvent struct {
+	key        string
+	url        string
+	size       int64
+	tier       string
+	viewerHash string
+	isHit      bool
+}
+
+func (r *CacheRegistry) recordGraduatedPlayback(ev *graduatedPlaybackEvent) {
+	if ev == nil || ev.key == "" {
+		return
+	}
+	var metaHint VODMetadata
+	if GlobalVODMetadataCache != nil {
+		if m, ok := GlobalVODMetadataCache.LookupByKeyOrURL(ev.key, ev.url); ok {
+			metaHint = m
+		}
+	}
+
+	var fs *FileCacheState
+	if r != nil {
+		r.Lock.RLock()
+		fs = r.Files[ev.key]
+		r.Lock.RUnlock()
+	}
+	if fs != nil && fs.GetTargetTier() == TierTmp {
+		return
+	}
+
+	if idx := getGlobalCacheIndex(); idx != nil {
+		recorded, _ := idx.RecordPlaybackSession(ev.key, ev.url, ev.size, ev.tier, ev.viewerHash, metaHint, ev.isHit)
+		if recorded {
+			return
+		}
+	}
+
+	if fs != nil {
+		fs.Lock.Lock()
+		fs.PendingPlaybackCount++
+		if ev.viewerHash != "" {
+			seen := false
+			for _, vh := range fs.PendingViewers {
+				if vh == ev.viewerHash {
+					seen = true
+					break
+				}
+			}
+			if !seen && len(fs.PendingViewers) < maxDistinctViewersPerItem {
+				fs.PendingViewers = append(fs.PendingViewers, ev.viewerHash)
+			}
+		}
+		if HasAnyMetadata(metaHint) {
+			fs.MetaHint = MergeVODMetadata(fs.MetaHint, metaHint)
+		}
+		fs.Lock.Unlock()
+	}
+}
+
 func (r *CacheRegistry) RegisterConnection(connID string, conn *ClientConnection) {
 	now := time.Now()
 	var expired []expiredSessionRecord
 	var reconnectEvent *sessionReconnectTelemetry
 	var lateCheck *lateReconnectTelemetry
+	var gradEvent *graduatedPlaybackEvent
 
 	r.Lock.Lock()
 	if r.Connections == nil {
@@ -1948,6 +2017,17 @@ func (r *CacheRegistry) RegisterConnection(connID string, conn *ClientConnection
 					gap:      idleGap,
 				}
 			}
+			if !matchedSession.PlaybackRecorded {
+				matchedSession.PlaybackRecorded = true
+				gradEvent = &graduatedPlaybackEvent{
+					key:        matchedSession.Key,
+					url:        matchedSession.URL,
+					size:       matchedSession.TotalSize,
+					tier:       matchedSession.CacheSource,
+					viewerHash: ComputeViewerHash(matchedSession.Username, matchedSession.RemoteAddr),
+					isHit:      matchedSession.InCache,
+				}
+			}
 		}
 		r.recomputeSessionActiveConnsLocked(matchedSession)
 	} else {
@@ -1974,24 +2054,25 @@ func (r *CacheRegistry) RegisterConnection(connID string, conn *ClientConnection
 		}
 
 		newSession := &ClientSession{
-			ID:             connID,
-			Key:            conn.Key,
-			URL:            conn.URL,
-			RemoteAddr:     conn.RemoteAddr,
-			UserAgent:      conn.UserAgent,
-			Username:       conn.Username,
-			Offset:         conn.Offset,
-			MaxOffset:      initialMaxOffset,
-			TotalSize:      conn.TotalSize,
-			StartTime:      now.Unix(),
-			LastActive:     now,
-			InCache:        conn.InCache,
-			CacheSource:    conn.CacheSource,
-			ReadSource:     conn.ReadSource,
-			StarvingOffset: conn.StarvingOffset,
-			ActiveConns:    activeConns,
-			PendingProbe:   isPending,
-			TailMetaOffset: conn.TailMetaOffset,
+			ID:               connID,
+			Key:              conn.Key,
+			URL:              conn.URL,
+			RemoteAddr:       conn.RemoteAddr,
+			UserAgent:        conn.UserAgent,
+			Username:         conn.Username,
+			Offset:           conn.Offset,
+			MaxOffset:        initialMaxOffset,
+			TotalSize:        conn.TotalSize,
+			StartTime:        now.Unix(),
+			LastActive:       now,
+			InCache:          conn.InCache,
+			CacheSource:      conn.CacheSource,
+			ReadSource:       conn.ReadSource,
+			StarvingOffset:   conn.StarvingOffset,
+			ActiveConns:      activeConns,
+			PendingProbe:     isPending,
+			TailMetaOffset:   conn.TailMetaOffset,
+			PlaybackRecorded: !isPending,
 			Conns: map[string]*SessionConnInfo{
 				connID: {
 					Opened:             now,
@@ -2000,6 +2081,16 @@ func (r *CacheRegistry) RegisterConnection(connID string, conn *ClientConnection
 			},
 		}
 		r.Sessions[connID] = newSession
+		if !isPending {
+			gradEvent = &graduatedPlaybackEvent{
+				key:        newSession.Key,
+				url:        newSession.URL,
+				size:       newSession.TotalSize,
+				tier:       newSession.CacheSource,
+				viewerHash: ComputeViewerHash(newSession.Username, newSession.RemoteAddr),
+				isHit:      newSession.InCache,
+			}
+		}
 	}
 	r.Lock.Unlock()
 
@@ -2009,6 +2100,9 @@ func (r *CacheRegistry) RegisterConnection(connID string, conn *ClientConnection
 	}
 	if lateCheck != nil {
 		getGraceTelemetry().CheckAndRecordLateReconnect(lateCheck.key, lateCheck.remoteAddr, lateCheck.ua, lateCheck.username, lateCheck.openedAt)
+	}
+	if gradEvent != nil {
+		r.recordGraduatedPlayback(gradEvent)
 	}
 }
 
@@ -2021,6 +2115,7 @@ func (r *CacheRegistry) MarkConnectionGraduated(connID string) {
 	changed := false
 	var reconnectEvent *sessionReconnectTelemetry
 	var lateCheck *lateReconnectTelemetry
+	var gradEvent *graduatedPlaybackEvent
 
 	r.Lock.Lock()
 	var cc *ClientConnection
@@ -2087,6 +2182,17 @@ func (r *CacheRegistry) MarkConnectionGraduated(connID string) {
 					}
 				}
 				r.recomputeSessionActiveConnsLocked(session)
+				if !session.PendingProbe && !session.PlaybackRecorded {
+					session.PlaybackRecorded = true
+					gradEvent = &graduatedPlaybackEvent{
+						key:        session.Key,
+						url:        session.URL,
+						size:       session.TotalSize,
+						tier:       session.CacheSource,
+						viewerHash: ComputeViewerHash(session.Username, session.RemoteAddr),
+						isHit:      session.InCache,
+					}
+				}
 				break
 			}
 		}
@@ -2098,6 +2204,9 @@ func (r *CacheRegistry) MarkConnectionGraduated(connID string) {
 	}
 	if lateCheck != nil {
 		getGraceTelemetry().CheckAndRecordLateReconnect(lateCheck.key, lateCheck.remoteAddr, lateCheck.ua, lateCheck.username, lateCheck.openedAt)
+	}
+	if gradEvent != nil {
+		r.recordGraduatedPlayback(gradEvent)
 	}
 	if changed && GlobalLogBroker != nil {
 		go GlobalLogBroker.BroadcastStateUpdate()
@@ -2129,6 +2238,9 @@ func (r *CacheRegistry) UnregisterConnectionWithProbe(connID string, isProbe boo
 	if r.Sessions != nil {
 		for sessID, session := range r.Sessions {
 			if _, exists := session.Conns[connID]; exists {
+				if cc != nil {
+					session.BytesServed += atomic.LoadInt64(&cc.BytesServed)
+				}
 				delete(session.Conns, connID)
 				r.recomputeSessionActiveConnsLocked(session)
 				tailMeta := effectiveConnTailMeta(cc, session)
@@ -2190,6 +2302,19 @@ func (r *CacheRegistry) UpdateConnectionOffset(connID string, offset int64) {
 	if r.Connections != nil {
 		if conn, ok := r.Connections[connID]; ok {
 			atomic.StoreInt64(&conn.Offset, offset)
+		}
+	}
+	r.Lock.RUnlock()
+}
+
+func (r *CacheRegistry) AddConnectionBytesServed(connID string, delta int64) {
+	if r == nil || connID == "" || delta <= 0 {
+		return
+	}
+	r.Lock.RLock()
+	if r.Connections != nil {
+		if conn, ok := r.Connections[connID]; ok && conn != nil {
+			atomic.AddInt64(&conn.BytesServed, delta)
 		}
 	}
 	r.Lock.RUnlock()

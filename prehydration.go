@@ -54,6 +54,8 @@ type ProviderCapacityReport struct {
 type PrehydrationTask struct {
 	TargetURL     string
 	NextURLs      []string
+	MetaHint      VODMetadata
+	NextMetaHints []VODMetadata
 	EnqueuedAt    time.Time
 	NotBefore     time.Time
 	ProbeAttempts int
@@ -130,6 +132,9 @@ func (pm *PrehydrationManager) SnapshotQueue() []PrehydrationTask {
 		cp := *t
 		if len(t.NextURLs) > 0 {
 			cp.NextURLs = append([]string(nil), t.NextURLs...)
+		}
+		if len(t.NextMetaHints) > 0 {
+			cp.NextMetaHints = append([]VODMetadata(nil), t.NextMetaHints...)
 		}
 		out = append(out, cp)
 	}
@@ -775,12 +780,21 @@ func (pm *PrehydrationManager) checkZeroProgressSuspension() {
 
 		var nextURL string
 		var remainingNextURLs []string
+		var nextMeta VODMetadata
+		var remainingNextMeta []VODMetadata
 		if len(fs.NextURLs) > 0 {
 			nextURL = fs.NextURLs[0]
 			if len(fs.NextURLs) > 1 {
 				remainingNextURLs = append([]string{}, fs.NextURLs[1:]...)
 			}
 			fs.NextURLs = nil
+		}
+		if len(fs.NextMetaHints) > 0 {
+			nextMeta = fs.NextMetaHints[0]
+			if len(fs.NextMetaHints) > 1 {
+				remainingNextMeta = append([]VODMetadata{}, fs.NextMetaHints[1:]...)
+			}
+			fs.NextMetaHints = nil
 		}
 		fs.Lock.Unlock()
 
@@ -789,7 +803,7 @@ func (pm *PrehydrationManager) checkZeroProgressSuspension() {
 		if nextURL != "" {
 			log.Printf("[Prehydration] Passing baton from abandoned episode %s to next episode: %s (remaining chain: %d)",
 				fs.Key, nextURL, len(remainingNextURLs))
-			pm.Enqueue(nextURL, remainingNextURLs)
+			pm.EnqueueWithMeta(nextURL, remainingNextURLs, nextMeta, remainingNextMeta)
 		}
 	}
 }
@@ -1079,6 +1093,11 @@ func (pm *PrehydrationManager) OnPlayerPlayback(targetURL string, nextURLs []str
 
 // OnCacheHit is invoked immediately when a player requests an episode that is already 100% on disk.
 func (pm *PrehydrationManager) OnCacheHit(currentURL string, nextURLs []string) {
+	pm.OnCacheHitWithMeta(currentURL, nextURLs, nil)
+}
+
+// OnCacheHitWithMeta triggers next-episode prehydration while propagating inline episode metadata hints.
+func (pm *PrehydrationManager) OnCacheHitWithMeta(currentURL string, nextURLs []string, nextMetaHints []VODMetadata) {
 	if pm == nil || len(nextURLs) == 0 {
 		return
 	}
@@ -1090,7 +1109,15 @@ func (pm *PrehydrationManager) OnCacheHit(currentURL string, nextURLs []string) 
 	if idx := getGlobalCacheIndex(); idx != nil {
 		idx.TouchChain(nextURLs)
 	}
-	pm.Enqueue(nextURLs[0], nextURLs[1:])
+	var headMeta VODMetadata
+	var tailMeta []VODMetadata
+	if len(nextMetaHints) > 0 {
+		headMeta = nextMetaHints[0]
+		if len(nextMetaHints) > 1 {
+			tailMeta = nextMetaHints[1:]
+		}
+	}
+	pm.EnqueueWithMeta(nextURLs[0], nextURLs[1:], headMeta, tailMeta)
 }
 
 // OnHydrationCompleted is called when an upstream download reaches 100% and commits to disk.
@@ -1101,7 +1128,9 @@ func (pm *PrehydrationManager) OnHydrationCompleted(state *FileCacheState) {
 
 	state.Lock.Lock()
 	next := state.NextURLs
+	nextMeta := state.NextMetaHints
 	state.NextURLs = nil
+	state.NextMetaHints = nil
 	key := state.Key
 	state.Lock.Unlock()
 
@@ -1113,8 +1142,16 @@ func (pm *PrehydrationManager) OnHydrationCompleted(state *FileCacheState) {
 	pm.mu.Unlock()
 
 	if len(next) > 0 {
+		var headMeta VODMetadata
+		var tailMeta []VODMetadata
+		if len(nextMeta) > 0 {
+			headMeta = nextMeta[0]
+			if len(nextMeta) > 1 {
+				tailMeta = nextMeta[1:]
+			}
+		}
 		log.Printf("[Prehydration] Hydration completed for %s. Scheduling next episode: %s", key, next[0])
-		pm.Enqueue(next[0], next[1:])
+		pm.EnqueueWithMeta(next[0], next[1:], headMeta, tailMeta)
 	}
 }
 
@@ -1177,6 +1214,11 @@ func isAssetCached(ctx context.Context, cacheFileName, cacheFilePath string) boo
 
 // Enqueue adds an upcoming episode URL to the prehydration queue.
 func (pm *PrehydrationManager) Enqueue(targetURL string, nextURLs []string) {
+	pm.EnqueueWithMeta(targetURL, nextURLs, VODMetadata{}, nil)
+}
+
+// EnqueueWithMeta adds an upcoming episode URL and its aligned metadata hints to the prehydration queue.
+func (pm *PrehydrationManager) EnqueueWithMeta(targetURL string, nextURLs []string, metaHint VODMetadata, nextMetaHints []VODMetadata) {
 	if pm == nil || targetURL == "" {
 		return
 	}
@@ -1191,24 +1233,51 @@ func (pm *PrehydrationManager) Enqueue(targetURL string, nextURLs []string) {
 		cacheFilePath = filepath.Join(GlobalConfig.GetCacheDir(), cacheFileName)
 	}
 
+	if GlobalVODMetadataCache != nil {
+		if HasAnyMetadata(metaHint) {
+			GlobalVODMetadataCache.SetByCacheKey(cacheFileName, metaHint)
+		} else if cached, ok := GlobalVODMetadataCache.LookupByKeyOrURL(cacheFileName, targetURL); ok {
+			metaHint = cached
+		}
+		for i, nu := range nextURLs {
+			if i < len(nextMetaHints) && HasAnyMetadata(nextMetaHints[i]) {
+				nk, ne := getCacheKeyAndExt(nu)
+				GlobalVODMetadataCache.SetByCacheKey(nk+ne, nextMetaHints[i])
+			}
+		}
+	}
+
 	// If already completed in storage (local disk or S3), chain immediately to the next one!
 	if isAssetCached(context.Background(), cacheFileName, cacheFilePath) {
 		log.Printf("[Prehydration] Episode %s is already cached (Cache HIT). Chaining to next in sequence.", targetURL)
-		if idx := getGlobalCacheIndex(); idx != nil && !idx.TouchIfPresent(cacheFileName) && GlobalStorage != nil {
-			if tsb, ok := GlobalStorage.(TieredStatBackend); ok {
-				if sm, tier, exists, err := tsb.StatWithTier(context.Background(), cacheFileName); err == nil && exists && sm != nil {
-					idx.RecordAccessForTier(cacheFileName, targetURL, sm.TotalSize, string(tier))
+		if idx := getGlobalCacheIndex(); idx != nil {
+			if HasAnyMetadata(metaHint) {
+				idx.ApplyMetadata(cacheFileName, metaHint, HasRichMetadata(metaHint))
+			}
+			if !idx.TouchIfPresent(cacheFileName) && GlobalStorage != nil {
+				if tsb, ok := GlobalStorage.(TieredStatBackend); ok {
+					if sm, tier, exists, err := tsb.StatWithTier(context.Background(), cacheFileName); err == nil && exists && sm != nil {
+						idx.RecordAccessForTier(cacheFileName, targetURL, sm.TotalSize, string(tier))
+					}
+				} else if sm, exists, err := GlobalStorage.Stat(context.Background(), cacheFileName); err == nil && exists && sm != nil {
+					backendTier := IndexTierDisk
+					if GlobalStorage.Type() == "s3" {
+						backendTier = IndexTierS3
+					}
+					idx.RecordAccessForTier(cacheFileName, targetURL, sm.TotalSize, backendTier)
 				}
-			} else if sm, exists, err := GlobalStorage.Stat(context.Background(), cacheFileName); err == nil && exists && sm != nil {
-				backendTier := IndexTierDisk
-				if GlobalStorage.Type() == "s3" {
-					backendTier = IndexTierS3
-				}
-				idx.RecordAccessForTier(cacheFileName, targetURL, sm.TotalSize, backendTier)
 			}
 		}
 		if len(nextURLs) > 0 {
-			pm.Enqueue(nextURLs[0], nextURLs[1:])
+			var headMeta VODMetadata
+			var tailMeta []VODMetadata
+			if len(nextMetaHints) > 0 {
+				headMeta = nextMetaHints[0]
+				if len(nextMetaHints) > 1 {
+					tailMeta = nextMetaHints[1:]
+				}
+			}
+			pm.EnqueueWithMeta(nextURLs[0], nextURLs[1:], headMeta, tailMeta)
 		}
 		return
 	}
@@ -1223,15 +1292,20 @@ func (pm *PrehydrationManager) Enqueue(targetURL string, nextURLs []string) {
 	}
 	for _, task := range pm.queue {
 		if task.TargetURL == targetURL {
+			if HasAnyMetadata(metaHint) {
+				task.MetaHint = MergeVODMetadata(task.MetaHint, metaHint)
+			}
 			pm.mu.Unlock()
 			return
 		}
 	}
 
 	task := &PrehydrationTask{
-		TargetURL:  targetURL,
-		NextURLs:   nextURLs,
-		EnqueuedAt: time.Now(),
+		TargetURL:     targetURL,
+		NextURLs:      nextURLs,
+		MetaHint:      metaHint,
+		NextMetaHints: nextMetaHints,
+		EnqueuedAt:    time.Now(),
 	}
 	pm.queue = append(pm.queue, task)
 	log.Printf("[Prehydration] Enqueued prehydration task: %s (Queue length: %d)", targetURL, len(pm.queue))
@@ -1360,7 +1434,15 @@ func (pm *PrehydrationManager) executePrehydration(task *PrehydrationTask) {
 
 	if isAssetCached(context.Background(), cacheFileName, cacheFilePath) {
 		if len(task.NextURLs) > 0 {
-			pm.Enqueue(task.NextURLs[0], task.NextURLs[1:])
+			var headMeta VODMetadata
+			var tailMeta []VODMetadata
+			if len(task.NextMetaHints) > 0 {
+				headMeta = task.NextMetaHints[0]
+				if len(task.NextMetaHints) > 1 {
+					tailMeta = task.NextMetaHints[1:]
+				}
+			}
+			pm.EnqueueWithMeta(task.NextURLs[0], task.NextURLs[1:], headMeta, tailMeta)
 		}
 		return
 	}
@@ -1460,7 +1542,12 @@ func (pm *PrehydrationManager) executePrehydration(task *PrehydrationTask) {
 	}
 	state.IsPrehydrating = true
 	state.IsYielding = false
+	state.OriginSource = "prehydrate"
 	state.NextURLs = task.NextURLs
+	state.NextMetaHints = task.NextMetaHints
+	if HasAnyMetadata(task.MetaHint) {
+		state.MetaHint = MergeVODMetadata(state.MetaHint, task.MetaHint)
+	}
 	GlobalRegistry.Files[cacheFileName] = state
 	GlobalRegistry.Lock.Unlock()
 

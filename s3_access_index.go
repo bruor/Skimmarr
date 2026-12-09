@@ -21,25 +21,46 @@ const (
 // CacheIndexEntry stores persistent unified metadata and aging timestamps for a cached asset
 // across L1 disk ("disk"), L2 S3 ("s3"), or both ("both").
 type CacheIndexEntry struct {
-	Key                  string `json:"key"`
-	URL                  string `json:"url,omitempty"`
-	Size                 int64  `json:"size"`
-	Tier                 string `json:"tier,omitempty"` // "disk", "s3", or "both"
-	ContentType          string `json:"content_type,omitempty"`
-	ETag                 string `json:"etag,omitempty"`
-	LastModified         string `json:"last_modified,omitempty"`
-	CreatedAt            int64  `json:"created_at"`
-	LastValidated        int64  `json:"last_validated,omitempty"`
-	LastAccessed         int64  `json:"last_accessed"`
-	BytesDownloaded      int64  `json:"bytes_downloaded,omitempty"`
-	BytesServed          int64  `json:"bytes_served,omitempty"`
-	BytesServedDisk      int64  `json:"bytes_served_disk,omitempty"`
-	BytesServedS3        int64  `json:"bytes_served_s3,omitempty"`
-	PendingRecompose     bool   `json:"pending_recompose,omitempty"`
-	ChunkSize            int64  `json:"chunk_size,omitempty"`
-	TotalParts           int    `json:"total_parts,omitempty"`
-	RecomposeAttempts    int    `json:"recompose_attempts,omitempty"`
-	LastRecomposeAttempt int64  `json:"last_recompose_attempt,omitempty"`
+	Key                  string   `json:"key"`
+	URL                  string   `json:"url,omitempty"`
+	Size                 int64    `json:"size"`
+	Tier                 string   `json:"tier,omitempty"` // "disk", "s3", or "both"
+	ContentType          string   `json:"content_type,omitempty"`
+	ETag                 string   `json:"etag,omitempty"`
+	LastModified         string   `json:"last_modified,omitempty"`
+	CreatedAt            int64    `json:"created_at"`
+	LastValidated        int64    `json:"last_validated,omitempty"`
+	LastAccessed         int64    `json:"last_accessed"`
+	BytesDownloaded      int64    `json:"bytes_downloaded,omitempty"`
+	BytesServed          int64    `json:"bytes_served,omitempty"`
+	BytesServedDisk      int64    `json:"bytes_served_disk,omitempty"`
+	BytesServedS3        int64    `json:"bytes_served_s3,omitempty"`
+	PendingRecompose     bool     `json:"pending_recompose,omitempty"`
+	ChunkSize            int64    `json:"chunk_size,omitempty"`
+	TotalParts           int      `json:"total_parts,omitempty"`
+	RecomposeAttempts    int      `json:"recompose_attempts,omitempty"`
+	LastRecomposeAttempt int64    `json:"last_recompose_attempt,omitempty"`
+	OriginSource         string   `json:"origin_source,omitempty"` // "live" or "prehydrate"
+	AccessCount          int64    `json:"access_count,omitempty"`
+	DistinctViewers      []string `json:"distinct_viewers,omitempty"`
+	FirstServedAt        int64    `json:"first_served_at,omitempty"`
+	LastServedAt         int64    `json:"last_served_at,omitempty"`
+	DemotedAt            int64    `json:"demoted_at,omitempty"`
+	Title                string   `json:"title,omitempty"`
+	MediaType            string   `json:"media_type,omitempty"`
+	SeriesID             string   `json:"series_id,omitempty"`
+	SeriesName           string   `json:"series_name,omitempty"`
+	EpisodeName          string   `json:"episode_name,omitempty"`
+	SeasonNumber         int      `json:"season_number,omitempty"`
+	EpisodeNumber        int      `json:"episode_number,omitempty"`
+	ReleaseYear          int      `json:"release_year,omitempty"`
+	AirDate              string   `json:"air_date,omitempty"`
+	DurationSecs         int      `json:"duration_secs,omitempty"`
+	Genre                string   `json:"genre,omitempty"`
+	Quality              string   `json:"quality,omitempty"`
+	Rating               string   `json:"rating,omitempty"`
+	CatalogAddedAt       int64    `json:"catalog_added_at,omitempty"`
+	MetadataEnriched     bool     `json:"metadata_enriched,omitempty"`
 }
 
 // CacheLifecycleStats tracks persistent cache tier transitions and evictions.
@@ -57,7 +78,128 @@ type S3IndexEntry = CacheIndexEntry
 
 const (
 	pendingRecomposeRetention = 7 * 24 * time.Hour
+	maxDistinctViewersPerItem = 16
 )
+
+func cloneIndexEntry(e *CacheIndexEntry) CacheIndexEntry {
+	cp := *e
+	if len(e.DistinctViewers) > 0 {
+		cp.DistinctViewers = make([]string, len(e.DistinctViewers))
+		copy(cp.DistinctViewers, e.DistinctViewers)
+	}
+	return cp
+}
+
+func vodMetadataFromEntry(e *CacheIndexEntry) VODMetadata {
+	if e == nil {
+		return VODMetadata{}
+	}
+	return VODMetadata{
+		Title:          e.Title,
+		MediaType:      e.MediaType,
+		SeriesID:       e.SeriesID,
+		SeriesName:     e.SeriesName,
+		EpisodeName:    e.EpisodeName,
+		SeasonNumber:   e.SeasonNumber,
+		EpisodeNumber:  e.EpisodeNumber,
+		Year:           e.ReleaseYear,
+		AirDate:        e.AirDate,
+		DurationSecs:   e.DurationSecs,
+		Genre:          e.Genre,
+		Quality:        e.Quality,
+		Rating:         e.Rating,
+		CatalogAddedAt: e.CatalogAddedAt,
+	}
+}
+
+func appendDistinctViewerLocked(e *CacheIndexEntry, viewerHash string) bool {
+	if e == nil || viewerHash == "" {
+		return false
+	}
+	for _, existing := range e.DistinctViewers {
+		if existing == viewerHash {
+			return false
+		}
+	}
+	if len(e.DistinctViewers) >= maxDistinctViewersPerItem {
+		return false
+	}
+	e.DistinctViewers = append(e.DistinctViewers, viewerHash)
+	return true
+}
+
+func applyVODMetaToEntryLocked(e *CacheIndexEntry, m VODMetadata, markEnriched bool) bool {
+	if e == nil {
+		return false
+	}
+	changed := false
+	merged := MergeVODMetadata(vodMetadataFromEntry(e), m)
+	if merged.MediaType == "" && e.URL != "" {
+		merged.MediaType = inferFallbackMediaType(e.URL)
+	}
+
+	if merged.Title != e.Title {
+		e.Title = merged.Title
+		changed = true
+	}
+	if merged.MediaType != e.MediaType {
+		e.MediaType = merged.MediaType
+		changed = true
+	}
+	if merged.SeriesID != e.SeriesID {
+		e.SeriesID = merged.SeriesID
+		changed = true
+	}
+	if merged.SeriesName != e.SeriesName {
+		e.SeriesName = merged.SeriesName
+		changed = true
+	}
+	if merged.EpisodeName != e.EpisodeName {
+		e.EpisodeName = merged.EpisodeName
+		changed = true
+	}
+	if merged.SeasonNumber != e.SeasonNumber {
+		e.SeasonNumber = merged.SeasonNumber
+		changed = true
+	}
+	if merged.EpisodeNumber != e.EpisodeNumber {
+		e.EpisodeNumber = merged.EpisodeNumber
+		changed = true
+	}
+	if merged.Year != e.ReleaseYear {
+		e.ReleaseYear = merged.Year
+		changed = true
+	}
+	if merged.AirDate != e.AirDate {
+		e.AirDate = merged.AirDate
+		changed = true
+	}
+	if merged.DurationSecs != e.DurationSecs {
+		e.DurationSecs = merged.DurationSecs
+		changed = true
+	}
+	if merged.Genre != e.Genre {
+		e.Genre = merged.Genre
+		changed = true
+	}
+	if merged.Quality != e.Quality {
+		e.Quality = merged.Quality
+		changed = true
+	}
+	if merged.Rating != e.Rating {
+		e.Rating = merged.Rating
+		changed = true
+	}
+	if merged.CatalogAddedAt != e.CatalogAddedAt {
+		e.CatalogAddedAt = merged.CatalogAddedAt
+		changed = true
+	}
+	if markEnriched && HasRichMetadata(merged) && !e.MetadataEnriched {
+		e.MetadataEnriched = true
+		changed = true
+	}
+	return changed
+}
 
 // CacheIndex tracks local aging and validation metadata across persistent tiers and sweeps idle objects.
 type CacheIndex struct {
@@ -276,8 +418,19 @@ func (idx *CacheIndex) RecordCommit(key, targetURL string, size int64) {
 
 // RecordCommitForTier records a newly committed object on a specific tier and flushes immediately.
 func (idx *CacheIndex) RecordCommitForTier(key string, meta FileMeta, tier string) {
+	idx.RecordCommitWithContext(key, meta, tier, "", VODMetadata{}, 0, nil)
+}
+
+// RecordCommitWithContext records a newly committed object along with origin source,
+// resolved VOD metadata, and any graduated playbacks observed prior to commit.
+func (idx *CacheIndex) RecordCommitWithContext(key string, meta FileMeta, tier, originSource string, vodMeta VODMetadata, playbackCount int64, viewerHashes []string) {
 	if idx == nil || key == "" {
 		return
+	}
+	if GlobalVODMetadataCache != nil {
+		if cached, ok := GlobalVODMetadataCache.LookupByKeyOrURL(key, meta.URL); ok {
+			vodMeta = MergeVODMetadata(vodMeta, cached)
+		}
 	}
 	nowUnix := idx.now().Unix()
 
@@ -313,6 +466,26 @@ func (idx *CacheIndex) RecordCommitForTier(key string, meta FileMeta, tier strin
 	if e.CreatedAt == 0 {
 		e.CreatedAt = nowUnix
 	}
+	if e.OriginSource == "" {
+		if originSource != "" {
+			e.OriginSource = originSource
+		} else {
+			e.OriginSource = "live"
+		}
+	}
+	if playbackCount > 0 {
+		e.AccessCount += playbackCount
+		for _, vh := range viewerHashes {
+			appendDistinctViewerLocked(e, vh)
+		}
+		if e.FirstServedAt == 0 {
+			e.FirstServedAt = nowUnix
+		}
+		if e.LastServedAt < nowUnix {
+			e.LastServedAt = nowUnix
+		}
+	}
+	applyVODMetaToEntryLocked(e, vodMeta, HasRichMetadata(vodMeta))
 	e.LastAccessed = nowUnix
 	e.Tier = mergeIndexTier(e.Tier, tier)
 	if tier == IndexTierS3 || tier == IndexTierBoth {
@@ -452,6 +625,187 @@ func (idx *CacheIndex) TriggerPendingRecompose() {
 	case idx.recomposeTrigger <- struct{}{}:
 	default:
 	}
+}
+
+// ApplyMetadata merges VOD metadata onto an existing CacheIndexEntry without modifying access timestamps.
+func (idx *CacheIndex) ApplyMetadata(key string, meta VODMetadata, enriched bool) bool {
+	if idx == nil || key == "" || !HasAnyMetadata(meta) {
+		return false
+	}
+	idx.mu.Lock()
+	e, ok := idx.entries[key]
+	if !ok || e == nil {
+		idx.mu.Unlock()
+		return false
+	}
+	changed := applyVODMetaToEntryLocked(e, meta, enriched)
+	if changed {
+		idx.dirty = true
+	}
+	idx.mu.Unlock()
+	return changed
+}
+
+// ApplyMetadataByDispatcharrItems applies resolved Dispatcharr vod-metadata items
+// onto matching entries in idx and flushes if any entry changed.
+func (idx *CacheIndex) ApplyMetadataByDispatcharrItems(items map[string]VODMetadata) int {
+	if idx == nil || len(items) == 0 {
+		return 0
+	}
+	updated := 0
+	idx.mu.Lock()
+	for _, e := range idx.entries {
+		if e == nil || e.URL == "" {
+			continue
+		}
+		_, _, itemKey, ok := parseDispatcharrVODItem(e.URL)
+		if !ok {
+			continue
+		}
+		if m, found := items[itemKey]; found {
+			if applyVODMetaToEntryLocked(e, m, true) {
+				idx.dirty = true
+				updated++
+			}
+		}
+	}
+	idx.mu.Unlock()
+	if updated > 0 {
+		_ = idx.Flush()
+	}
+	return updated
+}
+
+// MarkDemoted stamps DemotedAt on key when moved from L1 Disk to L2 S3.
+func (idx *CacheIndex) MarkDemoted(key string) {
+	if idx == nil || key == "" {
+		return
+	}
+	nowUnix := idx.now().Unix()
+	idx.mu.Lock()
+	if e, ok := idx.entries[key]; ok && e != nil {
+		e.DemotedAt = nowUnix
+		idx.dirty = true
+	}
+	idx.mu.Unlock()
+}
+
+// RecordPlaybackSession records a graduated playback session onto a tracked entry
+// (optionally creating an entry on Cache HIT when missing) and returns
+// (recorded, firstPrehydrateWatch).
+func (idx *CacheIndex) RecordPlaybackSession(key, targetURL string, size int64, tier, viewerHash string, vodMeta VODMetadata, createIfMissing bool) (recorded bool, firstPrehydrateWatch bool) {
+	if idx == nil || key == "" {
+		return false, false
+	}
+	if GlobalVODMetadataCache != nil {
+		if cached, ok := GlobalVODMetadataCache.LookupByKeyOrURL(key, targetURL); ok {
+			vodMeta = MergeVODMetadata(vodMeta, cached)
+		}
+	}
+	nowUnix := idx.now().Unix()
+
+	idx.mu.Lock()
+	e, ok := idx.entries[key]
+	if !ok || e == nil {
+		if !createIfMissing {
+			idx.mu.Unlock()
+			return false, false
+		}
+		t := tier
+		if t == "" {
+			t = IndexTierS3
+		}
+		e = &CacheIndexEntry{
+			Key:          key,
+			Tier:         t,
+			OriginSource: "live",
+			CreatedAt:    nowUnix,
+		}
+		idx.entries[key] = e
+	} else if !e.PendingRecompose && tier != "" {
+		e.Tier = mergeIndexTier(e.Tier, tier)
+	} else if !e.PendingRecompose && e.Tier == "" {
+		e.Tier = IndexTierS3
+	}
+	if targetURL != "" && e.URL == "" {
+		e.URL = targetURL
+	}
+	if size > 0 && e.Size == 0 {
+		e.Size = size
+	}
+	if e.OriginSource == "prehydrate" && e.AccessCount == 0 {
+		firstPrehydrateWatch = true
+	}
+	e.AccessCount++
+	appendDistinctViewerLocked(e, viewerHash)
+	if e.FirstServedAt == 0 {
+		e.FirstServedAt = nowUnix
+	}
+	if e.LastServedAt < nowUnix {
+		e.LastServedAt = nowUnix
+	}
+	if e.LastAccessed < nowUnix {
+		e.LastAccessed = nowUnix
+	}
+	applyVODMetaToEntryLocked(e, vodMeta, HasRichMetadata(vodMeta))
+	idx.dirty = true
+	idx.mu.Unlock()
+	return true, firstPrehydrateWatch
+}
+
+// SnapshotEntries returns a thread-safe slice copy of all tracked entries.
+func (idx *CacheIndex) SnapshotEntries() []CacheIndexEntry {
+	if idx == nil {
+		return nil
+	}
+	idx.mu.Lock()
+	out := make([]CacheIndexEntry, 0, len(idx.entries))
+	for _, e := range idx.entries {
+		if e != nil {
+			out = append(out, cloneIndexEntry(e))
+		}
+	}
+	idx.mu.Unlock()
+	return out
+}
+
+// BackfillMetadataBatch resolves Dispatcharr metadata for up to 50 un-enriched
+// resident /proxy/vod/ entries without blocking playback or holding idx.mu.
+func (idx *CacheIndex) BackfillMetadataBatch(ctx context.Context) int {
+	if idx == nil || GlobalVODMetadataCache == nil {
+		return 0
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return 0
+	}
+	entries := idx.SnapshotEntries()
+	if len(entries) == 0 {
+		return 0
+	}
+	itemToKeys := make(map[string][]string)
+	var sampleURLs []string
+	for _, e := range entries {
+		if e.MetadataEnriched || e.URL == "" {
+			continue
+		}
+		_, _, itemKey, ok := parseDispatcharrVODItem(e.URL)
+		if !ok {
+			continue
+		}
+		if _, exists := itemToKeys[itemKey]; !exists && len(itemToKeys) >= vodMetadataBatchMaxItems {
+			continue
+		}
+		itemToKeys[itemKey] = append(itemToKeys[itemKey], e.Key)
+		sampleURLs = append(sampleURLs, e.URL)
+	}
+	if len(itemToKeys) == 0 {
+		return 0
+	}
+	baseURL := GlobalVODMetadataCache.resolveBaseURL(sampleURLs)
+	if baseURL == "" {
+		return 0
+	}
+	return GlobalVODMetadataCache.FetchAndApplyBatch(baseURL, itemToKeys, idx)
 }
 
 // RecordAccess refreshes LastAccessed on real playback (preserving existing tier or defaulting to S3).
@@ -795,7 +1149,7 @@ func (idx *CacheIndex) Get(key string) (*CacheIndexEntry, bool) {
 	if !ok || e == nil {
 		return nil, false
 	}
-	cp := *e
+	cp := cloneIndexEntry(e)
 	return &cp, true
 }
 
@@ -1043,10 +1397,22 @@ func (idx *CacheIndex) Reconcile(ctx context.Context, storage StorageBackend) er
 		}
 		e, ok := idx.entries[key]
 		if !ok {
+			var fallbackMeta VODMetadata
+			if obs.localMeta != nil && obs.localMeta.URL != "" {
+				if GlobalVODMetadataCache != nil {
+					if cached, found := GlobalVODMetadataCache.LookupByKeyOrURL(key, obs.localMeta.URL); found {
+						fallbackMeta = cached
+					}
+				}
+				if fallbackMeta.MediaType == "" {
+					fallbackMeta.MediaType = inferFallbackMediaType(obs.localMeta.URL)
+				}
+			}
 			entry := &CacheIndexEntry{
 				Key:           key,
 				Size:          obs.size,
 				Tier:          obs.tier,
+				OriginSource:  "live",
 				CreatedAt:     modUnix,
 				LastValidated: modUnix,
 				LastAccessed:  modUnix,
@@ -1069,6 +1435,7 @@ func (idx *CacheIndex) Reconcile(ctx context.Context, storage StorageBackend) er
 					entry.LastAccessed = obs.localMeta.LastValidated
 				}
 			}
+			applyVODMetaToEntryLocked(entry, fallbackMeta, HasRichMetadata(fallbackMeta))
 			idx.entries[key] = entry
 			added++
 		} else {
@@ -1542,6 +1909,7 @@ func (idx *S3AccessIndex) StartBackgroundLoops(storage StorageBackend, registry 
 		}
 		sweepStale(ctx)
 		idx.TriggerPendingRecompose()
+		idx.BackfillMetadataBatch(ctx)
 	}()
 
 	// Periodic & recovery-triggered pending-recompose retry worker
@@ -1576,12 +1944,14 @@ func (idx *S3AccessIndex) StartBackgroundLoops(storage StorageBackend, registry 
 		}()
 	}
 
-	// Periodic metadata flush for playback touches
+	// Periodic metadata flush for playback touches and background Dispatcharr metadata backfill
 	idx.wg.Add(1)
 	go func() {
 		defer idx.wg.Done()
 		flushTicker := time.NewTicker(60 * time.Second)
+		backfillTicker := time.NewTicker(30 * time.Minute)
 		defer flushTicker.Stop()
+		defer backfillTicker.Stop()
 		for {
 			select {
 			case <-idx.stopCh:
@@ -1589,6 +1959,10 @@ func (idx *S3AccessIndex) StartBackgroundLoops(storage StorageBackend, registry 
 				return
 			case <-flushTicker.C:
 				_ = idx.Flush()
+			case <-backfillTicker.C:
+				ctx, cancel := context.WithTimeout(loopCtx, 30*time.Second)
+				idx.BackfillMetadataBatch(ctx)
+				cancel()
 			}
 		}
 	}()
