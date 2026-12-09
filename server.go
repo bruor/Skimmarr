@@ -103,6 +103,7 @@ func StartServer() {
 	mux.HandleFunc("/api/hydration/add-worker", handleAddWorker)
 	mux.HandleFunc("/api/sessions", handleAPISessions)
 	mux.HandleFunc("/api/cache/analytics", handleAPICacheAnalytics)
+	mux.HandleFunc("/api/cache/simulate", handleAPICacheSimulate)
 
 	// Live Diagnostics Suite
 	mux.HandleFunc("/debug/state", handleDebugState)
@@ -620,6 +621,56 @@ func handleAPICacheAnalytics(w http.ResponseWriter, r *http.Request) {
 	ca := getCacheAnalytics()
 	idx := getGlobalCacheIndex()
 	resp := ca.BuildAnalyticsResponse(idx, tier)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func handleAPICacheSimulate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req SimulateRequest
+	if r.Method == http.MethodPost && r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && err.Error() != "EOF" {
+			http.Error(w, "Invalid JSON simulation request: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+
+	q := r.URL.Query()
+	if req.Policy == "" {
+		req.Policy = q.Get("policy")
+	}
+	if req.Tier == "" {
+		req.Tier = q.Get("tier")
+	}
+	if req.CapacityBytes <= 0 {
+		if rawCap := strings.TrimSpace(q.Get("capacity_bytes")); rawCap != "" {
+			if parsed, err := strconv.ParseInt(rawCap, 10, 64); err == nil && parsed > 0 {
+				req.CapacityBytes = parsed
+			}
+		}
+	}
+	if req.MaxIdleHours <= 0 {
+		if rawTTL := strings.TrimSpace(q.Get("ttl_hours")); rawTTL != "" {
+			if parsed, err := strconv.ParseFloat(rawTTL, 64); err == nil && parsed > 0 {
+				req.MaxIdleHours = parsed
+			}
+		}
+	}
+
+	stateDir := ""
+	if GlobalConfig != nil {
+		stateDir = GlobalConfig.GetStateDir()
+	}
+	resp, err := SimulateFromEventLog(stateDir, req)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("Failed to run cache simulation: %v", err), http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
 }

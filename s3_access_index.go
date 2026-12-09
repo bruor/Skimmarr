@@ -1548,10 +1548,12 @@ func (idx *CacheIndex) SweepExpired(ctx context.Context, storage StorageBackend,
 
 	idx.mu.Lock()
 	var candidates []CacheIndexEntry
+	var poolCands []EvictionCandidate
 	for _, e := range idx.entries {
 		if e.PendingRecompose {
 			continue
 		}
+		poolCands = append(poolCands, NewEvictionCandidateFromIndex(*e, false))
 		idle := now.Sub(time.Unix(e.LastAccessed, 0))
 		if idle >= maxIdleAge {
 			candidates = append(candidates, *e)
@@ -1562,6 +1564,8 @@ func (idx *CacheIndex) SweepExpired(ctx context.Context, storage StorageBackend,
 	if len(candidates) == 0 {
 		return 0, 0
 	}
+
+	shadowPcts := ComputeShadowPercentiles(EvictCtxS3Evict, poolCands, nil, now)
 
 	// Evict oldest-accessed objects first for deterministic logs
 	sort.Slice(candidates, func(i, j int) bool {
@@ -1625,7 +1629,7 @@ func (idx *CacheIndex) SweepExpired(ctx context.Context, storage StorageBackend,
 
 		if hasEvictedEntry {
 			if ca := getCacheAnalytics(); ca != nil {
-				ca.RecordEviction(evictedEntry, "idle_ttl", 0)
+				ca.RecordEviction(evictedEntry, "idle_ttl", shadowPcts[cand.Key])
 			}
 		}
 
@@ -1684,15 +1688,26 @@ func (idx *CacheIndex) SweepS3OverCapacity(ctx context.Context, storage StorageB
 		return 0, 0
 	}
 
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].LastAccessed != candidates[j].LastAccessed {
-			return candidates[i].LastAccessed < candidates[j].LastAccessed
+	nowUTC := idx.now()
+	evCands := make([]EvictionCandidate, 0, len(candidates))
+	candByKey := make(map[string]CacheIndexEntry, len(candidates))
+	for _, c := range candidates {
+		candByKey[c.Key] = c
+		evCands = append(evCands, NewEvictionCandidateFromIndex(c, false))
+	}
+	ranked := RankCandidates(EvictCtxS3Evict, evCands, "lru", nil, nowUTC)
+	if len(ranked) == len(candidates) {
+		reordered := make([]CacheIndexEntry, 0, len(ranked))
+		for _, sc := range ranked {
+			if orig, ok := candByKey[sc.Key]; ok {
+				reordered = append(reordered, orig)
+			}
 		}
-		if candidates[i].CreatedAt != candidates[j].CreatedAt {
-			return candidates[i].CreatedAt < candidates[j].CreatedAt
+		if len(reordered) == len(candidates) {
+			candidates = reordered
 		}
-		return candidates[i].Key < candidates[j].Key
-	})
+	}
+	shadowPcts := ComputeShadowPercentiles(EvictCtxS3Evict, evCands, nil, nowUTC)
 
 	evicted := 0
 	var freedBytes int64
@@ -1752,7 +1767,7 @@ func (idx *CacheIndex) SweepS3OverCapacity(ctx context.Context, storage StorageB
 
 		if hasFullEvict {
 			if ca := getCacheAnalytics(); ca != nil {
-				ca.RecordEviction(evictedEntry, "s3_capacity", 0)
+				ca.RecordEviction(evictedEntry, "s3_capacity", shadowPcts[cand.Key])
 			}
 		}
 

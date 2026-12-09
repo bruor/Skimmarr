@@ -9,7 +9,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -3043,12 +3042,32 @@ func (r *CacheRegistry) tryAdmitHybridL1Locked(totalSize int64, idx *CacheIndex)
 	var reclaimed int64
 	reclaimedCount := 0
 	if idx != nil && IsS3Healthy() && snap.InactiveBackedBytes >= bytesNeeded && len(snap.BackedCandidates) > 0 {
-		sort.Slice(snap.BackedCandidates, func(i, j int) bool {
-			if !snap.BackedCandidates[i].LastAccessed.Equal(snap.BackedCandidates[j].LastAccessed) {
-				return snap.BackedCandidates[i].LastAccessed.Before(snap.BackedCandidates[j].LastAccessed)
+		if len(snap.BackedCandidates) > 1 {
+			evCands := make([]EvictionCandidate, 0, len(snap.BackedCandidates))
+			byName := make(map[string]backedL1Candidate, len(snap.BackedCandidates))
+			for _, bc := range snap.BackedCandidates {
+				byName[bc.Name] = bc
+				var ec EvictionCandidate
+				if ent, ok := idx.Get(bc.Name); ok && ent != nil {
+					ec = NewEvictionCandidateFromIndex(*ent, true)
+				} else {
+					ec = EvictionCandidate{Key: bc.Name, Size: bc.Size, Tier: IndexTierBoth, AlreadyOnS3: true}
+				}
+				ec.LastAccessed = bc.LastAccessed.Unix()
+				ec.LastAccessedNano = bc.LastAccessed.UnixNano()
+				evCands = append(evCands, ec)
 			}
-			return snap.BackedCandidates[i].Name < snap.BackedCandidates[j].Name
-		})
+			ranked := RankCandidates(EvictCtxL1Reclaim, evCands, "lru", nil, time.Now().UTC())
+			reordered := make([]backedL1Candidate, 0, len(ranked))
+			for _, sc := range ranked {
+				if orig, ok := byName[sc.Key]; ok {
+					reordered = append(reordered, orig)
+				}
+			}
+			if len(reordered) == len(snap.BackedCandidates) {
+				snap.BackedCandidates = reordered
+			}
+		}
 		tieredStorage, _ := GlobalStorage.(*TieredStorageBackend)
 		for _, cand := range snap.BackedCandidates {
 			if reclaimed >= bytesNeeded {
@@ -3304,6 +3323,8 @@ func (r *CacheRegistry) evictInactiveFiles(bytesToFree int64) {
 	}
 
 	var files []fileInfo
+	var evCands []EvictionCandidate
+	candByFile := make(map[string]fileInfo)
 
 	for _, entry := range entries {
 		if entry.IsDir() || isAuxiliaryCacheFile(entry.Name()) {
@@ -3317,8 +3338,12 @@ func (r *CacheRegistry) evictInactiveFiles(bytesToFree int64) {
 
 		var lastAccess time.Time
 		var alreadyOnS3 bool
+		var idxEnt CacheIndexEntry
+		hasIdxEnt := false
 		if idx != nil {
-			if indexEntry, ok := idx.Get(entry.Name()); ok {
+			if indexEntry, ok := idx.Get(entry.Name()); ok && indexEntry != nil {
+				idxEnt = *indexEntry
+				hasIdxEnt = true
 				alreadyOnS3 = indexEntry.Tier == IndexTierBoth || indexEntry.Tier == IndexTierS3
 				if indexEntry.LastAccessed > 0 {
 					lastAccess = time.Unix(indexEntry.LastAccessed, 0)
@@ -3340,25 +3365,49 @@ func (r *CacheRegistry) evictInactiveFiles(bytesToFree int64) {
 			lastAccess = info.ModTime()
 		}
 
-		files = append(files, fileInfo{
+		fi := fileInfo{
 			Name:        entry.Name(),
 			Path:        path,
 			Size:        info.Size(),
 			AccessTime:  lastAccess,
 			AlreadyOnS3: alreadyOnS3,
-		})
+		}
+		files = append(files, fi)
+		candByFile[fi.Name] = fi
+
+		var ec EvictionCandidate
+		if hasIdxEnt {
+			ec = NewEvictionCandidateFromIndex(idxEnt, alreadyOnS3)
+			ec.Size = fi.Size
+		} else {
+			ec = EvictionCandidate{
+				Key:         fi.Name,
+				Size:        fi.Size,
+				Tier:        IndexTierDisk,
+				AlreadyOnS3: alreadyOnS3,
+				CreatedAt:   fi.AccessTime.Unix(),
+			}
+		}
+		ec.LastAccessed = fi.AccessTime.Unix()
+		ec.LastAccessedNano = fi.AccessTime.UnixNano()
+		evCands = append(evCands, ec)
 	}
 
-	// Sort already-backed (Tier=="both") files first, then oldest LastAccessed first.
-	sort.Slice(files, func(i, j int) bool {
-		if files[i].AlreadyOnS3 != files[j].AlreadyOnS3 {
-			return files[i].AlreadyOnS3
+	// Sort already-backed (Tier=="both") files first, then oldest LastAccessed first via EvictionScorer ("lru" policy).
+	nowUTC := time.Now().UTC()
+	ranked := RankCandidates(EvictCtxL1Evict, evCands, "lru", nil, nowUTC)
+	if len(ranked) == len(files) {
+		reordered := make([]fileInfo, 0, len(ranked))
+		for _, sc := range ranked {
+			if orig, ok := candByFile[sc.Key]; ok {
+				reordered = append(reordered, orig)
+			}
 		}
-		if !files[i].AccessTime.Equal(files[j].AccessTime) {
-			return files[i].AccessTime.Before(files[j].AccessTime)
+		if len(reordered) == len(files) {
+			files = reordered
 		}
-		return files[i].Name < files[j].Name
-	})
+	}
+	shadowPcts := ComputeShadowPercentiles(EvictCtxL1Evict, evCands, nil, nowUTC)
 
 	ctx := context.Background()
 	tieredStorage, _ := GlobalStorage.(*TieredStorageBackend)
@@ -3459,7 +3508,7 @@ func (r *CacheRegistry) evictInactiveFiles(bytesToFree int64) {
 			} else {
 				idx.RecordCapacityEviction(1, file.Size)
 				if ca := getCacheAnalytics(); ca != nil {
-					ca.RecordEviction(evictedEntry, "l1_capacity", 0)
+					ca.RecordEviction(evictedEntry, "l1_capacity", shadowPcts[baseKey])
 				}
 			}
 		} else if ca := getCacheAnalytics(); ca != nil && !backedOnS3 {
@@ -3469,7 +3518,7 @@ func (r *CacheRegistry) evictInactiveFiles(bytesToFree int64) {
 				Tier:         IndexTierDisk,
 				CreatedAt:    file.AccessTime.Unix(),
 				LastAccessed: file.AccessTime.Unix(),
-			}, "l1_capacity", 0)
+			}, "l1_capacity", shadowPcts[baseKey])
 		}
 
 		freedBytes += file.Size

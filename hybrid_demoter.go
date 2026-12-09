@@ -514,16 +514,38 @@ func (d *HybridDemoter) RunDemotionPass(ctx context.Context) (int, int64, error)
 	}
 
 	// Free already-backed Tier=="both" local copies first (zero S3 upload cost),
-	// then oldest LastAccessed first.
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].AlreadyOnS3 != candidates[j].AlreadyOnS3 {
-			return candidates[i].AlreadyOnS3
+	// then oldest LastAccessed first via unified EvictionScorer ("lru" policy).
+	if len(candidates) > 1 {
+		now := time.Now().UTC()
+		evCands := make([]EvictionCandidate, 0, len(candidates))
+		candByKey := make(map[string]demoteCandidate, len(candidates))
+		for _, c := range candidates {
+			candByKey[c.Key] = c
+			var ec EvictionCandidate
+			if d.index != nil {
+				if ent, ok := d.index.Get(c.Key); ok && ent != nil {
+					ec = NewEvictionCandidateFromIndex(*ent, c.AlreadyOnS3)
+				}
+			}
+			if ec.Key == "" {
+				ec = EvictionCandidate{Key: c.Key, Size: c.Size, Tier: IndexTierDisk, AlreadyOnS3: c.AlreadyOnS3}
+			}
+			ec.LastAccessed = c.LastAccessed.Unix()
+			ec.LastAccessedNano = c.LastAccessed.UnixNano()
+			ec.AlreadyOnS3 = c.AlreadyOnS3
+			evCands = append(evCands, ec)
 		}
-		if !candidates[i].LastAccessed.Equal(candidates[j].LastAccessed) {
-			return candidates[i].LastAccessed.Before(candidates[j].LastAccessed)
+		ranked := RankCandidates(EvictCtxL1Demote, evCands, "lru", nil, now)
+		reordered := make([]demoteCandidate, 0, len(ranked))
+		for _, sc := range ranked {
+			if orig, ok := candByKey[sc.Key]; ok {
+				reordered = append(reordered, orig)
+			}
 		}
-		return candidates[i].Key < candidates[j].Key
-	})
+		if len(reordered) == len(candidates) {
+			candidates = reordered
+		}
+	}
 
 	log.Printf("[HybridDemoter] Starting demotion pass: L1=%.2f GB > target=%.2f GB (cap=%.2f GB, threshold=%d%%, headroomReq=%.2f MB, candidates=%d)",
 		float64(localTotalBytes)/(1024*1024*1024),

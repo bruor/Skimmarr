@@ -4057,6 +4057,49 @@
                     </div>
                 </div>
             `;
+
+            const prevHost = document.getElementById('ratio-eviction-preview');
+            if (prevHost) {
+                const ep = d.eviction_preview;
+                const evalCnt = rem.shadow_evaluated_count || 0;
+                const top25Pct = rem.shadow_top25_pct || 0;
+                const top50Pct = rem.shadow_top50_pct || 0;
+                const proofHtml = evalCnt > 0
+                    ? `<div class="sub-box" style="gap:4px;"><div class="sec-lbl">Shadow Counterfactual Proof</div><div style="font-family:var(--mono);font-size:0.74rem;color:var(--text);">${top25Pct.toFixed(1)}% of evicted re-misses (${rem.shadow_top25_count || 0}/${evalCnt}) ranked in Scored Top-25% Keep · ${top50Pct.toFixed(1)}% (${rem.shadow_top50_count || 0}/${evalCnt}) in Top-50%.</div></div>`
+                    : '';
+                const qRows = (ep && Array.isArray(ep.lru_queue)) ? ep.lru_queue : [];
+                prevHost.innerHTML = `
+                    <div style="display:flex;flex-direction:column;gap:10px;">
+                        ${proofHtml}
+                        <div>
+                            <div class="sec-lbl">Next to Demote / Evict (Live LRU vs. Scored Preview · Pool ${ep ? ep.total_pool : 0})</div>
+                            <div class="table-wrapper" tabindex="0" role="region" aria-label="Upcoming eviction queue comparison">
+                                <table class="analytics-table">
+                                    <thead><tr><th>LRU #</th><th>Scored #</th><th>Item</th><th>Tier</th><th>Size</th><th>Hits</th><th>Idle</th><th>Score</th></tr></thead>
+                                    <tbody>
+                                        ${qRows.length === 0 ? '<tr><td colspan="8" style="color:var(--dim);">No eligible items in queue</td></tr>' : qRows.map(it => {
+                                            const savedDelta = (it.scored_rank || 0) - (it.lru_rank || 0);
+                                            const rankColor = savedDelta >= 3 ? 'var(--emerald)' : (savedDelta <= -3 ? 'var(--amber)' : 'var(--muted)');
+                                            return `
+                                                <tr>
+                                                    <td data-label="LRU #">#${it.lru_rank}</td>
+                                                    <td data-label="Scored #" style="color:${rankColor};">#${it.scored_rank}</td>
+                                                    <td data-label="Item" title="${escapeHtmlStr(it.key)}">${escapeHtmlStr(it.title || it.key)}</td>
+                                                    <td data-label="Tier">${escapeHtmlStr(it.tier || '--')}</td>
+                                                    <td data-label="Size">${formatBytes(it.size)}</td>
+                                                    <td data-label="Hits">${it.access_count || 0}</td>
+                                                    <td data-label="Idle">${(it.idle_hours || 0).toFixed(1)}h</td>
+                                                    <td data-label="Score">${Number(it.score || 0).toFixed(1)}</td>
+                                                </tr>
+                                            `;
+                                        }).join('')}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </div>
+                `;
+            }
         }
 
         function mountRatioModalShell(st) {
@@ -4869,6 +4912,10 @@
                             <a href="/api/cache/analytics" target="_blank" rel="noopener" class="diag-link">
                                 GET /api/cache/analytics
                                 <span>Cache efficiency rollups, composition cohorts, Ghost Cache re-misses &amp; lifecycle history (?tier=all|disk|s3)</span>
+                            </a>
+                            <a href="/api/cache/simulate" target="_blank" rel="noopener" class="diag-link">
+                                GET /api/cache/simulate
+                                <span>Chronological trace replay simulator (LRU baseline vs Scored policy on cache_events.jsonl)</span>
                             </a>
                             <a href="/api/sessions" target="_blank" rel="noopener" class="diag-link">
                                 GET /api/sessions
