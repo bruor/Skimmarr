@@ -700,10 +700,127 @@ def _extract_air_date_and_year(air_date_val):
     return iso, yr
 
 
+def _serialize_movie_metadata(m) -> dict | None:
+    name = str(_clean_meta_attr(m, "name") or "").strip()
+    if not name:
+        return None
+    year = _clean_meta_attr(m, "year")
+    title = f"{name} ({year})" if (year and f"({year})" not in name) else name
+    entry = {
+        "title": title,
+        "media_type": "movie",
+    }
+    if year:
+        try:
+            entry["year"] = int(year)
+        except (TypeError, ValueError):
+            pass
+    dur = _clean_meta_attr(m, "duration_secs")
+    if dur is not None:
+        try:
+            if int(dur) > 0:
+                entry["duration_secs"] = int(dur)
+        except (TypeError, ValueError):
+            pass
+    genre = str(_clean_meta_attr(m, "genre") or "").strip()
+    if genre:
+        entry["genre"] = genre
+    rating = str(_clean_meta_attr(m, "rating") or "").strip()
+    if rating:
+        entry["rating"] = rating
+    added_ts = _extract_unix_ts(_clean_meta_attr(m, "created_at"))
+    if added_ts > 0:
+        entry["catalog_added_at"] = added_ts
+    return entry
+
+
+def _serialize_episode_metadata(ep) -> dict | None:
+    ep_name = str(_clean_meta_attr(ep, "name") or "").strip()
+    series = _clean_meta_attr(ep, "series")
+    series_name = str(_clean_meta_attr(series, "name") or "").strip() if series is not None else ""
+    s_num = _clean_meta_attr(ep, "season_number")
+    e_num = _clean_meta_attr(ep, "episode_number")
+
+    if series_name and s_num is not None and e_num is not None:
+        try:
+            title = f"{series_name} · S{int(s_num):02d}E{int(e_num):02d}"
+        except (TypeError, ValueError):
+            title = f"{series_name} · {ep_name}" if ep_name else series_name
+    elif series_name and ep_name:
+        title = f"{series_name} · {ep_name}"
+    else:
+        title = ep_name or series_name
+
+    if not title:
+        return None
+    entry = {
+        "title": title,
+        "media_type": "series",
+    }
+    if series_name:
+        entry["series_name"] = series_name
+    if ep_name:
+        entry["episode_name"] = ep_name
+    if s_num is not None:
+        try:
+            entry["season_number"] = int(s_num)
+        except (TypeError, ValueError):
+            pass
+    if e_num is not None:
+        try:
+            entry["episode_number"] = int(e_num)
+        except (TypeError, ValueError):
+            pass
+    s_uuid = str(_clean_meta_attr(series, "uuid") or "").strip().lower() if series is not None else ""
+    if s_uuid:
+        entry["series_id"] = s_uuid
+    else:
+        s_pk = _clean_meta_attr(series, "id") if series is not None else None
+        if s_pk is not None:
+            entry["series_id"] = f"dp:{s_pk}"
+
+    air_date_iso, ep_year = _extract_air_date_and_year(_clean_meta_attr(ep, "air_date"))
+    if air_date_iso:
+        entry["air_date"] = air_date_iso
+    if ep_year <= 0 and series is not None:
+        s_year = _clean_meta_attr(series, "year")
+        if s_year:
+            try:
+                ep_year = int(s_year)
+            except (TypeError, ValueError):
+                ep_year = 0
+    if ep_year > 0:
+        entry["year"] = ep_year
+
+    dur = _clean_meta_attr(ep, "duration_secs")
+    if dur is not None:
+        try:
+            if int(dur) > 0:
+                entry["duration_secs"] = int(dur)
+        except (TypeError, ValueError):
+            pass
+    genre = str(_clean_meta_attr(series, "genre") or "").strip() if series is not None else ""
+    if genre:
+        entry["genre"] = genre
+    rating = str(_clean_meta_attr(ep, "rating") or "").strip()
+    if not rating and series is not None:
+        rating = str(_clean_meta_attr(series, "rating") or "").strip()
+    if rating:
+        entry["rating"] = rating
+    added_ts = _extract_unix_ts(_clean_meta_attr(ep, "created_at"))
+    if added_ts <= 0 and series is not None:
+        added_ts = _extract_unix_ts(_clean_meta_attr(series, "created_at"))
+    if added_ts > 0:
+        entry["catalog_added_at"] = added_ts
+    return entry
+
+
 def get_vod_metadata(items: list) -> dict:
-    """Resolve movie and episode metadata by UUID from Dispatcharr's VOD catalog."""
+    """Resolve movie and episode metadata by UUID or XC stream/model ID from Dispatcharr's VOD catalog."""
     movie_ids = []
     episode_ids = []
+    xc_movie_ids = []
+    xc_episode_ids = []
     seen = set()
 
     for raw in items or []:
@@ -712,7 +829,7 @@ def get_vod_metadata(items: list) -> dict:
         c_type, raw_id = raw.split(":", 1)
         c_type = c_type.strip().lower()
         norm_id = raw_id.strip().lower()
-        if c_type not in ("movie", "episode") or not norm_id:
+        if c_type not in ("movie", "episode", "xc_movie", "xc_episode") or not norm_id:
             continue
         key = f"{c_type}:{norm_id}"
         if key in seen:
@@ -720,13 +837,17 @@ def get_vod_metadata(items: list) -> dict:
         seen.add(key)
         if c_type == "movie":
             movie_ids.append(norm_id)
-        else:
+        elif c_type == "episode":
             episode_ids.append(norm_id)
+        elif c_type == "xc_movie":
+            xc_movie_ids.append(norm_id)
+        else:
+            xc_episode_ids.append(norm_id)
         if len(seen) >= 100:
             break
 
     resolved = {}
-    if not movie_ids and not episode_ids:
+    if not (movie_ids or episode_ids or xc_movie_ids or xc_episode_ids):
         return {"status": "ok", "items": resolved}
 
     try:
@@ -737,6 +858,8 @@ def get_vod_metadata(items: list) -> dict:
 
     Movie = getattr(vod_models, "Movie", None)
     Episode = getattr(vod_models, "Episode", None)
+    M3UMovieRelation = getattr(vod_models, "M3UMovieRelation", None)
+    M3UEpisodeRelation = getattr(vod_models, "M3UEpisodeRelation", None)
 
     if Movie is not None and movie_ids:
         movies = []
@@ -751,37 +874,11 @@ def get_vod_metadata(items: list) -> dict:
                     movies = []
         for m in movies:
             m_uuid = str(_clean_meta_attr(m, "uuid") or "").strip().lower()
-            name = str(_clean_meta_attr(m, "name") or "").strip()
-            if not m_uuid or not name:
+            if not m_uuid:
                 continue
-            year = _clean_meta_attr(m, "year")
-            title = f"{name} ({year})" if (year and f"({year})" not in name) else name
-            entry = {
-                "title": title,
-                "media_type": "movie",
-            }
-            if year:
-                try:
-                    entry["year"] = int(year)
-                except (TypeError, ValueError):
-                    pass
-            dur = _clean_meta_attr(m, "duration_secs")
-            if dur is not None:
-                try:
-                    if int(dur) > 0:
-                        entry["duration_secs"] = int(dur)
-                except (TypeError, ValueError):
-                    pass
-            genre = str(_clean_meta_attr(m, "genre") or "").strip()
-            if genre:
-                entry["genre"] = genre
-            rating = str(_clean_meta_attr(m, "rating") or "").strip()
-            if rating:
-                entry["rating"] = rating
-            added_ts = _extract_unix_ts(_clean_meta_attr(m, "created_at"))
-            if added_ts > 0:
-                entry["catalog_added_at"] = added_ts
-            resolved[f"movie:{m_uuid}"] = entry
+            entry = _serialize_movie_metadata(m)
+            if entry is not None:
+                resolved[f"movie:{m_uuid}"] = entry
 
     if Episode is not None and episode_ids:
         episodes = []
@@ -798,85 +895,103 @@ def get_vod_metadata(items: list) -> dict:
             ep_uuid = str(_clean_meta_attr(ep, "uuid") or "").strip().lower()
             if not ep_uuid:
                 continue
-            ep_name = str(_clean_meta_attr(ep, "name") or "").strip()
-            series = _clean_meta_attr(ep, "series")
-            series_name = str(_clean_meta_attr(series, "name") or "").strip() if series is not None else ""
-            s_num = _clean_meta_attr(ep, "season_number")
-            e_num = _clean_meta_attr(ep, "episode_number")
+            entry = _serialize_episode_metadata(ep)
+            if entry is not None:
+                resolved[f"episode:{ep_uuid}"] = entry
 
-            if series_name and s_num is not None and e_num is not None:
-                try:
-                    title = f"{series_name} · S{int(s_num):02d}E{int(e_num):02d}"
-                except (TypeError, ValueError):
-                    title = f"{series_name} · {ep_name}" if ep_name else series_name
-            elif series_name and ep_name:
-                title = f"{series_name} · {ep_name}"
-            else:
-                title = ep_name or series_name
-
-            if not title:
-                continue
-            entry = {
-                "title": title,
-                "media_type": "series",
-            }
-            if series_name:
-                entry["series_name"] = series_name
-            if ep_name:
-                entry["episode_name"] = ep_name
-            if s_num is not None:
-                try:
-                    entry["season_number"] = int(s_num)
-                except (TypeError, ValueError):
-                    pass
-            if e_num is not None:
-                try:
-                    entry["episode_number"] = int(e_num)
-                except (TypeError, ValueError):
-                    pass
-            s_uuid = str(_clean_meta_attr(series, "uuid") or "").strip().lower() if series is not None else ""
-            if s_uuid:
-                entry["series_id"] = s_uuid
-            else:
-                s_pk = _clean_meta_attr(series, "id") if series is not None else None
-                if s_pk is not None:
-                    entry["series_id"] = f"dp:{s_pk}"
-
-            air_date_iso, ep_year = _extract_air_date_and_year(_clean_meta_attr(ep, "air_date"))
-            if air_date_iso:
-                entry["air_date"] = air_date_iso
-            if ep_year <= 0 and series is not None:
-                s_year = _clean_meta_attr(series, "year")
-                if s_year:
+    if xc_movie_ids:
+        matched_xc_movies = set()
+        if M3UMovieRelation is not None:
+            rels = []
+            try:
+                qs = M3UMovieRelation.objects.select_related("movie").filter(stream_id__in=xc_movie_ids)
+                if hasattr(qs, "order_by"):
                     try:
-                        ep_year = int(s_year)
-                    except (TypeError, ValueError):
-                        ep_year = 0
-            if ep_year > 0:
-                entry["year"] = ep_year
+                        qs = qs.order_by("-m3u_account__priority", "id")
+                    except Exception:
+                        pass
+                rels = list(qs)
+            except Exception:
+                rels = []
+            for rel in rels:
+                sid = str(_clean_meta_attr(rel, "stream_id") or "").strip().lower()
+                item_key = f"xc_movie:{sid}"
+                if not sid or item_key in resolved:
+                    continue
+                mov = _clean_meta_attr(rel, "movie")
+                if mov is None:
+                    continue
+                entry = _serialize_movie_metadata(mov)
+                if entry is not None:
+                    resolved[item_key] = entry
+                    matched_xc_movies.add(sid)
 
-            dur = _clean_meta_attr(ep, "duration_secs")
-            if dur is not None:
+        if Movie is not None:
+            unmatched_pks = []
+            for sid in xc_movie_ids:
+                if sid not in matched_xc_movies and sid.isdigit():
+                    unmatched_pks.append(int(sid))
+            if unmatched_pks:
                 try:
-                    if int(dur) > 0:
-                        entry["duration_secs"] = int(dur)
-                except (TypeError, ValueError):
+                    for m in list(Movie.objects.filter(id__in=unmatched_pks)):
+                        pk_val = _clean_meta_attr(m, "id")
+                        if pk_val is None:
+                            continue
+                        item_key = f"xc_movie:{str(pk_val).lower()}"
+                        if item_key in resolved:
+                            continue
+                        entry = _serialize_movie_metadata(m)
+                        if entry is not None:
+                            resolved[item_key] = entry
+                except Exception:
                     pass
-            genre = str(_clean_meta_attr(series, "genre") or "").strip() if series is not None else ""
-            if genre:
-                entry["genre"] = genre
-            rating = str(_clean_meta_attr(ep, "rating") or "").strip()
-            if not rating and series is not None:
-                rating = str(_clean_meta_attr(series, "rating") or "").strip()
-            if rating:
-                entry["rating"] = rating
-            added_ts = _extract_unix_ts(_clean_meta_attr(ep, "created_at"))
-            if added_ts <= 0 and series is not None:
-                added_ts = _extract_unix_ts(_clean_meta_attr(series, "created_at"))
-            if added_ts > 0:
-                entry["catalog_added_at"] = added_ts
 
-            resolved[f"episode:{ep_uuid}"] = entry
+    if xc_episode_ids:
+        matched_xc_eps = set()
+        if M3UEpisodeRelation is not None:
+            rels = []
+            try:
+                qs = M3UEpisodeRelation.objects.select_related("episode", "episode__series").filter(stream_id__in=xc_episode_ids)
+                if hasattr(qs, "order_by"):
+                    try:
+                        qs = qs.order_by("-m3u_account__priority", "id")
+                    except Exception:
+                        pass
+                rels = list(qs)
+            except Exception:
+                rels = []
+            for rel in rels:
+                sid = str(_clean_meta_attr(rel, "stream_id") or "").strip().lower()
+                item_key = f"xc_episode:{sid}"
+                if not sid or item_key in resolved:
+                    continue
+                ep = _clean_meta_attr(rel, "episode")
+                if ep is None:
+                    continue
+                entry = _serialize_episode_metadata(ep)
+                if entry is not None:
+                    resolved[item_key] = entry
+                    matched_xc_eps.add(sid)
+
+        if Episode is not None:
+            unmatched_pks = []
+            for sid in xc_episode_ids:
+                if sid not in matched_xc_eps and sid.isdigit():
+                    unmatched_pks.append(int(sid))
+            if unmatched_pks:
+                try:
+                    for ep in list(Episode.objects.select_related("series").filter(id__in=unmatched_pks)):
+                        pk_val = _clean_meta_attr(ep, "id")
+                        if pk_val is None:
+                            continue
+                        item_key = f"xc_episode:{str(pk_val).lower()}"
+                        if item_key in resolved:
+                            continue
+                        entry = _serialize_episode_metadata(ep)
+                        if entry is not None:
+                            resolved[item_key] = entry
+                except Exception:
+                    pass
 
     return {"status": "ok", "items": resolved}
 
@@ -892,7 +1007,7 @@ def vod_metadata_view(request):
 
 class Plugin:
     name = "Skimmarr"
-    version = "1.3.0"
+    version = "1.3.1"
     description = "Intercepts Xtream Codes (XC) VOD playback requests and proxies players through Skimmarr using canonical Dispatcharr playback URLs."
     author = "bruor"
     help_url = "https://github.com/bruor/Skimmarr"

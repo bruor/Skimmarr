@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/json"
@@ -104,6 +105,7 @@ func StartServer() {
 	mux.HandleFunc("/api/sessions", handleAPISessions)
 	mux.HandleFunc("/api/cache/analytics", handleAPICacheAnalytics)
 	mux.HandleFunc("/api/cache/simulate", handleAPICacheSimulate)
+	mux.HandleFunc("/api/cache/backfill-metadata", handleAPICacheBackfillMetadata)
 
 	// Live Diagnostics Suite
 	mux.HandleFunc("/debug/state", handleDebugState)
@@ -623,6 +625,29 @@ func handleAPICacheAnalytics(w http.ResponseWriter, r *http.Request) {
 	resp := ca.BuildAnalyticsResponse(idx, tier)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func handleAPICacheBackfillMetadata(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	idx := getGlobalCacheIndex()
+	if idx == nil {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(MetadataBackfillReport{})
+		return
+	}
+	force := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("force")), "true")
+	if force && GlobalVODMetadataCache != nil {
+		GlobalVODMetadataCache.ResetBackoff()
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	rep := idx.BackfillMetadata(ctx, GlobalStorage, force)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(rep)
 }
 
 func handleAPICacheSimulate(w http.ResponseWriter, r *http.Request) {

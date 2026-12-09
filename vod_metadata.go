@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"path"
@@ -20,7 +21,7 @@ const (
 	vodMetadataBatchMaxItems   = 50
 	vodMetadataMissTTL         = 5 * time.Minute
 	vodMetadataEndpointBackoff = 10 * time.Minute
-	vodMetadataHTTPTimeout     = 3 * time.Second
+	vodMetadataHTTPTimeout     = 8 * time.Second
 )
 
 // EpisodeCoord represents a parsed season/episode coordinate from ?next_ep=.
@@ -449,11 +450,64 @@ func parseDispatcharrVODItem(rawURL string) (contentType, itemUUID, itemKey stri
 	return cType, normID, cType + ":" + normID, true
 }
 
+// parseXCVODItem extracts ("movie"|"series", streamID, "xc_movie:<id>"|"xc_episode:<id>", true)
+// from Xtream Codes playback URLs (/movie/<user>/<pass>/<id>.ext or /series/<user>/<pass>/<id>.ext).
+// Credentials are stripped and never included in itemKey.
+func parseXCVODItem(rawURL string) (contentType, itemID, itemKey string, ok bool) {
+	if rawURL == "" {
+		return "", "", "", false
+	}
+	pathStr := rawURL
+	if parsed, err := url.Parse(rawURL); err == nil && parsed.Path != "" {
+		pathStr = parsed.Path
+	}
+	parts := strings.Split(strings.Trim(pathStr, "/"), "/")
+	if len(parts) < 4 {
+		return "", "", "", false
+	}
+	for i := 0; i <= len(parts)-4; i++ {
+		seg := strings.ToLower(strings.TrimSpace(parts[i]))
+		var cType, prefix string
+		switch seg {
+		case "movie", "movies":
+			cType = "movie"
+			prefix = "xc_movie"
+		case "series", "episode", "episodes":
+			cType = "series"
+			prefix = "xc_episode"
+		default:
+			continue
+		}
+		if i+3 != len(parts)-1 {
+			continue
+		}
+		rawID := strings.TrimSpace(parts[i+3])
+		if ext := path.Ext(rawID); ext != "" {
+			rawID = strings.TrimSuffix(rawID, ext)
+		}
+		if rawID == "" || strings.ContainsAny(rawID, "?#") {
+			return "", "", "", false
+		}
+		normID := strings.ToLower(rawID)
+		return cType, normID, prefix + ":" + normID, true
+	}
+	return "", "", "", false
+}
+
+// parseLookupVODItem extracts the metadata lookup itemKey from either canonical
+// Dispatcharr /proxy/vod/<type>/<uuid> URLs or XC /<movie|series>/<user>/<pass>/<id> URLs.
+func parseLookupVODItem(rawURL string) (contentType, itemID, itemKey string, ok bool) {
+	if cType, itemUUID, itemKey, found := parseDispatcharrVODItem(rawURL); found {
+		return cType, itemUUID, itemKey, true
+	}
+	return parseXCVODItem(rawURL)
+}
+
 // inferFallbackMediaType derives "movie" or "series" from a URL path when
 // enriched metadata is not available.
 func inferFallbackMediaType(rawURL string) string {
-	if cType, _, _, ok := parseDispatcharrVODItem(rawURL); ok {
-		if cType == "episode" {
+	if cType, _, _, ok := parseLookupVODItem(rawURL); ok {
+		if cType == "episode" || cType == "series" {
 			return "series"
 		}
 		return "movie"
@@ -494,12 +548,12 @@ func (c *VODMetadataCache) SetByCacheKey(cacheKey string, meta VODMetadata) {
 	c.mu.Unlock()
 }
 
-// Lookup returns cached metadata for a Dispatcharr VOD URL without blocking.
+// Lookup returns cached metadata for a Dispatcharr or XC VOD URL without blocking.
 func (c *VODMetadataCache) Lookup(rawURL string) (VODMetadata, bool) {
 	if c == nil {
 		return VODMetadata{}, false
 	}
-	_, _, itemKey, ok := parseDispatcharrVODItem(rawURL)
+	_, _, itemKey, ok := parseLookupVODItem(rawURL)
 	if !ok {
 		return VODMetadata{}, false
 	}
@@ -510,12 +564,12 @@ func (c *VODMetadataCache) Lookup(rawURL string) (VODMetadata, bool) {
 }
 
 // LookupByKeyOrURL resolves cached metadata from either cacheKey (inline hints)
-// or Dispatcharr's <type>:<uuid> cache, merging both when present.
+// or Dispatcharr's <type>:<uuid> / xc_<type>:<id> cache, merging both when present.
 func (c *VODMetadataCache) LookupByKeyOrURL(cacheKey, rawURL string) (VODMetadata, bool) {
 	if c == nil {
 		return VODMetadata{}, false
 	}
-	_, _, itemKey, hasItem := parseDispatcharrVODItem(rawURL)
+	_, _, itemKey, hasItem := parseLookupVODItem(rawURL)
 
 	c.mu.Lock()
 	var merged VODMetadata
@@ -541,8 +595,14 @@ func (c *VODMetadataCache) LookupByKeyOrURL(cacheKey, rawURL string) (VODMetadat
 }
 
 func (c *VODMetadataCache) resolveBaseURL(urls []string) string {
-	if c.baseURLOverride != "" {
+	if c != nil && c.baseURLOverride != "" {
 		return strings.TrimRight(c.baseURLOverride, "/")
+	}
+	// Check GlobalConfig directly first so startup backfill before InitPrehydrationManager still resolves DISPATCHARR_URL.
+	if GlobalConfig != nil {
+		if explicit := strings.TrimRight(strings.TrimSpace(GlobalConfig.GetDispatcharrURL()), "/"); explicit != "" {
+			return explicit
+		}
 	}
 	if GlobalPrehydrationManager != nil {
 		if base := GlobalPrehydrationManager.getEffectiveDispatcharrURL(); base != "" {
@@ -560,7 +620,29 @@ func (c *VODMetadataCache) resolveBaseURL(urls []string) string {
 	return ""
 }
 
-// EnqueueMissing schedules a background lookup for any Dispatcharr VOD URLs
+// ResetBackoff clears cached endpoint and per-item negative lookup TTLs for manual retries.
+func (c *VODMetadataCache) ResetBackoff() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.endpointUnavailableUntil = time.Time{}
+	c.missedUntil = make(map[string]time.Time)
+	c.mu.Unlock()
+}
+
+// EndpointBackedOff reports whether Dispatcharr metadata lookups are currently in backoff.
+func (c *VODMetadataCache) EndpointBackedOff() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	backed := time.Now().Before(c.endpointUnavailableUntil)
+	c.mu.Unlock()
+	return backed
+}
+
+// EnqueueMissing schedules a background lookup for any Dispatcharr or XC VOD URLs
 // not yet present in cache or currently backed off.
 func (c *VODMetadataCache) EnqueueMissing(urls []string) {
 	if c == nil || len(urls) == 0 {
@@ -581,7 +663,7 @@ func (c *VODMetadataCache) EnqueueMissing(urls []string) {
 	seen := make(map[string]bool)
 	var toFetch []string
 	for _, raw := range urls {
-		_, _, itemKey, ok := parseDispatcharrVODItem(raw)
+		_, _, itemKey, ok := parseLookupVODItem(raw)
 		if !ok || seen[itemKey] {
 			continue
 		}
@@ -733,6 +815,7 @@ func (c *VODMetadataCache) fetchBatchItems(baseURL string, batch []string) map[s
 		c.mu.Lock()
 		c.endpointUnavailableUntil = time.Now().Add(vodMetadataEndpointBackoff)
 		c.mu.Unlock()
+		log.Printf("[VODMetadata] Dispatcharr lookup failed (%v); backing off %s", err, vodMetadataEndpointBackoff)
 		return nil
 	}
 	defer resp.Body.Close()
@@ -741,6 +824,7 @@ func (c *VODMetadataCache) fetchBatchItems(baseURL string, batch []string) map[s
 		c.mu.Lock()
 		c.endpointUnavailableUntil = time.Now().Add(vodMetadataEndpointBackoff)
 		c.mu.Unlock()
+		log.Printf("[VODMetadata] Dispatcharr endpoint %s returned HTTP %d; backing off %s", baseURL, resp.StatusCode, vodMetadataEndpointBackoff)
 		return nil
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -750,6 +834,7 @@ func (c *VODMetadataCache) fetchBatchItems(baseURL string, batch []string) map[s
 			c.missedUntil[k] = until
 		}
 		c.mu.Unlock()
+		log.Printf("[VODMetadata] Dispatcharr endpoint %s returned HTTP %d", baseURL, resp.StatusCode)
 		return nil
 	}
 

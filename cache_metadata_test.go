@@ -336,3 +336,152 @@ func TestResolveMetadataForDashboardDirectXCCascade(t *testing.T) {
 		t.Fatalf("expected dashboard snapshot to resolve Direct-XC movie title, got %+v", snap.ActiveFiles)
 	}
 }
+
+func TestVODMetadata_StartupBaseURLAndXCParsing(t *testing.T) {
+	saveAndRestorePhase1Globals(t)
+
+	GlobalPrehydrationManager = nil
+	GlobalConfig = &Config{DispatcharrURL: "http://dispatcharr.local:9191/"}
+
+	mc := NewVODMetadataCache()
+	gotBase := mc.resolveBaseURL([]string{"http://xc.provider/movie/user123/secretpass/999.mkv"})
+	if gotBase != "http://dispatcharr.local:9191" {
+		t.Fatalf("expected resolveBaseURL to honor DISPATCHARR_URL with nil GlobalPrehydrationManager, got %q", gotBase)
+	}
+
+	cType, id, key, ok := parseLookupVODItem("http://xc.example/movie/userSecret/passSecret/54321.mkv?token=abc")
+	if !ok || cType != "movie" || id != "54321" || key != "xc_movie:54321" {
+		t.Fatalf("unexpected parseLookupVODItem XC movie: ok=%v type=%q id=%q key=%q", ok, cType, id, key)
+	}
+	if strings.Contains(key, "userSecret") || strings.Contains(key, "passSecret") {
+		t.Fatalf("itemKey must not expose XC credentials: %q", key)
+	}
+
+	cTypeS, idS, keyS, okS := parseLookupVODItem("http://xc.example/series/userSecret/passSecret/88811.mp4")
+	if !okS || cTypeS != "series" || idS != "88811" || keyS != "xc_episode:88811" {
+		t.Fatalf("unexpected parseLookupVODItem XC series: ok=%v type=%q id=%q key=%q", okS, cTypeS, idS, keyS)
+	}
+
+	cTypeDP, _, keyDP, okDP := parseLookupVODItem("http://dp:9191/proxy/vod/episode/33333333-3333-3333-3333-333333333333")
+	if !okDP || cTypeDP != "episode" || keyDP != "episode:33333333-3333-3333-3333-333333333333" {
+		t.Fatalf("unexpected Dispatcharr lookup item: ok=%v type=%q key=%q", okDP, cTypeDP, keyDP)
+	}
+}
+
+func TestCacheIndex_BackfillHydratesMissingURLsMultiBatchAndEndpoint(t *testing.T) {
+	saveAndRestoreAnalyticsGlobals(t)
+
+	tmpDir := t.TempDir()
+	cacheDir := filepath.Join(tmpDir, "cache")
+	stateDir := filepath.Join(tmpDir, "state")
+	_ = os.MkdirAll(cacheDir, 0755)
+	_ = os.MkdirAll(stateDir, 0755)
+
+	storage := NewLocalStorageBackend(cacheDir, filepath.Join(tmpDir, "tmp"))
+	GlobalStorage = storage
+	GlobalPrehydrationManager = nil
+
+	// Write a cached local file + sidecar .json for missing-URL hydration test
+	missingURLKey := "hydrated_item.mkv"
+	missingTargetURL := "http://xc.example/movie/user/secret/777001.mkv"
+	if err := os.WriteFile(filepath.Join(cacheDir, missingURLKey), []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	sidecarBytes, _ := json.Marshal(FileMeta{URL: missingTargetURL, TotalSize: 4, Completed: true})
+	if err := os.WriteFile(filepath.Join(cacheDir, missingURLKey+".json"), sidecarBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	idx := NewCacheIndex(filepath.Join(stateDir, "cache_index.json"))
+	defer idx.Stop()
+	GlobalCacheIndex = idx
+	GlobalS3Index = idx
+
+	idx.mu.Lock()
+	// Entry 0: missing URL (will hydrate from storage.Stat -> xc_movie:777001)
+	idx.entries[missingURLKey] = &CacheIndexEntry{
+		Key:  missingURLKey,
+		Tier: IndexTierDisk,
+		Size: 4,
+	}
+	// Entries 1..74: mix of Dispatcharr episode UUIDs and XC series IDs (> 50 batch size)
+	for i := 1; i <= 74; i++ {
+		itemKey := "xc_episode:" + strconv.Itoa(9000+i)
+		rawURL := "http://xc.example/series/u/p/" + strconv.Itoa(9000+i) + ".mkv"
+		k := "item_" + strconv.Itoa(i) + ".mkv"
+		if i%2 == 0 {
+			uuidStr := "44444444-4444-4444-4444-" + strings.Repeat("0", 12-len(strconv.Itoa(i))) + strconv.Itoa(i)
+			itemKey = "episode:" + uuidStr
+			rawURL = "http://dp:9191/proxy/vod/episode/" + uuidStr
+		}
+		_ = itemKey
+		idx.entries[k] = &CacheIndexEntry{
+			Key:  k,
+			URL:  rawURL,
+			Tier: IndexTierDisk,
+			Size: 1000,
+		}
+	}
+	idx.mu.Unlock()
+
+	var batchCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		batchCalls.Add(1)
+		rawItems := r.URL.Query().Get("items")
+		respItems := make(map[string]VODMetadata)
+		for _, part := range strings.Split(rawItems, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			if part == "xc_movie:777001" {
+				respItems[part] = VODMetadata{Title: "Hydrated XC Movie (2025)", MediaType: "movie", Year: 2025, DurationSecs: 5400}
+			} else {
+				respItems[part] = VODMetadata{Title: "Show " + part, MediaType: "series", SeriesName: "Show", SeasonNumber: 1, EpisodeNumber: 1, Year: 2024}
+			}
+		}
+		_ = json.NewEncoder(w).Encode(vodMetadataResponse{Status: "ok", Items: respItems})
+	}))
+	defer srv.Close()
+
+	GlobalConfig = &Config{
+		StorageBackend: "disk",
+		StateDir:       stateDir,
+		CacheDir:       cacheDir,
+		DispatcharrURL: srv.URL,
+	}
+	mc := NewVODMetadataCache()
+	mc.mu.Lock()
+	// Simulate earlier endpoint backoff before ?force=true retry
+	mc.endpointUnavailableUntil = time.Now().Add(5 * time.Minute)
+	mc.mu.Unlock()
+	GlobalVODMetadataCache = mc
+
+	req := httptest.NewRequest(http.MethodPost, "/api/cache/backfill-metadata?force=true", nil)
+	rec := httptest.NewRecorder()
+	handleAPICacheBackfillMetadata(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on backfill endpoint, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var rep MetadataBackfillReport
+	if err := json.Unmarshal(rec.Body.Bytes(), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep.URLsHydrated != 1 {
+		t.Fatalf("expected URLsHydrated=1, got %+v", rep)
+	}
+	if rep.MediaTypesInferred != 74 {
+		t.Fatalf("expected MediaTypesInferred=74, got %+v", rep)
+	}
+	if rep.Enriched != 75 || rep.RemainingUnenriched != 0 {
+		t.Fatalf("expected all 75 items enriched across multi-batch pass, got %+v", rep)
+	}
+	if batchCalls.Load() != 2 {
+		t.Fatalf("expected 2 batched Dispatcharr calls (50 + 25), got %d", batchCalls.Load())
+	}
+	hydEnt, ok := idx.Get(missingURLKey)
+	if !ok || !hydEnt.MetadataEnriched || hydEnt.URL != missingTargetURL || hydEnt.Title != "Hydrated XC Movie (2025)" {
+		t.Fatalf("unexpected hydrated entry: %+v", hydEnt)
+	}
+}

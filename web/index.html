@@ -1632,9 +1632,11 @@
             font-family: var(--mono);
             font-size: 0.7rem;
             font-weight: 600;
-            padding: 4px 10px;
+            padding: 5px 10px;
             border-radius: 6px;
             cursor: pointer;
+            user-select: none;
+            touch-action: manipulation;
         }
 
         .ratio-tier-btn[aria-pressed="true"] {
@@ -1662,9 +1664,17 @@
             font-family: var(--font);
             font-size: 0.78rem;
             font-weight: 600;
-            padding: 9px 12px;
+            padding: 10px 14px;
+            border-radius: 6px 6px 0 0;
             cursor: pointer;
             white-space: nowrap;
+            user-select: none;
+            touch-action: manipulation;
+            transition: color 0.12s;
+        }
+
+        .ratio-tab:hover {
+            color: var(--text);
         }
 
         .ratio-tab[aria-selected="true"] {
@@ -4102,6 +4112,32 @@
             }
         }
 
+        async function backfillCacheMetadata() {
+            const btn = document.getElementById('ratio-backfill-btn');
+            const statusEl = document.getElementById('ratio-analytics-status');
+            if (btn) btn.disabled = true;
+            if (statusEl) setTextIfChanged(statusEl, 'Resolving cache metadata…');
+            try {
+                const resp = await fetch('/api/cache/backfill-metadata?force=true', { method: 'POST' });
+                if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+                const rep = await resp.json();
+                const enriched = rep.enriched || 0;
+                const hydrated = rep.urls_hydrated || 0;
+                const inferred = rep.media_types_inferred || 0;
+                ratioModalState.cache = {};
+                await fetchCacheAnalytics(ratioModalState.tier, true);
+                if (statusEl) {
+                    setTextIfChanged(statusEl, `Enriched ${enriched} (+${hydrated} URLs, +${inferred} inferred)`);
+                }
+            } catch (err) {
+                if (statusEl) {
+                    setTextIfChanged(statusEl, `Metadata enrich failed: ${err && err.message ? err.message : err}`);
+                }
+            } finally {
+                if (btn && btn.isConnected) btn.disabled = false;
+            }
+        }
+
         function mountRatioModalShell(st) {
             const diskSrcLabel = st.cache_is_remote ? 'NAS Cache (L1)' : 'Local Disk (L1)';
             const tabDefs = [
@@ -4117,8 +4153,9 @@
                             <button type="button" class="ratio-tier-btn" data-ratio-tier="disk" aria-pressed="${ratioModalState.tier === 'disk'}">L1 Disk</button>
                             <button type="button" class="ratio-tier-btn" data-ratio-tier="s3" aria-pressed="${ratioModalState.tier === 's3'}">L2 S3</button>
                         </div>
-                        <div style="display:flex;align-items:center;gap:8px;">
+                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                             <span id="ratio-analytics-status" style="font-family:var(--mono);font-size:0.68rem;color:var(--muted);">--</span>
+                            <button type="button" id="ratio-backfill-btn" class="btn-action" style="padding:4px 9px;font-size:0.7rem;">Enrich Metadata</button>
                             <button type="button" id="ratio-refresh-btn" class="btn-action" style="padding:4px 9px;font-size:0.7rem;">Refresh</button>
                         </div>
                     </div>
@@ -4194,6 +4231,10 @@
                     }
                     if (ev.target.closest('#ratio-refresh-btn')) {
                         fetchCacheAnalytics(ratioModalState.tier, true);
+                        return;
+                    }
+                    if (ev.target.closest('#ratio-backfill-btn')) {
+                        backfillCacheMetadata();
                     }
                 });
             }
@@ -4224,7 +4265,7 @@
             let nextFootMeta = '';
             let nextFootActionsHtml = '';
 
-            if (activeModal.type !== 'diagnostics') {
+            if (activeModal.type !== 'diagnostics' && activeModal.type !== 'ratio') {
                 dialogBody._lastStaticKey = '';
             }
 
@@ -4937,7 +4978,7 @@
                 dialogFootActions.innerHTML = nextFootActionsHtml;
             }
 
-            if (!resetScroll) {
+            if (!resetScroll && activeModal.type !== 'ratio' && activeModal.type !== 'diagnostics') {
                 dialogBody.scrollTop = prevScroll;
             }
         }

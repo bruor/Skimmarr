@@ -165,11 +165,22 @@ func (pm *PrehydrationManager) AutoDiscoverDispatcharrURL(targetURL string) {
 	}
 	baseURL := fmt.Sprintf("%s://%s", u.Scheme, u.Host)
 	pm.mu.Lock()
-	if pm.discoveredDispatcharrURL == "" {
+	newlyDiscovered := pm.discoveredDispatcharrURL == ""
+	if newlyDiscovered {
 		pm.discoveredDispatcharrURL = baseURL
 		log.Printf("[Prehydration] Auto-discovered Dispatcharr base URL: %s", baseURL)
 	}
 	pm.mu.Unlock()
+	if newlyDiscovered {
+		if idx := getGlobalCacheIndex(); idx != nil {
+			storage := GlobalStorage
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				idx.BackfillMetadata(ctx, storage, false)
+			}()
+		}
+	}
 }
 
 func (pm *PrehydrationManager) getEffectiveDispatcharrURL() string {

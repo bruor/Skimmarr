@@ -659,7 +659,7 @@ func (idx *CacheIndex) ApplyMetadataByDispatcharrItems(items map[string]VODMetad
 		if e == nil || e.URL == "" {
 			continue
 		}
-		_, _, itemKey, ok := parseDispatcharrVODItem(e.URL)
+		_, _, itemKey, ok := parseLookupVODItem(e.URL)
 		if !ok {
 			continue
 		}
@@ -788,43 +788,222 @@ func (idx *CacheIndex) SnapshotEntries() []CacheIndexEntry {
 	return out
 }
 
-// BackfillMetadataBatch resolves Dispatcharr metadata for up to 50 un-enriched
-// resident /proxy/vod/ entries without blocking playback or holding idx.mu.
-func (idx *CacheIndex) BackfillMetadataBatch(ctx context.Context) int {
-	if idx == nil || GlobalVODMetadataCache == nil {
+// MetadataBackfillReport summarizes one cache metadata hydration + Dispatcharr enrichment pass.
+type MetadataBackfillReport struct {
+	URLsHydrated        int    `json:"urls_hydrated"`
+	MediaTypesInferred  int    `json:"media_types_inferred"`
+	Enriched            int    `json:"enriched"`
+	RemainingUnenriched int    `json:"remaining_unenriched"`
+	DispatcharrURL      string `json:"dispatcharr_url,omitempty"`
+}
+
+func (idx *CacheIndex) hydrateMissingURLs(ctx context.Context, storage StorageBackend, limit int) int {
+	if idx == nil || storage == nil || limit <= 0 {
 		return 0
+	}
+	idx.mu.Lock()
+	type targetKey struct {
+		key  string
+		tier string
+	}
+	var missing []targetKey
+	for _, e := range idx.entries {
+		if e == nil || e.PendingRecompose || e.URL != "" {
+			continue
+		}
+		missing = append(missing, targetKey{key: e.Key, tier: e.Tier})
+		if len(missing) >= limit {
+			break
+		}
+	}
+	idx.mu.Unlock()
+	if len(missing) == 0 {
+		return 0
+	}
+
+	recovered := make(map[string]FileMeta)
+	for _, tk := range missing {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
+		if tk.tier == IndexTierS3 && !IsS3Healthy() {
+			continue
+		}
+		if tk.tier == IndexTierDisk && !IsNASHealthy() {
+			continue
+		}
+		opCtx := ctx
+		if opCtx == nil {
+			opCtx = context.Background()
+		}
+		meta, exists, err := storage.Stat(opCtx, tk.key)
+		if err != nil || !exists || meta == nil || meta.URL == "" {
+			continue
+		}
+		recovered[tk.key] = *meta
+	}
+	if len(recovered) == 0 {
+		return 0
+	}
+
+	hydrated := 0
+	idx.mu.Lock()
+	for key, meta := range recovered {
+		e, ok := idx.entries[key]
+		if !ok || e == nil || e.URL != "" {
+			continue
+		}
+		e.URL = meta.URL
+		if e.ContentType == "" && meta.ContentType != "" {
+			e.ContentType = meta.ContentType
+		}
+		if e.ETag == "" && meta.ETag != "" {
+			e.ETag = meta.ETag
+		}
+		if e.LastModified == "" && meta.LastModified != "" {
+			e.LastModified = meta.LastModified
+		}
+		if e.MediaType == "" {
+			if mt := inferFallbackMediaType(meta.URL); mt != "" {
+				e.MediaType = mt
+			}
+		}
+		idx.dirty = true
+		hydrated++
+	}
+	idx.mu.Unlock()
+	if hydrated > 0 {
+		_ = idx.Flush()
+	}
+	return hydrated
+}
+
+// BackfillMetadata hydrates missing URLs from storage, infers fallback media types,
+// and resolves Dispatcharr catalog metadata across up to 10 batches (500 items).
+func (idx *CacheIndex) BackfillMetadata(ctx context.Context, storage StorageBackend, forceIncomplete bool) MetadataBackfillReport {
+	var rep MetadataBackfillReport
+	if idx == nil {
+		return rep
 	}
 	if ctx != nil && ctx.Err() != nil {
-		return 0
+		return rep
 	}
+
+	if storage != nil {
+		rep.URLsHydrated = idx.hydrateMissingURLs(ctx, storage, 100)
+	}
+
+	// Infer fallback MediaType on legacy entries that have URLs without MediaType yet.
+	idx.mu.Lock()
+	for _, e := range idx.entries {
+		if e == nil || e.URL == "" || e.MediaType != "" {
+			continue
+		}
+		if mt := inferFallbackMediaType(e.URL); mt != "" {
+			e.MediaType = mt
+			idx.dirty = true
+			rep.MediaTypesInferred++
+		}
+	}
+	idx.mu.Unlock()
+	if rep.MediaTypesInferred > 0 {
+		_ = idx.Flush()
+	}
+
+	if GlobalVODMetadataCache == nil {
+		return rep
+	}
+
 	entries := idx.SnapshotEntries()
 	if len(entries) == 0 {
-		return 0
+		return rep
 	}
+
 	itemToKeys := make(map[string][]string)
+	var itemOrder []string
 	var sampleURLs []string
+	const maxPerPassItems = vodMetadataBatchMaxItems * 10 // 500 items per pass
 	for _, e := range entries {
-		if e.MetadataEnriched || e.URL == "" {
+		needsLookup := !e.MetadataEnriched || (forceIncomplete && e.ReleaseYear == 0 && e.DurationSecs == 0)
+		if !needsLookup {
 			continue
 		}
-		_, _, itemKey, ok := parseDispatcharrVODItem(e.URL)
+		if e.URL == "" {
+			rep.RemainingUnenriched++
+			continue
+		}
+		_, _, itemKey, ok := parseLookupVODItem(e.URL)
 		if !ok {
+			if !e.MetadataEnriched {
+				rep.RemainingUnenriched++
+			}
 			continue
 		}
-		if _, exists := itemToKeys[itemKey]; !exists && len(itemToKeys) >= vodMetadataBatchMaxItems {
-			continue
+		if _, exists := itemToKeys[itemKey]; !exists {
+			if len(itemOrder) >= maxPerPassItems {
+				if !e.MetadataEnriched {
+					rep.RemainingUnenriched++
+				}
+				continue
+			}
+			itemOrder = append(itemOrder, itemKey)
 		}
 		itemToKeys[itemKey] = append(itemToKeys[itemKey], e.Key)
 		sampleURLs = append(sampleURLs, e.URL)
 	}
-	if len(itemToKeys) == 0 {
-		return 0
+
+	if len(itemOrder) == 0 {
+		return rep
 	}
+
 	baseURL := GlobalVODMetadataCache.resolveBaseURL(sampleURLs)
+	rep.DispatcharrURL = baseURL
 	if baseURL == "" {
-		return 0
+		rep.RemainingUnenriched += len(itemOrder)
+		log.Printf("[VODMetadata] Backfill skipped: %d eligible cached entries found, but DISPATCHARR_URL is not configured/discovered yet", len(itemOrder))
+		return rep
 	}
-	return GlobalVODMetadataCache.FetchAndApplyBatch(baseURL, itemToKeys, idx)
+
+	for start := 0; start < len(itemOrder); start += vodMetadataBatchMaxItems {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
+		if GlobalVODMetadataCache.EndpointBackedOff() {
+			break
+		}
+		end := start + vodMetadataBatchMaxItems
+		if end > len(itemOrder) {
+			end = len(itemOrder)
+		}
+		chunkMap := make(map[string][]string, end-start)
+		for _, k := range itemOrder[start:end] {
+			chunkMap[k] = itemToKeys[k]
+		}
+		rep.Enriched += GlobalVODMetadataCache.FetchAndApplyBatch(baseURL, chunkMap, idx)
+		if end < len(itemOrder) {
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+
+	remaining := 0
+	for _, e := range idx.SnapshotEntries() {
+		if !e.MetadataEnriched {
+			remaining++
+		}
+	}
+	rep.RemainingUnenriched = remaining
+
+	if rep.URLsHydrated > 0 || rep.MediaTypesInferred > 0 || rep.Enriched > 0 || len(itemOrder) > 0 {
+		log.Printf("[VODMetadata] Backfill pass complete: hydrated_urls=%d inferred_types=%d enriched=%d remaining=%d via %s",
+			rep.URLsHydrated, rep.MediaTypesInferred, rep.Enriched, rep.RemainingUnenriched, baseURL)
+	}
+	return rep
+}
+
+// BackfillMetadataBatch resolves Dispatcharr metadata for un-enriched resident entries
+// without blocking playback or holding idx.mu.
+func (idx *CacheIndex) BackfillMetadataBatch(ctx context.Context) int {
+	return idx.BackfillMetadata(ctx, GlobalStorage, false).Enriched
 }
 
 // RecordAccess refreshes LastAccessed on real playback (preserving existing tier or defaulting to S3).
@@ -1505,6 +1684,12 @@ func (idx *CacheIndex) Reconcile(ctx context.Context, storage StorageBackend) er
 					updated++
 				}
 			}
+			if e.MediaType == "" && e.URL != "" {
+				if mt := inferFallbackMediaType(e.URL); mt != "" {
+					e.MediaType = mt
+					updated++
+				}
+			}
 		}
 	}
 
@@ -1981,7 +2166,7 @@ func (idx *S3AccessIndex) StartBackgroundLoops(storage StorageBackend, registry 
 		}
 		sweepStale(ctx)
 		idx.TriggerPendingRecompose()
-		idx.BackfillMetadataBatch(ctx)
+		idx.BackfillMetadata(ctx, storage, false)
 	}()
 
 	// Periodic & recovery-triggered pending-recompose retry worker
@@ -2021,7 +2206,7 @@ func (idx *S3AccessIndex) StartBackgroundLoops(storage StorageBackend, registry 
 	go func() {
 		defer idx.wg.Done()
 		flushTicker := time.NewTicker(60 * time.Second)
-		backfillTicker := time.NewTicker(30 * time.Minute)
+		backfillTicker := time.NewTicker(5 * time.Minute)
 		defer flushTicker.Stop()
 		defer backfillTicker.Stop()
 		for {
@@ -2032,8 +2217,8 @@ func (idx *S3AccessIndex) StartBackgroundLoops(storage StorageBackend, registry 
 			case <-flushTicker.C:
 				_ = idx.Flush()
 			case <-backfillTicker.C:
-				ctx, cancel := context.WithTimeout(loopCtx, 30*time.Second)
-				idx.BackfillMetadataBatch(ctx)
+				ctx, cancel := context.WithTimeout(loopCtx, 45*time.Second)
+				idx.BackfillMetadata(ctx, storage, false)
 				cancel()
 			}
 		}

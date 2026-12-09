@@ -1079,7 +1079,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
         self.assertEqual(manifest.get("manifest_version"), 2)
         self.assertEqual(manifest.get("name"), "Skimmarr")
         self.assertEqual(manifest.get("name"), self.plugin.name)
-        self.assertEqual(manifest.get("version"), "1.3.0")
+        self.assertEqual(manifest.get("version"), "1.3.1")
         self.assertEqual(manifest.get("version"), self.plugin.version)
         self.assertEqual(manifest.get("help_url"), self.plugin.help_url)
         caps = set(manifest.get("capabilities", []))
@@ -1551,6 +1551,72 @@ class TestSkimmarrPlugin(unittest.TestCase):
         ep_min_item = items["episode:55555555-5555-5555-5555-555555555555"]
         self.assertEqual(ep_min_item["series_id"], "dp:77")
         self.assertEqual(ep_min_item["year"], 2020)
+
+    def test_vod_metadata_view_resolves_xc_stream_and_model_ids(self):
+        """Verify vod-metadata resolves xc_movie:<id> and xc_episode:<id> via M3U relation and PK fallback."""
+        mock_vod_models = types.ModuleType("apps.vod.models")
+
+        rel_movie = types.SimpleNamespace(
+            stream_id="9001",
+            movie=types.SimpleNamespace(name="Heat", year=1995, duration_secs=10200, genre="Crime"),
+        )
+        pk_movie = types.SimpleNamespace(id=42, name="Alien", year=1979)
+
+        rel_ep = types.SimpleNamespace(
+            stream_id="8001",
+            episode=types.SimpleNamespace(
+                name="Andor Premiere",
+                season_number=1,
+                episode_number=1,
+                series=types.SimpleNamespace(uuid="bbbb-cccc", name="Andor", year=2022),
+            ),
+        )
+        pk_ep = types.SimpleNamespace(
+            id=88,
+            name="The Eye",
+            season_number=1,
+            episode_number=6,
+            series=types.SimpleNamespace(uuid="bbbb-cccc", name="Andor", year=2022),
+        )
+
+        mock_rel_movie_qs = MagicMock()
+        mock_rel_movie_qs.filter.return_value = [rel_movie]
+        mock_rel_movie_mgr = MagicMock()
+        mock_rel_movie_mgr.select_related.return_value = mock_rel_movie_qs
+
+        mock_rel_ep_qs = MagicMock()
+        mock_rel_ep_qs.filter.return_value = [rel_ep]
+        mock_rel_ep_mgr = MagicMock()
+        mock_rel_ep_mgr.select_related.return_value = mock_rel_ep_qs
+
+        mock_movie_mgr = MagicMock()
+        mock_movie_mgr.filter.return_value = [pk_movie]
+        mock_ep_qs = MagicMock()
+        mock_ep_qs.filter.return_value = [pk_ep]
+        mock_ep_mgr = MagicMock()
+        mock_ep_mgr.select_related.return_value = mock_ep_qs
+
+        mock_vod_models.M3UMovieRelation = types.SimpleNamespace(objects=mock_rel_movie_mgr)
+        mock_vod_models.M3UEpisodeRelation = types.SimpleNamespace(objects=mock_rel_ep_mgr)
+        mock_vod_models.Movie = types.SimpleNamespace(objects=mock_movie_mgr)
+        mock_vod_models.Episode = types.SimpleNamespace(objects=mock_ep_mgr)
+
+        req = MagicMock()
+        req.GET = {"items": "xc_movie:9001,xc_movie:42,xc_episode:8001,xc_episode:88"}
+
+        with patch.dict(sys.modules, {"apps.vod.models": mock_vod_models}):
+            resp = self.plugin_mod.vod_metadata_view(req)
+
+        self.assertEqual(resp.status_code, 200)
+        raw_content = resp.content.decode("utf-8") if isinstance(resp.content, bytes) else resp.content
+        payload = json.loads(raw_content)
+        items = payload["items"]
+        self.assertEqual(items["xc_movie:9001"]["title"], "Heat (1995)")
+        self.assertEqual(items["xc_movie:9001"]["duration_secs"], 10200)
+        self.assertEqual(items["xc_movie:42"]["title"], "Alien (1979)")
+        self.assertEqual(items["xc_episode:8001"]["title"], "Andor · S01E01")
+        self.assertEqual(items["xc_episode:8001"]["year"], 2022)
+        self.assertEqual(items["xc_episode:88"]["title"], "Andor · S01E06")
 
     def test_parse_stream_byte_bounds(self):
         """Verify _parse_stream_byte_bounds handles 206 Content-Range, wildcard totals, 200 Content-Length, and malformed inputs."""
