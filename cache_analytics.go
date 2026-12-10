@@ -210,6 +210,8 @@ type CacheEvent struct {
 	EpisodeNumber    int     `json:"episode_number,omitempty"`
 	Quality          string  `json:"quality,omitempty"`
 	DurationSecs     int     `json:"duration_secs,omitempty"`
+	AirDate          string  `json:"air_date,omitempty"`
+	CatalogAddedAt   int64   `json:"catalog_added_at,omitempty"`
 	AccessCount      int64   `json:"access_count,omitempty"`
 	DistinctViewers  int     `json:"distinct_viewers,omitempty"`
 	MaxCompletionPct float64 `json:"max_completion_pct,omitempty"`
@@ -948,20 +950,22 @@ func (ca *CacheAnalytics) RecordCommit(key string, meta FileMeta, tier, originSo
 	ca.mu.Unlock()
 
 	ca.emitEvent(CacheEvent{
-		TS:            now.Unix(),
-		Type:          "commit",
-		Key:           key,
-		Tier:          tier,
-		Size:          meta.TotalSize,
-		Origin:        origin,
-		MediaType:     mt,
-		Title:         title,
-		Year:          year,
-		SeriesID:      seriesID,
-		SeasonNumber:  season,
-		EpisodeNumber: episode,
-		Quality:       quality,
-		DurationSecs:  durSecs,
+		TS:             now.Unix(),
+		Type:           "commit",
+		Key:            key,
+		Tier:           tier,
+		Size:           meta.TotalSize,
+		Origin:         origin,
+		MediaType:      mt,
+		Title:          title,
+		Year:           year,
+		SeriesID:       seriesID,
+		SeasonNumber:   season,
+		EpisodeNumber:  episode,
+		Quality:        quality,
+		DurationSecs:   durSecs,
+		AirDate:        strings.TrimSpace(vodMeta.AirDate),
+		CatalogAddedAt: vodMeta.CatalogAddedAt,
 	})
 }
 
@@ -1000,6 +1004,8 @@ func (ca *CacheAnalytics) RecordAbandon(key, originSource string, downloadedByte
 		EpisodeNumber:   episode,
 		Quality:         quality,
 		DurationSecs:    durSecs,
+		AirDate:         strings.TrimSpace(vodMeta.AirDate),
+		CatalogAddedAt:  vodMeta.CatalogAddedAt,
 	})
 }
 
@@ -1030,6 +1036,8 @@ func (ca *CacheAnalytics) RecordPlaybackEnd(key, tier string, size, servedBytes 
 		EpisodeNumber:    episode,
 		Quality:          quality,
 		DurationSecs:     durSecs,
+		AirDate:          strings.TrimSpace(vodMeta.AirDate),
+		CatalogAddedAt:   vodMeta.CatalogAddedAt,
 		MaxCompletionPct: completionPct,
 	})
 }
@@ -1066,6 +1074,8 @@ func (ca *CacheAnalytics) RecordDemotion(entry CacheIndexEntry, fromTier, toTier
 		EpisodeNumber:    entry.EpisodeNumber,
 		Quality:          entry.Quality,
 		DurationSecs:     entry.DurationSecs,
+		AirDate:          strings.TrimSpace(entry.AirDate),
+		CatalogAddedAt:   entry.CatalogAddedAt,
 		AccessCount:      entry.AccessCount,
 		DistinctViewers:  len(entry.DistinctViewers),
 		MaxCompletionPct: entry.MaxCompletionPct,
@@ -1222,6 +1232,8 @@ func (ca *CacheAnalytics) RecordEviction(entry CacheIndexEntry, reason string, s
 		EpisodeNumber:    entry.EpisodeNumber,
 		Quality:          entry.Quality,
 		DurationSecs:     entry.DurationSecs,
+		AirDate:          strings.TrimSpace(entry.AirDate),
+		CatalogAddedAt:   entry.CatalogAddedAt,
 		AccessCount:      entry.AccessCount,
 		DistinctViewers:  len(entry.DistinctViewers),
 		MaxCompletionPct: entry.MaxCompletionPct,

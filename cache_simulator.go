@@ -28,6 +28,7 @@ type SimulatedPolicyOutcome struct {
 	CapacityBytes    int64   `json:"capacity_bytes"`
 	TotalAccesses    int64   `json:"total_accesses"`
 	CacheHits        int64   `json:"cache_hits"`
+	ColdStartHits    int64   `json:"cold_start_hits,omitempty"`
 	CacheMisses      int64   `json:"cache_misses"`
 	Remisses         int64   `json:"remisses"`
 	HitRatePct       float64 `json:"hit_rate_pct"`
@@ -161,14 +162,25 @@ type simCacheItem struct {
 	cand EvictionCandidate
 }
 
+func eventMatchesSimTier(tier, evTier string) bool {
+	if tier == "s3" && evTier == IndexTierDisk {
+		return false
+	}
+	if tier == "disk" && evTier == IndexTierS3 {
+		return false
+	}
+	return true
+}
+
 func runPolicySimulation(events []CacheEvent, tier, policy string, capBytes int64, maxIdleSecs int64, ctx EvictionContext, weights *ScoringWeights) SimulatedPolicyOutcome {
 	out := SimulatedPolicyOutcome{
 		Policy:        policy,
 		CapacityBytes: capBytes,
 	}
 	cache := make(map[string]*simCacheItem)
-	seenHistory := make(map[string]int64)     // key -> known size after commit
-	remissPlayback := make(map[string]bool)   // tracks whether an active remiss was already counted
+	seenHistory := make(map[string]int64)   // key -> known size after commit
+	remissPlayback := make(map[string]bool) // tracks whether an active remiss was already counted
+	evictedInSim := make(map[string]bool)   // tracks keys evicted within this simulation run
 	var usedBytes int64
 	var seqNano int64
 
@@ -182,6 +194,7 @@ func runPolicySimulation(events []CacheEvent, tier, policy string, capBytes int6
 				out.Evictions++
 				out.BytesEvicted += it.cand.Size
 				delete(cache, k)
+				evictedInSim[k] = true
 			}
 		}
 	}
@@ -210,6 +223,7 @@ func runPolicySimulation(events []CacheEvent, tier, policy string, capBytes int6
 				out.Evictions++
 				out.BytesEvicted += it.cand.Size
 				delete(cache, sc.Key)
+				evictedInSim[sc.Key] = true
 			}
 		}
 	}
@@ -226,6 +240,7 @@ func runPolicySimulation(events []CacheEvent, tier, policy string, capBytes int6
 		}
 		tsNano := ts*1_000_000_000 + seqNano
 		if existing, ok := cache[ev.Key]; ok {
+			delete(evictedInSim, ev.Key)
 			if sz > existing.cand.Size {
 				usedBytes += sz - existing.cand.Size
 				existing.cand.Size = sz
@@ -250,6 +265,8 @@ func runPolicySimulation(events []CacheEvent, tier, policy string, capBytes int6
 				MediaType:        ev.MediaType,
 				Title:            ev.Title,
 				ReleaseYear:      ev.Year,
+				AirDate:          ev.AirDate,
+				CatalogAddedAt:   ev.CatalogAddedAt,
 				SeriesID:         ev.SeriesID,
 				SeasonNumber:     ev.SeasonNumber,
 				EpisodeNumber:    ev.EpisodeNumber,
@@ -263,6 +280,7 @@ func runPolicySimulation(events []CacheEvent, tier, policy string, capBytes int6
 		if item.cand.DistinctViewers == 0 && initialAccess > 0 {
 			item.cand.DistinctViewers = 1
 		}
+		delete(evictedInSim, ev.Key)
 		cache[ev.Key] = item
 		usedBytes += sz
 		if sz > 0 {
@@ -284,10 +302,7 @@ func runPolicySimulation(events []CacheEvent, tier, policy string, capBytes int6
 
 		switch ev.Type {
 		case "commit":
-			if tier == "s3" && ev.Tier != "" && ev.Tier != IndexTierS3 && ev.Tier != IndexTierBoth {
-				continue
-			}
-			if tier == "disk" && ev.Tier == IndexTierS3 {
+			if !eventMatchesSimTier(tier, ev.Tier) {
 				continue
 			}
 			// Initial download miss -> commit (skip origin charge if already resident via earlier remiss)
@@ -310,6 +325,9 @@ func runPolicySimulation(events []CacheEvent, tier, policy string, capBytes int6
 			}
 
 		case "playback_end":
+			if !eventMatchesSimTier(tier, ev.Tier) {
+				continue
+			}
 			served := ev.ServedBytes
 			if served <= 0 {
 				served = seenHistory[ev.Key]
@@ -335,6 +353,7 @@ func runPolicySimulation(events []CacheEvent, tier, policy string, capBytes int6
 					if it.cand.DistinctViewers == 0 {
 						it.cand.DistinctViewers = 1
 					}
+					it.cand.BytesServed += served
 					it.cand.LastServedAt = now.Unix()
 					it.cand.LastAccessed = now.Unix()
 					it.cand.LastAccessedNano = now.Unix()*1_000_000_000 + seqNano
@@ -353,6 +372,7 @@ func runPolicySimulation(events []CacheEvent, tier, policy string, capBytes int6
 				out.CacheHits++
 				out.BytesServedCache += served
 				it.cand.AccessCount++
+				it.cand.BytesServed += served
 				if it.cand.DistinctViewers == 0 {
 					it.cand.DistinctViewers = 1
 				}
@@ -362,7 +382,7 @@ func runPolicySimulation(events []CacheEvent, tier, policy string, capBytes int6
 				if ev.MaxCompletionPct > it.cand.MaxCompletionPct {
 					it.cand.MaxCompletionPct = ev.MaxCompletionPct
 				}
-			} else {
+			} else if evictedInSim[ev.Key] {
 				// Simulated policy evicted it earlier -> suffered a Re-Miss!
 				out.CacheMisses++
 				out.Remisses++
@@ -375,9 +395,32 @@ func runPolicySimulation(events []CacheEvent, tier, policy string, capBytes int6
 				}
 				out.BytesDownloaded += dlSize
 				admitItem(ev, 1, now)
+				if it, ok := cache[ev.Key]; ok {
+					it.cand.BytesServed += served
+				}
+			} else {
+				// Cold-start pre-trace item: live hit on an object cached before trace start;
+				// warm-admit without inflating Remisses or origin BytesDownloaded.
+				out.ColdStartHits++
+				out.CacheHits++
+				out.BytesServedCache += served
+				initAcc := ev.AccessCount
+				if initAcc < 1 {
+					initAcc = 1
+				}
+				admitItem(ev, initAcc, now)
+				if it, ok := cache[ev.Key]; ok {
+					it.cand.BytesServed += served
+					if ev.MaxCompletionPct > it.cand.MaxCompletionPct {
+						it.cand.MaxCompletionPct = ev.MaxCompletionPct
+					}
+				}
 			}
 
 		case "remiss":
+			if !eventMatchesSimTier(tier, ev.Tier) {
+				continue
+			}
 			sz := ev.Size
 			if sz <= 0 {
 				sz = seenHistory[ev.Key]
@@ -390,6 +433,7 @@ func runPolicySimulation(events []CacheEvent, tier, policy string, capBytes int6
 				out.CacheHits++
 				out.BytesServedCache += sz
 				it.cand.AccessCount++
+				it.cand.BytesServed += sz
 				it.cand.LastServedAt = now.Unix()
 				it.cand.LastAccessed = now.Unix()
 				it.cand.LastAccessedNano = now.Unix()*1_000_000_000 + seqNano
@@ -500,6 +544,8 @@ func SimulateFromEventLog(stateDir string, req SimulateRequest) (SimulateRespons
 		resp.LowDataWarning = "Trace contains fewer than 20 events (" + strconv.Itoa(len(events)) + "); simulation conclusions have low statistical confidence."
 	case spanHours < 1.0:
 		resp.LowDataWarning = "Trace spans less than 1 hour; collect a longer workload window for reliable counterfactuals."
+	case baseline.Evictions == 0 && simulated.Evictions == 0:
+		resp.LowDataWarning = "Simulated capacity was not exceeded during this trace (0 evictions); collect a longer trace or pass a smaller capacity_bytes to compare policies."
 	}
 	return resp, nil
 }

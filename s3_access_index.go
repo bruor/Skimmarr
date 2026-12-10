@@ -334,6 +334,12 @@ func (idx *S3AccessIndex) Load() error {
 			if e.Key == "" {
 				e.Key = k
 			}
+			if e.ReleaseYear == 0 {
+				if y := inferYearFromMetadata(vodMetadataFromEntry(e)); y > 0 {
+					e.ReleaseYear = y
+					idx.dirty = true
+				}
+			}
 			idx.entries[k] = e
 		}
 	}
@@ -893,20 +899,30 @@ func (idx *CacheIndex) BackfillMetadata(ctx context.Context, storage StorageBack
 		rep.URLsHydrated = idx.hydrateMissingURLs(ctx, storage, 100)
 	}
 
-	// Infer fallback MediaType on legacy entries that have URLs without MediaType yet.
+	// Infer fallback MediaType and ReleaseYear on legacy/existing entries when missing.
+	inferredYears := 0
 	idx.mu.Lock()
 	for _, e := range idx.entries {
-		if e == nil || e.URL == "" || e.MediaType != "" {
+		if e == nil {
 			continue
 		}
-		if mt := inferFallbackMediaType(e.URL); mt != "" {
-			e.MediaType = mt
-			idx.dirty = true
-			rep.MediaTypesInferred++
+		if e.URL != "" && e.MediaType == "" {
+			if mt := inferFallbackMediaType(e.URL); mt != "" {
+				e.MediaType = mt
+				idx.dirty = true
+				rep.MediaTypesInferred++
+			}
+		}
+		if e.ReleaseYear == 0 {
+			if y := inferYearFromMetadata(vodMetadataFromEntry(e)); y > 0 {
+				e.ReleaseYear = y
+				idx.dirty = true
+				inferredYears++
+			}
 		}
 	}
 	idx.mu.Unlock()
-	if rep.MediaTypesInferred > 0 {
+	if rep.MediaTypesInferred > 0 || inferredYears > 0 {
 		_ = idx.Flush()
 	}
 

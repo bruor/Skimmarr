@@ -311,3 +311,201 @@ func TestCacheSimulator_TraceReplayAcrossRotatedJSONLAndEndpoint(t *testing.T) {
 		t.Fatalf("expected LowDataWarning on empty trace")
 	}
 }
+
+func TestEvictionScorer_RecencyFallbackAndL1FinishedEpisodeLogic(t *testing.T) {
+	now := time.Date(2026, 12, 10, 6, 0, 0, 0, time.UTC)
+	l1Weights := DefaultL1ScoringWeights()
+	s3Weights := DefaultS3ScoringWeights()
+
+	// 1. Recency fallback: legacy items with AccessCount=0 & LastServedAt=0 use LastAccessed (not CreatedAt),
+	// while unwatched prehydrates still anchor recency on CreatedAt.
+	legacyRecent := EvictionCandidate{
+		Key:          "legacy_recent.mkv",
+		Size:         10 * 1024 * 1024 * 1024,
+		CreatedAt:    now.Add(-120 * time.Hour).Unix(),
+		LastAccessed: now.Add(-20 * time.Hour).Unix(),
+	}
+	legacyStale := EvictionCandidate{
+		Key:          "legacy_stale.mkv",
+		Size:         10 * 1024 * 1024 * 1024,
+		CreatedAt:    now.Add(-120 * time.Hour).Unix(),
+		LastAccessed: now.Add(-100 * time.Hour).Unix(),
+	}
+	if ScoreCandidate(EvictCtxS3Evict, legacyRecent, s3Weights, now) <= ScoreCandidate(EvictCtxS3Evict, legacyStale, s3Weights, now) {
+		t.Fatal("expected legacy item with newer LastAccessed to outscore item with older LastAccessed when LastServedAt=0")
+	}
+
+	preFresh := EvictionCandidate{
+		Key:          "pre_fresh.mkv",
+		OriginSource: "prehydrate",
+		Size:         2 * 1024 * 1024 * 1024,
+		CreatedAt:    now.Add(-2 * time.Hour).Unix(),
+		LastAccessed: now.Add(-20 * time.Hour).Unix(),
+	}
+	preOld := EvictionCandidate{
+		Key:          "pre_old.mkv",
+		OriginSource: "prehydrate",
+		Size:         2 * 1024 * 1024 * 1024,
+		CreatedAt:    now.Add(-10 * time.Hour).Unix(),
+		LastAccessed: now.Add(-20 * time.Hour).Unix(),
+	}
+	if ScoreCandidate(EvictCtxL1Evict, preFresh, l1Weights, now) <= ScoreCandidate(EvictCtxL1Evict, preOld, l1Weights, now) {
+		t.Fatal("expected unwatched prehydrate to anchor recency and grace on CreatedAt")
+	}
+
+	// 2. L1: Fresh unwatched 9.5 GB prehydrate outscores already-finished 1.8 GB catalog episode
+	reacherPrehydrate := EvictionCandidate{
+		Key:          "reacher_s02e02.mkv",
+		Title:        "Reacher (2022) · S02E02",
+		MediaType:    "series",
+		ReleaseYear:  2022,
+		OriginSource: "prehydrate",
+		Size:         9500 * 1024 * 1024,
+		CreatedAt:    now.Add(-80 * time.Minute).Unix(),
+		LastAccessed: now.Add(-1 * time.Minute).Unix(),
+	}
+	jeopardyFinished := EvictionCandidate{
+		Key:              "jeopardy_s01e39.mkv",
+		Title:            "Pop Culture Jeopardy! (2024) · S01E39",
+		MediaType:        "series",
+		ReleaseYear:      2024,
+		OriginSource:     "prehydrate",
+		Size:             1800 * 1024 * 1024,
+		CreatedAt:        now.Add(-4 * time.Hour).Unix(),
+		LastAccessed:     now.Add(-3 * time.Hour).Unix(),
+		LastServedAt:     now.Add(-3 * time.Hour).Unix(),
+		AccessCount:      1,
+		DistinctViewers:  1,
+		BytesServed:      1800 * 1024 * 1024,
+		MaxCompletionPct: 100,
+	}
+	if ScoreCandidate(EvictCtxL1Evict, reacherPrehydrate, l1Weights, now) <= ScoreCandidate(EvictCtxL1Evict, jeopardyFinished, l1Weights, now) {
+		t.Fatalf("expected fresh 9.5GB prehydrate (%.1f) to outscore finished 1.8GB single-watch episode (%.1f) on L1",
+			ScoreCandidate(EvictCtxL1Evict, reacherPrehydrate, l1Weights, now),
+			ScoreCandidate(EvictCtxL1Evict, jeopardyFinished, l1Weights, now))
+	}
+
+	// 3. L1: Paused 50% catalog episode outscores finished 100% single-watch catalog episode
+	pausedEp := jeopardyFinished
+	pausedEp.Key = "paused_50.mkv"
+	pausedEp.MaxCompletionPct = 50
+	if ScoreCandidate(EvictCtxL1Evict, pausedEp, l1Weights, now) <= ScoreCandidate(EvictCtxL1Evict, jeopardyFinished, l1Weights, now) {
+		t.Fatal("expected paused 50%% episode to outscore finished 100%% single-watch catalog episode on L1")
+	}
+
+	// 4. L1: Fresh weekly drop (recent AirDate or CatalogAddedAt) stays protected after 100% watch;
+	// valid old AirDate takes strict precedence over a recent CatalogAddedAt import timestamp.
+	weeklyDrop := jeopardyFinished
+	weeklyDrop.Key = "weekly_drop.mkv"
+	weeklyDrop.ReleaseYear = 2013
+	weeklyDrop.AirDate = "2026-12-08"
+
+	oldImportWithAirDate := jeopardyFinished
+	oldImportWithAirDate.Key = "old_air_recent_import.mkv"
+	oldImportWithAirDate.ReleaseYear = 2013
+	oldImportWithAirDate.AirDate = "2020-05-01"
+	oldImportWithAirDate.CatalogAddedAt = now.Add(-2 * 24 * time.Hour).Unix()
+
+	if ScoreCandidate(EvictCtxL1Evict, weeklyDrop, l1Weights, now) <= ScoreCandidate(EvictCtxL1Evict, oldImportWithAirDate, l1Weights, now) {
+		t.Fatal("expected fresh AirDate weekly drop to outscore older-AirDate episode even if CatalogAddedAt is recent")
+	}
+
+	recentImportNoAirDate := jeopardyFinished
+	recentImportNoAirDate.Key = "recent_import_no_air.mkv"
+	recentImportNoAirDate.ReleaseYear = 2013
+	recentImportNoAirDate.AirDate = ""
+	recentImportNoAirDate.CatalogAddedAt = now.Add(-2 * 24 * time.Hour).Unix()
+	if ScoreCandidate(EvictCtxL1Evict, recentImportNoAirDate, l1Weights, now) <= ScoreCandidate(EvictCtxL1Evict, oldImportWithAirDate, l1Weights, now) {
+		t.Fatal("expected recent CatalogAddedAt (without older AirDate) to qualify as fresh drop")
+	}
+
+	// 5. L1: Multi-watch series episode (BytesServed >= 1.75*Size or DistinctViewers >= 2) avoids finished penalty
+	multiWatchEp := jeopardyFinished
+	multiWatchEp.Key = "multi_watch.mkv"
+	multiWatchEp.BytesServed = 2 * jeopardyFinished.Size
+	if ScoreCandidate(EvictCtxL1Evict, multiWatchEp, l1Weights, now) <= ScoreCandidate(EvictCtxL1Evict, jeopardyFinished, l1Weights, now) {
+		t.Fatal("expected multi-watch episode to avoid FinishedEpisodePenalty")
+	}
+
+	// 6. S3: FinishedEpisodePenalty is 0 and 100% finished episode outscores 10% abandoned episode
+	if s3Weights.FinishedEpisodePenalty != 0 {
+		t.Fatalf("expected S3 FinishedEpisodePenalty=0, got %v", s3Weights.FinishedEpisodePenalty)
+	}
+	abandonedS3 := jeopardyFinished
+	abandonedS3.Key = "abandoned_s3.mkv"
+	abandonedS3.MaxCompletionPct = 10
+	if ScoreCandidate(EvictCtxS3Evict, jeopardyFinished, s3Weights, now) <= ScoreCandidate(EvictCtxS3Evict, abandonedS3, s3Weights, now) {
+		t.Fatal("expected S3 scorer to keep 100%% completion ahead of 10%% abandoned episode")
+	}
+}
+
+func TestCacheSimulator_ColdStartPreTraceHitsDoNotInflateRemisses(t *testing.T) {
+	saveAndRestoreAnalyticsGlobals(t)
+
+	stateDir := t.TempDir()
+	GlobalConfig = &Config{StateDir: stateDir}
+	const gb = int64(1024 * 1024 * 1024)
+	t0 := time.Date(2026, 12, 9, 22, 0, 0, 0, time.UTC).Unix()
+
+	// Pre-trace resident item gets a HIT at the start of the trace (with plenty of room -> 0 evictions)
+	eventsNoEvict := []CacheEvent{
+		{TS: t0, Type: "playback_end", Key: "pre_s3.mkv", Tier: IndexTierS3, Reason: "hit", Size: 2 * gb, ServedBytes: 2 * gb, MediaType: "movie", Title: "Home Alone (1990)"},
+		{TS: t0 + 7200, Type: "commit", Key: "new_ep.mkv", Tier: IndexTierS3, Size: 1 * gb, Origin: "live", MediaType: "series", Title: "New Show (2026) · S01E01"},
+		{TS: t0 + 7260, Type: "playback_end", Key: "new_ep.mkv", Tier: IndexTierS3, Reason: "miss", Size: 1 * gb, ServedBytes: 1 * gb, MaxCompletionPct: 100},
+	}
+	var buf bytes.Buffer
+	for _, ev := range eventsNoEvict {
+		b, _ := json.Marshal(ev)
+		buf.Write(b)
+		buf.WriteByte('\n')
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "cache_events.jsonl"), buf.Bytes(), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	simLarge, err := SimulateFromEventLog(stateDir, SimulateRequest{
+		Policy:        "scored",
+		Tier:          "s3",
+		CapacityBytes: 50 * gb,
+	})
+	if err != nil {
+		t.Fatalf("SimulateFromEventLog large failed: %v", err)
+	}
+	if simLarge.BaselineLRU.ColdStartHits != 1 || simLarge.BaselineLRU.CacheHits != 1 ||
+		simLarge.BaselineLRU.Remisses != 0 || simLarge.BaselineLRU.BytesDownloaded != 1*gb {
+		t.Fatalf("unexpected cold-start accounting with large cap: %+v", simLarge.BaselineLRU)
+	}
+	if simLarge.LowDataWarning == "" {
+		t.Fatalf("expected LowDataWarning when capacity is not exceeded (0 evictions)")
+	}
+
+	// Tight 3GB cap: warm-admitted pre_s3.mkv (2GB) is evicted when big_movie.mkv (3GB) commits,
+	// so a subsequent HIT on pre_s3.mkv MUST count as a real simulated remiss (=1).
+	eventsWithEvict := append(eventsNoEvict[:1],
+		CacheEvent{TS: t0 + 1800, Type: "commit", Key: "big_movie.mkv", Tier: IndexTierS3, Size: 3 * gb, Origin: "live", MediaType: "movie", Year: 2012},
+		CacheEvent{TS: t0 + 1860, Type: "playback_end", Key: "big_movie.mkv", Tier: IndexTierS3, Reason: "miss", Size: 3 * gb, ServedBytes: 3 * gb, MaxCompletionPct: 100},
+		CacheEvent{TS: t0 + 5400, Type: "playback_end", Key: "pre_s3.mkv", Tier: IndexTierS3, Reason: "hit", Size: 2 * gb, ServedBytes: 2 * gb, MediaType: "movie", Title: "Home Alone (1990)"},
+	)
+	buf.Reset()
+	for _, ev := range eventsWithEvict {
+		b, _ := json.Marshal(ev)
+		buf.Write(b)
+		buf.WriteByte('\n')
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "cache_events.jsonl"), buf.Bytes(), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	simTight, err := SimulateFromEventLog(stateDir, SimulateRequest{
+		Policy:        "scored",
+		Tier:          "s3",
+		CapacityBytes: 3 * gb,
+	})
+	if err != nil {
+		t.Fatalf("SimulateFromEventLog tight failed: %v", err)
+	}
+	if simTight.BaselineLRU.ColdStartHits != 1 || simTight.BaselineLRU.Remisses != 1 ||
+		simTight.Simulated.ColdStartHits != 1 || simTight.Simulated.Remisses != 1 {
+		t.Fatalf("expected warm-admitted then evicted item to record 1 remiss, got baseline=%+v simulated=%+v", simTight.BaselineLRU, simTight.Simulated)
+	}
+}

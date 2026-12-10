@@ -30,6 +30,7 @@ type ScoringWeights struct {
 	NewReleaseBonus               float64 `json:"new_release_bonus"`
 	UnwatchedPrehydrateGraceHours float64 `json:"unwatched_prehydrate_grace_hours"`
 	UnwatchedPrehydrateGraceBonus float64 `json:"unwatched_prehydrate_grace_bonus"`
+	FinishedEpisodePenalty        float64 `json:"finished_episode_penalty"`
 }
 
 // DefaultL1ScoringWeights returns balanced retention weights tuned for constrained L1 disk/NAS cache.
@@ -40,11 +41,12 @@ func DefaultL1ScoringWeights() ScoringWeights {
 		FrequencyWeight:               25,
 		ViewerWeight:                  10,
 		CompletionWeight:              10,
-		SizePenaltyWeight:             15,
+		SizePenaltyWeight:             8,
 		SeriesBonus:                   8,
-		NewReleaseBonus:               5,
+		NewReleaseBonus:               8,
 		UnwatchedPrehydrateGraceHours: 12,
-		UnwatchedPrehydrateGraceBonus: 18,
+		UnwatchedPrehydrateGraceBonus: 24,
+		FinishedEpisodePenalty:        25,
 	}
 }
 
@@ -58,9 +60,10 @@ func DefaultS3ScoringWeights() ScoringWeights {
 		CompletionWeight:              10,
 		SizePenaltyWeight:             5,
 		SeriesBonus:                   10,
-		NewReleaseBonus:               6,
+		NewReleaseBonus:               8,
 		UnwatchedPrehydrateGraceHours: 24,
 		UnwatchedPrehydrateGraceBonus: 15,
+		FinishedEpisodePenalty:        0,
 	}
 }
 
@@ -90,6 +93,8 @@ type EvictionCandidate struct {
 	MediaType        string
 	Title            string
 	ReleaseYear      int
+	AirDate          string
+	CatalogAddedAt   int64
 	SeriesID         string
 	SeasonNumber     int
 	EpisodeNumber    int
@@ -116,6 +121,8 @@ func NewEvictionCandidateFromIndex(e CacheIndexEntry, alreadyOnS3 bool) Eviction
 		MediaType:        e.MediaType,
 		Title:            e.Title,
 		ReleaseYear:      e.ReleaseYear,
+		AirDate:          e.AirDate,
+		CatalogAddedAt:   e.CatalogAddedAt,
 		SeriesID:         e.SeriesID,
 		SeasonNumber:     e.SeasonNumber,
 		EpisodeNumber:    e.EpisodeNumber,
@@ -137,6 +144,34 @@ func effectiveLastAccessNano(c EvictionCandidate) int64 {
 	return c.LastAccessed * 1_000_000_000
 }
 
+// isFreshDrop reports whether c represents a recently aired or recently released item
+// relative to now. When a valid AirDate is present, it takes strict precedence over CatalogAddedAt.
+func isFreshDrop(c EvictionCandidate, now time.Time) bool {
+	if raw := strings.TrimSpace(c.AirDate); raw != "" {
+		if len(raw) >= 10 {
+			raw = raw[:10]
+		}
+		if airTime, err := time.Parse("2006-01-02", raw); err == nil {
+			ageDays := now.UTC().Sub(airTime).Hours() / 24.0
+			return ageDays >= -7 && ageDays <= 21
+		}
+	}
+	if c.CatalogAddedAt > 0 {
+		ts := c.CatalogAddedAt
+		if ts > 1_000_000_000_000 {
+			ts /= 1000
+		}
+		ageSecs := now.UTC().Unix() - ts
+		if ageSecs >= -86400 && ageSecs <= 14*86400 {
+			return true
+		}
+	}
+	if c.ReleaseYear > 0 && now.UTC().Year()-c.ReleaseYear <= 0 {
+		return true
+	}
+	return false
+}
+
 // ScoreCandidate calculates an explainable retention score (higher = keep longer, lower = evict first).
 // Missing VOD metadata evaluates to strictly neutral (0 adjustment).
 func ScoreCandidate(ctx EvictionContext, c EvictionCandidate, weights ScoringWeights, now time.Time) float64 {
@@ -145,14 +180,19 @@ func ScoreCandidate(ctx EvictionContext, c EvictionCandidate, weights ScoringWei
 	}
 	nowUnix := now.Unix()
 
+	unwatchedPrehydrate := strings.EqualFold(c.OriginSource, "prehydrate") && c.AccessCount == 0
 	refTS := c.LastServedAt
 	if refTS <= 0 {
-		if c.AccessCount > 0 && c.LastAccessed > 0 {
+		if unwatchedPrehydrate {
+			if c.CreatedAt > 0 {
+				refTS = c.CreatedAt
+			} else {
+				refTS = c.LastAccessed
+			}
+		} else if c.LastAccessed > 0 {
 			refTS = c.LastAccessed
-		} else if c.CreatedAt > 0 {
-			refTS = c.CreatedAt
 		} else {
-			refTS = c.LastAccessed
+			refTS = c.CreatedAt
 		}
 	}
 
@@ -167,7 +207,7 @@ func ScoreCandidate(ctx EvictionContext, c EvictionCandidate, weights ScoringWei
 	recencyScore := weights.RecencyWeight * math.Exp(-math.Ln2*idleHours/halfLife)
 
 	graceScore := 0.0
-	if strings.EqualFold(c.OriginSource, "prehydrate") && c.AccessCount == 0 && c.CreatedAt > 0 && weights.UnwatchedPrehydrateGraceHours > 0 {
+	if unwatchedPrehydrate && c.CreatedAt > 0 && weights.UnwatchedPrehydrateGraceHours > 0 {
 		ageHours := float64(nowUnix-c.CreatedAt) / 3600.0
 		if ageHours < 0 {
 			ageHours = 0
@@ -188,13 +228,33 @@ func ScoreCandidate(ctx EvictionContext, c EvictionCandidate, weights ScoringWei
 	freqScore := weights.FrequencyWeight * math.Log1p(float64(accesses))
 	viewerScore := weights.ViewerWeight * math.Log1p(float64(viewers))
 
+	isL1 := ctx != EvictCtxS3Evict
+	mt := strings.ToLower(strings.TrimSpace(c.MediaType))
+	isSeries := mt == "series" || mt == "episode"
+	freshDrop := isFreshDrop(c, now)
+	multiWatch := viewers >= 2 || (c.Size > 0 && float64(c.BytesServed) >= 1.75*float64(c.Size))
+	finishedSingleWatchSeriesOnL1 := isL1 && isSeries && accesses > 0 && c.MaxCompletionPct >= 85 && !freshDrop && !multiWatch
+
 	completionScore := 0.0
 	if accesses > 0 && c.MaxCompletionPct > 0 {
-		pct := c.MaxCompletionPct / 100.0
-		if pct > 1.0 {
-			pct = 1.0
+		if !isL1 {
+			pct := c.MaxCompletionPct / 100.0
+			if pct > 1.0 {
+				pct = 1.0
+			}
+			completionScore = weights.CompletionWeight * pct
+		} else {
+			switch {
+			case finishedSingleWatchSeriesOnL1:
+				completionScore = 0
+			case c.MaxCompletionPct >= 10 && c.MaxCompletionPct < 85:
+				completionScore = weights.CompletionWeight
+			case c.MaxCompletionPct < 10:
+				completionScore = weights.CompletionWeight * (c.MaxCompletionPct / 10.0) * 0.3
+			default:
+				completionScore = weights.CompletionWeight
+			}
 		}
-		completionScore = weights.CompletionWeight * pct
 	}
 
 	sizeScore := 0.0
@@ -205,20 +265,20 @@ func ScoreCandidate(ctx EvictionContext, c EvictionCandidate, weights ScoringWei
 
 	// Metadata bonuses remain strictly 0 when metadata is absent.
 	metaBonus := 0.0
-	if mt := strings.ToLower(strings.TrimSpace(c.MediaType)); mt == "series" || mt == "episode" {
+	if isSeries && !finishedSingleWatchSeriesOnL1 {
 		metaBonus += weights.SeriesBonus
 	}
-	if c.ReleaseYear > 0 {
-		if now.UTC().Year()-c.ReleaseYear <= 1 {
-			metaBonus += weights.NewReleaseBonus
-		}
+	if freshDrop || (c.ReleaseYear > 0 && now.UTC().Year()-c.ReleaseYear <= 1) {
+		metaBonus += weights.NewReleaseBonus
+	}
+	if finishedSingleWatchSeriesOnL1 && weights.FinishedEpisodePenalty > 0 {
+		metaBonus -= weights.FinishedEpisodePenalty
 	}
 
 	total := recencyScore + graceScore + freqScore + viewerScore + completionScore + sizeScore + metaBonus
 	if math.IsNaN(total) || math.IsInf(total, 0) {
 		return 0
 	}
-	_ = ctx
 	return total
 }
 

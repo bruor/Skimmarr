@@ -151,6 +151,46 @@ func HasRichMetadata(m VODMetadata) bool {
 	return m.Title != "" || m.SeriesName != "" || m.Year > 0 || m.AirDate != "" || m.DurationSecs > 0 || m.Genre != ""
 }
 
+// extractParenthesizedYear scans s for parenthesized 4-digit years like "(2022)"
+// and returns the last valid year within [1880, maxYear]. Unparenthesized numbers
+// in titles (e.g. "2001: A Space Odyssey" or "Blade Runner 2099") are ignored.
+func extractParenthesizedYear(s string, maxYear int) int {
+	if len(s) < 6 {
+		return 0
+	}
+	lastYear := 0
+	for i := 0; i <= len(s)-6; i++ {
+		if s[i] != '(' || s[i+5] != ')' {
+			continue
+		}
+		d1, d2, d3, d4 := s[i+1], s[i+2], s[i+3], s[i+4]
+		if d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9' || d3 < '0' || d3 > '9' || d4 < '0' || d4 > '9' {
+			continue
+		}
+		y := int(d1-'0')*1000 + int(d2-'0')*100 + int(d3-'0')*10 + int(d4-'0')
+		if y >= 1880 && y <= maxYear {
+			lastYear = y
+		}
+	}
+	return lastYear
+}
+
+// inferYearFromMetadata derives a release year when Year is unset, preferring
+// AirDate YYYY, then parenthesized "(YYYY)" in SeriesName, then Title.
+// EpisodeName is intentionally skipped so numeric episode names (e.g. "1984") are not misclassified.
+func inferYearFromMetadata(m VODMetadata) int {
+	maxYear := time.Now().UTC().Year() + 2
+	if len(m.AirDate) >= 4 {
+		if y, err := strconv.Atoi(m.AirDate[:4]); err == nil && y >= 1880 && y <= maxYear {
+			return y
+		}
+	}
+	if y := extractParenthesizedYear(m.SeriesName, maxYear); y > 0 {
+		return y
+	}
+	return extractParenthesizedYear(m.Title, maxYear)
+}
+
 // FormatDisplayTitle returns a concise, consistent human-readable label for m.
 func FormatDisplayTitle(m VODMetadata) string {
 	if m.MediaType == "series" || m.SeriesName != "" {
@@ -234,6 +274,9 @@ func MergeVODMetadata(base, incoming VODMetadata) VODMetadata {
 	}
 	if out.Title == "" {
 		out.Title = FormatDisplayTitle(out)
+	}
+	if out.Year == 0 {
+		out.Year = inferYearFromMetadata(out)
 	}
 	return out
 }
@@ -356,6 +399,9 @@ func ParseRequestMetadataHints(q url.Values) (VODMetadata, []EpisodeCoord) {
 			m.Title = formatted
 		}
 	}
+	if m.Year == 0 {
+		m.Year = inferYearFromMetadata(m)
+	}
 
 	var nextEps []EpisodeCoord
 	for _, rawNext := range q["next_ep"] {
@@ -396,6 +442,9 @@ func BuildNextEpisodeMetadata(parent VODMetadata, coord *EpisodeCoord) VODMetada
 		out.EpisodeNumber = parent.EpisodeNumber + 1
 	}
 	out.Title = FormatDisplayTitle(out)
+	if out.Year == 0 {
+		out.Year = inferYearFromMetadata(out)
+	}
 	return out
 }
 
@@ -865,6 +914,9 @@ func (c *VODMetadataCache) fetchBatchItems(baseURL string, batch []string) map[s
 			item.Quality = strings.ToLower(sanitizeMetaString(item.Quality, 24))
 			item.Rating = sanitizeMetaString(item.Rating, 24)
 			item.AirDate = sanitizeAirDate(item.AirDate)
+			if item.Year == 0 {
+				item.Year = inferYearFromMetadata(item)
+			}
 			if len(c.entries) >= vodMetadataMaxEntries {
 				for oldKey := range c.entries {
 					delete(c.entries, oldKey)

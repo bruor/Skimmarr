@@ -485,3 +485,95 @@ func TestCacheIndex_BackfillHydratesMissingURLsMultiBatchAndEndpoint(t *testing.
 		t.Fatalf("unexpected hydrated entry: %+v", hydEnt)
 	}
 }
+
+func TestExtractParenthesizedYearAndBackfillOnLoad(t *testing.T) {
+	saveAndRestoreAnalyticsGlobals(t)
+
+	cases := []struct {
+		name string
+		meta VODMetadata
+		want int
+	}{
+		{
+			name: "series title with paren year",
+			meta: VODMetadata{Title: "Reacher (2022) · S02E01", SeriesName: "Reacher (2022)", MediaType: "series"},
+			want: 2022,
+		},
+		{
+			name: "numeric title plus trailing paren year",
+			meta: VODMetadata{Title: "Blade Runner 2099 (2026) · S01E02", SeriesName: "Blade Runner 2099 (2026)", MediaType: "series"},
+			want: 2026,
+		},
+		{
+			name: "multiple parens takes last valid year",
+			meta: VODMetadata{SeriesName: "Show (US) (2024)", Title: "Show (US) (2024) · S01E01", MediaType: "series"},
+			want: 2024,
+		},
+		{
+			name: "air_date takes precedence over series year",
+			meta: VODMetadata{SeriesName: "Old Show (2015)", Title: "Old Show (2015) · S10E01", AirDate: "2025-11-02", MediaType: "series"},
+			want: 2025,
+		},
+		{
+			name: "unparenthesized title year ignored",
+			meta: VODMetadata{Title: "2001: A Space Odyssey", MediaType: "movie"},
+			want: 0,
+		},
+		{
+			name: "out of range year ignored",
+			meta: VODMetadata{Title: "Future Show (9999) · S01E01", EpisodeName: "1984", MediaType: "series"},
+			want: 0,
+		},
+	}
+	for _, tc := range cases {
+		if got := inferYearFromMetadata(tc.meta); got != tc.want {
+			t.Fatalf("%s: inferYearFromMetadata got %d, want %d", tc.name, got, tc.want)
+		}
+	}
+
+	// Verify CacheIndex.Load() backfills missing ReleaseYear from persisted Title/SeriesName
+	stateDir := t.TempDir()
+	idxPath := filepath.Join(stateDir, "cache_index.json")
+	persisted := map[string]*CacheIndexEntry{
+		"reacher_ep.mkv": {
+			Key:              "reacher_ep.mkv",
+			Title:            "Reacher (2022) · S02E01",
+			SeriesName:       "Reacher (2022)",
+			MediaType:        "series",
+			Tier:             IndexTierS3,
+			Size:             5000,
+			CreatedAt:        1700000000,
+			LastAccessed:     1700000100,
+			MetadataEnriched: true,
+		},
+	}
+	raw, _ := json.Marshal(persisted)
+	if err := os.WriteFile(idxPath, raw, 0644); err != nil {
+		t.Fatal(err)
+	}
+	idx := NewCacheIndex(idxPath)
+	if err := idx.Load(); err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	ent, ok := idx.Get("reacher_ep.mkv")
+	if !ok || ent.ReleaseYear != 2022 {
+		t.Fatalf("expected Load() to backfill ReleaseYear=2022, got %+v", ent)
+	}
+
+	// Verify BackfillMetadata infers ReleaseYear even for already-MetadataEnriched items
+	idx.mu.Lock()
+	idx.entries["jeopardy_ep.mkv"] = &CacheIndexEntry{
+		Key:              "jeopardy_ep.mkv",
+		Title:            "Pop Culture Jeopardy! (2024) · S01E39",
+		MediaType:        "series",
+		Tier:             IndexTierDisk,
+		Size:             2000,
+		MetadataEnriched: true,
+	}
+	idx.mu.Unlock()
+	_ = idx.BackfillMetadata(context.Background(), nil, false)
+	jep, ok := idx.Get("jeopardy_ep.mkv")
+	if !ok || jep.ReleaseYear != 2024 {
+		t.Fatalf("expected BackfillMetadata to backfill ReleaseYear=2024, got %+v", jep)
+	}
+}
