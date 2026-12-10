@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -42,6 +43,7 @@ type CacheIndexEntry struct {
 	LastRecomposeAttempt int64    `json:"last_recompose_attempt,omitempty"`
 	OriginSource         string   `json:"origin_source,omitempty"` // "live" or "prehydrate"
 	AccessCount          int64    `json:"access_count,omitempty"`
+	L1PostCommitHits     int64    `json:"l1_post_commit_hits,omitempty"`
 	DistinctViewers      []string `json:"distinct_viewers,omitempty"`
 	FirstServedAt        int64    `json:"first_served_at,omitempty"`
 	LastServedAt         int64    `json:"last_served_at,omitempty"`
@@ -482,6 +484,9 @@ func (idx *CacheIndex) RecordCommitWithContext(key string, meta FileMeta, tier, 
 	}
 	if playbackCount > 0 {
 		e.AccessCount += playbackCount
+		if (tier == IndexTierDisk || tier == IndexTierBoth) && strings.EqualFold(e.OriginSource, "prehydrate") {
+			e.L1PostCommitHits += playbackCount
+		}
 		for _, vh := range viewerHashes {
 			appendDistinctViewerLocked(e, vh)
 		}
@@ -715,12 +720,25 @@ func (idx *CacheIndex) RecordPlaybackCompletion(key string, completionPct float6
 	idx.mu.Unlock()
 }
 
-// RecordPlaybackSession records a graduated playback session onto a tracked entry
-// (optionally creating an entry on Cache HIT when missing) and returns
-// (recorded, firstPrehydrateWatch).
-func (idx *CacheIndex) RecordPlaybackSession(key, targetURL string, size int64, tier, viewerHash string, vodMeta VODMetadata, createIfMissing bool) (recorded bool, firstPrehydrateWatch bool) {
+// PlaybackSessionRecordResult describes the outcome and reuse timing of a recorded session.
+type PlaybackSessionRecordResult struct {
+	Recorded             bool
+	FirstPrehydrateWatch bool
+	ReuseGapSecs         int64 // >= 0 when a prior reference timestamp existed before this hit; -1 otherwise
+	OriginSource         string
+	MediaType            string
+	Size                 int64
+	ResolvedTier         string
+}
+
+// RecordPlaybackSessionDetailed records a graduated playback session onto a tracked entry
+// (creating an entry on Cache HIT when missing) and computes the reuse gap since the
+// previous access/commit prior to updating timestamps.
+func (idx *CacheIndex) RecordPlaybackSessionDetailed(key, targetURL string, size int64, tier, viewerHash string, vodMeta VODMetadata, isHit bool) PlaybackSessionRecordResult {
+	var res PlaybackSessionRecordResult
+	res.ReuseGapSecs = -1
 	if idx == nil || key == "" {
-		return false, false
+		return res
 	}
 	if GlobalVODMetadataCache != nil {
 		if cached, ok := GlobalVODMetadataCache.LookupByKeyOrURL(key, targetURL); ok {
@@ -731,10 +749,27 @@ func (idx *CacheIndex) RecordPlaybackSession(key, targetURL string, size int64, 
 
 	idx.mu.Lock()
 	e, ok := idx.entries[key]
-	if !ok || e == nil {
-		if !createIfMissing {
+	existed := ok && e != nil
+	if existed && isHit {
+		var prevRefTS int64
+		switch {
+		case e.LastServedAt > 0:
+			prevRefTS = e.LastServedAt
+		case strings.EqualFold(e.OriginSource, "prehydrate") && e.CreatedAt > 0:
+			prevRefTS = e.CreatedAt
+		case e.LastAccessed > 0:
+			prevRefTS = e.LastAccessed
+		default:
+			prevRefTS = e.CreatedAt
+		}
+		if prevRefTS > 0 && nowUnix >= prevRefTS {
+			res.ReuseGapSecs = nowUnix - prevRefTS
+		}
+	}
+	if !existed {
+		if !isHit {
 			idx.mu.Unlock()
-			return false, false
+			return res
 		}
 		t := tier
 		if t == "" {
@@ -759,7 +794,7 @@ func (idx *CacheIndex) RecordPlaybackSession(key, targetURL string, size int64, 
 		e.Size = size
 	}
 	if e.OriginSource == "prehydrate" && e.AccessCount == 0 {
-		firstPrehydrateWatch = true
+		res.FirstPrehydrateWatch = true
 	}
 	e.AccessCount++
 	appendDistinctViewerLocked(e, viewerHash)
@@ -773,9 +808,34 @@ func (idx *CacheIndex) RecordPlaybackSession(key, targetURL string, size int64, 
 		e.LastAccessed = nowUnix
 	}
 	applyVODMetaToEntryLocked(e, vodMeta, HasRichMetadata(vodMeta))
+	hitTier := strings.ToLower(strings.TrimSpace(tier))
+	if hitTier == "" {
+		switch e.Tier {
+		case IndexTierDisk:
+			hitTier = IndexTierDisk
+		case IndexTierS3:
+			hitTier = IndexTierS3
+		}
+	}
+	if isHit && hitTier == IndexTierDisk {
+		e.L1PostCommitHits++
+	}
+	res.Recorded = true
+	res.OriginSource = e.OriginSource
+	res.MediaType = e.MediaType
+	res.Size = e.Size
+	res.ResolvedTier = hitTier
 	idx.dirty = true
 	idx.mu.Unlock()
-	return true, firstPrehydrateWatch
+	return res
+}
+
+// RecordPlaybackSession records a graduated playback session onto a tracked entry
+// (optionally creating an entry on Cache HIT when missing) and returns
+// (recorded, firstPrehydrateWatch).
+func (idx *CacheIndex) RecordPlaybackSession(key, targetURL string, size int64, tier, viewerHash string, vodMeta VODMetadata, createIfMissing bool) (recorded bool, firstPrehydrateWatch bool) {
+	res := idx.RecordPlaybackSessionDetailed(key, targetURL, size, tier, viewerHash, vodMeta, createIfMissing)
+	return res.Recorded, res.FirstPrehydrateWatch
 }
 
 // SnapshotEntries returns a thread-safe slice copy of all tracked entries.

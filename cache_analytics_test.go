@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -424,5 +425,203 @@ func TestCacheAnalytics_HTTPEndpointsAndReset(t *testing.T) {
 	afterReset := ca.SummarySnapshot()
 	if afterReset.CommitsTotal != 0 || afterReset.GhostCacheEntries != 0 || afterReset.EventLogBytes != 0 {
 		t.Fatalf("expected reset summary to be zeroed, got %+v", afterReset)
+	}
+}
+
+func TestCacheAnalytics_L1DemotionUsefulnessAndReuseTiming(t *testing.T) {
+	saveAndRestoreAnalyticsGlobals(t)
+
+	stateDir := t.TempDir()
+	base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	nowMu := base
+
+	GlobalConfig = &Config{
+		StateDir:              stateDir,
+		CacheEventLogMaxBytes: 1024 * 1024,
+	}
+
+	ca := newCacheAnalyticsWithClock(stateDir, 1024*1024, func() time.Time { return nowMu })
+	setGlobalCacheAnalytics(ca)
+
+	idx := NewCacheIndex("")
+	idx.nowFn = func() time.Time { return nowMu }
+	GlobalCacheIndex = idx
+	GlobalS3Index = idx
+
+	secretURL := "http://xc-secret.example/series/uSecret/pSecret/9001.mkv"
+
+	// 1. Live commit followed by demotion with 0 post-commit L1 hits (pass-through waste)
+	nowMu = base
+	idx.RecordCommitWithContext("live_passthrough.mkv", FileMeta{
+		URL:       secretURL,
+		TotalSize: 1000 * 1024 * 1024,
+		Completed: true,
+	}, IndexTierDisk, "live", VODMetadata{Title: "Pass Through (2024)", MediaType: "movie"}, 1, []string{"v1"})
+	if ent, _ := idx.Get("live_passthrough.mkv"); ent.L1PostCommitHits != 0 {
+		t.Fatalf("expected initial live commit L1PostCommitHits=0, got %d", ent.L1PostCommitHits)
+	}
+	nowMu = base.Add(2 * time.Hour)
+	entPass, _ := idx.Get("live_passthrough.mkv")
+	ca.RecordDemotion(*entPass, IndexTierDisk, IndexTierS3, "hybrid_demote")
+
+	// 2. Live commit followed by 1 post-commit L1 hit 30m later (<1h reuse) -> WithHit on demotion
+	nowMu = base
+	idx.RecordCommitWithContext("live_l1_hit.mkv", FileMeta{
+		URL:       secretURL,
+		TotalSize: 1000 * 1024 * 1024,
+		Completed: true,
+	}, IndexTierDisk, "live", VODMetadata{Title: "Resumed Movie (2025)", MediaType: "movie"}, 1, []string{"v1"})
+	nowMu = base.Add(30 * time.Minute)
+	resLive := idx.RecordPlaybackSessionDetailed("live_l1_hit.mkv", secretURL, 1000*1024*1024, IndexTierDisk, "v1", VODMetadata{}, true)
+	if !resLive.Recorded || resLive.ReuseGapSecs != 1800 {
+		t.Fatalf("expected 1800s reuse gap on live L1 hit, got %+v", resLive)
+	}
+	ca.RecordHitReuse(resLive.ResolvedTier, resLive.OriginSource, resLive.MediaType, resLive.Size, resLive.ReuseGapSecs)
+	entLiveHit, _ := idx.Get("live_l1_hit.mkv")
+	if entLiveHit.L1PostCommitHits != 1 {
+		t.Fatalf("expected L1PostCommitHits=1 after L1 hit, got %d", entLiveHit.L1PostCommitHits)
+	}
+	ca.RecordDemotion(*entLiveHit, IndexTierDisk, IndexTierS3, "hybrid_demote")
+
+	// 3. Unwatched prehydrate demoted -> WithoutHit
+	nowMu = base
+	idx.RecordCommitWithContext("pre_unwatched.mkv", FileMeta{
+		URL:       secretURL,
+		TotalSize: 3000 * 1024 * 1024,
+		Completed: true,
+	}, IndexTierDisk, "prehydrate", VODMetadata{Title: "Show A · S01E02", MediaType: "series"}, 0, nil)
+	nowMu = base.Add(4 * time.Hour)
+	entPreUn, _ := idx.Get("pre_unwatched.mkv")
+	ca.RecordDemotion(*entPreUn, IndexTierDisk, IndexTierS3, "hybrid_demote")
+
+	// 4. Prehydrate watched on L1 2h after commit (1-6h reuse) -> WithHit
+	nowMu = base
+	idx.RecordCommitWithContext("pre_watched.mkv", FileMeta{
+		URL:       secretURL,
+		TotalSize: 3000 * 1024 * 1024,
+		Completed: true,
+	}, IndexTierDisk, "prehydrate", VODMetadata{Title: "Show A · S01E03", MediaType: "series"}, 0, nil)
+	nowMu = base.Add(2 * time.Hour)
+	resPre := idx.RecordPlaybackSessionDetailed("pre_watched.mkv", secretURL, 3000*1024*1024, IndexTierDisk, "v1", VODMetadata{}, true)
+	if !resPre.Recorded || !resPre.FirstPrehydrateWatch || resPre.ReuseGapSecs != 7200 {
+		t.Fatalf("expected first prehydrate watch 7200s reuse gap, got %+v", resPre)
+	}
+	ca.RecordHitReuse(resPre.ResolvedTier, resPre.OriginSource, resPre.MediaType, resPre.Size, resPre.ReuseGapSecs)
+	entPreHit, _ := idx.Get("pre_watched.mkv")
+	if entPreHit.L1PostCommitHits != 1 {
+		t.Fatalf("expected prehydrate L1PostCommitHits=1, got %d", entPreHit.L1PostCommitHits)
+	}
+	ca.RecordDemotion(*entPreHit, IndexTierDisk, IndexTierS3, "hybrid_demote")
+
+	// Additional S3 reuse gaps covering 6-24h, 1-3d, >3d
+	ca.RecordHitReuse(IndexTierS3, "live", "series", 2048, 10*3600)
+	ca.RecordHitReuse(IndexTierS3, "prehydrate", "series", 2048, 40*3600)
+	ca.RecordHitReuse(IndexTierS3, "live", "movie", 4096, 100*3600)
+
+	// 5. End-to-end CacheRegistry graduated hit flow on L1 Disk (with -race safety)
+	GlobalRegistry = &CacheRegistry{
+		Files:       make(map[string]*FileCacheState),
+		Connections: make(map[string]*ClientConnection),
+		Sessions:    make(map[string]*ClientSession),
+	}
+	nowMu = base
+	e2eSize := int64(2500 * 1024 * 1024)
+	idx.RecordCommitWithContext("e2e_l1.mkv", FileMeta{
+		URL:       secretURL,
+		TotalSize: e2eSize,
+		Completed: true,
+	}, IndexTierDisk, "prehydrate", VODMetadata{Title: "E2E Show · S01E01", MediaType: "series"}, 0, nil)
+
+	nowMu = base.Add(20 * time.Minute)
+	idx.nowFn = func() time.Time { return nowMu }
+	e2eConn := &ClientConnection{
+		ID:           "c-e2e",
+		Key:          "e2e_l1.mkv",
+		URL:          secretURL,
+		RemoteAddr:   "10.0.0.2:4444",
+		UserAgent:    "Emby/4.8",
+		Username:     "viewer1",
+		Offset:       0,
+		TotalSize:    e2eSize,
+		StartTime:    nowMu.Unix(),
+		InCache:      true,
+		CacheSource:  IndexTierDisk,
+		PendingProbe: true,
+	}
+	GlobalRegistry.RegisterConnection("c-e2e", e2eConn)
+	GlobalRegistry.MarkConnectionGraduated("c-e2e")
+	atomic.StoreInt64(&e2eConn.Offset, e2eSize)
+	atomic.StoreInt64(&e2eConn.BytesServed, e2eSize)
+	GlobalRegistry.UnregisterConnection("c-e2e")
+
+	e2eEnt, _ := idx.Get("e2e_l1.mkv")
+	if e2eEnt.L1PostCommitHits != 1 {
+		t.Fatalf("expected e2e CacheRegistry flow to increment L1PostCommitHits=1, got %d", e2eEnt.L1PostCommitHits)
+	}
+
+	resp := ca.BuildAnalyticsResponse(idx, "all")
+	l1 := resp.Lifecycle.L1Demotion
+	if l1.WithHit.Count != 2 || l1.WithoutHit.Count != 2 || l1.HitRatePct != 50 {
+		t.Fatalf("unexpected L1Demotion overall stats: %+v", l1)
+	}
+	if l1.ByOrigin["live"].HitRatePct != 50 || l1.ByOrigin["prehydrate"].HitRatePct != 50 {
+		t.Fatalf("unexpected L1Demotion ByOrigin stats: %+v", l1.ByOrigin)
+	}
+	if l1.ByMediaType["movie"].HitRatePct != 50 || l1.ByMediaType["series"].HitRatePct != 50 {
+		t.Fatalf("unexpected L1Demotion ByMediaType stats: %+v", l1.ByMediaType)
+	}
+	if l1.BySizeBucket["500MB-2GB"].HitRatePct != 50 || l1.BySizeBucket["2-5GB"].HitRatePct != 50 {
+		t.Fatalf("unexpected L1Demotion BySizeBucket: %+v", l1.BySizeBucket)
+	}
+
+	rt := resp.Lifecycle.ReuseTiming
+	// 2 from L1 manual (<1h, 1-6h) + 3 manual S3 (6-24h, 1-3d, >3d) + 1 from E2E (<1h) = 6 hits
+	if rt.TotalCount != 6 || rt.Buckets["<1h"].Count != 2 || rt.Buckets["1-6h"].Count != 1 ||
+		rt.Buckets["6-24h"].Count != 1 || rt.Buckets["1-3d"].Count != 1 || rt.Buckets[">3d"].Count != 1 {
+		t.Fatalf("unexpected ReuseTiming buckets: %+v", rt)
+	}
+	if rt.ByTier[IndexTierDisk]["<1h"].Count != 2 || rt.ByTier[IndexTierS3][">3d"].Count != 1 {
+		t.Fatalf("unexpected ReuseTiming ByTier: %+v", rt.ByTier)
+	}
+	if rt.Within1hPct <= 33 || rt.Within6hPct != 50 {
+		t.Fatalf("unexpected ReuseTiming Within1h/Within6h percentages: %.2f / %.2f", rt.Within1hPct, rt.Within6hPct)
+	}
+
+	// Verify persistence across Stop + reload
+	ca.Stop()
+	caReload := newCacheAnalyticsWithClock(stateDir, 1024*1024, func() time.Time { return nowMu })
+	defer caReload.Stop()
+	reloadResp := caReload.BuildAnalyticsResponse(idx, "all")
+	if reloadResp.Lifecycle.L1Demotion.WithHit.Count != 2 || reloadResp.Lifecycle.ReuseTiming.TotalCount != 6 {
+		t.Fatalf("expected persisted L1Demotion and ReuseTiming to reload cleanly, got l1=%+v reuse=%+v",
+			reloadResp.Lifecycle.L1Demotion, reloadResp.Lifecycle.ReuseTiming)
+	}
+
+	// Verify JSONL ledger carries l1_post_commit_hits & reuse_gap_secs and leaks zero URLs
+	logBytes, err := os.ReadFile(filepath.Join(stateDir, "cache_events.jsonl"))
+	if err != nil {
+		t.Fatalf("read cache_events.jsonl: %v", err)
+	}
+	logStr := string(logBytes)
+	if !strings.Contains(logStr, `"l1_post_commit_hits":1`) {
+		t.Fatalf("expected l1_post_commit_hits in JSONL demote events: %s", logStr)
+	}
+	if !strings.Contains(logStr, `"reuse_gap_secs":1200`) {
+		t.Fatalf("expected reuse_gap_secs:1200 in JSONL playback_end event: %s", logStr)
+	}
+	if strings.Contains(logStr, "pSecret") || strings.Contains(logStr, "xc-secret.example") {
+		t.Fatalf("secret URL leaked into cache_events.jsonl")
+	}
+
+	// Verify reloading an older snapshot missing L1Demotion/ReuseTiming maps doesn't panic
+	legacyDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(legacyDir, "cache_analytics.json"), []byte(`{"schema_version":1,"tracking_since":"2026-12-01T00:00:00Z"}`), 0644)
+	caLegacy := NewCacheAnalytics(legacyDir, 0)
+	defer caLegacy.Stop()
+	caLegacy.RecordHitReuse(IndexTierDisk, "live", "movie", 1024, 120)
+	caLegacy.RecordDemotion(CacheIndexEntry{Key: "k.mkv", Size: 1024, OriginSource: "live", MediaType: "movie"}, IndexTierDisk, IndexTierS3, "hybrid_demote")
+	legResp := caLegacy.BuildAnalyticsResponse(nil, "all")
+	if legResp.Lifecycle.ReuseTiming.TotalCount != 1 || legResp.Lifecycle.L1Demotion.WithoutHit.Count != 1 {
+		t.Fatalf("unexpected legacy snapshot behavior: %+v", legResp.Lifecycle)
 	}
 }

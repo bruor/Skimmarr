@@ -95,6 +95,35 @@ type PrehydrationROISummary struct {
 	WatchedRatePct        float64 `json:"watched_rate_pct"`
 }
 
+// L1DemotionCohort summarizes demoted L1 items that served >=1 L1 hit vs 0 hits (pass-through waste).
+type L1DemotionCohort struct {
+	WithHit    CountBytesBucket `json:"with_hit"`
+	WithoutHit CountBytesBucket `json:"without_hit"`
+	HitRatePct float64          `json:"hit_rate_pct"`
+}
+
+// L1DemotionSummary tracks L1 -> L2 demotion usefulness globally and by operational cohort.
+type L1DemotionSummary struct {
+	WithHit      CountBytesBucket            `json:"with_hit"`
+	WithoutHit   CountBytesBucket            `json:"without_hit"`
+	HitRatePct   float64                     `json:"hit_rate_pct"`
+	ByOrigin     map[string]L1DemotionCohort `json:"by_origin"`
+	ByMediaType  map[string]L1DemotionCohort `json:"by_media_type"`
+	BySizeBucket map[string]L1DemotionCohort `json:"by_size_bucket"`
+}
+
+// ReuseTimingSummary tracks elapsed time between prior access/commit and subsequent cache hits.
+type ReuseTimingSummary struct {
+	TotalCount  int64                               `json:"total_count"`
+	TotalBytes  int64                               `json:"total_bytes"`
+	Within1hPct float64                             `json:"within_1h_pct"`
+	Within6hPct float64                             `json:"within_6h_pct"`
+	Buckets     map[string]CountBytesBucket         `json:"buckets"`
+	ByTier      map[string]map[string]CountBytesBucket `json:"by_tier"`
+	ByOrigin    map[string]map[string]CountBytesBucket `json:"by_origin"`
+	ByMediaType map[string]map[string]CountBytesBucket `json:"by_media_type"`
+}
+
 // GhostEntry remembers a genuinely evicted item to detect future re-misses.
 // Never contains raw upstream URLs or credentials.
 type GhostEntry struct {
@@ -183,6 +212,8 @@ type cacheAnalyticsPersistedState struct {
 	EvictedByMediaType map[string]CountBytesBucket `json:"evicted_by_media_type"`
 	EvictedBySize      map[string]CountBytesBucket `json:"evicted_by_size_bucket"`
 	EvictedByEra       map[string]CountBytesBucket `json:"evicted_by_release_era"`
+	L1Demotion         L1DemotionSummary           `json:"l1_demotion"`
+	ReuseTiming        ReuseTimingSummary          `json:"reuse_timing"`
 	Remiss             remissPersistedState        `json:"remiss"`
 	Ghost              map[string]*GhostEntry      `json:"ghost"`
 	RecentEvictions    []AnalyticsEvictionRecord   `json:"recent_evictions,omitempty"`
@@ -213,6 +244,8 @@ type CacheEvent struct {
 	AirDate          string  `json:"air_date,omitempty"`
 	CatalogAddedAt   int64   `json:"catalog_added_at,omitempty"`
 	AccessCount      int64   `json:"access_count,omitempty"`
+	L1PostCommitHits int64   `json:"l1_post_commit_hits,omitempty"`
+	ReuseGapSecs     int64   `json:"reuse_gap_secs,omitempty"`
 	DistinctViewers  int     `json:"distinct_viewers,omitempty"`
 	MaxCompletionPct float64 `json:"max_completion_pct,omitempty"`
 	AgeSecs          int64   `json:"age_secs,omitempty"`
@@ -357,6 +390,8 @@ type CacheAnalyticsResponse struct {
 		EvictedByMediaType map[string]CountBytesBucket `json:"evicted_by_media_type"`
 		EvictedBySize      map[string]CountBytesBucket `json:"evicted_by_size_bucket"`
 		EvictedByEra       map[string]CountBytesBucket `json:"evicted_by_release_era"`
+		L1Demotion         L1DemotionSummary           `json:"l1_demotion"`
+		ReuseTiming        ReuseTimingSummary          `json:"reuse_timing"`
 	} `json:"lifecycle"`
 	Remiss          RemissSnapshot            `json:"remiss"`
 	RecentEvictions []AnalyticsEvictionRecord `json:"recent_evictions"`
@@ -496,6 +531,17 @@ func newFreshAnalyticsState(now time.Time) cacheAnalyticsPersistedState {
 		EvictedByMediaType: make(map[string]CountBytesBucket),
 		EvictedBySize:      make(map[string]CountBytesBucket),
 		EvictedByEra:       make(map[string]CountBytesBucket),
+		L1Demotion: L1DemotionSummary{
+			ByOrigin:     make(map[string]L1DemotionCohort),
+			ByMediaType:  make(map[string]L1DemotionCohort),
+			BySizeBucket: make(map[string]L1DemotionCohort),
+		},
+		ReuseTiming: ReuseTimingSummary{
+			Buckets:     make(map[string]CountBytesBucket),
+			ByTier:      make(map[string]map[string]CountBytesBucket),
+			ByOrigin:    make(map[string]map[string]CountBytesBucket),
+			ByMediaType: make(map[string]map[string]CountBytesBucket),
+		},
 		Remiss: remissPersistedState{
 			ByTier:      make(map[string]CountBytesBucket),
 			ByReason:    make(map[string]CountBytesBucket),
@@ -532,6 +578,27 @@ func (ca *CacheAnalytics) ensureMapsLocked(now time.Time) {
 	}
 	if ca.state.EvictedByEra == nil {
 		ca.state.EvictedByEra = make(map[string]CountBytesBucket)
+	}
+	if ca.state.L1Demotion.ByOrigin == nil {
+		ca.state.L1Demotion.ByOrigin = make(map[string]L1DemotionCohort)
+	}
+	if ca.state.L1Demotion.ByMediaType == nil {
+		ca.state.L1Demotion.ByMediaType = make(map[string]L1DemotionCohort)
+	}
+	if ca.state.L1Demotion.BySizeBucket == nil {
+		ca.state.L1Demotion.BySizeBucket = make(map[string]L1DemotionCohort)
+	}
+	if ca.state.ReuseTiming.Buckets == nil {
+		ca.state.ReuseTiming.Buckets = make(map[string]CountBytesBucket)
+	}
+	if ca.state.ReuseTiming.ByTier == nil {
+		ca.state.ReuseTiming.ByTier = make(map[string]map[string]CountBytesBucket)
+	}
+	if ca.state.ReuseTiming.ByOrigin == nil {
+		ca.state.ReuseTiming.ByOrigin = make(map[string]map[string]CountBytesBucket)
+	}
+	if ca.state.ReuseTiming.ByMediaType == nil {
+		ca.state.ReuseTiming.ByMediaType = make(map[string]map[string]CountBytesBucket)
 	}
 	if ca.state.Remiss.ByTier == nil {
 		ca.state.Remiss.ByTier = make(map[string]CountBytesBucket)
@@ -892,6 +959,44 @@ func AgeHoursBucket(ageHours float64) string {
 	}
 }
 
+// ReuseGapBucket groups elapsed seconds before a subsequent cache hit into operational windows.
+func ReuseGapBucket(gapSecs int64) string {
+	switch {
+	case gapSecs < 3600:
+		return "<1h"
+	case gapSecs < 6*3600:
+		return "1-6h"
+	case gapSecs < 24*3600:
+		return "6-24h"
+	case gapSecs < 72*3600:
+		return "1-3d"
+	default:
+		return ">3d"
+	}
+}
+
+func normalizeOriginBucket(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "live":
+		return "live"
+	case "prehydrate":
+		return "prehydrate"
+	default:
+		return "unknown"
+	}
+}
+
+func normalizeReuseTierBucket(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case IndexTierDisk:
+		return IndexTierDisk
+	case IndexTierS3:
+		return IndexTierS3
+	default:
+		return "unknown"
+	}
+}
+
 func addCountBytes(m map[string]CountBytesBucket, key string, bytes int64) {
 	if key == "" {
 		key = "unknown"
@@ -902,10 +1007,104 @@ func addCountBytes(m map[string]CountBytesBucket, key string, bytes int64) {
 	m[key] = b
 }
 
+func addNestedCountBytes(m map[string]map[string]CountBytesBucket, outerKey, innerKey string, bytes int64) {
+	if outerKey == "" {
+		outerKey = "unknown"
+	}
+	sub := m[outerKey]
+	if sub == nil {
+		sub = make(map[string]CountBytesBucket)
+		m[outerKey] = sub
+	}
+	addCountBytes(sub, innerKey, bytes)
+}
+
+func updateL1DemotionCounts(withHit, withoutHit *CountBytesBucket, hitRatePct *float64, hasHit bool, size int64) {
+	if hasHit {
+		withHit.Count++
+		withHit.Bytes += size
+	} else {
+		withoutHit.Count++
+		withoutHit.Bytes += size
+	}
+	total := withHit.Count + withoutHit.Count
+	if total > 0 {
+		*hitRatePct = (float64(withHit.Count) / float64(total)) * 100
+	}
+}
+
+func updateL1DemotionCohort(c *L1DemotionCohort, hasHit bool, size int64) {
+	updateL1DemotionCounts(&c.WithHit, &c.WithoutHit, &c.HitRatePct, hasHit, size)
+}
+
+func addL1DemotionCohortMap(m map[string]L1DemotionCohort, key string, hasHit bool, size int64) {
+	if key == "" {
+		key = "unknown"
+	}
+	c := m[key]
+	updateL1DemotionCohort(&c, hasHit, size)
+	m[key] = c
+}
+
 func copyCountBytesMap(src map[string]CountBytesBucket) map[string]CountBytesBucket {
 	out := make(map[string]CountBytesBucket, len(src))
 	for k, v := range src {
 		out[k] = v
+	}
+	return out
+}
+
+func copyNestedCountBytesMap(src map[string]map[string]CountBytesBucket) map[string]map[string]CountBytesBucket {
+	out := make(map[string]map[string]CountBytesBucket, len(src))
+	for k, sub := range src {
+		out[k] = copyCountBytesMap(sub)
+	}
+	return out
+}
+
+func copyL1DemotionCohortMap(src map[string]L1DemotionCohort) map[string]L1DemotionCohort {
+	out := make(map[string]L1DemotionCohort, len(src))
+	for k, v := range src {
+		total := v.WithHit.Count + v.WithoutHit.Count
+		if total > 0 {
+			v.HitRatePct = (float64(v.WithHit.Count) / float64(total)) * 100
+		} else {
+			v.HitRatePct = 0
+		}
+		out[k] = v
+	}
+	return out
+}
+
+func copyL1DemotionSummary(src L1DemotionSummary) L1DemotionSummary {
+	out := L1DemotionSummary{
+		WithHit:      src.WithHit,
+		WithoutHit:   src.WithoutHit,
+		ByOrigin:     copyL1DemotionCohortMap(src.ByOrigin),
+		ByMediaType:  copyL1DemotionCohortMap(src.ByMediaType),
+		BySizeBucket: copyL1DemotionCohortMap(src.BySizeBucket),
+	}
+	total := out.WithHit.Count + out.WithoutHit.Count
+	if total > 0 {
+		out.HitRatePct = (float64(out.WithHit.Count) / float64(total)) * 100
+	}
+	return out
+}
+
+func copyReuseTimingSummary(src ReuseTimingSummary) ReuseTimingSummary {
+	out := ReuseTimingSummary{
+		TotalCount:  src.TotalCount,
+		TotalBytes:  src.TotalBytes,
+		Buckets:     copyCountBytesMap(src.Buckets),
+		ByTier:      copyNestedCountBytesMap(src.ByTier),
+		ByOrigin:    copyNestedCountBytesMap(src.ByOrigin),
+		ByMediaType: copyNestedCountBytesMap(src.ByMediaType),
+	}
+	if out.TotalCount > 0 {
+		h1 := out.Buckets["<1h"].Count
+		h6 := h1 + out.Buckets["1-6h"].Count
+		out.Within1hPct = (float64(h1) / float64(out.TotalCount)) * 100
+		out.Within6hPct = (float64(h6) / float64(out.TotalCount)) * 100
 	}
 	return out
 }
@@ -1009,16 +1208,51 @@ func (ca *CacheAnalytics) RecordAbandon(key, originSource string, downloadedByte
 	})
 }
 
+// RecordHitReuse records the elapsed time since prior access/commit on a cache hit.
+func (ca *CacheAnalytics) RecordHitReuse(tier, originSource, mediaType string, size, gapSecs int64) {
+	if ca == nil || gapSecs < 0 {
+		return
+	}
+	now := ca.nowFn().UTC()
+	tierKey := normalizeReuseTierBucket(tier)
+	originKey := normalizeOriginBucket(originSource)
+	mtKey := MediaTypeBucket(mediaType)
+	bkt := ReuseGapBucket(gapSecs)
+	if size < 0 {
+		size = 0
+	}
+
+	ca.mu.Lock()
+	ca.ensureMapsLocked(now)
+	ca.state.ReuseTiming.TotalCount++
+	ca.state.ReuseTiming.TotalBytes += size
+	addCountBytes(ca.state.ReuseTiming.Buckets, bkt, size)
+	addNestedCountBytes(ca.state.ReuseTiming.ByTier, tierKey, bkt, size)
+	addNestedCountBytes(ca.state.ReuseTiming.ByOrigin, originKey, bkt, size)
+	addNestedCountBytes(ca.state.ReuseTiming.ByMediaType, mtKey, bkt, size)
+	ca.dirty = true
+	ca.mu.Unlock()
+}
+
 // RecordPlaybackEnd logs a completed or idle-expired graduated playback session to the JSONL trace.
 func (ca *CacheAnalytics) RecordPlaybackEnd(key, tier string, size, servedBytes int64, completionPct float64, vodMeta VODMetadata, isHit bool) {
+	ca.RecordPlaybackEndWithReuse(key, tier, size, servedBytes, completionPct, vodMeta, isHit, 0)
+}
+
+// RecordPlaybackEndWithReuse logs a graduated playback end event with optional positive hit reuse gap.
+func (ca *CacheAnalytics) RecordPlaybackEndWithReuse(key, tier string, size, servedBytes int64, completionPct float64, vodMeta VODMetadata, isHit bool, reuseGapSecs int64) {
 	if ca == nil || key == "" {
 		return
 	}
 	now := ca.nowFn().UTC()
 	mt, title, seriesID, quality, year, season, episode, durSecs := cloneEventMetadata(vodMeta)
 	reason := "miss"
+	var evReuseSecs int64
 	if isHit {
 		reason = "hit"
+		if reuseGapSecs > 0 {
+			evReuseSecs = reuseGapSecs
+		}
 	}
 	ca.emitEvent(CacheEvent{
 		TS:               now.Unix(),
@@ -1039,10 +1273,11 @@ func (ca *CacheAnalytics) RecordPlaybackEnd(key, tier string, size, servedBytes 
 		AirDate:          strings.TrimSpace(vodMeta.AirDate),
 		CatalogAddedAt:   vodMeta.CatalogAddedAt,
 		MaxCompletionPct: completionPct,
+		ReuseGapSecs:     evReuseSecs,
 	})
 }
 
-// RecordDemotion records L1 -> L2 tier cycling (does NOT populate Ghost Cache).
+// RecordDemotion records L1 -> L2 tier cycling (does NOT populate Ghost Cache) and tracks L1 pass-through waste.
 func (ca *CacheAnalytics) RecordDemotion(entry CacheIndexEntry, fromTier, toTier, reason string) {
 	if ca == nil || entry.Key == "" {
 		return
@@ -1051,9 +1286,23 @@ func (ca *CacheAnalytics) RecordDemotion(entry CacheIndexEntry, fromTier, toTier
 	mt := MediaTypeBucket(entry.MediaType)
 
 	ca.mu.Lock()
+	ca.ensureMapsLocked(now)
 	day := ca.ensureDayLocked(now)
 	ca.state.Lifetime.Demotions++
 	day.Demotions++
+	if strings.EqualFold(fromTier, IndexTierDisk) {
+		origin := normalizeOriginBucket(entry.OriginSource)
+		sizeBkt := SizeBucket(entry.Size)
+		sz := entry.Size
+		if sz < 0 {
+			sz = 0
+		}
+		hasL1Hit := entry.L1PostCommitHits > 0 || (origin == "prehydrate" && entry.AccessCount > 0) || (origin == "live" && entry.AccessCount >= 2)
+		updateL1DemotionCounts(&ca.state.L1Demotion.WithHit, &ca.state.L1Demotion.WithoutHit, &ca.state.L1Demotion.HitRatePct, hasL1Hit, sz)
+		addL1DemotionCohortMap(ca.state.L1Demotion.ByOrigin, origin, hasL1Hit, sz)
+		addL1DemotionCohortMap(ca.state.L1Demotion.ByMediaType, mt, hasL1Hit, sz)
+		addL1DemotionCohortMap(ca.state.L1Demotion.BySizeBucket, sizeBkt, hasL1Hit, sz)
+	}
 	ca.dirty = true
 	ca.mu.Unlock()
 
@@ -1077,6 +1326,7 @@ func (ca *CacheAnalytics) RecordDemotion(entry CacheIndexEntry, fromTier, toTier
 		AirDate:          strings.TrimSpace(entry.AirDate),
 		CatalogAddedAt:   entry.CatalogAddedAt,
 		AccessCount:      entry.AccessCount,
+		L1PostCommitHits: entry.L1PostCommitHits,
 		DistinctViewers:  len(entry.DistinctViewers),
 		MaxCompletionPct: entry.MaxCompletionPct,
 	})
@@ -1704,6 +1954,8 @@ func (ca *CacheAnalytics) BuildAnalyticsResponse(idx *CacheIndex, tierFilter str
 	resp.Lifecycle.EvictedByMediaType = copyCountBytesMap(ca.state.EvictedByMediaType)
 	resp.Lifecycle.EvictedBySize = copyCountBytesMap(ca.state.EvictedBySize)
 	resp.Lifecycle.EvictedByEra = copyCountBytesMap(ca.state.EvictedByEra)
+	resp.Lifecycle.L1Demotion = copyL1DemotionSummary(ca.state.L1Demotion)
+	resp.Lifecycle.ReuseTiming = copyReuseTimingSummary(ca.state.ReuseTiming)
 
 	nowUnix := now.Unix()
 	cut24h := nowUnix - int64(24*time.Hour/time.Second)

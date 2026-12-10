@@ -67,6 +67,8 @@ type ClientSession struct {
 	TailMetaOffset   int64                       `json:"-"`
 	IdleSince        time.Time                   `json:"-"`
 	PlaybackRecorded bool                        `json:"-"`
+	HasReuseGap      bool                        `json:"-"`
+	ReuseGapSecs     int64                       `json:"-"`
 	BytesServed      int64                       `json:"-"`
 	Conns            map[string]*SessionConnInfo `json:"-"`
 }
@@ -1785,6 +1787,8 @@ type playbackEndEvent struct {
 	servedBytes   int64
 	completionPct float64
 	isHit         bool
+	hasReuseGap   bool
+	reuseGapSecs  int64
 }
 
 type expiredSessionRecord struct {
@@ -1831,7 +1835,11 @@ func recordPlaybackEndEvent(pe *playbackEndEvent) {
 		idx.RecordPlaybackCompletion(pe.key, pe.completionPct)
 	}
 	if ca := getCacheAnalytics(); ca != nil {
-		ca.RecordPlaybackEnd(pe.key, pe.tier, pe.size, pe.servedBytes, pe.completionPct, metaHint, pe.isHit)
+		reuseSecs := int64(0)
+		if pe.hasReuseGap && pe.reuseGapSecs > 0 {
+			reuseSecs = pe.reuseGapSecs
+		}
+		ca.RecordPlaybackEndWithReuse(pe.key, pe.tier, pe.size, pe.servedBytes, pe.completionPct, metaHint, pe.isHit, reuseSecs)
 	}
 }
 
@@ -1875,6 +1883,8 @@ func (r *CacheRegistry) sweepExpiredSessionsLocked(now time.Time) []expiredSessi
 						servedBytes:   session.BytesServed,
 						completionPct: computeSessionCompletionPct(session, completed),
 						isHit:         session.InCache,
+						hasReuseGap:   session.HasReuseGap,
+						reuseGapSecs:  session.ReuseGapSecs,
 					},
 				}
 				expired = append(expired, rec)
@@ -1912,6 +1922,7 @@ func (r *CacheRegistry) SweepExpiredSessions() {
 }
 
 type graduatedPlaybackEvent struct {
+	sessionID  string
 	key        string
 	url        string
 	size       int64
@@ -1950,8 +1961,21 @@ func (r *CacheRegistry) recordGraduatedPlayback(ev *graduatedPlaybackEvent) {
 	}
 
 	if idx := getGlobalCacheIndex(); idx != nil {
-		recorded, _ := idx.RecordPlaybackSession(ev.key, ev.url, ev.size, ev.tier, ev.viewerHash, metaHint, ev.isHit)
-		if recorded {
+		res := idx.RecordPlaybackSessionDetailed(ev.key, ev.url, ev.size, ev.tier, ev.viewerHash, metaHint, ev.isHit)
+		if res.Recorded {
+			if ev.isHit && res.ReuseGapSecs >= 0 {
+				if ca := getCacheAnalytics(); ca != nil {
+					ca.RecordHitReuse(res.ResolvedTier, res.OriginSource, res.MediaType, res.Size, res.ReuseGapSecs)
+				}
+				if r != nil && ev.sessionID != "" {
+					r.Lock.Lock()
+					if sess, ok := r.Sessions[ev.sessionID]; ok && sess != nil {
+						sess.HasReuseGap = true
+						sess.ReuseGapSecs = res.ReuseGapSecs
+					}
+					r.Lock.Unlock()
+				}
+			}
 			return
 		}
 	}
@@ -2095,6 +2119,7 @@ func (r *CacheRegistry) RegisterConnection(connID string, conn *ClientConnection
 			if !matchedSession.PlaybackRecorded {
 				matchedSession.PlaybackRecorded = true
 				gradEvent = &graduatedPlaybackEvent{
+					sessionID:  matchedSession.ID,
 					key:        matchedSession.Key,
 					url:        matchedSession.URL,
 					size:       matchedSession.TotalSize,
@@ -2158,6 +2183,7 @@ func (r *CacheRegistry) RegisterConnection(connID string, conn *ClientConnection
 		r.Sessions[connID] = newSession
 		if !isPending {
 			gradEvent = &graduatedPlaybackEvent{
+				sessionID:  newSession.ID,
 				key:        newSession.Key,
 				url:        newSession.URL,
 				size:       newSession.TotalSize,
@@ -2260,6 +2286,7 @@ func (r *CacheRegistry) MarkConnectionGraduated(connID string) {
 				if !session.PendingProbe && !session.PlaybackRecorded {
 					session.PlaybackRecorded = true
 					gradEvent = &graduatedPlaybackEvent{
+						sessionID:  session.ID,
 						key:        session.Key,
 						url:        session.URL,
 						size:       session.TotalSize,
@@ -2336,6 +2363,8 @@ func (r *CacheRegistry) UnregisterConnectionWithProbe(connID string, isProbe boo
 								servedBytes:   session.BytesServed,
 								completionPct: computeSessionCompletionPct(session, isSessionCompleted(session.Offset, session.TotalSize, tailMeta)),
 								isHit:         session.InCache,
+								hasReuseGap:   session.HasReuseGap,
+								reuseGapSecs:  session.ReuseGapSecs,
 							}
 						}
 						delete(r.Sessions, sessID)
@@ -2365,6 +2394,8 @@ func (r *CacheRegistry) UnregisterConnectionWithProbe(connID string, isProbe boo
 							servedBytes:   session.BytesServed,
 							completionPct: 100,
 							isHit:         session.InCache,
+							hasReuseGap:   session.HasReuseGap,
+							reuseGapSecs:  session.ReuseGapSecs,
 						}
 					}
 					delete(r.Sessions, sessID)
