@@ -410,6 +410,7 @@ func TestCancelHydrationRequiresForceWhenClientsActiveAndDisconnectsCleanly(t *t
 
 	coordCtx, coordCancel := context.WithCancel(context.Background())
 	state := NewFileCacheState(key, "http://origin.example.com/"+key, filepath.Join(GlobalConfig.CacheDir, key), partPath, partPath+".json", "video/x-matroska", "", "", 1024)
+	_ = os.WriteFile(state.PartPath, make([]byte, 1024), 0644)
 	state.WriterActive = true
 	state.Cancel = coordCancel
 
@@ -446,6 +447,15 @@ func TestCancelHydrationRequiresForceWhenClientsActiveAndDisconnectsCleanly(t *t
 	}
 	if err := reader.Close(); err != nil {
 		t.Fatalf("Expected reader.Close() not to error/panic after forced CancelCoordinator, got: %v", err)
+	}
+	GlobalRegistry.Lock.RLock()
+	_, stillRegistered := GlobalRegistry.Files[key]
+	GlobalRegistry.Lock.RUnlock()
+	if stillRegistered {
+		t.Fatalf("Expected forced-cancelled %s to be removed from GlobalRegistry.Files after reader.Close()", key)
+	}
+	if FileExists(state.PartPath) {
+		t.Fatalf("Expected forced-cancelled %s .part file to be deleted after reader.Close()", state.PartPath)
 	}
 
 	// 3. Prehydration (0 active clients): non-forced cancel proceeds with 200 OK.

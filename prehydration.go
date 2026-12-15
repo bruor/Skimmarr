@@ -858,10 +858,6 @@ func (pm *PrehydrationManager) AbandonStalledState(state *FileCacheState, reason
 	metaPath := state.MetaPath
 	key := state.Key
 	targetURL := state.URL
-	var abandonedBytes int64
-	if state.RangeSet != nil {
-		abandonedBytes = state.RangeSet.TotalBytes()
-	}
 	abandonOrigin := state.OriginSource
 	abandonMeta := state.MetaHint
 	gapCount := 0
@@ -872,11 +868,6 @@ func (pm *PrehydrationManager) AbandonStalledState(state *FileCacheState, reason
 
 	if gapCount > 0 {
 		getDeadZoneTelemetry().RecordGapAbandoned(targetURL, gapCount)
-	}
-	if abandonedBytes > 0 {
-		if ca := getCacheAnalytics(); ca != nil {
-			ca.RecordAbandon(key, abandonOrigin, abandonedBytes, abandonMeta)
-		}
 	}
 
 	if cancel != nil {
@@ -892,14 +883,17 @@ func (pm *PrehydrationManager) AbandonStalledState(state *FileCacheState, reason
 		FadviseDontNeed(fileToClose.Fd(), 0, 0)
 		_ = fileToClose.Close()
 	}
-	if partPath != "" {
-		_ = os.Remove(partPath)
+	if state.cleanupDone.CompareAndSwap(false, true) {
+		state.recordAbandonOnce(abandonOrigin, state.abandonedBytes(), abandonMeta)
+		if partPath != "" {
+			_ = os.Remove(partPath)
+		}
+		if metaPath != "" {
+			_ = os.Remove(metaPath)
+		}
+		releaseAccountedCacheBytes(state)
+		triggerAsyncTargetCleanup(cmToClose, GlobalStorage, key, "[Prehydration]")
 	}
-	if metaPath != "" {
-		_ = os.Remove(metaPath)
-	}
-	releaseAccountedCacheBytes(state)
-	triggerAsyncTargetCleanup(cmToClose, GlobalStorage, key, "[Prehydration]")
 
 	if GlobalRegistry != nil {
 		GlobalRegistry.Lock.Lock()

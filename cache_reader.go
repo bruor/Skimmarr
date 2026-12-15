@@ -415,9 +415,10 @@ func (r *CacheReader) Close() error {
 		minThreshold = GlobalConfig.GetMinReadThresholdBytes()
 	}
 	totalRead := atomic.LoadInt64(&r.totalBytesRead)
+	isCancelled := r.state.UpstreamStatus == "Cancelled"
 	isPrehydrating := r.state.IsPrehydrating || r.state.IsYielding
 	isDiskMat := r.state.DiskMaterialized || FileExists(r.state.PartPath)
-	isProbe := !isCompleted && !isDiskMat && !r.graduated.Load() && totalRead < minThreshold
+	isProbe := !isCompleted && !isDiskMat && !r.graduated.Load() && totalRead < minThreshold && !isCancelled
 
 	tier := r.state.targetTierLocked()
 	cm := r.state.ChunkManager
@@ -425,9 +426,12 @@ func (r *CacheReader) Close() error {
 	preserveGappedGrace := r.state.Gaps != nil && r.state.Gaps.HasAny() && HasHealthyPersistentTier(GlobalConfig, GlobalStorage) && GlobalConfig != nil && GlobalConfig.GetLiveSessionGrace() > 0 && GlobalPrehydrationManager != nil
 	alreadyCommitted := (cm != nil && cm.IsRecomposed()) || (tier == TierDisk && r.state.Path != "" && FileExists(r.state.Path))
 	pendingRecomposeExit := tier == TierS3 && remainingClients == 0 && isCompleted && !r.state.WriterActive && !r.state.IsCommitting && !alreadyCommitted && r.state.UpstreamStatus == "Pending Recompose" && !IsS3Healthy()
-	shouldFinalize := tier != TierTmp && remainingClients == 0 && isCompleted && !r.state.WriterActive && !r.state.IsCommitting && !alreadyCommitted && !pendingRecomposeExit
+	shouldFinalize := tier != TierTmp && remainingClients == 0 && isCompleted && !r.state.WriterActive && !r.state.IsCommitting && !alreadyCommitted && !pendingRecomposeExit && !isCancelled
 	shouldCleanUpTmp := tier == TierTmp && remainingClients == 0 && !isProbe && !r.state.IsCommitting
-	shouldCleanUpIncomplete := tier != TierTmp && remainingClients == 0 && !isCompleted && !r.state.WriterActive && !r.state.IsCommitting && !isPrehydrating && !liveHoldActive && !preserveGappedGrace && (!HasHealthyPersistentTier(GlobalConfig, GlobalStorage) || (GlobalConfig != nil && GlobalConfig.GetEvictYieldedParts()))
+	shouldCleanUpIncomplete := tier != TierTmp && remainingClients == 0 && !r.state.WriterActive && !r.state.IsCommitting &&
+		((isCancelled && !alreadyCommitted) || (!isCompleted && !isPrehydrating && !liveHoldActive && !preserveGappedGrace && (!HasHealthyPersistentTier(GlobalConfig, GlobalStorage) || (GlobalConfig != nil && GlobalConfig.GetEvictYieldedParts()))))
+	abandonOrigin := r.state.OriginSource
+	abandonMeta := r.state.MetaHint
 
 	if shouldFinalize {
 		r.state.IsCommitting = true
@@ -437,6 +441,7 @@ func (r *CacheReader) Close() error {
 	var fileToClose *os.File
 	var pipelineToClose StorageSink
 	var cmToClose *ScratchChunkManager
+	var cleanupCM *ScratchChunkManager
 	var cancelFunc context.CancelFunc
 
 	if isProbe && remainingClients == 0 {
@@ -467,6 +472,11 @@ func (r *CacheReader) Close() error {
 			r.state.Pipeline = nil
 			cmToClose = r.state.ChunkManager
 			r.state.ChunkManager = nil
+			cleanupCM = cmToClose
+			if cleanupCM == nil && r.state.cancelledChunkManager != nil {
+				cleanupCM = r.state.cancelledChunkManager
+				r.state.cancelledChunkManager = nil
+			}
 		}
 	} else if pendingRecomposeExit || (remainingClients == 0 && !r.state.WriterActive && !shouldFinalize && shouldCleanUpIncomplete) {
 		fileToClose = r.state.File
@@ -475,6 +485,11 @@ func (r *CacheReader) Close() error {
 		r.state.Pipeline = nil
 		cmToClose = r.state.ChunkManager
 		r.state.ChunkManager = nil
+		cleanupCM = cmToClose
+		if cleanupCM == nil && r.state.cancelledChunkManager != nil {
+			cleanupCM = r.state.cancelledChunkManager
+			r.state.cancelledChunkManager = nil
+		}
 	}
 	r.state.Lock.Unlock()
 
@@ -517,22 +532,27 @@ func (r *CacheReader) Close() error {
 				FadviseDontNeed(fileToClose.Fd(), 0, 0)
 				_ = fileToClose.Close()
 			}
-			_ = os.Remove(r.state.PartPath)
-			if r.state.MetaPath != "" {
-				_ = os.Remove(r.state.MetaPath)
-			}
-			releaseAccountedCacheBytes(r.state)
-			if GlobalRegistry != nil {
-				GlobalRegistry.Lock.Lock()
-				if existingState, exists := GlobalRegistry.Files[r.state.Key]; exists && existingState == r.state {
-					delete(GlobalRegistry.Files, r.state.Key)
+			if r.state.cleanupDone.CompareAndSwap(false, true) {
+				if isCancelled && !alreadyCommitted {
+					r.state.recordAbandonOnce(abandonOrigin, r.state.abandonedBytes(), abandonMeta)
 				}
-				GlobalRegistry.Lock.Unlock()
+				_ = os.Remove(r.state.PartPath)
+				if r.state.MetaPath != "" {
+					_ = os.Remove(r.state.MetaPath)
+				}
+				releaseAccountedCacheBytes(r.state)
+				if GlobalRegistry != nil {
+					GlobalRegistry.Lock.Lock()
+					if existingState, exists := GlobalRegistry.Files[r.state.Key]; exists && existingState == r.state {
+						delete(GlobalRegistry.Files, r.state.Key)
+					}
+					GlobalRegistry.Lock.Unlock()
+				}
+				if GlobalLogBroker != nil {
+					go GlobalLogBroker.BroadcastStateUpdate()
+				}
+				log.Printf("[Reader] Cleaned up ephemeral TierTmp stream on last client exit: %s", r.state.Key)
 			}
-			if GlobalLogBroker != nil {
-				go GlobalLogBroker.BroadcastStateUpdate()
-			}
-			log.Printf("[Reader] Cleaned up ephemeral TierTmp stream on last client exit: %s", r.state.Key)
 		}
 	} else {
 		if pipelineToClose != nil {
@@ -546,18 +566,32 @@ func (r *CacheReader) Close() error {
 			_ = fileToClose.Close()
 		}
 		if shouldCleanUpIncomplete {
-			_ = os.Remove(r.state.PartPath)
-			if r.state.MetaPath != "" {
-				_ = os.Remove(r.state.MetaPath)
+			canClean := true
+			if GlobalRegistry != nil {
+				GlobalRegistry.Lock.Lock()
+				if existingState, exists := GlobalRegistry.Files[r.state.Key]; exists {
+					if existingState == r.state || existingState == nil {
+						delete(GlobalRegistry.Files, r.state.Key)
+					} else {
+						canClean = false
+					}
+				}
+				GlobalRegistry.Lock.Unlock()
 			}
-			releaseAccountedCacheBytes(r.state)
-			triggerAsyncTargetCleanup(cmToClose, GlobalStorage, r.state.Key, "[Reader]")
-			GlobalRegistry.Lock.Lock()
-			if existingState, exists := GlobalRegistry.Files[r.state.Key]; exists && existingState == r.state {
-				delete(GlobalRegistry.Files, r.state.Key)
+			if canClean && r.state.cleanupDone.CompareAndSwap(false, true) {
+				if !alreadyCommitted {
+					r.state.recordAbandonOnce(abandonOrigin, r.state.abandonedBytes(), abandonMeta)
+				}
+				_ = os.Remove(r.state.PartPath)
+				if r.state.MetaPath != "" {
+					_ = os.Remove(r.state.MetaPath)
+				}
+				releaseAccountedCacheBytes(r.state)
+				if cleanupCM == nil || !cleanupCM.IsRecomposed() {
+					triggerAsyncTargetCleanup(cleanupCM, GlobalStorage, r.state.Key, "[Reader]")
+				}
+				log.Printf("[Reader] Removed incomplete cache file on last client exit: %s", r.state.Key)
 			}
-			GlobalRegistry.Lock.Unlock()
-			log.Printf("[Reader] Removed incomplete cache file on last client exit: %s", r.state.Key)
 		} else if pendingRecomposeExit {
 			GlobalRegistry.Lock.Lock()
 			if existingState, exists := GlobalRegistry.Files[r.state.Key]; exists && existingState == r.state {

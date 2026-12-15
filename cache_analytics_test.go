@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -623,5 +626,338 @@ func TestCacheAnalytics_L1DemotionUsefulnessAndReuseTiming(t *testing.T) {
 	legResp := caLegacy.BuildAnalyticsResponse(nil, "all")
 	if legResp.Lifecycle.ReuseTiming.TotalCount != 1 || legResp.Lifecycle.L1Demotion.WithoutHit.Count != 1 {
 		t.Fatalf("unexpected legacy snapshot behavior: %+v", legResp.Lifecycle)
+	}
+}
+
+func saveAndRestoreExtraCancelGlobals(t *testing.T) {
+	t.Helper()
+	oldPM := GlobalPrehydrationManager
+	oldBroker := GlobalLogBroker
+	oldHealth := getGlobalStorageHealth()
+	t.Cleanup(func() {
+		if cur := getGlobalStorageHealth(); cur != nil && cur != oldHealth {
+			cur.Stop()
+		}
+		setGlobalStorageHealth(oldHealth)
+		GlobalPrehydrationManager = oldPM
+		GlobalLogBroker = oldBroker
+	})
+}
+
+func TestCancelCoordinator_RecordsAbandonAndLogsS3ChunkCleanup(t *testing.T) {
+	saveAndRestoreAnalyticsGlobals(t)
+	saveAndRestoreExtraCancelGlobals(t)
+
+	const bucket = "cancel-abandon-bucket"
+	mockS3 := NewMockS3Server(bucket)
+	defer mockS3.Close()
+
+	const chunkSize = int64(8 * 1024)
+	backend, err := NewS3StorageBackend(S3Config{
+		Endpoint:     mockS3.URL(),
+		Bucket:       bucket,
+		Region:       "us-east-1",
+		AccessKey:    "test-access",
+		SecretKey:    "test-secret",
+		UsePathStyle: true,
+		DisableSSL:   true,
+		ChunkSize:    chunkSize,
+	})
+	if err != nil {
+		t.Fatalf("NewS3StorageBackend error: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	cacheDir := filepath.Join(tmpDir, "cache")
+	scratchDir := filepath.Join(tmpDir, "tmp")
+	stateDir := filepath.Join(tmpDir, "state")
+	_ = os.MkdirAll(cacheDir, 0755)
+	_ = os.MkdirAll(scratchDir, 0755)
+	_ = os.MkdirAll(stateDir, 0755)
+
+	GlobalConfig = &Config{
+		StorageBackend: "s3",
+		CacheDir:       cacheDir,
+		TmpDir:         scratchDir,
+		StateDir:       stateDir,
+	}
+	GlobalStorage = backend
+	GlobalPrehydrationManager = nil
+	GlobalLogBroker = nil
+	setGlobalStorageHealth(nil)
+	InitRegistry()
+
+	now := time.Date(2026, 12, 15, 14, 0, 0, 0, time.UTC)
+	ca := newCacheAnalyticsWithClock(stateDir, 1024*1024, func() time.Time { return now })
+	setGlobalCacheAnalytics(ca)
+	defer ca.Stop()
+
+	var logBuf safeBuffer
+	origLogOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origLogOut)
+
+	ctx := context.Background()
+	key := "cancel_movie.mkv"
+	chunkPayload := bytes.Repeat([]byte("M"), int(chunkSize))
+	if err := backend.UploadChunk(ctx, key, 0, bytes.NewReader(chunkPayload), chunkSize); err != nil {
+		t.Fatalf("UploadChunk 0: %v", err)
+	}
+	if err := backend.UploadChunk(ctx, key, 1, bytes.NewReader(chunkPayload), chunkSize); err != nil {
+		t.Fatalf("UploadChunk 1: %v", err)
+	}
+
+	partPath := filepath.Join(scratchDir, key+".part")
+	metaPath := partPath + ".json"
+	_ = os.WriteFile(partPath, chunkPayload, 0644)
+	_ = os.WriteFile(metaPath, []byte("{}"), 0644)
+
+	state := NewFileCacheState(key, "http://origin.example.com/"+key, filepath.Join(cacheDir, key), partPath, metaPath, "video/x-matroska", "", "", chunkSize*4)
+	state.TargetTier = TierS3
+	state.OriginSource = "live"
+	state.MetaHint = VODMetadata{Title: "Cancel Movie", MediaType: "movie"}
+	state.ChunkManager = NewScratchChunkManager(state, backend, chunkSize)
+	// Simulate partial RangeSet (1 chunk) while TotalBytesDownloaded tracks full upstream bytes (e.g. ring-punched).
+	state.RangeSet.Add(0, chunkSize)
+	const expectedDownloaded = chunkSize * 3
+	atomic.StoreInt64(&state.TotalBytesDownloaded, expectedDownloaded)
+
+	GlobalRegistry.Lock.Lock()
+	GlobalRegistry.Files[key] = state
+	GlobalRegistry.Lock.Unlock()
+
+	CancelCoordinator(state)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if !mockS3.HasObject(bucket, "chunks/"+key+"/chunk_00000.bin") &&
+			!mockS3.HasObject(bucket, "chunks/"+key+"/chunk_00001.bin") &&
+			strings.Contains(logBuf.String(), "[S3] Deleted 2 staged chunk(s) for "+key) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if mockS3.HasObject(bucket, "chunks/"+key+"/chunk_00000.bin") || mockS3.HasObject(bucket, "chunks/"+key+"/chunk_00001.bin") {
+		t.Fatalf("expected S3 chunks for %s to be deleted", key)
+	}
+	if !strings.Contains(logBuf.String(), "[S3] Deleted 2 staged chunk(s) for "+key) {
+		t.Fatalf("expected S3 deleted chunk count log for %s, got:\n%s", key, logBuf.String())
+	}
+	if FileExists(partPath) || FileExists(metaPath) {
+		t.Fatalf("expected local part and meta files to be deleted")
+	}
+	GlobalRegistry.Lock.RLock()
+	_, stillReg := GlobalRegistry.Files[key]
+	GlobalRegistry.Lock.RUnlock()
+	if stillReg {
+		t.Fatalf("expected %s to be removed from GlobalRegistry.Files", key)
+	}
+
+	resp := ca.BuildAnalyticsResponse(nil, "all")
+	if resp.Windows.AllTime.Abandons != 1 || resp.Windows.AllTime.UncommittedOriginBytes != expectedDownloaded {
+		t.Fatalf("expected Abandons=1 UncommittedOriginBytes=%d, got abandons=%d bytes=%d",
+			expectedDownloaded, resp.Windows.AllTime.Abandons, resp.Windows.AllTime.UncommittedOriginBytes)
+	}
+
+	// Second CancelCoordinator call must not double-record abandon.
+	CancelCoordinator(state)
+	resp2 := ca.BuildAnalyticsResponse(nil, "all")
+	if resp2.Windows.AllTime.Abandons != 1 || resp2.Windows.AllTime.UncommittedOriginBytes != expectedDownloaded {
+		t.Fatalf("expected repeated CancelCoordinator not to double-count abandon, got abandons=%d bytes=%d",
+			resp2.Windows.AllTime.Abandons, resp2.Windows.AllTime.UncommittedOriginBytes)
+	}
+
+	ca.Stop()
+	evBytes, err := os.ReadFile(filepath.Join(stateDir, "cache_events.jsonl"))
+	if err != nil {
+		t.Fatalf("read cache_events.jsonl: %v", err)
+	}
+	evLine := string(evBytes)
+	if !strings.Contains(evLine, `"type":"abandon"`) ||
+		!strings.Contains(evLine, `"key":"`+key+`"`) ||
+		!strings.Contains(evLine, `"origin":"live"`) ||
+		!strings.Contains(evLine, fmt.Sprintf(`"downloaded_bytes":%d`, expectedDownloaded)) ||
+		!strings.Contains(evLine, `"media_type":"movie"`) ||
+		!strings.Contains(evLine, `"title":"Cancel Movie"`) {
+		t.Fatalf("unexpected abandon JSONL event:\n%s", evLine)
+	}
+}
+
+func TestCancelCoordinator_SkipsAbandonWhenAlreadyRecomposed(t *testing.T) {
+	saveAndRestoreAnalyticsGlobals(t)
+	saveAndRestoreExtraCancelGlobals(t)
+
+	tmpDir := t.TempDir()
+	stateDir := filepath.Join(tmpDir, "state")
+	_ = os.MkdirAll(stateDir, 0755)
+
+	GlobalConfig = &Config{StorageBackend: "s3", TmpDir: tmpDir, StateDir: stateDir}
+	GlobalStorage = nil
+	GlobalPrehydrationManager = nil
+	GlobalLogBroker = nil
+	setGlobalStorageHealth(nil)
+	InitRegistry()
+
+	now := time.Date(2026, 12, 15, 14, 5, 0, 0, time.UTC)
+	ca := newCacheAnalyticsWithClock(stateDir, 1024*1024, func() time.Time { return now })
+	setGlobalCacheAnalytics(ca)
+	defer ca.Stop()
+
+	key := "already_recomposed.mkv"
+	partPath := filepath.Join(tmpDir, key+".part")
+	state := NewFileCacheState(key, "http://origin.example.com/"+key, filepath.Join(tmpDir, key), partPath, partPath+".json", "video/x-matroska", "", "", 16*1024)
+	state.TargetTier = TierS3
+	cm := NewScratchChunkManagerWithTarget(state, nil, 8*1024)
+	cm.mu.Lock()
+	cm.recomposed = true
+	cm.mu.Unlock()
+	state.ChunkManager = cm
+	atomic.StoreInt64(&state.TotalBytesDownloaded, 16*1024)
+
+	GlobalRegistry.Lock.Lock()
+	GlobalRegistry.Files[key] = state
+	GlobalRegistry.Lock.Unlock()
+
+	CancelCoordinator(state)
+
+	resp := ca.BuildAnalyticsResponse(nil, "all")
+	if resp.Windows.AllTime.Abandons != 0 || resp.Windows.AllTime.UncommittedOriginBytes != 0 {
+		t.Fatalf("expected 0 abandons when already recomposed, got abandons=%d bytes=%d",
+			resp.Windows.AllTime.Abandons, resp.Windows.AllTime.UncommittedOriginBytes)
+	}
+}
+
+func TestForcedCancelWithActiveClient_CleansUpS3ChunksAndRecordsAbandonOnce(t *testing.T) {
+	saveAndRestoreAnalyticsGlobals(t)
+	saveAndRestoreExtraCancelGlobals(t)
+
+	const bucket = "forced-cancel-bucket"
+	mockS3 := NewMockS3Server(bucket)
+	defer mockS3.Close()
+
+	const chunkSize = int64(8 * 1024)
+	backend, err := NewS3StorageBackend(S3Config{
+		Endpoint:     mockS3.URL(),
+		Bucket:       bucket,
+		Region:       "us-east-1",
+		AccessKey:    "test-access",
+		SecretKey:    "test-secret",
+		UsePathStyle: true,
+		DisableSSL:   true,
+		ChunkSize:    chunkSize,
+	})
+	if err != nil {
+		t.Fatalf("NewS3StorageBackend error: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	cacheDir := filepath.Join(tmpDir, "cache")
+	scratchDir := filepath.Join(tmpDir, "tmp")
+	stateDir := filepath.Join(tmpDir, "state")
+	_ = os.MkdirAll(cacheDir, 0755)
+	_ = os.MkdirAll(scratchDir, 0755)
+	_ = os.MkdirAll(stateDir, 0755)
+
+	GlobalConfig = &Config{
+		StorageBackend: "s3",
+		CacheDir:       cacheDir,
+		TmpDir:         scratchDir,
+		StateDir:       stateDir,
+	}
+	GlobalStorage = backend
+	GlobalPrehydrationManager = nil
+	GlobalLogBroker = nil
+	setGlobalStorageHealth(nil)
+	InitRegistry()
+
+	now := time.Date(2026, 12, 15, 14, 10, 0, 0, time.UTC)
+	ca := newCacheAnalyticsWithClock(stateDir, 1024*1024, func() time.Time { return now })
+	setGlobalCacheAnalytics(ca)
+	defer ca.Stop()
+
+	var logBuf safeBuffer
+	origLogOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origLogOut)
+
+	ctx := context.Background()
+	key := "forced_cancel_movie.mkv"
+	chunkPayload := bytes.Repeat([]byte("F"), int(chunkSize))
+	if err := backend.UploadChunk(ctx, key, 0, bytes.NewReader(chunkPayload), chunkSize); err != nil {
+		t.Fatalf("UploadChunk 0: %v", err)
+	}
+
+	partPath := filepath.Join(scratchDir, key+".part")
+	_ = os.WriteFile(partPath, chunkPayload, 0644)
+
+	coordCtx, coordCancel := context.WithCancel(context.Background())
+	state := NewFileCacheState(key, "http://origin.example.com/"+key, filepath.Join(cacheDir, key), partPath, partPath+".json", "video/x-matroska", "", "", chunkSize*4)
+	state.TargetTier = TierS3
+	state.WriterActive = true
+	state.Cancel = coordCancel
+	state.OriginSource = "live"
+	state.MetaHint = VODMetadata{Title: "Forced Cancel Movie", MediaType: "movie"}
+	state.ChunkManager = NewScratchChunkManager(state, backend, chunkSize)
+	state.RangeSet.Add(0, chunkSize)
+	const expectedDownloaded = chunkSize * 2
+	atomic.StoreInt64(&state.TotalBytesDownloaded, expectedDownloaded)
+
+	GlobalRegistry.Lock.Lock()
+	GlobalRegistry.Files[key] = state
+	GlobalRegistry.Lock.Unlock()
+
+	reader1 := NewCacheReader(context.Background(), state, nil)
+	reader2 := NewCacheReader(context.Background(), state, nil)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/hydration/cancel?key="+key+"&force=true", nil)
+	rr := httptest.NewRecorder()
+	handleCancelHydration(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK on forced cancel, got %d (%s)", rr.Code, rr.Body.String())
+	}
+	if coordCtx.Err() == nil {
+		t.Fatalf("expected coordinator context to be cancelled")
+	}
+
+	buf := make([]byte, 64)
+	if _, rerr := reader1.ReadAt(buf, 0); rerr == nil {
+		t.Fatalf("expected reader1.ReadAt to fail after forced cancel")
+	}
+	if err := reader1.Close(); err != nil {
+		t.Fatalf("reader1.Close error: %v", err)
+	}
+	if err := reader2.Close(); err != nil {
+		t.Fatalf("reader2.Close error: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if !mockS3.HasObject(bucket, "chunks/"+key+"/chunk_00000.bin") &&
+			strings.Contains(logBuf.String(), "[S3] Deleted 1 staged chunk(s) for "+key) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	GlobalRegistry.Lock.RLock()
+	_, stillPresent := GlobalRegistry.Files[key]
+	GlobalRegistry.Lock.RUnlock()
+	if stillPresent {
+		t.Fatalf("expected %s to be removed from GlobalRegistry.Files after forced cancel + reader closes", key)
+	}
+	if FileExists(partPath) {
+		t.Fatalf("expected local .part file %s to be deleted after forced cancel + reader closes", partPath)
+	}
+	if mockS3.HasObject(bucket, "chunks/"+key+"/chunk_00000.bin") {
+		t.Fatalf("expected staged S3 chunk for %s to be deleted after forced cancel", key)
+	}
+	if !strings.Contains(logBuf.String(), "[S3] Deleted 1 staged chunk(s) for "+key) {
+		t.Fatalf("expected S3 chunk delete count log after forced cancel, got:\n%s", logBuf.String())
+	}
+
+	resp := ca.BuildAnalyticsResponse(nil, "all")
+	if resp.Windows.AllTime.Abandons != 1 || resp.Windows.AllTime.UncommittedOriginBytes != expectedDownloaded {
+		t.Fatalf("expected single Abandon=1 UncommittedOriginBytes=%d across 2 readers, got abandons=%d bytes=%d",
+			expectedDownloaded, resp.Windows.AllTime.Abandons, resp.Windows.AllTime.UncommittedOriginBytes)
 	}
 }

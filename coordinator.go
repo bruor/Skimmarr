@@ -331,10 +331,17 @@ func CancelCoordinator(state *FileCacheState) {
 	state.Lock.Lock()
 	cancel := state.Cancel
 	state.Cancel = nil
+	prevStatus := state.UpstreamStatus
+	abandonOrigin := state.OriginSource
+	abandonMeta := state.MetaHint
+	tier := state.targetTierLocked()
+	finalPath := state.Path
 	state.UpstreamStatus = "Cancelled"
 	state.IsPrehydrating = false
 	state.IsYielding = false
 	state.IsProbe = false
+	state.LiveHoldUntil = time.Time{}
+	state.LiveHoldStartedAt = time.Time{}
 	state.coordGen++
 	clientsCount := len(state.Clients)
 	for id, ch := range state.Clients {
@@ -360,6 +367,9 @@ func CancelCoordinator(state *FileCacheState) {
 	}
 	chunkManager := state.ChunkManager
 	state.ChunkManager = nil
+	if clientsCount > 0 && chunkManager != nil && !chunkManager.IsRecomposed() {
+		state.cancelledChunkManager = chunkManager
+	}
 	state.Lock.Unlock()
 
 	if GlobalRegistry != nil {
@@ -391,23 +401,32 @@ func CancelCoordinator(state *FileCacheState) {
 		_ = fileToClose.Close()
 	}
 
+	alreadyCommitted := (chunkManager != nil && chunkManager.IsRecomposed()) ||
+		prevStatus == "Completed" ||
+		(tier == TierDisk && finalPath != "" && FileExists(finalPath))
+
 	if clientsCount == 0 {
 		GlobalRegistry.Lock.Lock()
 		existingState, exists := GlobalRegistry.Files[key]
 		if exists && (existingState == state || existingState == nil) {
 			delete(GlobalRegistry.Files, key)
 			GlobalRegistry.Lock.Unlock()
-			releaseAccountedCacheBytes(state)
-			if FileExists(partPath) {
-				_ = os.Remove(partPath)
+			if state.cleanupDone.CompareAndSwap(false, true) {
+				if !alreadyCommitted {
+					state.recordAbandonOnce(abandonOrigin, state.abandonedBytes(), abandonMeta)
+				}
+				releaseAccountedCacheBytes(state)
+				if FileExists(partPath) {
+					_ = os.Remove(partPath)
+				}
+				if metaPath != "" && FileExists(metaPath) {
+					_ = os.Remove(metaPath)
+				}
+				if chunkManager == nil || !chunkManager.IsRecomposed() {
+					triggerAsyncTargetCleanup(chunkManager, GlobalStorage, key, "[Coord]")
+				}
+				log.Printf("[Coord] Manually cancelled hydration and removed partial cache files: %s", key)
 			}
-			if metaPath != "" && FileExists(metaPath) {
-				_ = os.Remove(metaPath)
-			}
-			if chunkManager == nil || !chunkManager.IsRecomposed() {
-				triggerAsyncTargetCleanup(chunkManager, GlobalStorage, key, "[Coord]")
-			}
-			log.Printf("[Coord] Manually cancelled hydration and removed partial cache files: %s", key)
 		} else {
 			GlobalRegistry.Lock.Unlock()
 		}
@@ -602,7 +621,6 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			canSuspendToYield := !abandoned && tier != TierTmp && state.DiskMaterialized && state.UpstreamStatus != "Cancelled" && pm != nil && (GlobalConfig == nil || (GlobalConfig.GetEnableEpisodePrehydration() && !GlobalConfig.GetEvictYieldedParts()))
 			shouldSuspendToYield := isCurrentGen && !abandoned && len(state.Clients) == 0 && !liveHoldActive && !state.IsYielding && (state.IsPrehydrating || canSuspendToYield)
 			shouldCleanUpIncomplete := isCurrentGen && !abandoned && len(state.Clients) == 0 && !liveHoldActive && !state.IsYielding && (!state.IsPrehydrating || tier == TierTmp) && !shouldSuspendToYield
-			var abandonedBytes int64
 			var abandonOrigin string
 			var abandonMeta VODMetadata
 			if shouldCleanUpIncomplete {
@@ -610,9 +628,6 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 				state.File = nil
 				cmToClose = state.ChunkManager
 				state.ChunkManager = nil
-				if state.RangeSet != nil {
-					abandonedBytes = state.RangeSet.TotalBytes()
-				}
 				abandonOrigin = state.OriginSource
 				abandonMeta = state.MetaHint
 			}
@@ -644,12 +659,8 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 				}
 				GlobalRegistry.Lock.RUnlock()
 
-				if shouldDeleteReg {
-					if abandonedBytes > 0 {
-						if ca := getCacheAnalytics(); ca != nil {
-							ca.RecordAbandon(state.Key, abandonOrigin, abandonedBytes, abandonMeta)
-						}
-					}
+				if shouldDeleteReg && state.cleanupDone.CompareAndSwap(false, true) {
+					state.recordAbandonOnce(abandonOrigin, state.abandonedBytes(), abandonMeta)
 					releaseAccountedCacheBytes(state)
 					_ = os.Remove(state.PartPath)
 					if state.MetaPath != "" {

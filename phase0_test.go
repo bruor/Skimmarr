@@ -5,8 +5,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -960,5 +963,189 @@ func TestS3ReadSeekerRespectsContextCancel(t *testing.T) {
 	}
 	if _, err := rs2.ReadAt(buf, 0); !errors.Is(err, context.Canceled) {
 		t.Errorf("Expected ReadAt after cancel to return context.Canceled, got %v", err)
+	}
+}
+
+func TestS3DeleteChunksLogsCountAndDetectsPartialErrors(t *testing.T) {
+	const bucket = "chunk-delete-errors-bucket"
+	mockS3 := NewMockS3Server(bucket)
+	defer mockS3.Close()
+
+	const chunkSize = int64(8 * 1024)
+	backend, err := NewS3StorageBackend(S3Config{
+		Endpoint:     mockS3.URL(),
+		Bucket:       bucket,
+		Region:       "us-east-1",
+		AccessKey:    "test-access",
+		SecretKey:    "test-secret",
+		UsePathStyle: true,
+		DisableSSL:   true,
+		ChunkSize:    chunkSize,
+	})
+	if err != nil {
+		t.Fatalf("NewS3StorageBackend error: %v", err)
+	}
+
+	oldHealth := getGlobalStorageHealth()
+	setGlobalStorageHealth(nil)
+	defer setGlobalStorageHealth(oldHealth)
+
+	var logBuf safeBuffer
+	origLogOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origLogOut)
+
+	ctx := context.Background()
+	chunkPayload := bytes.Repeat([]byte("Z"), int(chunkSize))
+
+	// 1. Full success logs exact deleted chunk count.
+	for i := 0; i < 3; i++ {
+		if err := backend.UploadChunk(ctx, "log_cleanup.mkv", i, bytes.NewReader(chunkPayload), chunkSize); err != nil {
+			t.Fatalf("UploadChunk %d: %v", i, err)
+		}
+	}
+	if err := backend.DeleteChunks(ctx, "log_cleanup.mkv"); err != nil {
+		t.Fatalf("DeleteChunks(log_cleanup.mkv) unexpected error: %v", err)
+	}
+	for i := 0; i < 3; i++ {
+		if mockS3.HasObject(bucket, fmt.Sprintf("chunks/log_cleanup.mkv/chunk_%05d.bin", i)) {
+			t.Fatalf("expected chunk %d of log_cleanup.mkv to be deleted", i)
+		}
+	}
+	if !strings.Contains(logBuf.String(), "[S3] Deleted 3 staged chunk(s) for log_cleanup.mkv") {
+		t.Fatalf("expected DeleteChunks success log with count 3, got:\n%s", logBuf.String())
+	}
+
+	// 2. Zero-chunk silence: DeleteChunks on key with no chunks must stay silent.
+	if err := backend.DeleteChunks(ctx, "no_chunks_here.mkv"); err != nil {
+		t.Fatalf("DeleteChunks(no_chunks_here.mkv) unexpected error: %v", err)
+	}
+	if strings.Contains(logBuf.String(), "no_chunks_here.mkv") || strings.Contains(logBuf.String(), "Deleted 0") {
+		t.Fatalf("expected zero-chunk DeleteChunks to remain silent, got:\n%s", logBuf.String())
+	}
+
+	// Helper hook returning HTTP 200 XML DeleteResult with per-key <Error> for a failing key.
+	setPartialDeleteHook := func(failingKey string) {
+		type deleteObj struct {
+			Key string `xml:"Key"`
+		}
+		type deleteReq struct {
+			Objects []deleteObj `xml:"Object"`
+		}
+		type deletedEntry struct {
+			Key string `xml:"Key"`
+		}
+		type errEntry struct {
+			Key     string `xml:"Key"`
+			Code    string `xml:"Code"`
+			Message string `xml:"Message"`
+		}
+		type deleteRes struct {
+			XMLName xml.Name       `xml:"DeleteResult"`
+			Xmlns   string         `xml:"xmlns,attr"`
+			Deleted []deletedEntry `xml:"Deleted"`
+			Errors  []errEntry     `xml:"Error"`
+		}
+		mockS3.SetRawHook(func(w http.ResponseWriter, r *http.Request) bool {
+			if r.Method != http.MethodPost || !r.URL.Query().Has("delete") {
+				return false
+			}
+			var req deleteReq
+			if err := xml.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "invalid delete xml", http.StatusBadRequest)
+				return true
+			}
+			res := deleteRes{Xmlns: "http://s3.amazonaws.com/doc/2006-03-01/"}
+			mockS3.mu.Lock()
+			for _, obj := range req.Objects {
+				if obj.Key == failingKey {
+					res.Errors = append(res.Errors, errEntry{
+						Key:     obj.Key,
+						Code:    "AccessDenied",
+						Message: "Access Denied",
+					})
+					continue
+				}
+				fullKey := bucket + "/" + obj.Key
+				delete(mockS3.objects, fullKey)
+				delete(mockS3.metadata, fullKey)
+				delete(mockS3.modTimes, fullKey)
+				res.Deleted = append(res.Deleted, deletedEntry{Key: obj.Key})
+			}
+			mockS3.mu.Unlock()
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusOK)
+			_ = xml.NewEncoder(w).Encode(res)
+			return true
+		})
+	}
+
+	// 3. HTTP 200 partial <Error> in DeleteChunks surfaces error & logs partial deletion count.
+	for i := 0; i < 3; i++ {
+		if err := backend.UploadChunk(ctx, "partial_err.mkv", i, bytes.NewReader(chunkPayload), chunkSize); err != nil {
+			t.Fatalf("UploadChunk partial_err %d: %v", i, err)
+		}
+	}
+	failChunkKey := "chunks/partial_err.mkv/chunk_00001.bin"
+	setPartialDeleteHook(failChunkKey)
+
+	err = backend.DeleteChunks(ctx, "partial_err.mkv")
+	if err == nil {
+		t.Fatalf("expected DeleteChunks to return error on HTTP 200 DeleteObjects <Error>")
+	}
+	if !strings.Contains(err.Error(), "1/3") || !strings.Contains(err.Error(), failChunkKey) || !strings.Contains(err.Error(), "AccessDenied") {
+		t.Fatalf("unexpected DeleteChunks partial error: %v", err)
+	}
+	if !mockS3.HasObject(bucket, failChunkKey) {
+		t.Fatalf("expected failing chunk %s to still exist", failChunkKey)
+	}
+	if mockS3.HasObject(bucket, "chunks/partial_err.mkv/chunk_00000.bin") || mockS3.HasObject(bucket, "chunks/partial_err.mkv/chunk_00002.bin") {
+		t.Fatalf("expected non-failing chunks of partial_err.mkv to be deleted")
+	}
+	if !strings.Contains(logBuf.String(), "DeleteChunks failed for partial_err.mkv (deleted 2/3 staged chunk(s))") {
+		t.Fatalf("expected partial deletion failure log, got:\n%s", logBuf.String())
+	}
+
+	// 4. HTTP 200 partial <Error> in SweepStaleChunks returns partial count and non-nil error.
+	mockS3.SetRawHook(nil)
+	oldReg := GlobalRegistry
+	GlobalRegistry = nil
+	defer func() { GlobalRegistry = oldReg }()
+
+	for i := 0; i < 2; i++ {
+		if err := backend.UploadChunk(ctx, "stale_partial.mkv", i, bytes.NewReader(chunkPayload), chunkSize); err != nil {
+			t.Fatalf("UploadChunk stale_partial %d: %v", i, err)
+		}
+		mockS3.SetObjectModTime(bucket, fmt.Sprintf("chunks/stale_partial.mkv/chunk_%05d.bin", i), time.Now().Add(-25*time.Hour))
+	}
+	staleFailKey := "chunks/stale_partial.mkv/chunk_00001.bin"
+	setPartialDeleteHook(staleFailKey)
+
+	swept, sweepErr := backend.SweepStaleChunks(ctx, 24*time.Hour)
+	if sweepErr == nil || !strings.Contains(sweepErr.Error(), "AccessDenied") {
+		t.Fatalf("expected SweepStaleChunks to surface AccessDenied error, got err=%v", sweepErr)
+	}
+	if swept != 1 {
+		t.Fatalf("expected SweepStaleChunks to report 1 deleted chunk, got %d", swept)
+	}
+
+	// 5. Post-recompose cleanup partial <Error> logs WARNING without failing Recompose.
+	mockS3.SetRawHook(nil)
+	for i := 0; i < 2; i++ {
+		if err := backend.UploadChunk(ctx, "recomp_warn.mkv", i, bytes.NewReader(chunkPayload), chunkSize); err != nil {
+			t.Fatalf("UploadChunk recomp_warn %d: %v", i, err)
+		}
+	}
+	recompFailKey := "chunks/recomp_warn.mkv/chunk_00001.bin"
+	setPartialDeleteHook(recompFailKey)
+
+	if err := backend.Recompose(ctx, "recomp_warn.mkv", 2, FileMeta{TotalSize: chunkSize * 2}); err != nil {
+		t.Fatalf("expected Recompose to succeed despite post-commit chunk cleanup error, got: %v", err)
+	}
+	if !mockS3.HasObject(bucket, "vod/recomp_warn.mkv") {
+		t.Fatalf("expected monolithic object vod/recomp_warn.mkv to exist after Recompose")
+	}
+	if !strings.Contains(logBuf.String(), "WARNING: Post-recompose chunk cleanup for recomp_warn.mkv") {
+		t.Fatalf("expected post-recompose chunk cleanup warning log, got:\n%s", logBuf.String())
 	}
 }

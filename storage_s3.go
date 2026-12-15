@@ -1157,22 +1157,39 @@ func (b *S3StorageBackend) recomposeWithProgressInner(ctx context.Context, key s
 	report("finalizing", finalizeStep, finalizeTotal)
 
 	// 4. Clean up temporary chunk objects (batched to stay within S3's 1000-key limit)
+	cleaned := 0
+	cleanupFailed := 0
+	var cleanupAPIErr error
+	var cleanupKeyErr *types.Error
 	for start := 0; start < len(chunkKeys); start += maxDeleteBatch {
 		end := start + maxDeleteBatch
 		if end > len(chunkKeys) {
 			end = len(chunkKeys)
 		}
-		delCtx, delCancel := withBoundedTimeout(ctx, b.controlTimeout())
-		_, _ = b.controlClient.DeleteObjects(delCtx, &s3.DeleteObjectsInput{
-			Bucket: aws.String(b.bucket),
-			Delete: &types.Delete{
-				Objects: chunkKeys[start:end],
-				Quiet:   aws.Bool(true),
-			},
-		})
-		delCancel()
+		d, f, keyErr, apiErr := b.deleteKeyBatchSingle(ctx, chunkKeys[start:end])
+		cleaned += d
+		cleanupFailed += f
+		if apiErr != nil && cleanupAPIErr == nil {
+			cleanupAPIErr = apiErr
+		}
+		if keyErr != nil && cleanupKeyErr == nil {
+			cleanupKeyErr = keyErr
+		}
 		finalizeStep++
 		report("finalizing", finalizeStep, finalizeTotal)
+	}
+	if cleanupAPIErr != nil || cleanupFailed > 0 {
+		var cleanErr error
+		if cleanupAPIErr != nil {
+			cleanErr = cleanupAPIErr
+		} else {
+			cleanErr = fmt.Errorf("DeleteObjects failed for %d/%d key(s) (first: key=%s code=%s message=%s)",
+				cleanupFailed, len(chunkKeys), aws.ToString(cleanupKeyErr.Key), aws.ToString(cleanupKeyErr.Code), aws.ToString(cleanupKeyErr.Message))
+		}
+		log.Printf("[S3] WARNING: Post-recompose chunk cleanup for %s had errors (deleted %d/%d staged chunk(s)): %v",
+			key, cleaned, len(chunkKeys), cleanErr)
+	} else if cleaned > 0 {
+		log.Printf("[S3] Cleaned up %d staged chunk(s) after recompose for %s", cleaned, key)
 	}
 
 	return nil
@@ -1444,28 +1461,62 @@ func (b *S3StorageBackend) clearCachedMeta(key string) {
 	b.mu.Unlock()
 }
 
-func (b *S3StorageBackend) deleteKeyBatch(ctx context.Context, keys []types.ObjectIdentifier) error {
+func (b *S3StorageBackend) deleteKeyBatchSingle(ctx context.Context, batch []types.ObjectIdentifier) (deleted int, failed int, firstKeyErr *types.Error, apiErr error) {
+	if len(batch) == 0 {
+		return 0, 0, nil, nil
+	}
+	delCtx, cancel := withBoundedTimeout(ctx, b.controlTimeout())
+	out, err := b.controlClient.DeleteObjects(delCtx, &s3.DeleteObjectsInput{
+		Bucket: aws.String(b.bucket),
+		Delete: &types.Delete{
+			Objects: batch,
+			Quiet:   aws.Bool(true),
+		},
+	})
+	cancel()
+	if err != nil {
+		return 0, len(batch), nil, err
+	}
+	if out != nil && len(out.Errors) > 0 {
+		failed = len(out.Errors)
+		deleted = len(batch) - failed
+		if deleted < 0 {
+			deleted = 0
+		}
+		first := out.Errors[0]
+		return deleted, failed, &first, nil
+	}
+	return len(batch), 0, nil, nil
+}
+
+func (b *S3StorageBackend) deleteKeyBatch(ctx context.Context, keys []types.ObjectIdentifier) (int, error) {
 	const maxDeleteBatch = 1000
-	var firstErr error
+	var totalDeleted, totalFailed int
+	var firstAPIErr error
+	var firstKeyErr *types.Error
 	for start := 0; start < len(keys); start += maxDeleteBatch {
 		end := start + maxDeleteBatch
 		if end > len(keys) {
 			end = len(keys)
 		}
-		delCtx, cancel := withBoundedTimeout(ctx, b.controlTimeout())
-		_, err := b.controlClient.DeleteObjects(delCtx, &s3.DeleteObjectsInput{
-			Bucket: aws.String(b.bucket),
-			Delete: &types.Delete{
-				Objects: keys[start:end],
-				Quiet:   aws.Bool(true),
-			},
-		})
-		cancel()
-		if err != nil && firstErr == nil {
-			firstErr = err
+		deleted, failed, keyErr, apiErr := b.deleteKeyBatchSingle(ctx, keys[start:end])
+		totalDeleted += deleted
+		totalFailed += failed
+		if apiErr != nil && firstAPIErr == nil {
+			firstAPIErr = apiErr
+		}
+		if keyErr != nil && firstKeyErr == nil {
+			firstKeyErr = keyErr
 		}
 	}
-	return firstErr
+	if firstAPIErr != nil {
+		return totalDeleted, firstAPIErr
+	}
+	if totalFailed > 0 {
+		return totalDeleted, fmt.Errorf("DeleteObjects failed for %d/%d key(s) (first: key=%s code=%s message=%s)",
+			totalFailed, len(keys), aws.ToString(firstKeyErr.Key), aws.ToString(firstKeyErr.Code), aws.ToString(firstKeyErr.Message))
+	}
+	return totalDeleted, nil
 }
 
 // DeleteChunks deletes all uploaded temporary staging chunks for a single key under chunks/<key>/.
@@ -1499,7 +1550,13 @@ func (b *S3StorageBackend) DeleteChunks(ctx context.Context, key string) error {
 	if len(toDelete) == 0 {
 		return nil
 	}
-	return b.deleteKeyBatch(ctx, toDelete)
+	deleted, err := b.deleteKeyBatch(ctx, toDelete)
+	if err != nil {
+		log.Printf("[S3] DeleteChunks failed for %s (deleted %d/%d staged chunk(s)): %v", key, deleted, len(toDelete), err)
+		return err
+	}
+	log.Printf("[S3] Deleted %d staged chunk(s) for %s", deleted, key)
+	return nil
 }
 
 // SweepStaleChunks removes orphaned staging chunk objects older than maxAge (default 24h).
@@ -1549,10 +1606,8 @@ func (b *S3StorageBackend) SweepStaleChunks(ctx context.Context, maxAge time.Dur
 	if len(toDelete) == 0 {
 		return 0, nil
 	}
-	if err := b.deleteKeyBatch(ctx, toDelete); err != nil {
-		return 0, err
-	}
-	return len(toDelete), nil
+	deleted, err := b.deleteKeyBatch(ctx, toDelete)
+	return deleted, err
 }
 
 // UpdateMetadata records updated S3 metadata locally in memory and host-local CacheIndex,

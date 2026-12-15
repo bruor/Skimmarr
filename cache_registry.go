@@ -146,8 +146,11 @@ type FileCacheState struct {
 	MetaHint             VODMetadata   // Inline or resolved VOD metadata
 	NextMetaHints        []VODMetadata // Metadata aligned with NextURLs
 	PendingPlaybackCount int64         // Graduated playbacks buffered before commit
-	PendingViewers       []string      // Distinct viewer hashes buffered before commit
-	remissChecked        atomic.Bool   // Ensures live non-probe miss triggers Ghost Cache check at most once
+	PendingViewers       []string             // Distinct viewer hashes buffered before commit
+	remissChecked        atomic.Bool          // Ensures live non-probe miss triggers Ghost Cache check at most once
+	abandonRecorded      atomic.Bool          // Ensures CacheAnalytics.RecordAbandon fires at most once per FileCacheState
+	cleanupDone          atomic.Bool          // Ensures incomplete/cancelled disk + chunk cleanup runs at most once
+	cancelledChunkManager *ScratchChunkManager // Detached un-recomposed chunk manager retained across forced cancel until last client exits
 	DiskMaterialized     bool
 	LastProgressTimeNano int64            // Unix nano timestamp of last net-new unique byte added to RangeSet (atomic)
 	ringFloorOffset      int64            // Lowest un-punched byte offset for forward workers (atomic)
@@ -527,6 +530,33 @@ func (s *FileCacheState) UnsyncedTransferBytes() (downloaded, served int64) {
 		served = 0
 	}
 	return downloaded, served
+}
+
+func (s *FileCacheState) abandonedBytes() int64 {
+	if s == nil {
+		return 0
+	}
+	downloaded := atomic.LoadInt64(&s.TotalBytesDownloaded)
+	var rangeBytes int64
+	if s.RangeSet != nil {
+		rangeBytes = s.RangeSet.TotalBytes()
+	}
+	if rangeBytes > downloaded {
+		return rangeBytes
+	}
+	return downloaded
+}
+
+func (s *FileCacheState) recordAbandonOnce(origin string, bytes int64, meta VODMetadata) {
+	if s == nil || s.Key == "" || bytes <= 0 {
+		return
+	}
+	if !s.abandonRecorded.CompareAndSwap(false, true) {
+		return
+	}
+	if ca := getCacheAnalytics(); ca != nil {
+		ca.RecordAbandon(s.Key, origin, bytes, meta)
+	}
 }
 
 // SetTargetTier safely updates the active storage tier for this state.
