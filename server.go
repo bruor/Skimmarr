@@ -657,12 +657,27 @@ func handleAPICacheSimulate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var req SimulateRequest
+	var rawReq struct {
+		Policy          string          `json:"policy"`
+		Tier            string          `json:"tier"`
+		CapacityBytes   int64           `json:"capacity_bytes"`
+		S3CapacityBytes int64           `json:"s3_capacity_bytes"`
+		MaxIdleHours    float64         `json:"max_idle_hours"`
+		Weights         json.RawMessage `json:"weights"`
+	}
 	if r.Method == http.MethodPost && r.Body != nil {
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && err.Error() != "EOF" {
+		if err := json.NewDecoder(r.Body).Decode(&rawReq); err != nil && err.Error() != "EOF" {
 			http.Error(w, "Invalid JSON simulation request: "+err.Error(), http.StatusBadRequest)
 			return
 		}
+	}
+
+	req := SimulateRequest{
+		Policy:          rawReq.Policy,
+		Tier:            rawReq.Tier,
+		CapacityBytes:   rawReq.CapacityBytes,
+		S3CapacityBytes: rawReq.S3CapacityBytes,
+		MaxIdleHours:    rawReq.MaxIdleHours,
 	}
 
 	q := r.URL.Query()
@@ -679,12 +694,33 @@ func handleAPICacheSimulate(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if req.S3CapacityBytes <= 0 {
+		if rawS3Cap := strings.TrimSpace(q.Get("s3_capacity_bytes")); rawS3Cap != "" {
+			if parsed, err := strconv.ParseInt(rawS3Cap, 10, 64); err == nil && parsed > 0 {
+				req.S3CapacityBytes = parsed
+			}
+		}
+	}
 	if req.MaxIdleHours <= 0 {
 		if rawTTL := strings.TrimSpace(q.Get("ttl_hours")); rawTTL != "" {
 			if parsed, err := strconv.ParseFloat(rawTTL, 64); err == nil && parsed > 0 {
 				req.MaxIdleHours = parsed
 			}
 		}
+	}
+
+	if trimmedWeights := strings.TrimSpace(string(rawReq.Weights)); trimmedWeights != "" && trimmedWeights != "null" {
+		normTier := normalizeSimulatorTier(req.Tier)
+		ctx := EvictCtxL1Evict
+		if normTier == "s3" || normTier == "hybrid" {
+			ctx = EvictCtxS3Evict
+		}
+		wCopy := DefaultScoringWeightsForContext(ctx)
+		if err := json.Unmarshal([]byte(trimmedWeights), &wCopy); err != nil {
+			http.Error(w, "Invalid scoring weights in simulation request: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		req.Weights = &wCopy
 	}
 
 	stateDir := ""

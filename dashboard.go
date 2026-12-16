@@ -559,6 +559,7 @@ type dashboardStorageInfo struct {
 	EvictedTTLBytes          int64   `json:"evicted_ttl_bytes"`
 	HybridDemoteThresholdPct int     `json:"hybrid_demote_threshold_pct,omitempty"`
 	HybridEagerS3Backup      bool    `json:"hybrid_eager_s3_backup,omitempty"`
+	EvictionPolicy           string  `json:"eviction_policy,omitempty"`
 	SameFilesystem           bool    `json:"same_filesystem"`
 	CacheIsRemote            bool    `json:"cache_is_remote"`
 	CacheFSType              string  `json:"cache_fs_type,omitempty"`
@@ -1295,6 +1296,7 @@ func collectDashboardSnapshot() dashboardSnapshot {
 		EvictedTTLBytes:          lifecycleStats.EvictedTTLBytes,
 		HybridDemoteThresholdPct: hybridDemoteThresholdPct,
 		HybridEagerS3Backup:      hybridEagerS3Backup,
+		EvictionPolicy:           GlobalConfig.GetEvictionPolicy(),
 		SameFilesystem:           sameFS,
 		CacheIsRemote:            cacheIsRemote,
 		CacheFSType:              cacheFSType,

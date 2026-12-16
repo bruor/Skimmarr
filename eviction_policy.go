@@ -17,53 +17,87 @@ const (
 	EvictCtxS3Evict   EvictionContext = "s3_evict"
 )
 
-// ScoringWeights tunes the explainable multi-factor retention scorer.
+const (
+	hotProtectedScoreThreshold = 1100.0
+)
+
+// ScoringWeights tunes the Unified v2 multi-factor retention scorer.
 // Higher scores mean keep longer; lower scores mean evict/demote first.
 type ScoringWeights struct {
+	HotWindowHours                float64 `json:"hot_window_hours"`
+	FinishedHotHours              float64 `json:"finished_hot_hours"`
 	RecencyHalfLifeHours          float64 `json:"recency_half_life_hours"`
 	RecencyWeight                 float64 `json:"recency_weight"`
-	FrequencyWeight               float64 `json:"frequency_weight"`
-	ViewerWeight                  float64 `json:"viewer_weight"`
-	CompletionWeight              float64 `json:"completion_weight"`
-	SizePenaltyWeight             float64 `json:"size_penalty_weight"`
-	SeriesBonus                   float64 `json:"series_bonus"`
-	NewReleaseBonus               float64 `json:"new_release_bonus"`
+	PlayEquivalentsWeight         float64 `json:"play_equivalents_weight"`
+	SpacedHitsWeight              float64 `json:"spaced_hits_weight"`
+	ReentryWeight                 float64 `json:"reentry_weight"`
 	UnwatchedPrehydrateGraceHours float64 `json:"unwatched_prehydrate_grace_hours"`
 	UnwatchedPrehydrateGraceBonus float64 `json:"unwatched_prehydrate_grace_bonus"`
+	TrailingAheadWindowHours      float64 `json:"trailing_ahead_window_hours"`
+	TrailingAheadBonus            float64 `json:"trailing_ahead_bonus"`
+	SeriesMomentumBonus           float64 `json:"series_momentum_bonus"`
+	BehindFrontierPenalty         float64 `json:"behind_frontier_penalty"`
 	FinishedEpisodePenalty        float64 `json:"finished_episode_penalty"`
+	ResumeBonus                   float64 `json:"resume_bonus"`
+	ResumeMaxIdleHours            float64 `json:"resume_max_idle_hours"`
+	AbandonIdleHours              float64 `json:"abandon_idle_hours"`
+	AbandonPenalty                float64 `json:"abandon_penalty"`
+	FreshDropBonus                float64 `json:"fresh_drop_bonus"`
+	RecentReleaseBonus            float64 `json:"recent_release_bonus"`
+	SizePenaltyWeight             float64 `json:"size_penalty_weight"`
 }
 
-// DefaultL1ScoringWeights returns balanced retention weights tuned for constrained L1 disk/NAS cache.
+// DefaultL1ScoringWeights returns Unified v2 retention weights tuned for constrained L1 disk/NAS cache.
 func DefaultL1ScoringWeights() ScoringWeights {
 	return ScoringWeights{
-		RecencyHalfLifeHours:          24,
-		RecencyWeight:                 40,
-		FrequencyWeight:               25,
-		ViewerWeight:                  10,
-		CompletionWeight:              10,
-		SizePenaltyWeight:             8,
-		SeriesBonus:                   8,
-		NewReleaseBonus:               8,
-		UnwatchedPrehydrateGraceHours: 12,
-		UnwatchedPrehydrateGraceBonus: 24,
-		FinishedEpisodePenalty:        25,
+		HotWindowHours:                1.5,
+		FinishedHotHours:              0.20,
+		RecencyHalfLifeHours:          3.0,
+		RecencyWeight:                 40.0,
+		PlayEquivalentsWeight:         26.0,
+		SpacedHitsWeight:              24.0,
+		ReentryWeight:                 20.0,
+		UnwatchedPrehydrateGraceHours: 6.0,
+		UnwatchedPrehydrateGraceBonus: 32.0,
+		TrailingAheadWindowHours:      12.0,
+		TrailingAheadBonus:            26.0,
+		SeriesMomentumBonus:           10.0,
+		BehindFrontierPenalty:         18.0,
+		FinishedEpisodePenalty:        10.0,
+		ResumeBonus:                   14.0,
+		ResumeMaxIdleHours:            12.0,
+		AbandonIdleHours:              3.0,
+		AbandonPenalty:                18.0,
+		FreshDropBonus:                8.0,
+		RecentReleaseBonus:            3.0,
+		SizePenaltyWeight:             2.5,
 	}
 }
 
-// DefaultS3ScoringWeights returns warmer long-tail retention weights tuned for larger L2 S3 storage.
+// DefaultS3ScoringWeights returns Unified v2 long-tail retention weights tuned for L2 S3 or large L1 pools.
 func DefaultS3ScoringWeights() ScoringWeights {
 	return ScoringWeights{
-		RecencyHalfLifeHours:          72,
-		RecencyWeight:                 35,
-		FrequencyWeight:               30,
-		ViewerWeight:                  12,
-		CompletionWeight:              10,
-		SizePenaltyWeight:             5,
-		SeriesBonus:                   10,
-		NewReleaseBonus:               8,
-		UnwatchedPrehydrateGraceHours: 24,
-		UnwatchedPrehydrateGraceBonus: 15,
-		FinishedEpisodePenalty:        0,
+		HotWindowHours:                2.0,
+		FinishedHotHours:              0.5,
+		RecencyHalfLifeHours:          48.0,
+		RecencyWeight:                 40.0,
+		PlayEquivalentsWeight:         26.0,
+		SpacedHitsWeight:              24.0,
+		ReentryWeight:                 20.0,
+		UnwatchedPrehydrateGraceHours: 72.0,
+		UnwatchedPrehydrateGraceBonus: 30.0,
+		TrailingAheadWindowHours:      72.0,
+		TrailingAheadBonus:            26.0,
+		SeriesMomentumBonus:           10.0,
+		BehindFrontierPenalty:         6.0,
+		FinishedEpisodePenalty:        2.0,
+		ResumeBonus:                   14.0,
+		ResumeMaxIdleHours:            72.0,
+		AbandonIdleHours:              24.0,
+		AbandonPenalty:                16.0,
+		FreshDropBonus:                8.0,
+		RecentReleaseBonus:            3.0,
+		SizePenaltyWeight:             2.0,
 	}
 }
 
@@ -94,12 +128,18 @@ type EvictionCandidate struct {
 	Title            string
 	ReleaseYear      int
 	AirDate          string
-	CatalogAddedAt   int64
-	SeriesID         string
-	SeasonNumber     int
-	EpisodeNumber    int
-	Quality          string
-	DurationSecs     int
+	CatalogAddedAt       int64
+	SeriesID             string
+	SeriesName           string
+	SeasonNumber         int
+	EpisodeNumber        int
+	Quality              string
+	DurationSecs         int
+	SpacedHits           int
+	ReentryCount         int
+	TrailingCursorAhead  bool
+	SeriesMomentum       bool
+	BehindSeriesFrontier bool
 }
 
 // NewEvictionCandidateFromIndex converts a CacheIndexEntry snapshot into an EvictionCandidate.
@@ -124,11 +164,69 @@ func NewEvictionCandidateFromIndex(e CacheIndexEntry, alreadyOnS3 bool) Eviction
 		AirDate:          e.AirDate,
 		CatalogAddedAt:   e.CatalogAddedAt,
 		SeriesID:         e.SeriesID,
+		SeriesName:       e.SeriesName,
 		SeasonNumber:     e.SeasonNumber,
 		EpisodeNumber:    e.EpisodeNumber,
 		Quality:          e.Quality,
 		DurationSecs:     e.DurationSecs,
+		SpacedHits:       e.SpacedHits,
 	}
+}
+
+// EnrichCandidatesWithScoringContext populates cross-item SeriesProgress and GhostReentry signals onto cands.
+func EnrichCandidatesWithScoringContext(cands []EvictionCandidate, sc *ScoringContext, trailingWindowHours float64, now time.Time) {
+	if sc == nil || len(cands) == 0 {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowUnix := now.Unix()
+	trailingWindowSecs := int64(trailingWindowHours * 3600.0)
+	for i := range cands {
+		c := &cands[i]
+		if cnt, ok := sc.GhostReentries[c.Key]; ok && cnt > c.ReentryCount {
+			c.ReentryCount = cnt
+		}
+		mt := strings.ToLower(strings.TrimSpace(c.MediaType))
+		if mt != "series" && mt != "episode" {
+			continue
+		}
+		if c.SeasonNumber <= 0 && c.EpisodeNumber <= 0 {
+			continue
+		}
+		sk := normalizeSeriesKey(c.SeriesID, c.SeriesName, c.Title)
+		if sk == "" {
+			continue
+		}
+		st, ok := sc.SeriesProgress[sk]
+		if !ok {
+			continue
+		}
+		hasTrailing := st.TrailingSeason > 0 || st.TrailingEpisode > 0
+		if st.TrailingAt > 0 && hasTrailing && (trailingWindowSecs <= 0 || nowUnix-st.TrailingAt <= trailingWindowSecs) {
+			if (c.SeasonNumber == st.TrailingSeason && c.EpisodeNumber-st.TrailingEpisode >= 1 && c.EpisodeNumber-st.TrailingEpisode <= 6) ||
+				(c.SeasonNumber == st.TrailingSeason+1 && c.EpisodeNumber >= 1 && c.EpisodeNumber <= 2) {
+				c.TrailingCursorAhead = true
+			}
+		}
+		if st.MultiUserAt > 0 && (trailingWindowSecs <= 0 || nowUnix-st.MultiUserAt <= trailingWindowSecs) {
+			if !hasTrailing || compareSeasonEpisode(c.SeasonNumber, c.EpisodeNumber, st.TrailingSeason, st.TrailingEpisode) >= 0 {
+				c.SeriesMomentum = true
+			}
+		}
+		if (st.HighWaterSeason > 0 || st.HighWaterEpisode > 0) &&
+			compareSeasonEpisode(c.SeasonNumber, c.EpisodeNumber, st.HighWaterSeason, st.HighWaterEpisode) < 0 {
+			c.BehindSeriesFrontier = true
+		}
+	}
+}
+
+func activeEvictionPolicy(cfg *Config) string {
+	if cfg == nil {
+		return "scored"
+	}
+	return cfg.GetEvictionPolicy()
 }
 
 // ScoredCandidate holds an EvictionCandidate plus its computed retention score.
@@ -172,7 +270,7 @@ func isFreshDrop(c EvictionCandidate, now time.Time) bool {
 	return false
 }
 
-// ScoreCandidate calculates an explainable retention score (higher = keep longer, lower = evict first).
+// ScoreCandidate calculates a Unified v2 retention score (higher = keep longer, lower = evict first).
 // Missing VOD metadata evaluates to strictly neutral (0 adjustment).
 func ScoreCandidate(ctx EvictionContext, c EvictionCandidate, weights ScoringWeights, now time.Time) float64 {
 	if now.IsZero() {
@@ -181,6 +279,7 @@ func ScoreCandidate(ctx EvictionContext, c EvictionCandidate, weights ScoringWei
 	nowUnix := now.Unix()
 
 	unwatchedPrehydrate := strings.EqualFold(c.OriginSource, "prehydrate") && c.AccessCount == 0
+	unwatchedLive := strings.EqualFold(c.OriginSource, "live") && c.AccessCount == 0
 	refTS := c.LastServedAt
 	if refTS <= 0 {
 		if unwatchedPrehydrate {
@@ -200,23 +299,11 @@ func ScoreCandidate(ctx EvictionContext, c EvictionCandidate, weights ScoringWei
 	if refTS > 0 && nowUnix > refTS {
 		idleHours = float64(nowUnix-refTS) / 3600.0
 	}
-	halfLife := weights.RecencyHalfLifeHours
-	if halfLife <= 0 {
-		halfLife = 24
-	}
-	recencyScore := weights.RecencyWeight * math.Exp(-math.Ln2*idleHours/halfLife)
 
-	graceScore := 0.0
-	if unwatchedPrehydrate && c.CreatedAt > 0 && weights.UnwatchedPrehydrateGraceHours > 0 {
-		ageHours := float64(nowUnix-c.CreatedAt) / 3600.0
-		if ageHours < 0 {
-			ageHours = 0
-		}
-		if ageHours < weights.UnwatchedPrehydrateGraceHours {
-			graceScore = weights.UnwatchedPrehydrateGraceBonus * (1.0 - ageHours/weights.UnwatchedPrehydrateGraceHours)
-		}
+	var playEq float64
+	if c.Size > 0 && c.BytesServed > 0 {
+		playEq = float64(c.BytesServed) / float64(c.Size)
 	}
-
 	accesses := c.AccessCount
 	if accesses < 0 {
 		accesses = 0
@@ -225,57 +312,127 @@ func ScoreCandidate(ctx EvictionContext, c EvictionCandidate, weights ScoringWei
 	if viewers < 0 {
 		viewers = 0
 	}
-	freqScore := weights.FrequencyWeight * math.Log1p(float64(accesses))
-	viewerScore := weights.ViewerWeight * math.Log1p(float64(viewers))
+	spacedHits := c.SpacedHits
+	if accesses > 0 && spacedHits == 0 {
+		spacedHits = 1
+	}
+	reentries := c.ReentryCount
+	if reentries < 0 {
+		reentries = 0
+	}
+	if reentries > 3 {
+		reentries = 3
+	}
 
-	isL1 := ctx != EvictCtxS3Evict
 	mt := strings.ToLower(strings.TrimSpace(c.MediaType))
 	isSeries := mt == "series" || mt == "episode"
 	freshDrop := isFreshDrop(c, now)
-	multiWatch := viewers >= 2 || (c.Size > 0 && float64(c.BytesServed) >= 1.75*float64(c.Size))
-	finishedSingleWatchSeriesOnL1 := isL1 && isSeries && accesses > 0 && c.MaxCompletionPct >= 85 && !freshDrop && !multiWatch
+	multiWatch := viewers >= 2 || playEq >= 1.65 || spacedHits >= 2 || reentries >= 1
 
-	completionScore := 0.0
-	if accesses > 0 && c.MaxCompletionPct > 0 {
-		if !isL1 {
-			pct := c.MaxCompletionPct / 100.0
-			if pct > 1.0 {
-				pct = 1.0
-			}
-			completionScore = weights.CompletionWeight * pct
+	finishedSingle := accesses > 0 && c.MaxCompletionPct >= 85 && !multiWatch && !c.TrailingCursorAhead && !freshDrop
+	activePartial := accesses > 0 && c.MaxCompletionPct < 85 && (c.MaxCompletionPct > 0 || c.BytesServed > 0)
+
+	// Zone 1: 3-Band Protected Hot Window (no size penalty)
+	effHot := weights.HotWindowHours
+	if finishedSingle {
+		effHot = weights.FinishedHotHours
+	}
+	if effHot > 0 && idleHours < effHot {
+		recFrac := (1.0 - idleHours/effHot) * 100.0
+		if activePartial || unwatchedLive {
+			return 1200.0 + recFrac
+		}
+		if unwatchedPrehydrate {
+			return 1100.0 + recFrac
+		}
+		return 1000.0 + recFrac
+	}
+
+	// Zone 2: Unified Cooling Pool
+	halfLife := weights.RecencyHalfLifeHours
+	if halfLife <= 0 {
+		halfLife = 24.0
+	}
+	recencyScore := weights.RecencyWeight * math.Exp(-math.Ln2*idleHours/halfLife)
+
+	// True Play Demand (immune to short range-request reconnects)
+	cappedPlayEq := playEq
+	if cappedPlayEq > 10.0 {
+		cappedPlayEq = 10.0
+	}
+	extraPlays := cappedPlayEq - 1.25
+	if extraPlays < 0 {
+		extraPlays = 0
+	}
+	if extraPlays == 0 && viewers >= 2 && spacedHits <= 1 {
+		extraPlays = float64(viewers - 1)
+	}
+	extraSpaced := spacedHits - 1
+	if extraSpaced < 0 {
+		extraSpaced = 0
+	}
+	demandScore := weights.PlayEquivalentsWeight*math.Log1p(extraPlays) +
+		weights.SpacedHitsWeight*math.Log1p(float64(extraSpaced)) +
+		weights.ReentryWeight*float64(reentries)
+
+	// Series Watch Progress
+	seriesScore := 0.0
+	if unwatchedPrehydrate && c.CreatedAt > 0 && weights.UnwatchedPrehydrateGraceHours > 0 {
+		ageHours := float64(nowUnix-c.CreatedAt) / 3600.0
+		if ageHours < 0 {
+			ageHours = 0
+		}
+		if ageHours < weights.UnwatchedPrehydrateGraceHours {
+			seriesScore += weights.UnwatchedPrehydrateGraceBonus * (1.0 - ageHours/weights.UnwatchedPrehydrateGraceHours)
+		}
+	}
+	if c.TrailingCursorAhead {
+		seriesScore += weights.TrailingAheadBonus
+	} else if c.SeriesMomentum {
+		seriesScore += weights.SeriesMomentumBonus
+	}
+	if finishedSingle {
+		if isSeries && c.BehindSeriesFrontier {
+			seriesScore -= weights.BehindFrontierPenalty
+		} else if isSeries {
+			seriesScore -= weights.FinishedEpisodePenalty
 		} else {
-			switch {
-			case finishedSingleWatchSeriesOnL1:
-				completionScore = 0
-			case c.MaxCompletionPct >= 10 && c.MaxCompletionPct < 85:
-				completionScore = weights.CompletionWeight
-			case c.MaxCompletionPct < 10:
-				completionScore = weights.CompletionWeight * (c.MaxCompletionPct / 10.0) * 0.3
-			default:
-				completionScore = weights.CompletionWeight
+			seriesScore -= weights.FinishedEpisodePenalty * 0.5
+		}
+	}
+
+	// Abandoned Dud vs. Paused Resume (protects legacy entries with Completion==0 && BytesServed==0)
+	hasLowCompWatch := accesses > 0 && (c.MaxCompletionPct > 0 || c.BytesServed > 0) && c.MaxCompletionPct < 10.0 && playEq < 0.12
+	isAbandoned := (hasLowCompWatch || unwatchedLive) && idleHours >= weights.AbandonIdleHours && !multiWatch && !c.TrailingCursorAhead
+
+	compScore := 0.0
+	if isAbandoned {
+		compScore -= weights.AbandonPenalty
+	} else if accesses > 0 && c.MaxCompletionPct >= 10.0 && c.MaxCompletionPct < 85.0 && weights.ResumeMaxIdleHours > 0 && idleHours < weights.ResumeMaxIdleHours {
+		compScore += weights.ResumeBonus * (1.0 - idleHours/weights.ResumeMaxIdleHours)
+	}
+
+	// Graduated Release Recency (strictly stripped when abandoned)
+	releaseScore := 0.0
+	if !isAbandoned {
+		if freshDrop {
+			releaseScore += weights.FreshDropBonus
+		} else if c.ReleaseYear > 0 {
+			ageYears := now.UTC().Year() - c.ReleaseYear
+			if ageYears >= 1 && ageYears <= 2 {
+				releaseScore += weights.RecentReleaseBonus
 			}
 		}
 	}
 
+	// Cooling-Pool Size Penalty
 	sizeScore := 0.0
 	if c.Size > 0 {
 		sizeGB := float64(c.Size) / (1024.0 * 1024.0 * 1024.0)
 		sizeScore = -weights.SizePenaltyWeight * math.Log1p(sizeGB)
 	}
 
-	// Metadata bonuses remain strictly 0 when metadata is absent.
-	metaBonus := 0.0
-	if isSeries && !finishedSingleWatchSeriesOnL1 {
-		metaBonus += weights.SeriesBonus
-	}
-	if freshDrop || (c.ReleaseYear > 0 && now.UTC().Year()-c.ReleaseYear <= 1) {
-		metaBonus += weights.NewReleaseBonus
-	}
-	if finishedSingleWatchSeriesOnL1 && weights.FinishedEpisodePenalty > 0 {
-		metaBonus -= weights.FinishedEpisodePenalty
-	}
-
-	total := recencyScore + graceScore + freqScore + viewerScore + completionScore + sizeScore + metaBonus
+	total := recencyScore + demandScore + seriesScore + compScore + releaseScore + sizeScore
 	if math.IsNaN(total) || math.IsInf(total, 0) {
 		return 0
 	}
@@ -283,8 +440,9 @@ func ScoreCandidate(ctx EvictionContext, c EvictionCandidate, weights ScoringWei
 }
 
 // RankCandidates orders candidates in eviction order (index 0 = evict/demote first).
-// policy == "lru" (default) preserves bit-for-bit parity with legacy LRU + tie-breakers per context.
-// policy == "scored" orders lowest retention Score first (preserving AlreadyOnS3 first on L1 contexts).
+// policy == "lru" preserves bit-for-bit parity with legacy LRU + tie-breakers per context.
+// policy == "scored" orders lowest retention Score first while keeping AlreadyOnS3 as a Cooling-Pool
+// preference so EagerBackup never punches holes through Band 1A/1B hot-protected items.
 func RankCandidates(ctx EvictionContext, candidates []EvictionCandidate, policy string, weights *ScoringWeights, now time.Time) []ScoredCandidate {
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -305,12 +463,21 @@ func RankCandidates(ctx EvictionContext, candidates []EvictionCandidate, policy 
 	useScored := strings.EqualFold(strings.TrimSpace(policy), "scored")
 	sort.Slice(out, func(i, j int) bool {
 		a, b := out[i], out[j]
-		if ctx == EvictCtxL1Evict || ctx == EvictCtxL1Demote {
-			if a.AlreadyOnS3 != b.AlreadyOnS3 {
+		if !useScored {
+			if (ctx == EvictCtxL1Evict || ctx == EvictCtxL1Demote) && a.AlreadyOnS3 != b.AlreadyOnS3 {
 				return a.AlreadyOnS3
 			}
-		}
-		if useScored {
+		} else {
+			if ctx == EvictCtxL1Evict || ctx == EvictCtxL1Demote {
+				aHot := a.Score >= hotProtectedScoreThreshold
+				bHot := b.Score >= hotProtectedScoreThreshold
+				if aHot != bHot {
+					return !aHot
+				}
+				if !aHot && !bHot && a.AlreadyOnS3 != b.AlreadyOnS3 {
+					return a.AlreadyOnS3
+				}
+			}
 			if a.Score != b.Score {
 				return a.Score < b.Score
 			}
@@ -377,8 +544,10 @@ func PreviewEvictionQueue(idx *CacheIndex, tierFilter string, limit int, now tim
 		cands = append(cands, NewEvictionCandidateFromIndex(e, alreadyOnS3))
 	}
 
+	EnrichCandidatesWithScoringContext(cands, idx.SnapshotScoringContext(), DefaultScoringWeightsForContext(ctx).TrailingAheadWindowHours, now)
+
 	block := &EvictionPreviewBlock{
-		LivePolicy: "lru",
+		LivePolicy: activeEvictionPolicy(GlobalConfig),
 		Context:    string(ctx),
 		TotalPool:  len(cands),
 		LRUQueue:   []EvictionPreviewItem{},

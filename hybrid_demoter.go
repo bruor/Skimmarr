@@ -535,7 +535,10 @@ func (d *HybridDemoter) RunDemotionPass(ctx context.Context) (int, int64, error)
 			ec.AlreadyOnS3 = c.AlreadyOnS3
 			evCands = append(evCands, ec)
 		}
-		ranked := RankCandidates(EvictCtxL1Demote, evCands, "lru", nil, now)
+		if d.index != nil {
+			EnrichCandidatesWithScoringContext(evCands, d.index.SnapshotScoringContext(), DefaultL1ScoringWeights().TrailingAheadWindowHours, now)
+		}
+		ranked := RankCandidates(EvictCtxL1Demote, evCands, activeEvictionPolicy(d.cfg), nil, now)
 		reordered := make([]demoteCandidate, 0, len(ranked))
 		for _, sc := range ranked {
 			if orig, ok := candByKey[sc.Key]; ok {

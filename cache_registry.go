@@ -1985,7 +1985,11 @@ func (r *CacheRegistry) recordGraduatedPlayback(ev *graduatedPlaybackEvent) {
 	if !ev.isHit {
 		if fs == nil || fs.remissChecked.CompareAndSwap(false, true) {
 			if ca := getCacheAnalytics(); ca != nil {
-				ca.CheckAndRecordRemiss(ev.key, metaHint.Title, metaHint.MediaType, ev.size)
+				if ca.CheckAndRecordRemiss(ev.key, metaHint.Title, metaHint.MediaType, ev.size) {
+					if idx := getGlobalCacheIndex(); idx != nil {
+						idx.RecordGhostReentry(ev.key)
+					}
+				}
 			}
 		}
 	}
@@ -3118,7 +3122,9 @@ func (r *CacheRegistry) tryAdmitHybridL1Locked(totalSize int64, idx *CacheIndex)
 				ec.LastAccessedNano = bc.LastAccessed.UnixNano()
 				evCands = append(evCands, ec)
 			}
-			ranked := RankCandidates(EvictCtxL1Reclaim, evCands, "lru", nil, time.Now().UTC())
+			nowUTC := time.Now().UTC()
+			EnrichCandidatesWithScoringContext(evCands, idx.SnapshotScoringContext(), DefaultL1ScoringWeights().TrailingAheadWindowHours, nowUTC)
+			ranked := RankCandidates(EvictCtxL1Reclaim, evCands, activeEvictionPolicy(GlobalConfig), nil, nowUTC)
 			reordered := make([]backedL1Candidate, 0, len(ranked))
 			for _, sc := range ranked {
 				if orig, ok := byName[sc.Key]; ok {
@@ -3454,9 +3460,12 @@ func (r *CacheRegistry) evictInactiveFiles(bytesToFree int64) {
 		evCands = append(evCands, ec)
 	}
 
-	// Sort already-backed (Tier=="both") files first, then oldest LastAccessed first via EvictionScorer ("lru" policy).
+	// Rank eviction candidates using the active eviction policy ("scored" v2 default, or "lru").
 	nowUTC := time.Now().UTC()
-	ranked := RankCandidates(EvictCtxL1Evict, evCands, "lru", nil, nowUTC)
+	if idx != nil {
+		EnrichCandidatesWithScoringContext(evCands, idx.SnapshotScoringContext(), DefaultL1ScoringWeights().TrailingAheadWindowHours, nowUTC)
+	}
+	ranked := RankCandidates(EvictCtxL1Evict, evCands, activeEvictionPolicy(GlobalConfig), nil, nowUTC)
 	if len(ranked) == len(files) {
 		reordered := make([]fileInfo, 0, len(ranked))
 		for _, sc := range ranked {

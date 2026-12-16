@@ -44,6 +44,8 @@ type CacheIndexEntry struct {
 	OriginSource         string   `json:"origin_source,omitempty"` // "live" or "prehydrate"
 	AccessCount          int64    `json:"access_count,omitempty"`
 	L1PostCommitHits     int64    `json:"l1_post_commit_hits,omitempty"`
+	SpacedHits           int      `json:"spaced_hits,omitempty"`
+	LastSpacedHitAt      int64    `json:"last_spaced_hit_at,omitempty"`
 	DistinctViewers      []string `json:"distinct_viewers,omitempty"`
 	FirstServedAt        int64    `json:"first_served_at,omitempty"`
 	LastServedAt         int64    `json:"last_served_at,omitempty"`
@@ -66,22 +68,52 @@ type CacheIndexEntry struct {
 	MetadataEnriched     bool     `json:"metadata_enriched,omitempty"`
 }
 
+// SeriesProgressEntry tracks series-level binge frontiers and trailing-cursor activity.
+type SeriesProgressEntry struct {
+	HighWaterSeason  int   `json:"hwm_season,omitempty"`
+	HighWaterEpisode int   `json:"hwm_episode,omitempty"`
+	TrailingSeason   int   `json:"trailing_season,omitempty"`
+	TrailingEpisode  int   `json:"trailing_episode,omitempty"`
+	TrailingAt       int64 `json:"trailing_at,omitempty"`
+	MultiUserAt      int64 `json:"multi_user_at,omitempty"`
+	LastWatchAt      int64 `json:"last_watch_at,omitempty"`
+}
+
+// GhostReentryEntry tracks repeated post-eviction re-admissions of a cache key.
+type GhostReentryEntry struct {
+	Count      int   `json:"count"`
+	LastSeenAt int64 `json:"last_seen_at"`
+}
+
+// ScoringContext supplies thread-safe snapshots of causal cross-item eviction signals.
+type ScoringContext struct {
+	SeriesProgress map[string]SeriesProgressEntry
+	GhostReentries map[string]int
+}
+
 // CacheLifecycleStats tracks persistent cache tier transitions and evictions.
 type CacheLifecycleStats struct {
-	DemotedDiskToS3      int64 `json:"demoted_disk_to_s3"`
-	DemotedDiskToS3Bytes int64 `json:"demoted_disk_to_s3_bytes"`
-	EvictedCapacity      int64 `json:"evicted_capacity"`
-	EvictedCapacityBytes int64 `json:"evicted_capacity_bytes"`
-	EvictedTTL           int64 `json:"evicted_ttl"`
-	EvictedTTLBytes      int64 `json:"evicted_ttl_bytes"`
+	DemotedDiskToS3      int64                           `json:"demoted_disk_to_s3"`
+	DemotedDiskToS3Bytes int64                           `json:"demoted_disk_to_s3_bytes"`
+	EvictedCapacity      int64                           `json:"evicted_capacity"`
+	EvictedCapacityBytes int64                           `json:"evicted_capacity_bytes"`
+	EvictedTTL           int64                           `json:"evicted_ttl"`
+	EvictedTTLBytes      int64                           `json:"evicted_ttl_bytes"`
+	SeriesProgress       map[string]*SeriesProgressEntry `json:"series_progress,omitempty"`
+	GhostReentries       map[string]*GhostReentryEntry   `json:"ghost_reentries,omitempty"`
 }
 
 // S3IndexEntry preserves backwards-compatible naming for legacy callers/tests.
 type S3IndexEntry = CacheIndexEntry
 
 const (
-	pendingRecomposeRetention = 7 * 24 * time.Hour
-	maxDistinctViewersPerItem = 16
+	pendingRecomposeRetention   = 7 * 24 * time.Hour
+	maxDistinctViewersPerItem   = 16
+	spacedHitGapSecs            = int64(4 * 3600)
+	scoringContextRetentionSecs = int64(30 * 24 * 3600)
+	maxSeriesProgressEntries    = 500
+	maxGhostReentryEntries      = 5000
+	maxGhostReentriesPerKey     = 3
 )
 
 func cloneIndexEntry(e *CacheIndexEntry) CacheIndexEntry {
@@ -91,6 +123,209 @@ func cloneIndexEntry(e *CacheIndexEntry) CacheIndexEntry {
 		copy(cp.DistinctViewers, e.DistinctViewers)
 	}
 	return cp
+}
+
+func cloneSeriesProgressMap(src map[string]*SeriesProgressEntry) map[string]*SeriesProgressEntry {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]*SeriesProgressEntry, len(src))
+	for k, v := range src {
+		if v != nil {
+			cp := *v
+			out[k] = &cp
+		}
+	}
+	return out
+}
+
+func cloneGhostReentriesMap(src map[string]*GhostReentryEntry) map[string]*GhostReentryEntry {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]*GhostReentryEntry, len(src))
+	for k, v := range src {
+		if v != nil {
+			cp := *v
+			out[k] = &cp
+		}
+	}
+	return out
+}
+
+func normalizeSeriesKey(seriesID, seriesName, title string) string {
+	if sid := strings.TrimSpace(seriesID); sid != "" {
+		return "sid:" + sid
+	}
+	if sname := strings.ToLower(strings.TrimSpace(seriesName)); sname != "" {
+		return "name:" + sname
+	}
+	t := strings.TrimSpace(title)
+	if idx := strings.Index(t, "·"); idx > 0 {
+		suffix := strings.TrimSpace(t[idx+len("·"):])
+		upper := strings.ToUpper(suffix)
+		if strings.HasPrefix(upper, "S") && strings.Contains(upper, "E") {
+			prefix := strings.ToLower(strings.TrimSpace(t[:idx]))
+			if prefix != "" {
+				return "name:" + prefix
+			}
+		}
+	}
+	return ""
+}
+
+func compareSeasonEpisode(s1, e1, s2, e2 int) int {
+	if s1 != s2 {
+		if s1 < s2 {
+			return -1
+		}
+		return 1
+	}
+	if e1 != e2 {
+		if e1 < e2 {
+			return -1
+		}
+		return 1
+	}
+	return 0
+}
+
+func pruneScoringContextLocked(lc *CacheLifecycleStats, nowUnix int64) bool {
+	if lc == nil {
+		return false
+	}
+	changed := false
+	cutoff := nowUnix - scoringContextRetentionSecs
+	if cutoff > 0 {
+		for k, sp := range lc.SeriesProgress {
+			if sp == nil || (sp.LastWatchAt > 0 && sp.LastWatchAt < cutoff) {
+				delete(lc.SeriesProgress, k)
+				changed = true
+			}
+		}
+		for k, gr := range lc.GhostReentries {
+			if gr == nil || (gr.LastSeenAt > 0 && gr.LastSeenAt < cutoff) {
+				delete(lc.GhostReentries, k)
+				changed = true
+			}
+		}
+	}
+	if len(lc.SeriesProgress) > maxSeriesProgressEntries {
+		type kv struct {
+			key string
+			ts  int64
+		}
+		list := make([]kv, 0, len(lc.SeriesProgress))
+		for k, v := range lc.SeriesProgress {
+			ts := int64(0)
+			if v != nil {
+				ts = v.LastWatchAt
+			}
+			list = append(list, kv{key: k, ts: ts})
+		}
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].ts != list[j].ts {
+				return list[i].ts < list[j].ts
+			}
+			return list[i].key < list[j].key
+		})
+		excess := len(list) - maxSeriesProgressEntries
+		for i := 0; i < excess; i++ {
+			delete(lc.SeriesProgress, list[i].key)
+			changed = true
+		}
+	}
+	if len(lc.GhostReentries) > maxGhostReentryEntries {
+		type kv struct {
+			key string
+			ts  int64
+		}
+		list := make([]kv, 0, len(lc.GhostReentries))
+		for k, v := range lc.GhostReentries {
+			ts := int64(0)
+			if v != nil {
+				ts = v.LastSeenAt
+			}
+			list = append(list, kv{key: k, ts: ts})
+		}
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].ts != list[j].ts {
+				return list[i].ts < list[j].ts
+			}
+			return list[i].key < list[j].key
+		})
+		excess := len(list) - maxGhostReentryEntries
+		for i := 0; i < excess; i++ {
+			delete(lc.GhostReentries, list[i].key)
+			changed = true
+		}
+	}
+	return changed
+}
+
+func updateSeriesProgressLocked(seriesMap map[string]*SeriesProgressEntry, seriesKey string, season, episode int, playEq float64, spacedHits int, nowUnix int64) bool {
+	if seriesMap == nil || seriesKey == "" || (season <= 0 && episode <= 0) {
+		return false
+	}
+	st, ok := seriesMap[seriesKey]
+	if !ok || st == nil {
+		st = &SeriesProgressEntry{}
+		seriesMap[seriesKey] = st
+	}
+	changed := !ok
+	hasHWM := st.HighWaterSeason > 0 || st.HighWaterEpisode > 0
+	if hasHWM && compareSeasonEpisode(season, episode, st.HighWaterSeason, st.HighWaterEpisode) < 0 {
+		if st.TrailingSeason != season || st.TrailingEpisode != episode || st.TrailingAt != nowUnix || st.MultiUserAt != nowUnix {
+			st.TrailingSeason = season
+			st.TrailingEpisode = episode
+			st.TrailingAt = nowUnix
+			st.MultiUserAt = nowUnix
+			changed = true
+		}
+	} else if !hasHWM || compareSeasonEpisode(season, episode, st.HighWaterSeason, st.HighWaterEpisode) > 0 {
+		st.HighWaterSeason = season
+		st.HighWaterEpisode = episode
+		changed = true
+	}
+	if playEq >= 1.65 || spacedHits >= 2 {
+		if st.MultiUserAt != nowUnix {
+			st.MultiUserAt = nowUnix
+			changed = true
+		}
+		if (st.TrailingSeason == 0 && st.TrailingEpisode == 0) || compareSeasonEpisode(season, episode, st.HighWaterSeason, st.HighWaterEpisode) < 0 {
+			st.TrailingSeason = season
+			st.TrailingEpisode = episode
+			st.TrailingAt = nowUnix
+			changed = true
+		}
+	}
+	if st.LastWatchAt != nowUnix {
+		st.LastWatchAt = nowUnix
+		changed = true
+	}
+	return changed
+}
+
+func syncEntrySeriesProgressLocked(lc *CacheLifecycleStats, e *CacheIndexEntry, nowUnix int64) bool {
+	if lc == nil || e == nil || e.AccessCount <= 0 {
+		return false
+	}
+	sk := normalizeSeriesKey(e.SeriesID, e.SeriesName, e.Title)
+	if sk == "" || (e.SeasonNumber <= 0 && e.EpisodeNumber <= 0) {
+		return false
+	}
+	if lc.SeriesProgress == nil {
+		lc.SeriesProgress = make(map[string]*SeriesProgressEntry)
+	}
+	var playEq float64
+	if e.Size > 0 && e.BytesServed > 0 {
+		playEq = float64(e.BytesServed) / float64(e.Size)
+	}
+	changed := updateSeriesProgressLocked(lc.SeriesProgress, sk, e.SeasonNumber, e.EpisodeNumber, playEq, e.SpacedHits, nowUnix)
+	if pruneScoringContextLocked(lc, nowUnix) {
+		changed = true
+	}
+	return changed
 }
 
 func vodMetadataFromEntry(e *CacheIndexEntry) VODMetadata {
@@ -347,6 +582,9 @@ func (idx *S3AccessIndex) Load() error {
 	}
 	if hasStats {
 		idx.lifecycle = loadedStats
+		if pruneScoringContextLocked(&idx.lifecycle, idx.now().Unix()) {
+			idx.statsDirty = true
+		}
 	}
 	idx.mu.Unlock()
 	return nil
@@ -484,6 +722,13 @@ func (idx *CacheIndex) RecordCommitWithContext(key string, meta FileMeta, tier, 
 	}
 	if playbackCount > 0 {
 		e.AccessCount += playbackCount
+		if e.SpacedHits == 0 {
+			e.SpacedHits = 1
+			e.LastSpacedHitAt = nowUnix
+		} else if nowUnix-e.LastSpacedHitAt >= spacedHitGapSecs {
+			e.SpacedHits++
+			e.LastSpacedHitAt = nowUnix
+		}
 		if (tier == IndexTierDisk || tier == IndexTierBoth) && strings.EqualFold(e.OriginSource, "prehydrate") {
 			e.L1PostCommitHits += playbackCount
 		}
@@ -498,6 +743,11 @@ func (idx *CacheIndex) RecordCommitWithContext(key string, meta FileMeta, tier, 
 		}
 	}
 	applyVODMetaToEntryLocked(e, vodMeta, HasRichMetadata(vodMeta))
+	if playbackCount > 0 {
+		if syncEntrySeriesProgressLocked(&idx.lifecycle, e, nowUnix) {
+			idx.statsDirty = true
+		}
+	}
 	e.LastAccessed = nowUnix
 	e.Tier = mergeIndexTier(e.Tier, tier)
 	if tier == IndexTierS3 || tier == IndexTierBoth {
@@ -653,6 +903,9 @@ func (idx *CacheIndex) ApplyMetadata(key string, meta VODMetadata, enriched bool
 	changed := applyVODMetaToEntryLocked(e, meta, enriched)
 	if changed {
 		idx.dirty = true
+		if syncEntrySeriesProgressLocked(&idx.lifecycle, e, idx.now().Unix()) {
+			idx.statsDirty = true
+		}
 	}
 	idx.mu.Unlock()
 	return changed
@@ -678,6 +931,9 @@ func (idx *CacheIndex) ApplyMetadataByDispatcharrItems(items map[string]VODMetad
 			if applyVODMetaToEntryLocked(e, m, true) {
 				idx.dirty = true
 				updated++
+				if syncEntrySeriesProgressLocked(&idx.lifecycle, e, idx.now().Unix()) {
+					idx.statsDirty = true
+				}
 			}
 		}
 	}
@@ -797,6 +1053,10 @@ func (idx *CacheIndex) RecordPlaybackSessionDetailed(key, targetURL string, size
 		res.FirstPrehydrateWatch = true
 	}
 	e.AccessCount++
+	if e.LastSpacedHitAt == 0 || nowUnix-e.LastSpacedHitAt >= spacedHitGapSecs {
+		e.SpacedHits++
+		e.LastSpacedHitAt = nowUnix
+	}
 	appendDistinctViewerLocked(e, viewerHash)
 	if e.FirstServedAt == 0 {
 		e.FirstServedAt = nowUnix
@@ -808,6 +1068,9 @@ func (idx *CacheIndex) RecordPlaybackSessionDetailed(key, targetURL string, size
 		e.LastAccessed = nowUnix
 	}
 	applyVODMetaToEntryLocked(e, vodMeta, HasRichMetadata(vodMeta))
+	if syncEntrySeriesProgressLocked(&idx.lifecycle, e, nowUnix) {
+		idx.statsDirty = true
+	}
 	hitTier := strings.ToLower(strings.TrimSpace(tier))
 	if hitTier == "" {
 		switch e.Tier {
@@ -1291,6 +1554,11 @@ func (idx *CacheIndex) RecordTransferBytesForTier(key, tier string, downloadedDe
 			}
 		}
 		idx.dirty = true
+		if e.AccessCount > 0 && e.Size > 0 && float64(e.BytesServed)/float64(e.Size) >= 1.65 {
+			if syncEntrySeriesProgressLocked(&idx.lifecycle, e, idx.now().Unix()) {
+				idx.statsDirty = true
+			}
+		}
 	}
 	idx.mu.Unlock()
 	if ca := getCacheAnalytics(); ca != nil && (dlDelta > 0 || sdDelta > 0 || ssDelta > 0) {
@@ -1318,6 +1586,11 @@ func (idx *CacheIndex) RecordCacheHitServeBytes(key, tier string, servedDelta in
 			ssDelta = servedDelta
 		}
 		idx.dirty = true
+		if e.AccessCount > 0 && e.Size > 0 && float64(e.BytesServed)/float64(e.Size) >= 1.65 {
+			if syncEntrySeriesProgressLocked(&idx.lifecycle, e, idx.now().Unix()) {
+				idx.statsDirty = true
+			}
+		}
 	}
 	idx.mu.Unlock()
 	if ca := getCacheAnalytics(); ca != nil && (sdDelta > 0 || ssDelta > 0) {
@@ -1414,6 +1687,59 @@ func (idx *CacheIndex) RecordTTLEviction(count, bytes int64) {
 	idx.mu.Unlock()
 }
 
+// RecordGhostReentry increments the bounded post-eviction re-admission counter for key.
+func (idx *CacheIndex) RecordGhostReentry(key string) {
+	if idx == nil || key == "" {
+		return
+	}
+	nowUnix := idx.now().Unix()
+	idx.mu.Lock()
+	if idx.lifecycle.GhostReentries == nil {
+		idx.lifecycle.GhostReentries = make(map[string]*GhostReentryEntry)
+	}
+	gr, ok := idx.lifecycle.GhostReentries[key]
+	if !ok || gr == nil {
+		gr = &GhostReentryEntry{}
+		idx.lifecycle.GhostReentries[key] = gr
+	}
+	if gr.Count < maxGhostReentriesPerKey {
+		gr.Count++
+	}
+	gr.LastSeenAt = nowUnix
+	pruneScoringContextLocked(&idx.lifecycle, nowUnix)
+	idx.statsDirty = true
+	idx.mu.Unlock()
+}
+
+// SnapshotScoringContext returns a thread-safe value copy of SeriesProgress and non-expired GhostReentries.
+func (idx *CacheIndex) SnapshotScoringContext() *ScoringContext {
+	if idx == nil {
+		return nil
+	}
+	nowUnix := idx.now().Unix()
+	cutoff := nowUnix - scoringContextRetentionSecs
+	idx.mu.Lock()
+	spCopy := make(map[string]SeriesProgressEntry, len(idx.lifecycle.SeriesProgress))
+	for k, v := range idx.lifecycle.SeriesProgress {
+		if v == nil || (cutoff > 0 && v.LastWatchAt > 0 && v.LastWatchAt < cutoff) {
+			continue
+		}
+		spCopy[k] = *v
+	}
+	grCopy := make(map[string]int, len(idx.lifecycle.GhostReentries))
+	for k, v := range idx.lifecycle.GhostReentries {
+		if v == nil || v.Count <= 0 || (cutoff > 0 && v.LastSeenAt > 0 && v.LastSeenAt < cutoff) {
+			continue
+		}
+		grCopy[k] = v.Count
+	}
+	idx.mu.Unlock()
+	return &ScoringContext{
+		SeriesProgress: spCopy,
+		GhostReentries: grCopy,
+	}
+}
+
 // LifecycleStats returns a snapshot of the persisted cache lifecycle transition and eviction counters.
 func (idx *CacheIndex) LifecycleStats() CacheLifecycleStats {
 	if idx == nil {
@@ -1421,6 +1747,8 @@ func (idx *CacheIndex) LifecycleStats() CacheLifecycleStats {
 	}
 	idx.mu.Lock()
 	stats := idx.lifecycle
+	stats.SeriesProgress = cloneSeriesProgressMap(idx.lifecycle.SeriesProgress)
+	stats.GhostReentries = cloneGhostReentriesMap(idx.lifecycle.GhostReentries)
 	idx.mu.Unlock()
 	return stats
 }
@@ -1826,6 +2154,7 @@ func (idx *CacheIndex) SweepExpired(ctx context.Context, storage StorageBackend,
 		return 0, 0
 	}
 
+	EnrichCandidatesWithScoringContext(poolCands, idx.SnapshotScoringContext(), DefaultS3ScoringWeights().TrailingAheadWindowHours, now)
 	shadowPcts := ComputeShadowPercentiles(EvictCtxS3Evict, poolCands, nil, now)
 
 	// Evict oldest-accessed objects first for deterministic logs
@@ -1950,13 +2279,15 @@ func (idx *CacheIndex) SweepS3OverCapacity(ctx context.Context, storage StorageB
 	}
 
 	nowUTC := idx.now()
+	policy := activeEvictionPolicy(GlobalConfig)
 	evCands := make([]EvictionCandidate, 0, len(candidates))
 	candByKey := make(map[string]CacheIndexEntry, len(candidates))
 	for _, c := range candidates {
 		candByKey[c.Key] = c
 		evCands = append(evCands, NewEvictionCandidateFromIndex(c, false))
 	}
-	ranked := RankCandidates(EvictCtxS3Evict, evCands, "lru", nil, nowUTC)
+	EnrichCandidatesWithScoringContext(evCands, idx.SnapshotScoringContext(), DefaultS3ScoringWeights().TrailingAheadWindowHours, nowUTC)
+	ranked := RankCandidates(EvictCtxS3Evict, evCands, policy, nil, nowUTC)
 	if len(ranked) == len(candidates) {
 		reordered := make([]CacheIndexEntry, 0, len(ranked))
 		for _, sc := range ranked {
@@ -2035,8 +2366,8 @@ func (idx *CacheIndex) SweepS3OverCapacity(ctx context.Context, storage StorageB
 		totalS3Bytes -= cand.Size
 		evicted++
 		freedBytes += cand.Size
-		log.Printf("[S3SizeEvictor] Evicted LRU S3 object: %s (TierWas: %s, Size: %.2f MB, RemainingS3: %.2f GB / Limit: %.2f GB)",
-			cand.Key, curTier, float64(cand.Size)/(1024*1024),
+		log.Printf("[S3SizeEvictor] Evicted S3 object (%s): %s (TierWas: %s, Size: %.2f MB, RemainingS3: %.2f GB / Limit: %.2f GB)",
+			policy, cand.Key, curTier, float64(cand.Size)/(1024*1024),
 			float64(totalS3Bytes)/(1024*1024*1024), float64(maxBytes)/(1024*1024*1024))
 	}
 

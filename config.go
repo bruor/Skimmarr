@@ -57,6 +57,7 @@ type Config struct {
 	MinReadThresholdBytes         int64
 	MaxProbeBuffers               int
 	LiveSessionGrace              time.Duration
+	EvictionPolicy                string
 	LogMaxBytes                   int64
 	CacheEventLogMaxBytes         int64
 }
@@ -1028,6 +1029,34 @@ func (c *Config) SetLogMaxBytes(val int64) {
 	c.LogMaxBytes = val
 }
 
+func normalizeEvictionPolicy(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "lru":
+		return "lru"
+	default:
+		return "scored"
+	}
+}
+
+func (c *Config) GetEvictionPolicy() string {
+	if c == nil {
+		return "scored"
+	}
+	c.mu.RLock()
+	val := c.EvictionPolicy
+	c.mu.RUnlock()
+	return normalizeEvictionPolicy(val)
+}
+
+func (c *Config) SetEvictionPolicy(val string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.EvictionPolicy = normalizeEvictionPolicy(val)
+}
+
 func (c *Config) GetCacheEventLogMaxBytes() int64 {
 	if c == nil {
 		return 0
@@ -1150,6 +1179,7 @@ func parseConfigFromEnv() *Config {
 		MinReadThresholdBytes:         getEnvSize("MIN_READ_THRESHOLD_BYTES", 5*1024*1024), // 5MB
 		MaxProbeBuffers:               getEnvInt("MAX_PROBE_BUFFERS", 128),
 		LiveSessionGrace:              getEnvDuration("LIVE_SESSION_GRACE", 2*time.Minute),
+		EvictionPolicy:                normalizeEvictionPolicy(getEnv("EVICTION_POLICY", "scored")),
 		LogMaxBytes:                   getEnvSize("LOG_MAX_BYTES", 10*1024*1024),              // 10MB
 		CacheEventLogMaxBytes:         parseOptionalDisableSizeEnv("CACHE_EVENT_LOG_MAX_BYTES", 25*1024*1024), // 25MB
 	}
@@ -1224,6 +1254,13 @@ func detectLegacyConfigWarnings() []string {
 		}
 	}
 
+	if val, ok := os.LookupEnv("EVICTION_POLICY"); ok && strings.TrimSpace(val) != "" {
+		norm := strings.ToLower(strings.TrimSpace(val))
+		if norm != "scored" && norm != "lru" {
+			warnings = append(warnings, "EVICTION_POLICY="+val+` is invalid; valid values are "scored" or "lru" (default "scored")`)
+		}
+	}
+
 	return warnings
 }
 
@@ -1279,7 +1316,7 @@ func LoadConfig() {
 	GlobalConfig = cfg
 	s3Cfg := cfg.GetS3Config()
 	_, s3Ahead, s3Lookback, s3BufMax := effectiveS3ReadBufferConfig(s3Cfg)
-	log.Printf("[Config] Loaded configuration: Port=%s, CacheDir=%s, TmpDir=%s, StateDir=%s, StorageBackend=%s (Effective=%s), NASSequentialStage=%s, HybridDemoteThreshold=%d%%, HybridEagerS3Backup=%v, DispatcharrURL=%s, MaxCache=%dGB, CacheMaxItemPct=%d%%, CacheMinDiskFree=%dGB, TmpFileMax=%dMB, TmpMinDiskFree=%dMB, CacheMaxIdleAge=%s, CacheEvictInterval=%s, S3MaxBytes=%s, S3ReadBuffer=%dMB (Ahead=%dMB, Lookback=%dMB, GlobalCap=%s), S3UploadConcurrency=%d, S3RecomposeConcurrency=%d, UpstreamReadTimeout=%s, MaxUpstreamRetries=%d, UpstreamStallTimeout=%s, StallTeardownCooldown=%s, StallAbandonTimeout=%s, MaxUpstreamWorkers=%d, MaxUpstreamConns=%d, PrehydrateReservation=%d (explicit=%v), EnableTailPrefetch=%v, ClientHydrationWait=%s, ProbeFailureCooldown=%s, ProbeTransientCooldown=%s, SchedulerMinTime=%s, UpstreamUserAgent=%q, UpstreamUserAgentMode=%s, MinReadThreshold=%dMB, MaxProbeBuffers=%d, LiveSessionGrace=%s, LogMaxBytes=%s, CacheEventLogMaxBytes=%s",
+	log.Printf("[Config] Loaded configuration: Port=%s, CacheDir=%s, TmpDir=%s, StateDir=%s, StorageBackend=%s (Effective=%s), NASSequentialStage=%s, HybridDemoteThreshold=%d%%, HybridEagerS3Backup=%v, DispatcharrURL=%s, MaxCache=%dGB, CacheMaxItemPct=%d%%, CacheMinDiskFree=%dGB, TmpFileMax=%dMB, TmpMinDiskFree=%dMB, CacheMaxIdleAge=%s, CacheEvictInterval=%s, S3MaxBytes=%s, S3ReadBuffer=%dMB (Ahead=%dMB, Lookback=%dMB, GlobalCap=%s), S3UploadConcurrency=%d, S3RecomposeConcurrency=%d, UpstreamReadTimeout=%s, MaxUpstreamRetries=%d, UpstreamStallTimeout=%s, StallTeardownCooldown=%s, StallAbandonTimeout=%s, MaxUpstreamWorkers=%d, MaxUpstreamConns=%d, PrehydrateReservation=%d (explicit=%v), EnableTailPrefetch=%v, ClientHydrationWait=%s, ProbeFailureCooldown=%s, ProbeTransientCooldown=%s, SchedulerMinTime=%s, UpstreamUserAgent=%q, UpstreamUserAgentMode=%s, MinReadThreshold=%dMB, MaxProbeBuffers=%d, LiveSessionGrace=%s, EvictionPolicy=%s, LogMaxBytes=%s, CacheEventLogMaxBytes=%s",
 		cfg.Port,
 		cfg.CacheDir,
 		cfg.TmpDir,
@@ -1323,6 +1360,7 @@ func LoadConfig() {
 		cfg.GetMinReadThresholdBytes()/(1024*1024),
 		cfg.GetMaxProbeBuffers(),
 		cfg.GetLiveSessionGrace(),
+		cfg.GetEvictionPolicy(),
 		formatLogMaxBytesLog(cfg.GetLogMaxBytes()),
 		formatLogMaxBytesLog(cfg.GetCacheEventLogMaxBytes()),
 	)

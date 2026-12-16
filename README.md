@@ -216,6 +216,7 @@ See [`integrations/dispatcharr/README.md`](integrations/dispatcharr/README.md) f
 | Variable | Default | Description |
 | :--- | :---: | :--- |
 | `CACHE_MAX_ITEM_PCT` | `50` | Max % of effective L1 capacity allowed for any single disk item (`0` disables; larger files stream via `tmp`/S3). |
+| `EVICTION_POLICY` | `scored` | Cache eviction/demotion ordering policy (`scored` uses the Unified v2 retention scorer across L1 & S3; `lru` enables legacy strict-LRU ordering). |
 | `CACHE_MIN_DISK_FREE_BYTES` | `10GB` | Physical free-space safety buffer reserved on `CACHE_DIR`. |
 | `CACHE_MAX_IDLE_AGE` | `720h` | Maximum idle age (`30d`) before unplayed cached files are evicted. |
 | `CACHE_EVICT_INTERVAL` | `6h` | Background interval between idle-age and stale-chunk cleanup sweeps. |
