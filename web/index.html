@@ -216,6 +216,73 @@
             display: inline-block;
         }
 
+        /* Anti-jitter right-justified monospace slots & fixed-width badges */
+        .num-slot {
+            display: inline-block;
+            font-family: var(--mono);
+            font-variant-numeric: tabular-nums;
+            text-align: right;
+            white-space: nowrap;
+        }
+        .num-bytes { min-inline-size: 7.2ch; }
+        .num-spd { min-inline-size: 9.2ch; }
+        .num-spd-up { min-inline-size: 10.2ch; }
+        .num-pct { min-inline-size: 6ch; }
+        .num-pct-int { min-inline-size: 4ch; }
+        .num-dur { min-inline-size: 7.2ch; }
+        .num-paren-pct { min-inline-size: 6.2ch; }
+        .num-free {
+            min-inline-size: 10ch;
+            color: var(--dim);
+            font-size: 0.68rem;
+        }
+
+        .pill-live-pct {
+            justify-content: space-between;
+            gap: 5px;
+        }
+        .pill-pct {
+            display: inline-block;
+            min-inline-size: 6ch;
+            text-align: right;
+            font-variant-numeric: tabular-nums;
+        }
+        .pill-spd {
+            min-inline-size: calc(9.2ch + 16px);
+            justify-content: flex-end;
+            text-align: right;
+        }
+        .pill-spd-up {
+            min-inline-size: calc(10.2ch + 16px);
+            justify-content: flex-end;
+            text-align: right;
+        }
+        .pill-avail {
+            min-inline-size: calc(13.2ch + 16px);
+            justify-content: flex-end;
+            text-align: right;
+        }
+        .pill-slots {
+            min-inline-size: calc(6.2ch + 16px);
+            justify-content: flex-end;
+            text-align: right;
+        }
+        .pill-speed-detail { gap: 5px; }
+        .pill-sub-avg {
+            color: var(--muted);
+            font-weight: 600;
+        }
+
+        #ratio-badge {
+            min-inline-size: calc(5.2ch + 16px);
+            justify-content: flex-end;
+            text-align: right;
+        }
+        #pipe-status-pill {
+            min-inline-size: calc(9.2ch + 16px);
+            justify-content: center;
+        }
+
         /* 4-Box Unified Telemetry Strip */
         .telemetry-strip {
             display: grid;
@@ -321,12 +388,26 @@
             font-weight: 700;
             color: var(--text);
             white-space: nowrap;
+            font-variant-numeric: tabular-nums;
         }
 
-        .cap-pair-vals span {
+        .cap-pair-vals .cap-num {
+            display: inline-block;
+            min-inline-size: 2ch;
+            text-align: right;
+            font-variant-numeric: tabular-nums;
+        }
+
+        .cap-pair-vals .cap-arrow {
             color: var(--muted);
             font-weight: 500;
             font-size: 0.72rem;
+        }
+
+        .cap-pair-vals .cap-dot {
+            color: var(--dim);
+            font-weight: 500;
+            margin: 0 3px;
         }
 
         .v-sep {
@@ -400,6 +481,8 @@
             color: var(--text);
             font-weight: 700;
             flex-shrink: 0;
+            min-inline-size: 4.8ch;
+            text-align: right;
         }
 
         .cap-foot-meta {
@@ -459,7 +542,7 @@
         /* Storage Tier Rows */
         .tier-rows {
             display: grid;
-            grid-template-columns: max-content var(--tier-val-w, 6.8ch) minmax(60px, 1fr);
+            grid-template-columns: max-content var(--tier-val-w, 7.4ch) minmax(60px, 1fr);
             font-family: var(--mono);
             font-size: 0.68rem;
             row-gap: 10px;
@@ -471,7 +554,7 @@
         .tier-row {
             display: grid;
             grid-column: 1 / -1;
-            grid-template-columns: 42px var(--tier-val-w, 6.8ch) minmax(60px, 1fr);
+            grid-template-columns: 42px var(--tier-val-w, 7.4ch) minmax(60px, 1fr);
             grid-template-columns: subgrid;
             align-items: center;
             column-gap: 8px;
@@ -696,17 +779,21 @@
 
         /* Pipeline Card */
         .pipe-rows {
-            display: flex;
-            flex-direction: column;
-            gap: 5px;
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) 6ch 2.6ch 9.2ch 1.1ch;
+            font-family: var(--mono);
+            font-size: 0.68rem;
+            row-gap: 5px;
+            column-gap: 4px;
+            align-items: center;
         }
 
         .pipe-line {
-            display: flex;
+            display: grid;
+            grid-column: 1 / -1;
+            grid-template-columns: minmax(0, 1fr) 6ch 2.6ch 9.2ch 1.1ch;
+            grid-template-columns: subgrid;
             align-items: center;
-            justify-content: space-between;
-            gap: 8px;
-            font-size: 0.72rem;
             min-width: 0;
         }
 
@@ -715,18 +802,61 @@
             align-items: center;
             gap: 6px;
             min-width: 0;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            white-space: nowrap;
+            font-family: var(--font);
+            font-size: 0.72rem;
             color: var(--text);
         }
 
-        .pipe-right {
-            font-family: var(--mono);
-            font-size: 0.68rem;
+        .pipe-left.pipe-empty {
+            grid-column: 1 / 5;
             color: var(--muted);
+        }
+
+        .pipe-left-text {
+            min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
             white-space: nowrap;
-            flex-shrink: 0;
+        }
+
+        .pipe-pct {
+            font-variant-numeric: tabular-nums;
+            text-align: right;
+            white-space: nowrap;
+        }
+
+        .pipe-arrow {
+            display: inline-flex;
+            align-items: center;
+            justify-content: flex-end;
+            gap: 2px;
+            white-space: nowrap;
+            color: var(--dim);
+        }
+
+        .pipe-arrow-glyph {
+            font-weight: 700;
+        }
+
+        .pipe-rate {
+            font-variant-numeric: tabular-nums;
+            text-align: right;
+            white-space: nowrap;
+        }
+
+        .pipe-span-meta {
+            grid-column: 2 / 5;
+            font-variant-numeric: tabular-nums;
+            text-align: right;
+            white-space: nowrap;
+        }
+
+        .pipe-chev {
+            color: var(--dim);
+            text-align: right;
+            font-size: 0.76rem;
+            font-weight: 600;
+            line-height: 1;
         }
 
         .pipe-mobile-summary {
@@ -766,6 +896,7 @@
             font-family: var(--mono);
             font-size: 0.68rem;
             font-weight: 700;
+            font-variant-numeric: tabular-nums;
             background: rgba(255, 255, 255, 0.07);
             color: var(--muted);
             padding: 1px 8px;
@@ -892,10 +1023,20 @@
             flex-shrink: 0;
         }
 
+        .sc-right .pill.pill-live-pct {
+            min-inline-size: calc(16.2ch + 16px);
+        }
+
         .speed-pill {
+            display: inline-flex;
+            align-items: center;
+            justify-content: flex-end;
+            min-inline-size: calc(9.2ch + 18px);
             font-family: var(--mono);
             font-size: 0.69rem;
             font-weight: 700;
+            font-variant-numeric: tabular-nums;
+            text-align: right;
             color: var(--cyan);
             padding: 2px 8px;
             border-radius: 5px;
@@ -941,7 +1082,7 @@
 
         .viewer-row {
             display: grid;
-            grid-template-columns: 8px minmax(120px, 195px) minmax(0, 1fr) auto 52px 42px 12px;
+            grid-template-columns: 8px minmax(120px, 195px) minmax(0, 1fr) auto auto auto 12px;
             align-items: center;
             gap: 9px;
             padding: 3px 7px;
@@ -1009,13 +1150,21 @@
             overflow: hidden;
         }
 
+        .v-src-group > [data-role="src-pill"] {
+            font-size: 0.6rem;
+            padding: 0 5px;
+            min-inline-size: calc(4.2ch + 12px);
+            justify-content: center;
+        }
+
         .buf-chip {
             display: inline-flex;
             align-items: center;
-            gap: 4px;
+            gap: 2px;
             font-family: var(--mono);
             font-size: 0.65rem;
             font-weight: 600;
+            font-variant-numeric: tabular-nums;
             color: var(--cyan);
             background: rgba(56, 189, 248, 0.08);
             border: 1px solid rgba(56, 189, 248, 0.22);
@@ -1025,20 +1174,46 @@
         }
 
         .buf-chip .buf-arrow { color: var(--dim); font-size: 0.58rem; }
-        .buf-chip .buf-sep { color: var(--dim); }
+        .buf-chip .buf-num {
+            display: inline-block;
+            min-inline-size: 4.1ch;
+            text-align: right;
+            font-variant-numeric: tabular-nums;
+        }
+        .buf-chip .buf-sep { color: var(--dim); margin: 0 1px; }
 
         .v-bytes {
+            display: inline-flex;
+            align-items: baseline;
+            justify-content: flex-end;
+            min-inline-size: 17.4ch;
             font-family: var(--mono);
             font-size: 0.68rem;
+            font-variant-numeric: tabular-nums;
             color: var(--muted);
+            text-align: right;
             white-space: nowrap;
+        }
+
+        .v-bytes .v-bytes-cur,
+        .v-bytes .v-bytes-tot {
+            display: inline-block;
+            min-inline-size: 7.2ch;
+            text-align: right;
+        }
+
+        .v-bytes .v-bytes-sep {
+            white-space: pre;
         }
 
         .v-pct {
             font-family: var(--mono);
             font-size: 0.72rem;
             font-weight: 600;
+            font-variant-numeric: tabular-nums;
+            min-inline-size: 6.2ch;
             text-align: right;
+            white-space: nowrap;
             color: var(--text);
         }
 
@@ -1047,6 +1222,8 @@
         .v-time {
             font-family: var(--mono);
             font-size: 0.68rem;
+            font-variant-numeric: tabular-nums;
+            min-inline-size: 6.4ch;
             color: var(--muted);
             text-align: right;
             white-space: nowrap;
@@ -1062,6 +1239,12 @@
             color: var(--emerald);
             background: rgba(52, 211, 153, 0.06);
             border-radius: 5px;
+        }
+
+        .grace-banner > span:last-child {
+            min-inline-size: 7.2ch;
+            text-align: right;
+            font-variant-numeric: tabular-nums;
         }
 
         .empty-state {
@@ -1455,13 +1638,14 @@
 
         .wk-row {
             display: grid;
-            grid-template-columns: 42px 92px 1fr 78px;
+            grid-template-columns: 42px 92px minmax(0, 1fr) minmax(9.8ch, max-content);
             align-items: center;
             gap: 8px;
             padding: 7px 11px;
             border-bottom: 1px solid var(--border);
             font-family: var(--mono);
             font-size: 0.7rem;
+            font-variant-numeric: tabular-nums;
         }
 
         .wk-row:last-child { border-bottom: none; }
@@ -1588,6 +1772,27 @@
             width: 3px;
             background: #ffffff;
             box-shadow: 0 0 8px var(--cyan);
+        }
+
+        .zoom-footer {
+            display: grid;
+            grid-template-columns: 1fr auto 1fr;
+            align-items: center;
+            gap: 6px;
+            font-family: var(--mono);
+            font-size: 0.65rem;
+            color: var(--muted);
+            font-variant-numeric: tabular-nums;
+        }
+        .zoom-footer > span:nth-child(2) {
+            text-align: center;
+            color: var(--text);
+            white-space: nowrap;
+        }
+        .zoom-footer > span:nth-child(3) {
+            text-align: right;
+            color: var(--cyan);
+            white-space: nowrap;
         }
 
         .diag-link {
@@ -1719,13 +1924,31 @@
             }
         }
 
+        .dist-list {
+            display: grid;
+            grid-template-columns: max-content minmax(48px, 1fr) max-content;
+            row-gap: 6px;
+            column-gap: 8px;
+            align-items: center;
+        }
+
         .dist-row {
             display: grid;
+            grid-column: 1 / -1;
             grid-template-columns: minmax(90px, auto) 1fr auto;
+            grid-template-columns: subgrid;
             align-items: center;
-            gap: 8px;
+            column-gap: 8px;
             font-size: 0.72rem;
             font-family: var(--mono);
+        }
+
+        .dist-val {
+            text-align: right;
+            justify-self: end;
+            white-space: nowrap;
+            color: var(--muted);
+            font-variant-numeric: tabular-nums;
         }
 
         .dist-bar-track {
@@ -1782,6 +2005,13 @@
 
         .analytics-table tbody tr:last-child td {
             border-bottom: none;
+        }
+
+        .analytics-table th.num-col,
+        .analytics-table td.num-col {
+            text-align: right;
+            white-space: nowrap;
+            font-variant-numeric: tabular-nums;
         }
 
         @container (width < 600px) {
@@ -1852,16 +2082,18 @@
                 grid-column: 1 / -1;
             }
 
+            .cap-grid { gap: 8px; }
             .cap-pair-vals { font-size: 0.78rem; }
+            .cap-pair-vals .cap-dot { margin: 0 2px; }
             .ratio-main { font-size: 0.78rem; }
 
             .tier-rows {
-                grid-template-columns: max-content var(--tier-val-w, 6.8ch) minmax(50px, 1fr);
+                grid-template-columns: max-content var(--tier-val-w, 7.4ch) minmax(50px, 1fr);
                 column-gap: 6px;
             }
 
             .tier-row {
-                grid-template-columns: 38px var(--tier-val-w, 6.8ch) minmax(50px, 1fr);
+                grid-template-columns: 38px var(--tier-val-w, 7.4ch) minmax(50px, 1fr);
                 grid-template-columns: subgrid;
                 column-gap: 6px;
             }
@@ -1905,7 +2137,7 @@
             }
 
             .viewer-row {
-                grid-template-columns: 7px minmax(0, 1fr) auto 40px 10px;
+                grid-template-columns: 7px minmax(0, 1fr) auto auto 10px;
                 gap: 6px;
                 padding: 2px 5px;
                 font-size: 0.7rem;
@@ -1943,7 +2175,7 @@
             }
 
             .wk-row {
-                grid-template-columns: 36px 82px 1fr 66px;
+                grid-template-columns: 36px 84px minmax(0, 1fr) minmax(9.6ch, max-content);
                 font-size: 0.65rem;
             }
         }
@@ -1973,12 +2205,12 @@
                     <div class="cap-grid">
                         <div class="cap-pair">
                             <span class="cap-pair-title" style="color: var(--cyan)">VOD</span>
-                            <span class="cap-pair-vals" id="cap-vod-vals">0<span>↑</span> · 0<span>↓</span></span>
+                            <span class="cap-pair-vals" id="cap-vod-vals"><span class="cap-num">0</span><span class="cap-arrow">↑</span><span class="cap-dot">·</span><span class="cap-num">0</span><span class="cap-arrow">↓</span></span>
                         </div>
                         <div class="v-sep"></div>
                         <div class="cap-pair">
                             <span class="cap-pair-title" style="color: var(--emerald)">LIVE</span>
-                            <span class="cap-pair-vals" id="cap-live-vals">--<span>↑</span> · --<span>↓</span></span>
+                            <span class="cap-pair-vals" id="cap-live-vals"><span class="cap-num">--</span><span class="cap-arrow">↑</span><span class="cap-dot">·</span><span class="cap-num">--</span><span class="cap-arrow">↓</span></span>
                         </div>
                     </div>
                     <div class="cap-providers" id="cap-provider-boxes" style="display: none;"></div>
@@ -2056,8 +2288,8 @@
                 </div>
                 <div class="pipe-rows" id="pipe-rows">
                     <div class="pipe-line">
-                        <span class="pipe-left" style="color: var(--muted)">No background tasks active</span>
-                        <span class="pipe-right">›</span>
+                        <span class="pipe-left pipe-empty"><span class="pipe-left-text">No background tasks active</span></span>
+                        <span class="pipe-chev">›</span>
                     </div>
                 </div>
                 <div class="pipe-mobile-summary" id="pipe-mobile-summary">
@@ -2152,6 +2384,13 @@
             if (el && el.className !== cls) el.className = cls;
         }
 
+        function setHtmlIfChanged(el, html) {
+            if (el && el._lastHtml !== html) {
+                el._lastHtml = html;
+                el.innerHTML = html;
+            }
+        }
+
         function layoutBarLabels(trackEl, specs, gap = 6) {
             if (!trackEl) return;
             for (const s of specs) {
@@ -2213,9 +2452,15 @@
             if (!bytes || bytes <= 0) return '0 B';
             const k = 1024;
             const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-            const i = Math.min(sizes.length - 1, Math.floor(Math.log(bytes) / Math.log(k)));
-            const val = bytes / Math.pow(k, i);
-            return `${i === 0 ? Math.round(val) : Number(val.toFixed(val >= 100 ? 0 : 1))} ${sizes[i]}`;
+            let i = Math.max(0, Math.min(sizes.length - 1, Math.floor(Math.log(bytes) / Math.log(k))));
+            let val = bytes / Math.pow(k, i);
+            if (i > 0 && val >= 1023.5 && i < sizes.length - 1) {
+                i += 1;
+                val = bytes / Math.pow(k, i);
+            }
+            if (i === 0) return `${Math.round(val)} B`;
+            if (val >= 99.95) return `${Math.round(val)} ${sizes[i]}`;
+            return `${val.toFixed(1)} ${sizes[i]}`;
         }
 
         function pickUnit(bytes) {
@@ -2278,10 +2523,13 @@
 
         function formatCompactBuf(bytes) {
             if (!bytes || bytes <= 0) return '0M';
-            if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))}K`;
+            if (bytes < 1000 * 1024) return `${Math.max(1, Math.round(bytes / 1024))}K`;
             const mb = bytes / (1024 * 1024);
-            if (mb >= 1024) return `${Number((mb / 1024).toFixed(1))}G`;
-            if (mb < 10) return `${Number(mb.toFixed(1))}M`;
+            if (mb >= 999.5) {
+                const gb = mb / 1024;
+                return gb >= 99.95 ? `${Math.round(gb)}G` : `${gb.toFixed(1)}G`;
+            }
+            if (mb < 9.95) return `${mb.toFixed(1)}M`;
             return `${Math.round(mb)}M`;
         }
 
@@ -2400,7 +2648,8 @@
         function formatHydrationStatus(fileData) {
             const downloaded = fileData.downloaded_bytes || 0;
             const total = fileData.total_size || 1;
-            const percent = ((downloaded / total) * 100).toFixed(1);
+            const fmtPct = (ratioVal) => `${Math.min(100, Math.max(0, ratioVal)).toFixed(1)}%`;
+            const pctStr = fmtPct((downloaded / total) * 100);
             const rawStatus = fileData.upstream_status || 'Downloading';
             const transferKind = fileData.transfer_kind || '';
 
@@ -2409,40 +2658,56 @@
                 if (transferKind === 'demote' || transferKind === 'backup') {
                     const verb = transferKind === 'backup' ? 'S3 Backup' : 'S3 Demote';
                     if (cp && cp.stage === 'finalizing') {
-                        return { text: `${verb} Finalizing`, pillClass: 'pill-s3-dark', isDarkS3: true };
+                        return { text: `${verb} Finalizing`, label: `${verb} Finalizing`, pct: '', pillClass: 'pill-s3-dark', isDarkS3: true };
                     }
                     if (cp && cp.total > 0) {
-                        const phasePct = (((cp.completed || 0) / cp.total) * 100).toFixed(1);
-                        return { text: `${verb} ${phasePct}%`, pillClass: 'pill-s3-dark', isDarkS3: true };
+                        const phasePct = fmtPct(((cp.completed || 0) / cp.total) * 100);
+                        return { text: `${verb} ${phasePct}`, label: verb, pct: phasePct, pillClass: 'pill-s3-dark', isDarkS3: true };
                     }
-                    return { text: `${verb} 0.0%`, pillClass: 'pill-s3-dark', isDarkS3: true };
+                    return { text: `${verb} 0.0%`, label: verb, pct: '0.0%', pillClass: 'pill-s3-dark', isDarkS3: true };
                 }
                 if (cp && cp.stage) {
                     const phaseTotal = cp.total || 0;
                     const phaseDone = cp.completed || 0;
-                    const phasePct = phaseTotal > 0 ? ((phaseDone / phaseTotal) * 100).toFixed(1) : '0.0';
+                    const phasePct = phaseTotal > 0 ? fmtPct((phaseDone / phaseTotal) * 100) : '0.0%';
                     const isNAS = fileData.staging_target === 'nas';
-                    if (cp.stage === 'staging') return { text: `NAS Stage ${phasePct}%`, pillClass: 'pill-green' };
-                    if (cp.stage === 'uploading') return { text: `S3 Upload ${phasePct}%`, pillClass: 'pill-s3' };
-                    if (cp.stage === 'recomposing') return { text: `S3 Recompose ${phasePct}%`, pillClass: 'pill-s3-dark', isDarkS3: true };
+                    if (cp.stage === 'staging') return { text: `NAS Stage ${phasePct}`, label: 'NAS Stage', pct: phasePct, pillClass: 'pill-green', isDarkS3: false };
+                    if (cp.stage === 'uploading') return { text: `S3 Upload ${phasePct}`, label: 'S3 Upload', pct: phasePct, pillClass: 'pill-s3', isDarkS3: false };
+                    if (cp.stage === 'recomposing') return { text: `S3 Recompose ${phasePct}`, label: 'S3 Recompose', pct: phasePct, pillClass: 'pill-s3-dark', isDarkS3: true };
                     if (cp.stage === 'finalizing') {
-                        if (isNAS) return { text: 'NAS Finalizing', pillClass: 'pill-green' };
-                        return { text: phaseDone > 0 && phaseTotal > 1 ? `S3 Finalize ${phasePct}%` : 'S3 Finalizing', pillClass: 'pill-s3-dark', isDarkS3: true };
+                        if (isNAS) return { text: 'NAS Finalizing', label: 'NAS Finalizing', pct: '', pillClass: 'pill-green', isDarkS3: false };
+                        if (phaseDone > 0 && phaseTotal > 1) {
+                            return { text: `S3 Finalize ${phasePct}`, label: 'S3 Finalize', pct: phasePct, pillClass: 'pill-s3-dark', isDarkS3: true };
+                        }
+                        return { text: 'S3 Finalizing', label: 'S3 Finalizing', pct: '', pillClass: 'pill-s3-dark', isDarkS3: true };
                     }
                 }
-                return { text: `Committing ${percent}%`, pillClass: 'pill-s3-dark' };
+                return { text: `Committing ${pctStr}`, label: 'Committing', pct: pctStr, pillClass: 'pill-s3-dark', isDarkS3: true };
             }
 
             if (rawStatus === 'Pending Recompose') {
-                return { text: 'Pending Recompose', pillClass: 'pill-amber' };
+                return { text: 'Pending Recompose', label: 'Pending Recompose', pct: '', pillClass: 'pill-amber', isDarkS3: false };
             }
             if (fileData.is_yielding || rawStatus === 'Yielding') {
-                return { text: `Yielding ${percent}%`, pillClass: 'pill-red' };
+                return { text: `Yielding ${pctStr}`, label: 'Yielding', pct: pctStr, pillClass: 'pill-red', isDarkS3: false };
             }
             if (fileData.is_prehydrating || rawStatus === 'Prehydrating') {
-                return { text: `Prehydrating ${percent}%`, pillClass: 'pill-cyan' };
+                return { text: `Prehydrating ${pctStr}`, label: 'Prehydrating', pct: pctStr, pillClass: 'pill-cyan', isDarkS3: false };
             }
-            return { text: `Hydrating ${percent}%`, pillClass: 'pill-green' };
+            return { text: `Hydrating ${pctStr}`, label: 'Hydrating', pct: pctStr, pillClass: 'pill-green', isDarkS3: false };
+        }
+
+        function renderStatusPillInnerHtml(st) {
+            if (st && st.pct) {
+                return `<span class="pill-lbl">${escapeHtmlStr(st.label)}</span><span class="pill-pct">${escapeHtmlStr(st.pct)}</span>`;
+            }
+            return escapeHtmlStr((st && st.text) || '');
+        }
+
+        function renderStatusPillHtml(st, extraClass = '') {
+            const liveCls = st && st.pct ? ' pill-live-pct' : '';
+            const cls = `pill ${st.pillClass}${liveCls}${extraClass ? ' ' + extraClass : ''}`;
+            return `<span class="${cls}">${renderStatusPillInnerHtml(st)}</span>`;
         }
 
         function workerColor(status) {
@@ -2679,6 +2944,7 @@
 
         // Global UI state
         let latestServerState = { max_observed_speed: 0 };
+        let tierValHighWaterChars = 7;
         let filesByKey = {};
         let sessionsById = {};
         let sessionsByKey = {};
@@ -3073,9 +3339,9 @@
                 capCardEl.classList.toggle('has-providers', Boolean(provBoxesHtml));
             }
             const vodValsEl = document.getElementById('cap-vod-vals');
-            if (vodValsEl) vodValsEl.innerHTML = `${vodUp}<span>↑</span> · ${vodClients}<span>↓</span>`;
+            if (vodValsEl) setHtmlIfChanged(vodValsEl, `<span class="cap-num">${vodUp}</span><span class="cap-arrow">↑</span><span class="cap-dot">·</span><span class="cap-num">${vodClients}</span><span class="cap-arrow">↓</span>`);
             const liveValsEl = document.getElementById('cap-live-vals');
-            if (liveValsEl) liveValsEl.innerHTML = `${escapeHtmlStr(liveUpText)}<span>↑</span> · ${escapeHtmlStr(liveDownText)}<span>↓</span>`;
+            if (liveValsEl) setHtmlIfChanged(liveValsEl, `<span class="cap-num">${escapeHtmlStr(liveUpText)}</span><span class="cap-arrow">↑</span><span class="cap-dot">·</span><span class="cap-num">${escapeHtmlStr(liveDownText)}</span><span class="cap-arrow">↓</span>`);
             const provBoxesEl = document.getElementById('cap-provider-boxes');
             if (provBoxesEl) {
                 provBoxesEl.style.display = provBoxesHtml ? 'flex' : 'none';
@@ -3091,7 +3357,7 @@
             const ratio = rs.dl > 0 ? (rs.sv / rs.dl) : (st.cache_ratio || 0);
 
             const ratioBadgeEl = document.getElementById('ratio-badge');
-            const ratioLabel = rs.dl > 0 ? `${Number(ratio.toFixed(1))}×` : (rs.sv > 0 ? '∞×' : '--');
+            const ratioLabel = rs.dl > 0 ? `${ratio.toFixed(1)}×` : (rs.sv > 0 ? '∞×' : '--');
             const ratioCls = rs.dl > 0
                 ? (ratio >= 1 ? 'pill pill-green' : (rs.sv > 0 ? 'pill pill-amber' : 'pill pill-neutral'))
                 : (rs.sv > 0 ? 'pill pill-green' : 'pill pill-neutral');
@@ -3129,11 +3395,10 @@
             const sm = computeStorageMetrics(st, data);
             let anyTierDanger = false;
             let anyTierWarn = false;
-            let maxTierValChars = 6;
             const tierRowsEl = document.getElementById('tier-rows');
             const applyTierValWidth = () => {
                 if (!tierRowsEl) return;
-                const valW = `${(maxTierValChars + 0.2).toFixed(1)}ch`;
+                const valW = `${(tierValHighWaterChars + 0.4).toFixed(1)}ch`;
                 if (tierRowsEl.style.getPropertyValue('--tier-val-w') !== valW) {
                     tierRowsEl.style.setProperty('--tier-val-w', valW);
                 }
@@ -3146,7 +3411,7 @@
                     s3Row.style.display = '';
                     if (sm.sDanger) anyTierDanger = true;
                     const sUsedStr = formatBytes(sm.sUsed);
-                    maxTierValChars = Math.max(maxTierValChars, sUsedStr.length);
+                    tierValHighWaterChars = Math.max(tierValHighWaterChars, sUsedStr.length);
                     const sValEl = document.getElementById('tier-val-s3');
                     if (sValEl) {
                         setTextIfChanged(sValEl, sUsedStr);
@@ -3185,7 +3450,7 @@
                         else if (sm.tmpTightShared) anyTierWarn = true;
 
                         const volUsedStr = formatBytes(sm.combinedUsed);
-                        maxTierValChars = Math.max(maxTierValChars, volUsedStr.length);
+                        tierValHighWaterChars = Math.max(tierValHighWaterChars, volUsedStr.length);
                         if (dValEl) {
                             setTextIfChanged(dValEl, volUsedStr);
                             dValEl.title = `${sm.diskLabelTitle} + TMP Used · ${volUsedStr}${sm.usableSpan > 0 ? ` / ${formatBytes(sm.usableSpan)}` : ''}`;
@@ -3245,7 +3510,7 @@
                             sharedTmpFillEl.title = '';
                         }
                         const dUsedStr = formatBytes(sm.dUsed);
-                        maxTierValChars = Math.max(maxTierValChars, dUsedStr.length);
+                        tierValHighWaterChars = Math.max(tierValHighWaterChars, dUsedStr.length);
                         if (dValEl) {
                             setTextIfChanged(dValEl, dUsedStr);
                             dValEl.title = `${sm.diskLabelTitle} Used · ${dUsedStr}${sm.effCap > 0 ? ` / ${formatBytes(sm.effCap)}` : ''}`;
@@ -3306,7 +3571,7 @@
                     else if (sm.tmpTight) anyTierWarn = true;
 
                     const tmpUsedStr = formatBytes(sm.tmpUsed);
-                    maxTierValChars = Math.max(maxTierValChars, tmpUsedStr.length);
+                    tierValHighWaterChars = Math.max(tierValHighWaterChars, tmpUsedStr.length);
                     const tmpValEl = document.getElementById('tier-val-tmp');
                     if (tmpValEl) {
                         setTextIfChanged(tmpValEl, tmpUsedStr);
@@ -3386,33 +3651,37 @@
                 if (preCnt > 0 || qCnt > 0) {
                     const topPre = partitioned.pipelinePrehydrations[0];
                     const qTag = qCnt > 0 ? ` (+${qCnt}Q)` : '';
-                    let rightStr = `${qCnt} queued`;
                     if (topPre) {
-                        const pct = topPre.total_size > 0 ? `${((topPre.downloaded_bytes / topPre.total_size) * 100).toFixed(0)}%` : '0%';
-                        rightStr = `${pct} · ${formatBytes(topPre.download_speed || 0)}/s`;
+                        const pctVal = topPre.total_size > 0 ? Math.min(100, Math.max(0, (topPre.downloaded_bytes / topPre.total_size) * 100)) : 0;
+                        const pctStr = `${pctVal.toFixed(1)}%`;
+                        const dotCol = topPre.is_yielding ? 'var(--amber)' : 'var(--cyan)';
+                        lines.push(`<div class="pipe-line"><span class="pipe-left"><span class="dot-sm" style="background:${dotCol}"></span><span class="pipe-left-text">${preCnt} Prehydrating${qTag}</span></span><span class="pipe-pct" style="color:${dotCol}">${pctStr}</span><span class="pipe-arrow">·<span class="pipe-arrow-glyph" style="color:${dotCol}">↓</span></span><span class="pipe-rate" style="color:${dotCol}">${formatBytes(topPre.download_speed || 0)}/s</span><span class="pipe-chev">›</span></div>`);
+                    } else {
+                        lines.push(`<div class="pipe-line"><span class="pipe-left"><span class="dot-sm" style="background:var(--cyan)"></span><span class="pipe-left-text">Prehydrate Queue</span></span><span class="pipe-span-meta" style="color:var(--cyan)">${qCnt} queued</span><span class="pipe-chev">›</span></div>`);
                     }
-                    const dotCol = (topPre && topPre.is_yielding) ? 'var(--amber)' : 'var(--cyan)';
-                    lines.push(`<div class="pipe-line"><span class="pipe-left"><span class="dot-sm" style="background:${dotCol}"></span>${preCnt} Prehydrating${qTag}</span><span class="pipe-right" style="color:${dotCol}">${rightStr}</span></div>`);
                 }
                 if (trCnt > 0) {
                     const topTr = partitioned.pipelineTransfers[0];
                     const stInfo = formatHydrationStatus(topTr);
-                    const spd = topTr.download_speed > 0 ? ` · ${topTr.transfer_kind ? '↑' : ''}${formatBytes(topTr.download_speed)}/s` : '';
-                    const lbl = topTr.transfer_kind === 'backup' ? 'S3 Backup' : (topTr.transfer_kind === 'demote' ? 'S3 Demote' : 'Tier Commit');
-                    lines.push(`<div class="pipe-line"><span class="pipe-left"><span class="dot-sm" style="background:var(--s3-mid)"></span>${trCnt} ${lbl}</span><span class="pipe-right" style="color:var(--s3-light)">${escapeHtmlStr(stInfo.text)}${spd}</span></div>`);
+                    const lbl = topTr.transfer_kind === 'backup' ? 'S3 Backup' : (topTr.transfer_kind === 'demote' ? 'S3 Demote' : (stInfo.label || 'Tier Commit'));
+                    if (stInfo.pct) {
+                        const hasSpd = (topTr.download_speed || 0) > 0;
+                        const arrowCell = hasSpd ? '·<span class="pipe-arrow-glyph" style="color:var(--s3-light)">↑</span>' : '·';
+                        const rateCell = hasSpd ? `${formatBytes(topTr.download_speed)}/s` : '<span style="color:var(--dim)">—</span>';
+                        lines.push(`<div class="pipe-line"><span class="pipe-left"><span class="dot-sm" style="background:var(--s3-mid)"></span><span class="pipe-left-text">${trCnt} ${escapeHtmlStr(lbl)}</span></span><span class="pipe-pct" style="color:var(--s3-light)">${escapeHtmlStr(stInfo.pct)}</span><span class="pipe-arrow">${arrowCell}</span><span class="pipe-rate" style="color:var(--s3-light)">${rateCell}</span><span class="pipe-chev">›</span></div>`);
+                    } else {
+                        const stateWord = topTr.transfer_kind ? 'Finalizing' : stInfo.text;
+                        lines.push(`<div class="pipe-line"><span class="pipe-left"><span class="dot-sm" style="background:var(--s3-mid)"></span><span class="pipe-left-text">${trCnt} ${escapeHtmlStr(lbl)}</span></span><span class="pipe-span-meta" style="color:var(--s3-light)">${escapeHtmlStr(stateWord)}</span><span class="pipe-chev">›</span></div>`);
+                    }
                 }
                 if (probeCnt > 0) {
                     const totalRAM = partitioned.probeBuffers.reduce((a, p) => a + (p.ram_bytes || 0), 0);
-                    lines.push(`<div class="pipe-line"><span class="pipe-left"><span class="dot-sm" style="background:var(--amber)"></span>${probeCnt} Probe ${probeCnt === 1 ? 'Buffer' : 'Buffers'}</span><span class="pipe-right" style="color:var(--amber)">${formatBytes(totalRAM)} ›</span></div>`);
+                    lines.push(`<div class="pipe-line"><span class="pipe-left"><span class="dot-sm" style="background:var(--amber)"></span><span class="pipe-left-text">${probeCnt} Probe ${probeCnt === 1 ? 'Buffer' : 'Buffers'}</span></span><span class="pipe-span-meta" style="color:var(--amber)">${formatBytes(totalRAM)}</span><span class="pipe-chev">›</span></div>`);
                 }
                 if (lines.length === 0) {
-                    lines.push(`<div class="pipe-line"><span class="pipe-left" style="color:var(--muted)">No background prehydrations or tier transfers</span><span class="pipe-right">›</span></div>`);
+                    lines.push(`<div class="pipe-line"><span class="pipe-left pipe-empty"><span class="pipe-left-text">No background prehydrations or tier transfers</span></span><span class="pipe-chev">›</span></div>`);
                 }
-                const html = lines.join('');
-                if (pipeRowsEl._lastHtml !== html) {
-                    pipeRowsEl._lastHtml = html;
-                    pipeRowsEl.innerHTML = html;
-                }
+                setHtmlIfChanged(pipeRowsEl, lines.join(''));
             }
 
             // Mobile compact summary for Pipeline
@@ -3532,13 +3801,13 @@
                 if (isCompletedCached) {
                     const tierLabel = group.cacheTier === 's3' ? 'Cached · S3' : 'Cached · DISK';
                     const tierClass = group.cacheTier === 's3' ? 'pill pill-s3-dark' : 'pill pill-green';
-                    setTextIfChanged(refs.statusPill, tierLabel);
+                    setHtmlIfChanged(refs.statusPill, escapeHtmlStr(tierLabel));
                     setClassIfChanged(refs.statusPill, tierClass);
                     refs.speedPill.style.display = 'none';
                 } else {
                     const st = formatHydrationStatus(file);
-                    setTextIfChanged(refs.statusPill, st.text);
-                    setClassIfChanged(refs.statusPill, `pill ${st.pillClass}`);
+                    setHtmlIfChanged(refs.statusPill, renderStatusPillInnerHtml(st));
+                    setClassIfChanged(refs.statusPill, `pill ${st.pillClass}${st.pct ? ' pill-live-pct' : ''}`);
 
                     const curSpeed = file.download_speed || 0;
                     const maxObs = latestServerState.max_observed_speed || 0;
@@ -3598,7 +3867,7 @@
                                     <span class="v-app" data-role="app"></span>
                                 </div>
                                 <div class="v-src-group">
-                                    <span class="pill" data-role="src-pill" style="font-size:0.6rem;padding:0 5px;"></span>
+                                    <span class="pill" data-role="src-pill"></span>
                                     <span class="buf-chip" data-role="buf-chip" style="display:none;"></span>
                                 </div>
                                 <span class="v-bytes" data-role="bytes"></span>
@@ -3660,18 +3929,18 @@
                             vr.bufChip.style.display = '';
                             const backStr = formatCompactBuf(sess.buffer_lookback_bytes || 0);
                             const aheadStr = formatCompactBuf(sess.buffer_ahead_bytes || 0);
-                            const html = `<span class="buf-arrow">◀</span>${backStr}<span class="buf-sep">·</span>${aheadStr}<span class="buf-arrow">▶</span>`;
-                            if (vr.bufChip._lastHtml !== html) {
-                                vr.bufChip._lastHtml = html;
-                                vr.bufChip.innerHTML = html;
-                            }
+                            const html = `<span class="buf-arrow">◀</span><span class="buf-num">${backStr}</span><span class="buf-sep">·</span><span class="buf-num">${aheadStr}</span><span class="buf-arrow">▶</span>`;
+                            setHtmlIfChanged(vr.bufChip, html);
                         } else {
                             vr.bufChip.style.display = 'none';
                         }
 
                         const tot = sess.total_size || group.total_size || 0;
                         const off = sess.offset || 0;
-                        setTextIfChanged(vr.bytes, tot > 0 ? `${formatBytes(off)} / ${formatBytes(tot)}` : formatBytes(off));
+                        const bytesHtml = tot > 0
+                            ? `<span class="v-bytes-cur">${formatBytes(off)}</span><span class="v-bytes-sep"> / </span><span class="v-bytes-tot">${formatBytes(tot)}</span>`
+                            : `<span class="v-bytes-cur">${formatBytes(off)}</span>`;
+                        setHtmlIfChanged(vr.bytes, bytesHtml);
                         setTextIfChanged(vr.pct, tot > 0 ? `${((off / tot) * 100).toFixed(1)}%` : '--');
                         setTextIfChanged(vr.time, formatElapsedShort(sess.start_time));
                     });
@@ -3697,7 +3966,7 @@
         };
 
         function fmtRatioVal(ratio, dl, sv) {
-            if (dl > 0) return `${Number((ratio || (sv / dl)).toFixed(2))}×`;
+            if (dl > 0) return `${(ratio || (sv / dl)).toFixed(2)}×`;
             if (sv > 0) return '∞×';
             return '--';
         }
@@ -3718,7 +3987,7 @@
                 return '<div style="font-size:0.72rem;color:var(--dim);font-family:var(--mono);">No tracked items in filter</div>';
             }
             const denom = totalBytes > 0 ? totalBytes : keys.reduce((acc, k) => acc + (map[k].bytes || 0), 0);
-            return keys.map(k => {
+            return '<div class="dist-list">' + keys.map(k => {
                 const b = map[k];
                 const pct = denom > 0 ? Math.min(100, ((b.bytes || 0) / denom) * 100) : 0;
                 const hitSuffix = b.avg_hits > 0 ? ` · ${Number(b.avg_hits).toFixed(1)} hits/item` : '';
@@ -3726,10 +3995,10 @@
                     <div class="dist-row">
                         <span style="color:var(--text);">${escapeHtmlStr(k)}</span>
                         <div class="dist-bar-track"><div class="dist-bar-fill" style="width:${pct.toFixed(1)}%;background:${colorVar};"></div></div>
-                        <span style="color:var(--muted);">${b.count} (${pct.toFixed(0)}%)${escapeHtmlStr(hitSuffix)}</span>
+                        <span class="dist-val">${b.count} (${pct.toFixed(0)}%)${escapeHtmlStr(hitSuffix)}</span>
                     </div>
                 `;
-            }).join('');
+            }).join('') + '</div>';
         }
 
         async function fetchCacheAnalytics(tier, force = false) {
@@ -3845,9 +4114,9 @@
             const s3Row = document.getElementById('ratio-live-s3-row');
             const origRow = document.getElementById('ratio-live-orig-row');
             if (diskLblEl) setTextIfChanged(diskLblEl, `Served from ${diskSrcLabel}`);
-            if (diskRow) setTextIfChanged(diskRow, `${formatBytes(rs.sDisk)} (${rs.dP}%)`);
-            if (s3Row) setTextIfChanged(s3Row, `${formatBytes(rs.sS3)} (${rs.sP}%)`);
-            if (origRow) setTextIfChanged(origRow, `${formatBytes(rs.dl)} (${rs.oP}%)`);
+            if (diskRow) setHtmlIfChanged(diskRow, `${formatBytes(rs.sDisk)} <span class="num-slot num-paren-pct">(${rs.dP}%)</span>`);
+            if (s3Row) setHtmlIfChanged(s3Row, `${formatBytes(rs.sS3)} <span class="num-slot num-paren-pct">(${rs.sP}%)</span>`);
+            if (origRow) setHtmlIfChanged(origRow, `${formatBytes(rs.dl)} <span class="num-slot num-paren-pct">(${rs.oP}%)</span>`);
 
             const demRow = document.getElementById('ratio-live-demote');
             const evCapRow = document.getElementById('ratio-live-evict-cap');
@@ -3990,17 +4259,17 @@
                     <div class="sec-lbl">Top-Hit Resident Items</div>
                     <div class="table-wrapper" tabindex="0" role="region" aria-label="Top-hit resident cache items">
                         <table class="analytics-table">
-                            <thead><tr><th>Title</th><th>Type</th><th>Tier</th><th>Size</th><th>Hits</th><th>Viewers</th><th>Served</th></tr></thead>
+                            <thead><tr><th>Title</th><th>Type</th><th>Tier</th><th class="num-col">Size</th><th class="num-col">Hits</th><th class="num-col">Viewers</th><th class="num-col">Served</th></tr></thead>
                             <tbody>
                                 ${topHits.length === 0 ? '<tr><td colspan="7" style="color:var(--dim);">No resident items yet</td></tr>' : topHits.map(it => `
                                     <tr>
                                         <td data-label="Title" title="${escapeHtmlStr(it.key)}">${escapeHtmlStr(it.title || it.key)}</td>
                                         <td data-label="Type">${escapeHtmlStr(it.media_type || 'unknown')}</td>
                                         <td data-label="Tier">${escapeHtmlStr(it.tier || '--')}</td>
-                                        <td data-label="Size">${formatBytes(it.size)}</td>
-                                        <td data-label="Hits">${it.access_count || 0}</td>
-                                        <td data-label="Viewers">${it.distinct_viewers || 0}</td>
-                                        <td data-label="Served">${formatBytes(it.bytes_served_total)}</td>
+                                        <td data-label="Size" class="num-col">${formatBytes(it.size)}</td>
+                                        <td data-label="Hits" class="num-col">${it.access_count || 0}</td>
+                                        <td data-label="Viewers" class="num-col">${it.distinct_viewers || 0}</td>
+                                        <td data-label="Served" class="num-col">${formatBytes(it.bytes_served_total)}</td>
                                     </tr>
                                 `).join('')}
                             </tbody>
@@ -4055,7 +4324,7 @@
                     <div class="sec-lbl">Recent Evictions (Latest ${recEv.length})</div>
                     <div class="table-wrapper" tabindex="0" role="region" aria-label="Recent cache evictions">
                         <table class="analytics-table">
-                            <thead><tr><th>Item</th><th>Tier</th><th>Reason</th><th>Outcome</th><th>Size</th><th>Hits</th><th>Age</th><th>When</th></tr></thead>
+                            <thead><tr><th>Item</th><th>Tier</th><th>Reason</th><th>Outcome</th><th class="num-col">Size</th><th class="num-col">Hits</th><th class="num-col">Age</th><th class="num-col">When</th></tr></thead>
                             <tbody>
                                 ${recEv.length === 0 ? '<tr><td colspan="8" style="color:var(--dim);">No evictions recorded yet</td></tr>' : recEv.slice(0, 20).map(ev => `
                                     <tr>
@@ -4063,10 +4332,10 @@
                                         <td data-label="Tier">${escapeHtmlStr(ev.tier || '--')}</td>
                                         <td data-label="Reason">${escapeHtmlStr(ev.reason || '--')}</td>
                                         <td data-label="Outcome">${escapeHtmlStr(ev.outcome || '--')}</td>
-                                        <td data-label="Size">${formatBytes(ev.size)}</td>
-                                        <td data-label="Hits">${ev.access_count || 0}</td>
-                                        <td data-label="Age">${(ev.age_hours || 0).toFixed(1)}h</td>
-                                        <td data-label="When">${fmtTimeAgo(ev.ts)}</td>
+                                        <td data-label="Size" class="num-col">${formatBytes(ev.size)}</td>
+                                        <td data-label="Hits" class="num-col">${ev.access_count || 0}</td>
+                                        <td data-label="Age" class="num-col">${(ev.age_hours || 0).toFixed(1)}h</td>
+                                        <td data-label="When" class="num-col">${fmtTimeAgo(ev.ts)}</td>
                                     </tr>
                                 `).join('')}
                             </tbody>
@@ -4077,17 +4346,17 @@
                     <div class="sec-lbl">Recent Re-Misses ("Regrets", Latest ${recRem.length})</div>
                     <div class="table-wrapper" tabindex="0" role="region" aria-label="Recent cache re-misses">
                         <table class="analytics-table">
-                            <thead><tr><th>Item</th><th>Evicted Tier</th><th>Evict Reason</th><th>Re-Fetched</th><th>Gap After Evict</th><th>Prior Hits</th><th>When</th></tr></thead>
+                            <thead><tr><th>Item</th><th>Evicted Tier</th><th>Evict Reason</th><th class="num-col">Re-Fetched</th><th class="num-col">Gap After Evict</th><th class="num-col">Prior Hits</th><th class="num-col">When</th></tr></thead>
                             <tbody>
                                 ${recRem.length === 0 ? '<tr><td colspan="7" style="color:var(--dim);">No re-misses recorded yet</td></tr>' : recRem.slice(0, 20).map(rm => `
                                     <tr>
                                         <td data-label="Item" title="${escapeHtmlStr(rm.key)}">${escapeHtmlStr(rm.title || rm.key)}</td>
                                         <td data-label="Evicted Tier">${escapeHtmlStr(rm.evicted_tier || '--')}</td>
                                         <td data-label="Evict Reason">${escapeHtmlStr(rm.evict_reason || '--')}</td>
-                                        <td data-label="Re-Fetched">${formatBytes(rm.size)}</td>
-                                        <td data-label="Gap">${(rm.time_since_evicted_hours || 0).toFixed(1)}h</td>
-                                        <td data-label="Prior Hits">${rm.prior_access_count || 0}</td>
-                                        <td data-label="When">${fmtTimeAgo(rm.ts)}</td>
+                                        <td data-label="Re-Fetched" class="num-col">${formatBytes(rm.size)}</td>
+                                        <td data-label="Gap" class="num-col">${(rm.time_since_evicted_hours || 0).toFixed(1)}h</td>
+                                        <td data-label="Prior Hits" class="num-col">${rm.prior_access_count || 0}</td>
+                                        <td data-label="When" class="num-col">${fmtTimeAgo(rm.ts)}</td>
                                     </tr>
                                 `).join('')}
                             </tbody>
@@ -4115,8 +4384,8 @@
                     ? `Next to Demote / Evict (Live Scored v2 vs. LRU Baseline · Pool ${ep ? ep.total_pool : 0})`
                     : `Next to Demote / Evict (Live LRU vs. Scored v2 Preview · Pool ${ep ? ep.total_pool : 0})`;
                 const colHeaders = isScoredLive
-                    ? '<tr><th>Scored #</th><th>LRU #</th><th>Item</th><th>Tier</th><th>Size</th><th>Hits</th><th>Idle</th><th>Score</th></tr>'
-                    : '<tr><th>LRU #</th><th>Scored #</th><th>Item</th><th>Tier</th><th>Size</th><th>Hits</th><th>Idle</th><th>Score</th></tr>';
+                    ? '<tr><th class="num-col">Scored #</th><th class="num-col">LRU #</th><th>Item</th><th>Tier</th><th class="num-col">Size</th><th class="num-col">Hits</th><th class="num-col">Idle</th><th class="num-col">Score</th></tr>'
+                    : '<tr><th class="num-col">LRU #</th><th class="num-col">Scored #</th><th>Item</th><th>Tier</th><th class="num-col">Size</th><th class="num-col">Hits</th><th class="num-col">Idle</th><th class="num-col">Score</th></tr>';
                 prevHost.innerHTML = `
                     <div style="display:flex;flex-direction:column;gap:10px;">
                         ${proofHtml}
@@ -4130,17 +4399,17 @@
                                             const savedDelta = (it.scored_rank || 0) - (it.lru_rank || 0);
                                             const rankColor = savedDelta >= 3 ? 'var(--emerald)' : (savedDelta <= -3 ? 'var(--amber)' : 'var(--muted)');
                                             const rankCells = isScoredLive
-                                                ? `<td data-label="Scored #" style="color:${rankColor};">#${it.scored_rank}</td><td data-label="LRU #">#${it.lru_rank}</td>`
-                                                : `<td data-label="LRU #">#${it.lru_rank}</td><td data-label="Scored #" style="color:${rankColor};">#${it.scored_rank}</td>`;
+                                                ? `<td data-label="Scored #" class="num-col" style="color:${rankColor};">#${it.scored_rank}</td><td data-label="LRU #" class="num-col">#${it.lru_rank}</td>`
+                                                : `<td data-label="LRU #" class="num-col">#${it.lru_rank}</td><td data-label="Scored #" class="num-col" style="color:${rankColor};">#${it.scored_rank}</td>`;
                                             return `
                                                 <tr>
                                                     ${rankCells}
                                                     <td data-label="Item" title="${escapeHtmlStr(it.key)}">${escapeHtmlStr(it.title || it.key)}</td>
                                                     <td data-label="Tier">${escapeHtmlStr(it.tier || '--')}</td>
-                                                    <td data-label="Size">${formatBytes(it.size)}</td>
-                                                    <td data-label="Hits">${it.access_count || 0}</td>
-                                                    <td data-label="Idle">${(it.idle_hours || 0).toFixed(1)}h</td>
-                                                    <td data-label="Score">${Number(it.score || 0).toFixed(1)}</td>
+                                                    <td data-label="Size" class="num-col">${formatBytes(it.size)}</td>
+                                                    <td data-label="Hits" class="num-col">${it.access_count || 0}</td>
+                                                    <td data-label="Idle" class="num-col">${(it.idle_hours || 0).toFixed(1)}h</td>
+                                                    <td data-label="Score" class="num-col">${Number(it.score || 0).toFixed(1)}</td>
                                                 </tr>
                                             `;
                                         }).join('')}
@@ -4347,10 +4616,10 @@
                                     if (prAvail <= 0 || prAct >= pr.max_streams) prCls = 'pill-red';
                                     else if (prAvail <= 1) prCls = 'pill-amber';
                                 }
-                                return `<div class="kv-row"><span>${escapeHtmlStr(pr.name)}</span><span><span class="pill ${prCls}">${prAct} / ${prMax}</span> <span style="color:var(--dim);font-size:0.68rem;">(${prAvail} free)</span></span></div>`;
+                                return `<div class="kv-row"><span>${escapeHtmlStr(pr.name)}</span><span><span class="pill ${prCls} pill-slots">${prAct} / ${prMax}</span> <span class="num-slot num-free">(${prAvail} free)</span></span></div>`;
                             }).join('') : `<div class="kv-row"><span>Default Pool</span><span>${pAvail} free</span></div>`;
 
-                            return `<div><div class="sec-lbl"><span>${escapeHtmlStr(p.account_name)}</span><span class="pill ${pCls}">${pAct} / ${pMax}</span></div><div class="kv-list">${profRows}</div></div>`;
+                            return `<div><div class="sec-lbl"><span>${escapeHtmlStr(p.account_name)}</span><span class="pill ${pCls} pill-slots">${pAct} / ${pMax}</span></div><div class="kv-list">${profRows}</div></div>`;
                         }).join('');
                     }
                 }
@@ -4390,7 +4659,7 @@
                         <div class="sub-box">
                             <div class="kv-row" style="padding:0;border:none;">
                                 <span style="font-family:var(--mono);font-weight:700;color:var(--s3-light);">S3 OBJECT TIER (L2)</span>
-                                <span class="pill ${sHealthCls}">${sHealthTxt}</span>
+                                <span class="pill ${sHealthCls} pill-avail">${sHealthTxt}</span>
                             </div>
                             <div class="tier-track-wrap">
                                 <div class="tier-track modal-lg">
@@ -4420,7 +4689,7 @@
                         <div class="sub-box">
                             <div class="kv-row" style="padding:0;border:none;">
                                 <span style="font-family:var(--mono);font-weight:700;color:var(--emerald);">SHARED VOLUME · ${sm.diskLabel} + TMP</span>
-                                <span class="pill ${sharedPillCls}">${formatBytes(sm.volAvail)} avail</span>
+                                <span class="pill ${sharedPillCls} pill-avail">${formatBytes(sm.volAvail)} avail</span>
                             </div>
                             <div class="tier-track-wrap${showSharedDemote ? ' modal-has-caret' : ''}">
                                 <div class="tier-track modal-lg">
@@ -4460,7 +4729,7 @@
                         <div class="sub-box">
                             <div class="kv-row" style="padding:0;border:none;">
                                 <span style="font-family:var(--mono);font-weight:700;color:var(--emerald);">${sm.diskLabel} CACHE (L1)${sm.sameFS ? ' · SHARED VOLUME' : ''}</span>
-                                <span class="pill ${dHealthCls}">${dHealthTxt}</span>
+                                <span class="pill ${dHealthCls} pill-avail">${dHealthTxt}</span>
                             </div>
                             ${!sm.sameFS ? `
                                 <div class="tier-track-wrap${showSepDemote ? ' modal-has-caret' : ''}">
@@ -4497,7 +4766,7 @@
                     <div class="sub-box">
                         <div class="kv-row" style="padding:0;border:none;">
                             <span style="font-family:var(--mono);font-weight:700;color:var(--cyan);">TMP SCRATCH${sm.sameFS ? ' · SHARED VOLUME' : ''}</span>
-                            <span class="pill ${sm.tmpLow ? 'pill-red' : 'pill-cyan'}">${formatBytes(sm.tmpAvail)} avail</span>
+                            <span class="pill ${sm.tmpLow ? 'pill-red' : 'pill-cyan'} pill-avail">${formatBytes(sm.tmpAvail)} avail</span>
                         </div>
                         ${!sm.sameFS ? `
                             <div class="tier-track-wrap">
@@ -4550,8 +4819,8 @@
                                         <span style="font-family:var(--mono);font-size:0.66rem;color:var(--muted);">${formatBytes(f.total_size)}</span>
                                     </div>
                                     <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
-                                        <span class="pill ${st.pillClass}">${st.text}</span>
-                                        <span class="pill pill-cyan">${formatBytes(f.download_speed || 0)}/s</span>
+                                        ${renderStatusPillHtml(st)}
+                                        <span class="pill pill-cyan pill-spd">${formatBytes(f.download_speed || 0)}/s</span>
                                     </div>
                                 </div>
                                 <div class="stream-canvas-wrap" style="height:10px;"><canvas class="stream-canvas pipe-canvas" data-pipe-kind="pre" data-pipe-key="${escapeHtmlStr(f.key)}" id="${cid}" style="height:10px;"></canvas></div>
@@ -4602,8 +4871,8 @@
                                         <span style="font-family:var(--mono);font-size:0.66rem;color:var(--muted);">${formatBytes(tr.total_size)}</span>
                                     </div>
                                     <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
-                                        <span class="pill ${st.pillClass}">${st.text}</span>
-                                        ${tr.download_speed > 0 ? `<span class="pill pill-s3">↑${formatBytes(tr.download_speed)}/s</span>` : ''}
+                                        ${renderStatusPillHtml(st)}
+                                        ${tr.download_speed > 0 ? `<span class="pill pill-s3 pill-spd-up">↑${formatBytes(tr.download_speed)}/s</span>` : ''}
                                     </div>
                                 </div>
                                 <div class="stream-canvas-wrap" style="height:10px;"><canvas class="stream-canvas pipe-canvas" data-pipe-kind="tr" data-pipe-key="${escapeHtmlStr(tr.key)}" id="pipe-tr-canvas-${idx}" style="height:10px;"></canvas></div>
@@ -4628,7 +4897,7 @@
                             <div class="sub-box" style="margin-bottom:8px;gap:4px;">
                                 <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
                                     <span style="display:flex;align-items:center;gap:6px;min-width:0;"><span class="type-chip">PROBE</span><b style="font-size:0.78rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtmlStr(ident.label)}</b></span>
-                                    <span class="pill pill-amber">Idle ${formatDurationCompact(p.idle_seconds)} / 15m</span>
+                                    <span class="pill pill-amber">Idle <span class="num-slot num-dur">${formatDurationCompact(p.idle_seconds)}</span> / 15m</span>
                                 </div>
                                 <div style="font-family:var(--mono);font-size:0.66rem;color:var(--muted);">RAM: ${formatBytes(p.ram_bytes || 0)} · Media Size: ${formatBytes(p.total_size || 0)}${p.next_urls && p.next_urls.length ? ` · +${p.next_urls.length} next` : ''}</div>
                             </div>
@@ -4671,8 +4940,8 @@
                 let speedBadge = '';
                 if (!isCompletedCached && file) {
                     const st = formatHydrationStatus(file);
-                    statusBadge = `<span class="pill ${st.pillClass}">${st.text}</span>`;
-                    speedBadge = `<span class="pill pill-cyan">${formatBytes(file.download_speed || 0)}/s (Avg ${formatBytes(file.avg_download_speed || 0)}/s)</span>`;
+                    statusBadge = renderStatusPillHtml(st);
+                    speedBadge = `<span class="pill pill-cyan pill-speed-detail"><span class="num-slot num-spd">${formatBytes(file.download_speed || 0)}/s</span><span class="pill-sub-avg">(Avg <span class="num-slot num-spd">${formatBytes(file.avg_download_speed || 0)}/s</span>)</span></span>`;
                 }
 
                 let targetLabel = cacheTier.toUpperCase();
@@ -4692,9 +4961,9 @@
                         const playOff = attached[0].offset || 0;
                         const playPct = totalSize > 0 ? ((playOff / totalSize) * 100).toFixed(1) : '0.0';
                         const viewersNote = attached.length > 1 ? ` · ${attached.length} viewers` : '';
-                        rangeReadoutLeft = `Playback: <b style="color:var(--text)">${formatBytes(playOff)} (${playPct}%)</b>${viewersNote}`;
+                        rangeReadoutLeft = `Playback: <b style="color:var(--text)"><span class="num-slot num-bytes">${formatBytes(playOff)}</span> (<span class="num-slot num-pct">${playPct}%</span>)</b>${viewersNote}`;
                     } else {
-                        rangeReadoutLeft = `Cached: <b style="color:var(--text)">${formatBytes(totalSize)} (100.0%)</b>`;
+                        rangeReadoutLeft = `Cached: <b style="color:var(--text)"><span class="num-slot num-bytes">${formatBytes(totalSize)}</span> (<span class="num-slot num-pct">100.0%</span>)</b>`;
                     }
                 } else if (file && (file.upstream_status === 'Committing' || file.transfer_kind === 'demote' || file.transfer_kind === 'backup')) {
                     const cp = file.commit_progress;
@@ -4714,15 +4983,15 @@
                     }
                     if (cp && cp.total > 0) {
                         if (cp.stage === 'finalizing' && cp.total <= 1) {
-                            rangeReadoutLeft = `${stageLabel}: <b style="color:var(--text)">100.0%</b>`;
+                            rangeReadoutLeft = `${stageLabel}: <b style="color:var(--text)"><span class="num-slot num-pct">100.0%</span></b>`;
                         } else {
                             const done = cp.completed || 0;
                             const phasePct = ((done / cp.total) * 100).toFixed(1);
-                            rangeReadoutLeft = `${stageLabel}: <b style="color:var(--text)">${done} / ${cp.total} parts (${phasePct}%)</b>`;
+                            rangeReadoutLeft = `${stageLabel}: <b style="color:var(--text)">${done} / ${cp.total} parts (<span class="num-slot num-pct">${phasePct}%</span>)</b>`;
                         }
                     } else {
                         const pct = totalSize > 0 ? ((downloaded / totalSize) * 100).toFixed(1) : '0.0';
-                        rangeReadoutLeft = `${stageLabel}: <b style="color:var(--text)">${formatBytes(downloaded)} (${pct}%)</b>`;
+                        rangeReadoutLeft = `${stageLabel}: <b style="color:var(--text)"><span class="num-slot num-bytes">${formatBytes(downloaded)}</span> (<span class="num-slot num-pct">${pct}%</span>)</b>`;
                     }
                     if (file.transfer_kind === 'demote' || file.transfer_kind === 'backup') {
                         rangeReadoutRight = cp && cp.stage === 'finalizing' ? 'S3 Finalizing + Local L1' : 'Local L1 → S3';
@@ -4734,9 +5003,9 @@
                     let playSuffix = '';
                     if (attached.length > 0 && totalSize > 0) {
                         const playPct = (((attached[0].offset || 0) / totalSize) * 100).toFixed(1);
-                        playSuffix = ` · Playback: <b style="color:var(--text)">${playPct}%</b>${attached.length > 1 ? ` (${attached.length} viewers)` : ''}`;
+                        playSuffix = ` · Playback: <b style="color:var(--text)"><span class="num-slot num-pct">${playPct}%</span></b>${attached.length > 1 ? ` (${attached.length} viewers)` : ''}`;
                     }
-                    rangeReadoutLeft = `Cached: <b style="color:var(--text)">${formatBytes(downloaded)} (${dlPct}%)</b>${playSuffix}`;
+                    rangeReadoutLeft = `Cached: <b style="color:var(--text)"><span class="num-slot num-bytes">${formatBytes(downloaded)}</span> (<span class="num-slot num-pct">${dlPct}%</span>)</b>${playSuffix}`;
                     const statusWord = file.upstream_status === 'Pending Recompose'
                         ? 'Pending Recompose'
                         : ((file.is_yielding || file.upstream_status === 'Yielding')
@@ -4782,7 +5051,7 @@
                                     const stUpper = (w.status || 'connecting').toUpperCase();
                                     const wCls = w.status === 'stalled' ? 'pill-red' : ((w.status === 'connecting' || w.status === 'retrying') ? 'pill-amber' : 'pill-green');
                                     const endStr = w.target_end_offset > 0 ? formatBytes(w.target_end_offset) : 'EOF';
-                                    return `<div class="wk-row"><span style="font-weight:700;color:${workerColor(w.status)}">#${w.id}</span><span class="pill ${wCls}" style="justify-content:center;">${stUpper}</span><span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">@ ${formatBytes(w.current_offset)} → ${endStr}</span><span style="text-align:right;color:var(--cyan);">${w.speed > 0 ? `${formatBytes(w.speed)}/s` : '0 B/s'}</span></div>`;
+                                    return `<div class="wk-row"><span style="font-weight:700;color:${workerColor(w.status)}">#${w.id}</span><span class="pill ${wCls}" style="justify-content:center;">${stUpper}</span><span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">@ <span class="num-slot num-bytes">${formatBytes(w.current_offset)}</span> → ${endStr}</span><span style="text-align:right;color:var(--cyan);">${w.speed > 0 ? `${formatBytes(w.speed)}/s` : '0 B/s'}</span></div>`;
                                 }).join('')}
                             </div>
                         </div>
@@ -4816,8 +5085,8 @@
                             <div class="kv-list">
                                 ${attached.map(s => {
                                     const pct = totalSize > 0 ? `${((s.offset / totalSize) * 100).toFixed(1)}%` : '--';
-                                    const bufStr = (s.buffer_bytes || 0) > 0 ? ` · ◀${formatCompactBuf(s.buffer_lookback_bytes)}·${formatCompactBuf(s.buffer_ahead_bytes)}▶` : '';
-                                    return `<div class="kv-row" style="cursor:pointer;" data-action="open-session" data-key="${escapeHtmlStr(key)}" data-session-id="${escapeHtmlStr(s.id)}"><span><b style="color:var(--text)">${escapeHtmlStr(s.username || s.remote_addr)}</b> · ${escapeHtmlStr(parseClientApp(s.user_agent))}</span><span>${escapeHtmlStr((s.read_source || cacheTier).toUpperCase())}${bufStr} · ${pct} ›</span></div>`;
+                                    const bufStr = (s.buffer_bytes || 0) > 0 ? ` · ◀<span class="num-slot" style="min-inline-size:4.1ch;">${formatCompactBuf(s.buffer_lookback_bytes)}</span>·<span class="num-slot" style="min-inline-size:4.1ch;">${formatCompactBuf(s.buffer_ahead_bytes)}</span>▶` : '';
+                                    return `<div class="kv-row" style="cursor:pointer;" data-action="open-session" data-key="${escapeHtmlStr(key)}" data-session-id="${escapeHtmlStr(s.id)}"><span><b style="color:var(--text)">${escapeHtmlStr(s.username || s.remote_addr)}</b> · ${escapeHtmlStr(parseClientApp(s.user_agent))}</span><span>${escapeHtmlStr((s.read_source || cacheTier).toUpperCase())}${bufStr} · <span class="num-slot num-pct">${pct}</span> ›</span></div>`;
                                 }).join('')}
                             </div>
                         </div>
@@ -4931,16 +5200,16 @@
 
                     bufGaugeHtml = `
                         <div class="zoom-gauge">
-                            <div class="sec-lbl" style="margin-bottom:0;"><span style="color:var(--cyan)">${bufLabel}</span><span>${formatBytes(sess.buffer_bytes || 0)} / ${formatBytes(sess.buffer_capacity_bytes || totCap)}</span></div>
+                            <div class="sec-lbl" style="margin-bottom:0;"><span style="color:var(--cyan)">${bufLabel}</span><span><span class="num-slot num-bytes">${formatBytes(sess.buffer_bytes || 0)}</span> / ${formatBytes(sess.buffer_capacity_bytes || totCap)}</span></div>
                             <div class="zoom-track">
                                 <div class="zoom-back" style="left:${backLeft.toFixed(1)}%;width:${backW.toFixed(1)}%;"></div>
                                 <div class="zoom-ahead" style="left:${headPosPct.toFixed(1)}%;width:${aheadW.toFixed(1)}%;"></div>
                                 <div class="zoom-head" style="left:${headPosPct.toFixed(1)}%;"></div>
                             </div>
-                            <div style="display:flex;justify-content:space-between;font-family:var(--mono);font-size:0.65rem;color:var(--muted);">
-                                <span>◀ −${formatBytes(lbBytes)} lookback</span>
-                                <span style="color:var(--text);">PLAYHEAD (${pct})</span>
-                                <span style="color:var(--cyan);">+${formatBytes(ahBytes)} ahead ▶</span>
+                            <div class="zoom-footer">
+                                <span>◀ −<span class="num-slot num-bytes">${formatBytes(lbBytes)}</span> lookback</span>
+                                <span>PLAYHEAD (<span class="num-slot num-pct">${pct}</span>)</span>
+                                <span>+<span class="num-slot num-bytes">${formatBytes(ahBytes)}</span> ahead ▶</span>
                             </div>
                         </div>
                     `;
@@ -4954,7 +5223,7 @@
                     </div>
                     ${bufGaugeHtml}
                     <div class="kv-list">
-                        <div class="kv-row"><span>Playback Offset</span><span>${formatBytes(sess.offset || 0)} / ${formatBytes(sess.total_size || 0)} (${pct})</span></div>
+                        <div class="kv-row"><span>Playback Offset</span><span><span class="num-slot num-bytes">${formatBytes(sess.offset || 0)}</span> / ${formatBytes(sess.total_size || 0)} (<span class="num-slot num-pct">${pct}</span>)</span></div>
                         ${isStarving ? `<div class="kv-row"><span>Starving At</span><span style="color:var(--red)">${formatBytes(sess.starving_offset)}</span></div>` : ''}
                         <div class="kv-row"><span>Client IP</span><span>${escapeHtmlStr(sess.remote_addr || '--')}</span></div>
                         <div class="kv-row"><span>Elapsed Time</span><span>${formatElapsedShort(sess.start_time)}</span></div>
