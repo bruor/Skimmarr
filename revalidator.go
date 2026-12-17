@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -400,53 +402,60 @@ func probeUpstream(ctx context.Context, targetURL string, playerHeader http.Head
 
 	originalHost := GetCleanHost(targetURL)
 	preferredMethod := GetProbeMethod(originalHost)
+	fallbackMethod := ProbeMethodStandard
+	if preferredMethod == ProbeMethodStandard {
+		fallbackMethod = ProbeMethodRange
+	}
+
+	runMethod := func(method ProbeMethod) (int64, string, string, string, bool, error) {
+		if method == ProbeMethodStandard {
+			return tryStandardProbe(ctx, targetURL, playerHeader, meta)
+		}
+		return tryRangeProbe(ctx, targetURL, playerHeader, meta)
+	}
 
 	log.Printf("[Probe] Probing %s (Host: %s, Preferred Method: %s)", targetURL, originalHost, preferredMethod)
 
-	var lastErr error
-
-	// If preferred method is range, try Range: bytes=0-0 first
-	if preferredMethod == ProbeMethodRange {
-		size, ctype, etag, lm, notModified, err := tryRangeProbe(ctx, targetURL, playerHeader, meta)
-		if err == nil {
-			SetProbeMethod(originalHost, ProbeMethodRange)
-			return size, ctype, etag, lm, notModified, nil
-		}
-		if isCatastrophicProbeError(err) {
-			desc := describeCatastrophicProbeError(err)
-			log.Printf("[Probe] Range probe hit catastrophic failure on host %s [%s]: %v. Aborting immediately.", originalHost, desc, err)
-			return 0, "", "", "", false, err
-		}
-		log.Printf("[Probe] Range probe failed for host %s: %v. Trying standard GET fallback...", originalHost, err)
-		lastErr = err
-	}
-
-	// Try standard GET fallback (or if standard GET is preferred)
-	size, ctype, etag, lm, notModified, err := tryStandardProbe(ctx, targetURL, playerHeader, meta)
+	attemptStart := time.Now()
+	size, ctype, etag, lm, notModified, err := runMethod(preferredMethod)
 	if err == nil {
-		SetProbeMethod(originalHost, ProbeMethodStandard)
+		SetProbeMethod(originalHost, preferredMethod)
 		return size, ctype, etag, lm, notModified, nil
 	}
-	if isCatastrophicProbeError(err) {
-		desc := describeCatastrophicProbeError(err)
-		log.Printf("[Probe] Standard probe hit catastrophic failure on host %s [%s]: %v. Aborting immediately.", originalHost, desc, err)
+
+	// Retry once with the SAME method on transient 500/502/504 or fast (<20s) network/timeout
+	// failures so cold-start origin/gateway timeouts recover without flipping learned ProbeMethod.
+	if isProbeTransientRetryable(err, time.Since(attemptStart)) && ctx.Err() == nil {
+		log.Printf("[Probe] %s probe for host %s hit transient failure (%v); retrying once with same method...", preferredMethod, originalHost, err)
+		size, ctype, etag, lm, notModified, err = runMethod(preferredMethod)
+		if err == nil {
+			SetProbeMethod(originalHost, preferredMethod)
+			return size, ctype, etag, lm, notModified, nil
+		}
 		return 0, "", "", "", false, err
 	}
 
-	// If standard GET failed but we haven't tried Range probe yet, try Range probe as final fallback
-	if preferredMethod == ProbeMethodStandard {
-		log.Printf("[Probe] Standard probe failed for host %s: %v. Trying Range probe fallback...", originalHost, err)
-		size, ctype, etag, lm, notModified, rerr := tryRangeProbe(ctx, targetURL, playerHeader, meta)
-		if rerr == nil {
-			SetProbeMethod(originalHost, ProbeMethodRange)
-			return size, ctype, etag, lm, notModified, nil
+	if shouldSkipProbeMethodFallback(err) {
+		if isCatastrophicProbeError(err) {
+			desc := describeCatastrophicProbeError(err)
+			log.Printf("[Probe] %s probe hit catastrophic failure on host %s [%s]: %v. Aborting immediately.", preferredMethod, originalHost, desc, err)
 		}
-		lastErr = rerr
-	} else {
-		lastErr = err
+		return 0, "", "", "", false, err
 	}
 
-	return 0, "", "", "", false, fmt.Errorf("all probe methods failed; last error: %w", lastErr)
+	log.Printf("[Probe] %s probe failed for host %s: %v. Trying %s fallback...", preferredMethod, originalHost, err, fallbackMethod)
+	size, ctype, etag, lm, notModified, ferr := runMethod(fallbackMethod)
+	if ferr == nil {
+		SetProbeMethod(originalHost, fallbackMethod)
+		return size, ctype, etag, lm, notModified, nil
+	}
+	if isCatastrophicProbeError(ferr) {
+		desc := describeCatastrophicProbeError(ferr)
+		log.Printf("[Probe] %s probe hit catastrophic failure on host %s [%s]: %v. Aborting immediately.", fallbackMethod, originalHost, desc, ferr)
+		return 0, "", "", "", false, ferr
+	}
+
+	return 0, "", "", "", false, fmt.Errorf("all probe methods failed; last error: %w", ferr)
 }
 
 func tryRangeProbe(ctx context.Context, targetURL string, playerHeader http.Header, meta *FileMeta) (int64, string, string, string, bool, error) {
@@ -485,7 +494,7 @@ func tryRangeProbe(ctx context.Context, targetURL string, playerHeader http.Head
 	}
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		return 0, "", "", "", false, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
+		return 0, "", "", "", false, &probeStatusError{StatusCode: resp.StatusCode}
 	}
 
 	contentType := resp.Header.Get("Content-Type")
@@ -542,7 +551,7 @@ func tryStandardProbe(ctx context.Context, targetURL string, playerHeader http.H
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return 0, "", "", "", false, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
+		return 0, "", "", "", false, &probeStatusError{StatusCode: resp.StatusCode}
 	}
 
 	contentType := resp.Header.Get("Content-Type")
@@ -581,6 +590,32 @@ func tryStandardProbe(ctx context.Context, targetURL string, playerHeader http.H
 	return size, contentType, resp.Header.Get("ETag"), resp.Header.Get("Last-Modified"), false, nil
 }
 
+type probeStatusError struct {
+	StatusCode int
+}
+
+func (e *probeStatusError) Error() string {
+	return fmt.Sprintf("unexpected status code: %d", e.StatusCode)
+}
+
+var unexpectedStatusRegex = regexp.MustCompile(`unexpected status code: (\d{3})`)
+
+func probeErrorStatusCode(err error) (int, bool) {
+	if err == nil {
+		return 0, false
+	}
+	var se *probeStatusError
+	if errors.As(err, &se) {
+		return se.StatusCode, true
+	}
+	if m := unexpectedStatusRegex.FindStringSubmatch(err.Error()); len(m) == 2 {
+		if code, convErr := strconv.Atoi(m[1]); convErr == nil {
+			return code, true
+		}
+	}
+	return 0, false
+}
+
 func isHTMLProbeError(err error) bool {
 	if err == nil {
 		return false
@@ -589,24 +624,93 @@ func isHTMLProbeError(err error) bool {
 }
 
 func isPermanentProbeError(err error) bool {
+	code, ok := probeErrorStatusCode(err)
+	return ok && (code == http.StatusNotFound || code == http.StatusGone)
+}
+
+func isProbeTimeoutError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
 	msg := err.Error()
-	return strings.Contains(msg, "unexpected status code: 403") ||
-		strings.Contains(msg, "unexpected status code: 404") ||
-		strings.Contains(msg, "unexpected status code: 410")
+	return strings.Contains(msg, "i/o timeout") ||
+		strings.Contains(msg, "context deadline exceeded") ||
+		strings.Contains(msg, "timeout awaiting response headers")
+}
+
+func isProbeTransientRetryable(err error, elapsed time.Duration) bool {
+	if err == nil || errors.Is(err, context.Canceled) || isHTMLProbeError(err) {
+		return false
+	}
+	if code, ok := probeErrorStatusCode(err); ok {
+		return code == http.StatusInternalServerError ||
+			code == http.StatusBadGateway ||
+			code == http.StatusGatewayTimeout
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "connection refused") || strings.Contains(msg, "no such host") {
+		return false
+	}
+	if isProbeTimeoutError(err) {
+		return elapsed < 20*time.Second
+	}
+	if strings.Contains(msg, "connection reset") || strings.Contains(msg, "EOF") || strings.Contains(msg, "broken pipe") {
+		return elapsed < 20*time.Second
+	}
+	return false
+}
+
+func shouldSkipProbeMethodFallback(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || isCatastrophicProbeError(err) {
+		return true
+	}
+	if code, ok := probeErrorStatusCode(err); ok {
+		return code == http.StatusTooManyRequests ||
+			code == http.StatusInternalServerError ||
+			code == http.StatusBadGateway ||
+			code == http.StatusServiceUnavailable ||
+			code == http.StatusGatewayTimeout
+	}
+	return false
+}
+
+func probeErrorHTTPStatus(err error) (int, string) {
+	if code, ok := probeErrorStatusCode(err); ok {
+		switch code {
+		case http.StatusNotFound:
+			return http.StatusNotFound, "Not Found"
+		case http.StatusGone:
+			return http.StatusGone, "Gone"
+		case http.StatusForbidden:
+			return http.StatusForbidden, "Forbidden"
+		case http.StatusTooManyRequests:
+			return http.StatusTooManyRequests, "Too Many Requests"
+		case http.StatusServiceUnavailable:
+			return http.StatusServiceUnavailable, "Service Unavailable"
+		case http.StatusGatewayTimeout:
+			return http.StatusGatewayTimeout, "Gateway Timeout"
+		default:
+			return http.StatusBadGateway, "Bad Gateway"
+		}
+	}
+	if isProbeTimeoutError(err) {
+		return http.StatusGatewayTimeout, "Gateway Timeout"
+	}
+	return http.StatusBadGateway, "Bad Gateway"
 }
 
 func isCatastrophicProbeError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if isHTMLProbeError(err) {
-		return true
-	}
-	// Check for permanent errors except 403 (like 404, 410)
-	if isPermanentProbeError(err) && !strings.Contains(err.Error(), "unexpected status code: 403") {
+	if isHTMLProbeError(err) || isPermanentProbeError(err) {
 		return true
 	}
 	msg := err.Error()

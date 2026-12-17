@@ -30,7 +30,6 @@ type Config struct {
 	EnableTailPrefetch            bool
 	ClientHydrationWait           time.Duration
 	ProbeFailureCooldown          time.Duration
-	ProbeTransientCooldown        time.Duration
 	UpstreamUserAgent             string
 	UpstreamUserAgentMode         string
 	MaxUpstreamRetries            int
@@ -467,20 +466,14 @@ func (c *Config) GetCacheRevalidateInterval() time.Duration {
 
 func (c *Config) GetProbeFailureCooldown() time.Duration {
 	if c == nil {
-		return 10 * time.Minute
+		return 5 * time.Second
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	if c.ProbeFailureCooldown <= 0 {
+		return 0
+	}
 	return c.ProbeFailureCooldown
-}
-
-func (c *Config) GetProbeTransientCooldown() time.Duration {
-	if c == nil {
-		return 30 * time.Second
-	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.ProbeTransientCooldown
 }
 
 func (c *Config) GetUpstreamUserAgent() string {
@@ -1112,6 +1105,10 @@ func parseConfigFromEnv() *Config {
 		upstreamStallTimeout = getEnvDuration("STARVATION_STALL_TIMEOUT", 10*time.Second)
 	}
 
+	if raw, ok := os.LookupEnv("PROBE_TRANSIENT_COOLDOWN"); ok && strings.TrimSpace(raw) != "" {
+		log.Printf("[Config] Notice: PROBE_TRANSIENT_COOLDOWN is deprecated and ignored; probe failure dampening is unified under PROBE_FAILURE_COOLDOWN (refreshable quiet-window).")
+	}
+
 	cfg := &Config{
 		Port:                    getEnv("PORT", ":8080"),
 		CacheDir:                getEnv("CACHE_DIR", "./cache/files"),
@@ -1128,8 +1125,7 @@ func parseConfigFromEnv() *Config {
 		MaxUpstreamWorkers:      getEnvInt("MAX_UPSTREAM_WORKERS", 2),
 		EnableTailPrefetch:      getEnvBool("ENABLE_TAIL_PREFETCH", false),
 		ClientHydrationWait:     getEnvDuration("CLIENT_HYDRATION_WAIT", 2*time.Second),
-		ProbeFailureCooldown:    getEnvDuration("PROBE_FAILURE_COOLDOWN", 10*time.Minute),
-		ProbeTransientCooldown:  getEnvDuration("PROBE_TRANSIENT_COOLDOWN", 30*time.Second),
+		ProbeFailureCooldown:    getEnvDuration("PROBE_FAILURE_COOLDOWN", 5*time.Second),
 		UpstreamUserAgent:       getEnv("UPSTREAM_USER_AGENT", "VLC/3.0.20 LibVLC/3.0.20"),
 		UpstreamUserAgentMode:   getEnv("UPSTREAM_USER_AGENT_MODE", "smart"),
 		MaxUpstreamRetries:      getEnvInt("MAX_UPSTREAM_RETRIES", 0),
@@ -1316,7 +1312,7 @@ func LoadConfig() {
 	GlobalConfig = cfg
 	s3Cfg := cfg.GetS3Config()
 	_, s3Ahead, s3Lookback, s3BufMax := effectiveS3ReadBufferConfig(s3Cfg)
-	log.Printf("[Config] Loaded configuration: Port=%s, CacheDir=%s, TmpDir=%s, StateDir=%s, StorageBackend=%s (Effective=%s), NASSequentialStage=%s, HybridDemoteThreshold=%d%%, HybridEagerS3Backup=%v, DispatcharrURL=%s, MaxCache=%dGB, CacheMaxItemPct=%d%%, CacheMinDiskFree=%dGB, TmpFileMax=%dMB, TmpMinDiskFree=%dMB, CacheMaxIdleAge=%s, CacheEvictInterval=%s, S3MaxBytes=%s, S3ReadBuffer=%dMB (Ahead=%dMB, Lookback=%dMB, GlobalCap=%s), S3UploadConcurrency=%d, S3RecomposeConcurrency=%d, UpstreamReadTimeout=%s, MaxUpstreamRetries=%d, UpstreamStallTimeout=%s, StallTeardownCooldown=%s, StallAbandonTimeout=%s, MaxUpstreamWorkers=%d, MaxUpstreamConns=%d, PrehydrateReservation=%d (explicit=%v), EnableTailPrefetch=%v, ClientHydrationWait=%s, ProbeFailureCooldown=%s, ProbeTransientCooldown=%s, SchedulerMinTime=%s, UpstreamUserAgent=%q, UpstreamUserAgentMode=%s, MinReadThreshold=%dMB, MaxProbeBuffers=%d, LiveSessionGrace=%s, EvictionPolicy=%s, LogMaxBytes=%s, CacheEventLogMaxBytes=%s",
+	log.Printf("[Config] Loaded configuration: Port=%s, CacheDir=%s, TmpDir=%s, StateDir=%s, StorageBackend=%s (Effective=%s), NASSequentialStage=%s, HybridDemoteThreshold=%d%%, HybridEagerS3Backup=%v, DispatcharrURL=%s, MaxCache=%dGB, CacheMaxItemPct=%d%%, CacheMinDiskFree=%dGB, TmpFileMax=%dMB, TmpMinDiskFree=%dMB, CacheMaxIdleAge=%s, CacheEvictInterval=%s, S3MaxBytes=%s, S3ReadBuffer=%dMB (Ahead=%dMB, Lookback=%dMB, GlobalCap=%s), S3UploadConcurrency=%d, S3RecomposeConcurrency=%d, UpstreamReadTimeout=%s, MaxUpstreamRetries=%d, UpstreamStallTimeout=%s, StallTeardownCooldown=%s, StallAbandonTimeout=%s, MaxUpstreamWorkers=%d, MaxUpstreamConns=%d, PrehydrateReservation=%d (explicit=%v), EnableTailPrefetch=%v, ClientHydrationWait=%s, ProbeFailureCooldown=%s, SchedulerMinTime=%s, UpstreamUserAgent=%q, UpstreamUserAgentMode=%s, MinReadThreshold=%dMB, MaxProbeBuffers=%d, LiveSessionGrace=%s, EvictionPolicy=%s, LogMaxBytes=%s, CacheEventLogMaxBytes=%s",
 		cfg.Port,
 		cfg.CacheDir,
 		cfg.TmpDir,
@@ -1353,7 +1349,6 @@ func LoadConfig() {
 		cfg.GetEnableTailPrefetch(),
 		cfg.ClientHydrationWait,
 		cfg.ProbeFailureCooldown,
-		cfg.ProbeTransientCooldown,
 		cfg.SchedulerMinTime,
 		cfg.GetUpstreamUserAgent(),
 		cfg.GetUpstreamUserAgentMode(),

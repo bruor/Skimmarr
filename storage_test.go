@@ -354,7 +354,7 @@ func TestS3MultiViewerDisparateOffsets(t *testing.T) {
 		Files:        make(map[string]*FileCacheState),
 		Connections:  make(map[string]*ClientConnection),
 		Sessions:     make(map[string]*ClientSession),
-		FailedProbes: make(map[string]time.Time),
+		FailedProbes: make(map[string]failedProbeEntry),
 	}
 
 	tempDir, err := os.MkdirTemp("", "skimmarr_multiviewer_*")
@@ -456,7 +456,7 @@ func TestS3RevalidationWithOrigin(t *testing.T) {
 		Files:        make(map[string]*FileCacheState),
 		Connections:  make(map[string]*ClientConnection),
 		Sessions:     make(map[string]*ClientSession),
-		FailedProbes: make(map[string]time.Time),
+		FailedProbes: make(map[string]failedProbeEntry),
 	}
 
 	key := "movie_reval.mp4"
@@ -575,7 +575,7 @@ func TestS3ViewerTransitionAcrossRecomposition(t *testing.T) {
 		Files:        make(map[string]*FileCacheState),
 		Connections:  make(map[string]*ClientConnection),
 		Sessions:     make(map[string]*ClientSession),
-		FailedProbes: make(map[string]time.Time),
+		FailedProbes: make(map[string]failedProbeEntry),
 	}
 
 	key := "4k_transition_movie.mkv"
@@ -793,7 +793,7 @@ func TestS3SmallFileSinglePutObject(t *testing.T) {
 		Files:        make(map[string]*FileCacheState),
 		Connections:  make(map[string]*ClientConnection),
 		Sessions:     make(map[string]*ClientSession),
-		FailedProbes: make(map[string]time.Time),
+		FailedProbes: make(map[string]failedProbeEntry),
 	}
 
 	key := "small_sample.mp4"

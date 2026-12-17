@@ -1007,7 +1007,7 @@ def vod_metadata_view(request):
 
 class Plugin:
     name = "Skimmarr"
-    version = "1.3.1"
+    version = "1.3.2"
     description = "Intercepts Xtream Codes (XC) VOD playback requests and proxies players through Skimmarr using canonical Dispatcharr playback URLs."
     author = "bruor"
     help_url = "https://github.com/bruor/Skimmarr"
@@ -1360,7 +1360,7 @@ class Plugin:
                         upstream_url,
                         headers=forward_headers,
                         stream=True,
-                        timeout=10,
+                        timeout=(10, 60),
                     )
 
                     resp_status = getattr(upstream_resp, "status_code", 200)

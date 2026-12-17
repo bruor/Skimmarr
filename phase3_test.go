@@ -182,7 +182,7 @@ func TestPhase3RevalidateZeroCopyObjectAndSingleflight(t *testing.T) {
 		Files:        make(map[string]*FileCacheState),
 		Connections:  make(map[string]*ClientConnection),
 		Sessions:     make(map[string]*ClientSession),
-		FailedProbes: make(map[string]time.Time),
+		FailedProbes: make(map[string]failedProbeEntry),
 		stopCh:       make(chan struct{}),
 	}
 

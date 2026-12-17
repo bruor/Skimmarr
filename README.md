@@ -280,8 +280,7 @@ See [`integrations/dispatcharr/README.md`](integrations/dispatcharr/README.md) f
 | :--- | :---: | :--- |
 | `MIN_READ_THRESHOLD_BYTES` | `5MB` | Bytes a client must read before a RAM probe graduates into persistent disk/S3 caching. |
 | `MAX_PROBE_BUFFERS` | `128` | Maximum in-memory probe buffers retained in LRU before evicting oldest probes. |
-| `PROBE_FAILURE_COOLDOWN` | `10m` | Cooldown caching permanent probe errors (`403`, `404`, HTML block pages). |
-| `PROBE_TRANSIENT_COOLDOWN` | `30s` | Cooldown caching transient probe errors (`500`, `503`, timeouts) to dampen retry storms. |
+| `PROBE_FAILURE_COOLDOWN` | `5s` | Refreshable quiet-window cooldown dampening retry storms after confirmed probe failures (capped at `max(12×cooldown, 60s)`; `0s` disables). |
 | `UPSTREAM_USER_AGENT_MODE` | `smart` | `smart` (rewrites `Lavf`/`FFmpeg`/`Unknown`), `force` (always use `UPSTREAM_USER_AGENT`), or `passthrough`. |
 | `UPSTREAM_USER_AGENT` | `VLC/3.0.20 LibVLC/3.0.20` | Fallback / spoofed User-Agent string sent to upstream CDNs. |
 

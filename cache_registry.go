@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"log"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1153,13 +1154,30 @@ func (s *FileCacheState) MaterializeDiskFile() error {
 	return nil
 }
 
+type failedProbeEntry struct {
+	StatusCode int
+	ExpiresAt  time.Time
+	MaxUntil   time.Time
+}
+
+func probeFailureMaxDuration(cooldown time.Duration) time.Duration {
+	if cooldown <= 0 {
+		return 0
+	}
+	maxDur := cooldown * 12
+	if maxDur < 60*time.Second {
+		maxDur = 60 * time.Second
+	}
+	return maxDur
+}
+
 type CacheRegistry struct {
 	Lock             sync.RWMutex
 	hybridAdmitMu    sync.Mutex
 	Files            map[string]*FileCacheState
 	Connections      map[string]*ClientConnection
 	Sessions         map[string]*ClientSession
-	FailedProbes     map[string]time.Time
+	FailedProbes     map[string]failedProbeEntry
 	probeLRU         []string
 	TotalCacheSize   int64
 	MaxObservedSpeed int64
@@ -1269,7 +1287,7 @@ func InitRegistry() {
 		Files:        make(map[string]*FileCacheState),
 		Connections:  make(map[string]*ClientConnection),
 		Sessions:     make(map[string]*ClientSession),
-		FailedProbes: make(map[string]time.Time),
+		FailedProbes: make(map[string]failedProbeEntry),
 		probeLRU:     make([]string, 0, 128),
 		stopCh:       make(chan struct{}),
 	}
@@ -1459,16 +1477,72 @@ func (r *CacheRegistry) GetMaxObservedSpeed() int64 {
 	return r.MaxObservedSpeed
 }
 
-func (r *CacheRegistry) RecordFailedProbe(key string, duration time.Duration) {
+// RecordFailedProbe stores a refreshable probe failure cooldown entry capped by
+// probeFailureMaxDuration(duration).
+func (r *CacheRegistry) RecordFailedProbe(key string, statusCode int, duration time.Duration) {
+	r.RecordFailedProbeWithCap(key, statusCode, duration, probeFailureMaxDuration(duration))
+}
+
+// RecordFailedProbeWithCap stores a probe failure cooldown entry with an explicit
+// absolute ceiling so repeated storm hits cannot pin a key indefinitely.
+func (r *CacheRegistry) RecordFailedProbeWithCap(key string, statusCode int, cooldown, maxDuration time.Duration) {
+	if r == nil || cooldown <= 0 {
+		return
+	}
+	if statusCode < 400 {
+		statusCode = http.StatusBadGateway
+	}
+	if maxDuration < cooldown {
+		maxDuration = cooldown
+	}
+	now := time.Now()
 	r.Lock.Lock()
 	defer r.Lock.Unlock()
 	if r.FailedProbes == nil {
-		r.FailedProbes = make(map[string]time.Time)
+		r.FailedProbes = make(map[string]failedProbeEntry)
 	}
-	r.FailedProbes[key] = time.Now().Add(duration)
+	r.FailedProbes[key] = failedProbeEntry{
+		StatusCode: statusCode,
+		ExpiresAt:  now.Add(cooldown),
+		MaxUntil:   now.Add(maxDuration),
+	}
+}
+
+// CheckAndRefreshFailedProbe checks whether key has an active failure cooldown; if active,
+// it refreshes ExpiresAt by refreshWindow (clamped at MaxUntil) and returns its HTTP status.
+func (r *CacheRegistry) CheckAndRefreshFailedProbe(key string, refreshWindow time.Duration) (int, bool) {
+	if r == nil {
+		return 0, false
+	}
+	r.Lock.Lock()
+	defer r.Lock.Unlock()
+	if r.FailedProbes == nil {
+		return 0, false
+	}
+	entry, exists := r.FailedProbes[key]
+	if !exists {
+		return 0, false
+	}
+	now := time.Now()
+	if !now.Before(entry.ExpiresAt) || (!entry.MaxUntil.IsZero() && !now.Before(entry.MaxUntil)) {
+		delete(r.FailedProbes, key)
+		return 0, false
+	}
+	if refreshWindow > 0 {
+		nextExpiry := now.Add(refreshWindow)
+		if !entry.MaxUntil.IsZero() && nextExpiry.After(entry.MaxUntil) {
+			nextExpiry = entry.MaxUntil
+		}
+		entry.ExpiresAt = nextExpiry
+		r.FailedProbes[key] = entry
+	}
+	return entry.StatusCode, true
 }
 
 func (r *CacheRegistry) ClearFailedProbe(key string) {
+	if r == nil {
+		return
+	}
 	r.Lock.Lock()
 	defer r.Lock.Unlock()
 	if r.FailedProbes != nil {
@@ -1477,27 +1551,34 @@ func (r *CacheRegistry) ClearFailedProbe(key string) {
 }
 
 func (r *CacheRegistry) IsProbeFailed(key string) bool {
+	if r == nil {
+		return false
+	}
 	r.Lock.RLock()
 	defer r.Lock.RUnlock()
 	if r.FailedProbes == nil {
 		return false
 	}
-	expiry, exists := r.FailedProbes[key]
+	entry, exists := r.FailedProbes[key]
 	if !exists {
 		return false
 	}
-	return time.Now().Before(expiry)
+	now := time.Now()
+	return now.Before(entry.ExpiresAt) && (entry.MaxUntil.IsZero() || now.Before(entry.MaxUntil))
 }
 
 func (r *CacheRegistry) SweepExpiredProbes() {
+	if r == nil {
+		return
+	}
 	r.Lock.Lock()
 	defer r.Lock.Unlock()
 	if r.FailedProbes == nil {
 		return
 	}
 	now := time.Now()
-	for key, expiry := range r.FailedProbes {
-		if now.After(expiry) {
+	for key, entry := range r.FailedProbes {
+		if !now.Before(entry.ExpiresAt) || (!entry.MaxUntil.IsZero() && !now.Before(entry.MaxUntil)) {
 			delete(r.FailedProbes, key)
 		}
 	}

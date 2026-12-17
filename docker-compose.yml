@@ -78,8 +78,7 @@ services:
       # --- Upstream Probe & Identity ---
       - MIN_READ_THRESHOLD_BYTES=5MB
       - MAX_PROBE_BUFFERS=128
-      - PROBE_FAILURE_COOLDOWN=10m
-      - PROBE_TRANSIENT_COOLDOWN=30s
+      - PROBE_FAILURE_COOLDOWN=5s # Refreshable quiet-window cooldown on confirmed probe failures (60s hard max cap; 0s disables)
       # Mode options: smart (rewrites Lavf/FFmpeg/Unknown), force (always override), passthrough (fallback if empty)
       - UPSTREAM_USER_AGENT_MODE=smart
       - UPSTREAM_USER_AGENT=VLC/3.0.20 LibVLC/3.0.20

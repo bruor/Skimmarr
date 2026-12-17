@@ -1106,7 +1106,7 @@ func TestCacheReaderS3ChunkBufferAndFallback(t *testing.T) {
 		Files:        make(map[string]*FileCacheState),
 		Connections:  make(map[string]*ClientConnection),
 		Sessions:     make(map[string]*ClientSession),
-		FailedProbes: make(map[string]time.Time),
+		FailedProbes: make(map[string]failedProbeEntry),
 	}
 
 	chunkSize := int64(1 * 1024 * 1024)
@@ -1242,7 +1242,7 @@ func TestCacheReaderChunkToMonolithicDiscardsChunkBuffer(t *testing.T) {
 		Files:        make(map[string]*FileCacheState),
 		Connections:  make(map[string]*ClientConnection),
 		Sessions:     make(map[string]*ClientSession),
-		FailedProbes: make(map[string]time.Time),
+		FailedProbes: make(map[string]failedProbeEntry),
 	}
 
 	chunkSize := int64(2 * 1024 * 1024)

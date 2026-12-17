@@ -5,6 +5,7 @@ import (
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -24,14 +25,29 @@ import (
 var b64RouteRegex = regexp.MustCompile(`^/u/([-_A-Za-z0-9=]+)$`)
 
 func isCapacityBackpressureError(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "unexpected status code: 503") ||
-		strings.Contains(msg, "unexpected status code: 429") ||
-		strings.Contains(msg, "unexpected status code: 403")
+	code, ok := probeErrorStatusCode(err)
+	return ok && (code == http.StatusServiceUnavailable ||
+		code == http.StatusTooManyRequests ||
+		code == http.StatusForbidden)
 }
+
+type missProbeFlight struct {
+	done        chan struct{}
+	cancel      context.CancelFunc
+	waiters     int
+	totalSize   int64
+	contentType string
+	etag        string
+	lastMod     string
+	err         error
+	httpStatus  int
+	httpMessage string
+}
+
+var (
+	missProbeFlightMu sync.Mutex
+	missProbeFlights  = make(map[string]*missProbeFlight)
+)
 
 func parseHeaderIP(raw string) net.IP {
 	raw = strings.TrimSpace(raw)
@@ -442,36 +458,111 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 	if !active {
 		GlobalRegistry.Lock.Unlock()
 
-		if GlobalRegistry.IsProbeFailed(cacheFileName) {
-			log.Printf("[Server] Cache MISS for %s bypassed (cached upstream probe failure)", key)
-			http.Error(w, "Bad Gateway (Cached Upstream Failure)", http.StatusBadGateway)
+		cooldown := GlobalConfig.GetProbeFailureCooldown()
+		if cachedStatus, failed := GlobalRegistry.CheckAndRefreshFailedProbe(cacheFileName, cooldown); failed {
+			log.Printf("[Server] Cache MISS for %s bypassed (active probe failure cooldown, HTTP %d)", key, cachedStatus)
+			http.Error(w, fmt.Sprintf("%s (Cached Upstream Failure)", http.StatusText(cachedStatus)), cachedStatus)
+			return
+		}
+		if r.Context().Err() != nil {
 			return
 		}
 
-		// Probe the upstream CDN to fetch total size, Content-Type, ETag, and Last-Modified headers
-		log.Printf("[Server] Cache MISS for %s. Probing upstream CDN for metadata...", key)
-		PrepareForLiveUpstreamRequest(r.Context(), targetURL, cacheFileName)
-		totalSize, probeContentType, etag, lastMod, _, err := probeUpstream(r.Context(), targetURL, r.Header, nil)
-		if err != nil && isCapacityBackpressureError(err) {
-			if PreemptLowerPrioritySlot(r.Context(), SlotPriorityLivePrimary, cacheFileName, "Preempted after live probe backpressure") {
-				log.Printf("[Server] Retrying upstream probe for %s after preempting lower-priority slot", key)
-				totalSize, probeContentType, etag, lastMod, _, err = probeUpstream(r.Context(), targetURL, r.Header, nil)
+		// Coalesce concurrent Cache MISS probes for the same key so overlapping retries/seeks
+		// share one upstream probe and individual client disconnects do not abort or tombstone it.
+		missProbeFlightMu.Lock()
+		flight, joined := missProbeFlights[cacheFileName]
+		if joined {
+			flight.waiters++
+			missProbeFlightMu.Unlock()
+			log.Printf("[Server] Coalescing concurrent Cache MISS probe for %s", key)
+		} else {
+			probeCtx, cancelProbe := context.WithCancel(context.Background())
+			flight = &missProbeFlight{
+				done:    make(chan struct{}),
+				cancel:  cancelProbe,
+				waiters: 1,
 			}
-		}
-		if err != nil {
-			log.Printf("[Server] Upstream probe failed: %v", err)
-			cooldown := GlobalConfig.GetProbeTransientCooldown()
-			errType := "transient"
-			if isHTMLProbeError(err) || isPermanentProbeError(err) {
-				cooldown = GlobalConfig.GetProbeFailureCooldown()
-				errType = "permanent"
-			}
-			log.Printf("[Server] Recording %s probe failure tombstone for %s (Duration: %s)", errType, key, cooldown)
-			GlobalRegistry.RecordFailedProbe(cacheFileName, cooldown)
+			missProbeFlights[cacheFileName] = flight
+			probeHeaders := r.Header.Clone()
+			missProbeFlightMu.Unlock()
 
-			http.Error(w, "Bad Gateway", http.StatusBadGateway)
+			go func(f *missProbeFlight) {
+				defer func() {
+					missProbeFlightMu.Lock()
+					if missProbeFlights[cacheFileName] == f {
+						delete(missProbeFlights, cacheFileName)
+					}
+					missProbeFlightMu.Unlock()
+					close(f.done)
+					cancelProbe()
+				}()
+
+				// Probe the upstream CDN to fetch total size, Content-Type, ETag, and Last-Modified headers
+				log.Printf("[Server] Cache MISS for %s. Probing upstream CDN for metadata...", key)
+				PrepareForLiveUpstreamRequest(probeCtx, targetURL, cacheFileName)
+				tSize, ctype, et, lm, _, perr := probeUpstream(probeCtx, targetURL, probeHeaders, nil)
+				if perr != nil && isCapacityBackpressureError(perr) {
+					if PreemptLowerPrioritySlot(probeCtx, SlotPriorityLivePrimary, cacheFileName, "Preempted after live probe backpressure") {
+						log.Printf("[Server] Retrying upstream probe for %s after preempting lower-priority slot", key)
+						tSize, ctype, et, lm, _, perr = probeUpstream(probeCtx, targetURL, probeHeaders, nil)
+					}
+				}
+				if perr != nil {
+					f.err = perr
+					if errors.Is(perr, context.Canceled) {
+						log.Printf("[Server] Upstream probe canceled for %s after all waiting clients disconnected", key)
+						return
+					}
+					statusCode, statusMsg := probeErrorHTTPStatus(perr)
+					f.httpStatus = statusCode
+					f.httpMessage = statusMsg
+					log.Printf("[Server] Upstream probe failed for %s (HTTP %d): %v", key, statusCode, perr)
+					if cooldown > 0 {
+						log.Printf("[Server] Recording refreshable probe failure cooldown for %s (HTTP %d, Window: %s)", key, statusCode, cooldown)
+						GlobalRegistry.RecordFailedProbe(cacheFileName, statusCode, cooldown)
+					}
+					return
+				}
+				f.totalSize = tSize
+				f.contentType = ctype
+				f.etag = et
+				f.lastMod = lm
+			}(flight)
+		}
+
+		select {
+		case <-flight.done:
+		case <-r.Context().Done():
+			missProbeFlightMu.Lock()
+			flight.waiters--
+			shouldCancel := flight.waiters == 0
+			if shouldCancel && missProbeFlights[cacheFileName] == flight {
+				delete(missProbeFlights, cacheFileName)
+			}
+			missProbeFlightMu.Unlock()
+			if shouldCancel {
+				flight.cancel()
+			}
+			log.Printf("[Server] Client disconnected while waiting for Cache MISS probe on %s", key)
 			return
 		}
+
+		if flight.err != nil {
+			statusCode := flight.httpStatus
+			statusMsg := flight.httpMessage
+			if statusCode < 400 {
+				statusCode = http.StatusBadGateway
+				statusMsg = "Bad Gateway"
+			}
+			http.Error(w, statusMsg, statusCode)
+			return
+		}
+
+		totalSize := flight.totalSize
+		probeContentType := flight.contentType
+		etag := flight.etag
+		lastMod := flight.lastMod
 
 		// Fall back to MIME type by file extension if upstream didn't provide a specific video content-type
 		if probeContentType == "" || strings.HasPrefix(strings.ToLower(probeContentType), "text/html") || probeContentType == "application/octet-stream" {

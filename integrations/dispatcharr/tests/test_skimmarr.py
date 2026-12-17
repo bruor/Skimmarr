@@ -186,7 +186,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
             self.assertEqual(call_kwargs["headers"].get("If-Range"), "etag-999")
             self.assertEqual(call_kwargs["headers"].get("User-Agent"), "VLC/3.0.18")
             self.assertTrue(call_kwargs.get("stream"))
-            self.assertEqual(call_kwargs.get("timeout"), 10)
+            self.assertEqual(call_kwargs.get("timeout"), (10, 60))
 
             # Response verification
             self.assertEqual(resp.status_code, 206)
@@ -1079,7 +1079,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
         self.assertEqual(manifest.get("manifest_version"), 2)
         self.assertEqual(manifest.get("name"), "Skimmarr")
         self.assertEqual(manifest.get("name"), self.plugin.name)
-        self.assertEqual(manifest.get("version"), "1.3.1")
+        self.assertEqual(manifest.get("version"), "1.3.2")
         self.assertEqual(manifest.get("version"), self.plugin.version)
         self.assertEqual(manifest.get("help_url"), self.plugin.help_url)
         caps = set(manifest.get("capabilities", []))

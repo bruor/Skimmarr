@@ -1627,94 +1627,498 @@ func TestDescribeCatastrophicProbeError(t *testing.T) {
 	}
 }
 
+func resetProbeMethodForTest(t *testing.T, rawURL string) {
+	t.Helper()
+	host := GetCleanHost(rawURL)
+	if host == "" {
+		return
+	}
+	probeMethodsMu.Lock()
+	delete(probeMethods, host)
+	probeMethodsMu.Unlock()
+	t.Cleanup(func() {
+		probeMethodsMu.Lock()
+		delete(probeMethods, host)
+		probeMethodsMu.Unlock()
+	})
+}
+
 func TestProbeFailureNegativeCaching(t *testing.T) {
-	InitRegistry()
+	t.Run("refreshable_quiet_window_and_status_passthrough", func(t *testing.T) {
+		setupIsolatedArbiterEnv(t)
 
-	var lock sync.Mutex
-	reqCount := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		lock.Lock()
-		reqCount++
-		lock.Unlock()
+		var countsMu sync.Mutex
+		counts := make(map[string]int)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			countsMu.Lock()
+			counts[r.URL.Path]++
+			countsMu.Unlock()
 
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer server.Close()
-
-	oldInterval := GlobalConfig.ProbeFailureCooldown
-	oldTransient := GlobalConfig.ProbeTransientCooldown
-	GlobalConfig.ProbeFailureCooldown = 200 * time.Millisecond
-	GlobalConfig.ProbeTransientCooldown = 50 * time.Millisecond
-	defer func() {
-		GlobalConfig.ProbeFailureCooldown = oldInterval
-		GlobalConfig.ProbeTransientCooldown = oldTransient
-	}()
-
-	key := "test_tombstone.mkv"
-	targetURL := server.URL
-
-	req := httptest.NewRequest("GET", "http://localhost:8080/play/"+key, nil)
-	w := httptest.NewRecorder()
-
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if GlobalRegistry.IsProbeFailed(key) {
-			w.WriteHeader(http.StatusBadGateway)
-			_, _ = w.Write([]byte("Gateway Bypass"))
-			return
-		}
-
-		_, _, _, _, _, err := probeUpstream(r.Context(), targetURL, r.Header, nil)
-		if err != nil {
-			cooldown := GlobalConfig.ProbeTransientCooldown
-			if isHTMLProbeError(err) || isPermanentProbeError(err) {
-				cooldown = GlobalConfig.ProbeFailureCooldown
+			switch r.URL.Path {
+			case "/dead.mkv":
+				w.WriteHeader(http.StatusNotFound)
+			case "/gone.mkv":
+				w.WriteHeader(http.StatusGone)
+			case "/waf.mkv":
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("<html>blocked</html>"))
+			case "/busy.mkv":
+				w.WriteHeader(http.StatusServiceUnavailable)
+			default:
+				w.WriteHeader(http.StatusNotFound)
 			}
-			GlobalRegistry.RecordFailedProbe(key, cooldown)
-			w.WriteHeader(http.StatusBadGateway)
-			return
+		}))
+		defer server.Close()
+		resetProbeMethodForTest(t, server.URL)
+
+		GlobalConfig.Lock()
+		GlobalConfig.ProbeFailureCooldown = 90 * time.Millisecond
+		GlobalConfig.Unlock()
+
+		hit := func(path string) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(http.MethodGet, "/stream?url="+url.QueryEscape(server.URL+path), nil)
+			rec := httptest.NewRecorder()
+			handleMediaStream(rec, req)
+			return rec
 		}
-		w.WriteHeader(http.StatusOK)
+		getCount := func(path string) int {
+			countsMu.Lock()
+			defer countsMu.Unlock()
+			return counts[path]
+		}
+
+		// 1. Initial 404 probes upstream once and passes back 404
+		if rec := hit("/dead.mkv"); rec.Code != http.StatusNotFound {
+			t.Fatalf("Expected HTTP 404 on /dead.mkv, got %d", rec.Code)
+		}
+		if c := getCount("/dead.mkv"); c != 1 {
+			t.Fatalf("Expected 1 upstream probe for /dead.mkv, got %d", c)
+		}
+
+		// 2. Hit at +45ms (inside 90ms window): bypassed with 404 and refreshes expiry to ~+135ms
+		time.Sleep(45 * time.Millisecond)
+		if rec := hit("/dead.mkv"); rec.Code != http.StatusNotFound {
+			t.Fatalf("Expected cached HTTP 404 on storm hit 1, got %d", rec.Code)
+		}
+		if c := getCount("/dead.mkv"); c != 1 {
+			t.Fatalf("Expected 0 extra upstream probes on storm hit 1, got %d", c)
+		}
+
+		// 3. Hit at +100ms (past initial 90ms window, inside refreshed 135ms window): still bypassed!
+		time.Sleep(55 * time.Millisecond)
+		if rec := hit("/dead.mkv"); rec.Code != http.StatusNotFound {
+			t.Fatalf("Expected refreshed cached HTTP 404 on storm hit 2, got %d", rec.Code)
+		}
+		if c := getCount("/dead.mkv"); c != 1 {
+			t.Fatalf("Expected 0 extra upstream probes after quiet-window refresh, got %d", c)
+		}
+
+		// 4. After >90ms of quiet, tombstone clears and next hit probes upstream fresh
+		time.Sleep(110 * time.Millisecond)
+		if rec := hit("/dead.mkv"); rec.Code != http.StatusNotFound {
+			t.Fatalf("Expected HTTP 404 after cooldown expiry, got %d", rec.Code)
+		}
+		if c := getCount("/dead.mkv"); c != 2 {
+			t.Fatalf("Expected upstream probe count 2 after quiet expiry, got %d", c)
+		}
+
+		// 5. Real status passthrough for 410, HTML block (502), and 503
+		if rec := hit("/gone.mkv"); rec.Code != http.StatusGone {
+			t.Errorf("Expected HTTP 410 for /gone.mkv, got %d", rec.Code)
+		}
+		if c := getCount("/gone.mkv"); c != 1 {
+			t.Errorf("Expected 1 probe for /gone.mkv, got %d", c)
+		}
+
+		if rec := hit("/waf.mkv"); rec.Code != http.StatusBadGateway {
+			t.Errorf("Expected HTTP 502 for HTML block page, got %d", rec.Code)
+		}
+		if c := getCount("/waf.mkv"); c != 1 {
+			t.Errorf("Expected 1 probe for /waf.mkv (catastrophic abort), got %d", c)
+		}
+
+		if rec := hit("/busy.mkv"); rec.Code != http.StatusServiceUnavailable {
+			t.Errorf("Expected HTTP 503 passthrough for /busy.mkv, got %d", rec.Code)
+		}
+		if c := getCount("/busy.mkv"); c != 1 {
+			t.Errorf("Expected 1 probe for /busy.mkv, got %d", c)
+		}
 	})
 
-	handler.ServeHTTP(w, req)
-	if w.Code != http.StatusBadGateway {
-		t.Errorf("Expected 502 Bad Gateway, got %d", w.Code)
+	t.Run("refreshable_hard_max_ceiling", func(t *testing.T) {
+		setupIsolatedArbiterEnv(t)
+
+		key := "capped_tombstone.mkv"
+		cooldown := 50 * time.Millisecond
+		maxDur := 140 * time.Millisecond
+		GlobalRegistry.RecordFailedProbeWithCap(key, http.StatusNotFound, cooldown, maxDur)
+
+		start := time.Now()
+		stayedActivePastCooldown := false
+		expiredByCap := false
+		for time.Since(start) < 260*time.Millisecond {
+			code, active := GlobalRegistry.CheckAndRefreshFailedProbe(key, cooldown)
+			elapsed := time.Since(start)
+			if elapsed > 70*time.Millisecond && elapsed < 120*time.Millisecond && active && code == http.StatusNotFound {
+				stayedActivePastCooldown = true
+			}
+			if elapsed > 160*time.Millisecond && !active {
+				expiredByCap = true
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+
+		if !stayedActivePastCooldown {
+			t.Errorf("Expected continuous hits to keep tombstone active past single 50ms cooldown")
+		}
+		if !expiredByCap {
+			t.Errorf("Expected hard max ceiling (140ms) to expire tombstone even under continuous hits")
+		}
+	})
+}
+
+func TestProbeTransient500RetryPreservesRangeMethod(t *testing.T) {
+	setupIsolatedArbiterEnv(t)
+
+	payload := bytes.Repeat([]byte("V"), 1024)
+	var mu sync.Mutex
+	unitCalls := 0
+	var unitRanges []string
+	e2eProbeCalls := 0
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rng := r.Header.Get("Range")
+		mu.Lock()
+		switch r.URL.Path {
+		case "/unit_500.mkv":
+			unitCalls++
+			call := unitCalls
+			unitRanges = append(unitRanges, rng)
+			mu.Unlock()
+			if call == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "video/x-matroska")
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-0/%d", len(payload)))
+			w.Header().Set("Content-Length", "1")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[:1])
+			return
+		case "/e2e_500.mkv":
+			if rng == "bytes=0-0" {
+				e2eProbeCalls++
+				call := e2eProbeCalls
+				mu.Unlock()
+				if call == 1 {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				w.Header().Set("Content-Type", "video/x-matroska")
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-0/%d", len(payload)))
+				w.Header().Set("Content-Length", "1")
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(payload[:1])
+				return
+			}
+			mu.Unlock()
+			w.Header().Set("Content-Type", "video/x-matroska")
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(payload)-1, len(payload)))
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload)
+			return
+		default:
+			mu.Unlock()
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	resetProbeMethodForTest(t, server.URL)
+
+	// 1. probeUpstream retries once with Range: bytes=0-0 and does NOT flip host to Standard GET
+	size, _, _, _, _, err := probeUpstream(context.Background(), server.URL+"/unit_500.mkv", nil, nil)
+	if err != nil {
+		t.Fatalf("Expected transient 500 to recover on same-method retry, got err: %v", err)
+	}
+	if size != int64(len(payload)) {
+		t.Fatalf("Expected size %d, got %d", len(payload), size)
+	}
+	mu.Lock()
+	gotUnitCalls := unitCalls
+	gotRanges := append([]string(nil), unitRanges...)
+	mu.Unlock()
+	if gotUnitCalls != 2 {
+		t.Fatalf("Expected 2 probe attempts (initial 500 + retry), got %d", gotUnitCalls)
+	}
+	if len(gotRanges) != 2 || gotRanges[0] != "bytes=0-0" || gotRanges[1] != "bytes=0-0" {
+		t.Fatalf("Expected both probes to use Range: bytes=0-0, got %v", gotRanges)
+	}
+	if pref := GetProbeMethod(GetCleanHost(server.URL)); pref != ProbeMethodRange {
+		t.Fatalf("Expected host ProbeMethod to stay ProbeMethodRange, got %s", pref)
 	}
 
-	lock.Lock()
-	c1 := reqCount
-	lock.Unlock()
-	if c1 != 1 {
-		t.Fatalf("Expected exactly 1 request to server on first try, got %d", c1)
+	// 2. End-to-end handleMediaStream succeeds on first client click after transient 500
+	e2eURL := server.URL + "/e2e_500.mkv"
+	req := httptest.NewRequest(http.MethodGet, "/stream?url="+url.QueryEscape(e2eURL), nil)
+	ctx, cancel := context.WithTimeout(req.Context(), 5*time.Second)
+	defer cancel()
+	req = req.WithContext(ctx)
+	rec := httptest.NewRecorder()
+	handleMediaStream(rec, req)
+
+	if rec.Code != http.StatusOK && rec.Code != http.StatusPartialContent {
+		t.Fatalf("Expected first-click stream recovery (200/206), got HTTP %d (%s)", rec.Code, rec.Body.String())
+	}
+	if !bytes.Equal(rec.Body.Bytes(), payload) {
+		t.Fatalf("Expected full %d-byte payload, got %d bytes", len(payload), rec.Body.Len())
 	}
 
-	w2 := httptest.NewRecorder()
-	handler.ServeHTTP(w2, req)
-	if w2.Code != http.StatusBadGateway {
-		t.Errorf("Expected 502 Bad Gateway, got %d", w2.Code)
+	key, ext := getCacheKeyAndExt(e2eURL)
+	if GlobalRegistry.IsProbeFailed(key + ext) {
+		t.Fatalf("Expected recovered stream NOT to leave a failed probe tombstone")
 	}
 
-	lock.Lock()
-	c2 := reqCount
-	lock.Unlock()
-	if c2 != 1 {
-		t.Errorf("Expected request count to remain 1 (bypassed), got %d", c2)
+	// Wait cleanly for coordinator goroutines spawned by handleMediaStream before server.Close()
+	GlobalRegistry.Lock.RLock()
+	var activeFS []*FileCacheState
+	for _, fs := range GlobalRegistry.Files {
+		if fs != nil {
+			activeFS = append(activeFS, fs)
+		}
+	}
+	GlobalRegistry.Lock.RUnlock()
+	for _, fs := range activeFS {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			fs.Lock.Lock()
+			busy := fs.WriterActive || fs.IsCommitting
+			fs.Lock.Unlock()
+			if !busy {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		stopTestCoordinator(t, fs)
+	}
+}
+
+func TestProbeConfirmed500AfterRetryActivatesCooldown(t *testing.T) {
+	setupIsolatedArbiterEnv(t)
+
+	var reqCount atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqCount.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	resetProbeMethodForTest(t, server.URL)
+
+	GlobalConfig.Lock()
+	GlobalConfig.ProbeFailureCooldown = 250 * time.Millisecond
+	GlobalConfig.Unlock()
+
+	target := server.URL + "/always_500.mkv"
+	hit := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/stream?url="+url.QueryEscape(target), nil)
+		rec := httptest.NewRecorder()
+		handleMediaStream(rec, req)
+		return rec
 	}
 
-	time.Sleep(250 * time.Millisecond)
-
-	w3 := httptest.NewRecorder()
-	handler.ServeHTTP(w3, req)
-	if w3.Code != http.StatusBadGateway {
-		t.Errorf("Expected 502 Bad Gateway, got %d", w3.Code)
+	// Request 1 tries once + retries once (2 upstream hits), then records cooldown & returns 502
+	rec1 := hit()
+	if rec1.Code != http.StatusBadGateway {
+		t.Fatalf("Expected HTTP 502 after exhausted retries, got %d", rec1.Code)
+	}
+	if c := reqCount.Load(); c != 2 {
+		t.Fatalf("Expected 2 upstream probes (initial + 1 retry), got %d", c)
 	}
 
-	lock.Lock()
-	c3 := reqCount
-	lock.Unlock()
-	if c3 != 2 {
-		t.Errorf("Expected request count to increase to 2 after expiration, got %d", c3)
+	// Request 2 immediately during cooldown is absorbed with 0 upstream hits
+	rec2 := hit()
+	if rec2.Code != http.StatusBadGateway {
+		t.Fatalf("Expected cached HTTP 502 during cooldown, got %d", rec2.Code)
 	}
+	if c := reqCount.Load(); c != 2 {
+		t.Fatalf("Expected upstream request count to stay 2 during cooldown, got %d", c)
+	}
+}
+
+func TestMissProbeSingleflightAndClientDisconnectSafety(t *testing.T) {
+	t.Run("concurrent_waiters_and_first_caller_disconnect", func(t *testing.T) {
+		setupIsolatedArbiterEnv(t)
+
+		var reqCount atomic.Int32
+		probeStarted := make(chan struct{})
+		releaseProbe := make(chan struct{})
+		var startOnce sync.Once
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reqCount.Add(1)
+			startOnce.Do(func() { close(probeStarted) })
+			<-releaseProbe
+			w.Header().Set("Content-Type", "video/x-matroska")
+			w.Header().Set("Content-Range", "bytes 0-0/4096")
+			w.Header().Set("Content-Length", "1")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("X"))
+		}))
+		defer server.Close()
+		resetProbeMethodForTest(t, server.URL)
+
+		target := server.URL + "/singleflight.mkv"
+		key, ext := getCacheKeyAndExt(target)
+		cacheFileName := key + ext
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		done1 := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			req := httptest.NewRequest(http.MethodHead, "/stream?url="+url.QueryEscape(target), nil).WithContext(ctx1)
+			rec := httptest.NewRecorder()
+			handleMediaStream(rec, req)
+			done1 <- rec
+		}()
+
+		<-probeStarted
+
+		done2 := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			req := httptest.NewRequest(http.MethodHead, "/stream?url="+url.QueryEscape(target), nil)
+			rec := httptest.NewRecorder()
+			handleMediaStream(rec, req)
+			done2 <- rec
+		}()
+
+		// Wait deterministically until caller 2 has joined the active missProbeFlight
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			missProbeFlightMu.Lock()
+			f := missProbeFlights[cacheFileName]
+			waiters := 0
+			if f != nil {
+				waiters = f.waiters
+			}
+			missProbeFlightMu.Unlock()
+			if waiters == 2 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// Disconnecting caller 1 must not abort caller 2's shared probe
+		cancel1()
+		select {
+		case <-done1:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Caller 1 did not exit promptly after context cancel")
+		}
+
+		close(releaseProbe)
+		var rec2 *httptest.ResponseRecorder
+		select {
+		case rec2 = <-done2:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Caller 2 did not finish after probe release")
+		}
+
+		if rec2.Code != http.StatusOK {
+			t.Fatalf("Expected caller 2 HTTP 200 OK, got %d", rec2.Code)
+		}
+		if rec2.Header().Get("Content-Length") != "4096" {
+			t.Fatalf("Expected Content-Length 4096, got %q", rec2.Header().Get("Content-Length"))
+		}
+		if c := reqCount.Load(); c != 1 {
+			t.Fatalf("Expected exactly 1 upstream probe across coalesced callers, got %d", c)
+		}
+		if GlobalRegistry.IsProbeFailed(cacheFileName) {
+			t.Fatalf("Expected no failed probe tombstone after caller 1 disconnect")
+		}
+	})
+
+	t.Run("sole_caller_disconnect_does_not_tombstone", func(t *testing.T) {
+		setupIsolatedArbiterEnv(t)
+
+		var reqCount atomic.Int32
+		upstreamStarted := make(chan struct{})
+		upstreamCanceled := make(chan struct{})
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := reqCount.Add(1)
+			if n == 1 {
+				close(upstreamStarted)
+				<-r.Context().Done()
+				close(upstreamCanceled)
+				return
+			}
+			w.Header().Set("Content-Type", "video/x-matroska")
+			w.Header().Set("Content-Range", "bytes 0-0/2048")
+			w.Header().Set("Content-Length", "1")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("Y"))
+		}))
+		defer server.Close()
+		resetProbeMethodForTest(t, server.URL)
+
+		target := server.URL + "/sole_abort.mkv"
+		key, ext := getCacheKeyAndExt(target)
+		cacheFileName := key + ext
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			req := httptest.NewRequest(http.MethodHead, "/stream?url="+url.QueryEscape(target), nil).WithContext(ctx)
+			rec := httptest.NewRecorder()
+			handleMediaStream(rec, req)
+			done <- rec
+		}()
+
+		<-upstreamStarted
+		cancel()
+
+		select {
+		case <-upstreamCanceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Expected upstream probe request to cancel when sole client disconnected")
+		}
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Expected handleMediaStream to return promptly after cancel")
+		}
+
+		// Wait briefly for singleflight goroutine cleanup
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			missProbeFlightMu.Lock()
+			_, stillPresent := missProbeFlights[cacheFileName]
+			missProbeFlightMu.Unlock()
+			if !stillPresent {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		if GlobalRegistry.IsProbeFailed(cacheFileName) {
+			t.Fatalf("Expected canceled client probe NOT to record a tombstone")
+		}
+
+		// Subsequent request must probe upstream cleanly and succeed
+		req2 := httptest.NewRequest(http.MethodHead, "/stream?url="+url.QueryEscape(target), nil)
+		rec2 := httptest.NewRecorder()
+		handleMediaStream(rec2, req2)
+		if rec2.Code != http.StatusOK {
+			t.Fatalf("Expected HTTP 200 OK after earlier client abort, got %d", rec2.Code)
+		}
+		if rec2.Header().Get("Content-Length") != "2048" {
+			t.Fatalf("Expected Content-Length 2048, got %q", rec2.Header().Get("Content-Length"))
+		}
+		if c := reqCount.Load(); c != 2 {
+			t.Fatalf("Expected 2 total upstream requests (1 aborted + 1 fresh), got %d", c)
+		}
+	})
 }
 
 func TestSequentialLastBlockPrefetch(t *testing.T) {
