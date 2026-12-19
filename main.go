@@ -1,7 +1,11 @@
 package main
 
 import (
+	"context"
 	"log"
+	"os"
+	"os/signal"
+	"syscall"
 )
 
 func main() {
@@ -32,6 +36,15 @@ func main() {
 	// 6. Initialize Prehydration Manager (Dispatcharr capacity awareness & next episode prehydration)
 	InitPrehydrationManager()
 
-	// 7. Start HTTP Servers (Media streams and Dashboard UI)
-	StartServer()
+	// 7. Start HTTP Servers (Media streams and Dashboard UI) and handle graceful shutdown
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if err := StartServerWithContext(ctx, defaultHTTPShutdownTimeout); err != nil {
+		log.Printf("[Main] Failed to start or serve HTTP server: %v", err)
+		ShutdownComponents(defaultCommitShutdownTimeout)
+		os.Exit(1)
+	}
+
+	ShutdownComponents(defaultCommitShutdownTimeout)
 }

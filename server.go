@@ -105,7 +105,12 @@ func getClientAddr(r *http.Request) string {
 	return r.RemoteAddr
 }
 
-func StartServer() {
+const (
+	defaultHTTPShutdownTimeout   = 10 * time.Second
+	defaultCommitShutdownTimeout = 15 * time.Second
+)
+
+func newServerMux() *http.ServeMux {
 	mux := http.NewServeMux()
 
 	// Media streams proxy routes
@@ -135,16 +140,164 @@ func StartServer() {
 	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
 	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
 
+	return mux
+}
+
+func StartServer() {
+	if err := StartServerWithContext(context.Background(), defaultHTTPShutdownTimeout); err != nil {
+		log.Fatalf("[Server] Failed to start server: %v", err)
+	}
+}
+
+func StartServerWithContext(ctx context.Context, shutdownTimeout time.Duration) error {
 	port := GlobalConfig.GetPort()
 	log.Printf("[Server] Starting HTTP Proxy Server on port %s", port)
+	ln, err := net.Listen("tcp", port)
+	if err != nil {
+		return err
+	}
+	return ServeWithContext(ctx, ln, newServerMux(), shutdownTimeout)
+}
+
+func ServeWithContext(ctx context.Context, ln net.Listener, handler http.Handler, shutdownTimeout time.Duration) error {
+	if shutdownTimeout <= 0 {
+		shutdownTimeout = defaultHTTPShutdownTimeout
+	}
+	reqCtx, cancelReqs := context.WithCancel(context.Background())
+	defer cancelReqs()
+
 	srv := &http.Server{
-		Addr:              port,
-		Handler:           mux,
+		Handler:           handler,
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		BaseContext: func(net.Listener) context.Context {
+			return reqCtx
+		},
 	}
-	if err := srv.ListenAndServe(); err != nil {
-		log.Fatalf("[Server] Failed to start server: %v", err)
+
+	serveErrCh := make(chan error, 1)
+	go func() {
+		err := srv.Serve(ln)
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		serveErrCh <- err
+	}()
+
+	select {
+	case err := <-serveErrCh:
+		return err
+	case <-ctx.Done():
+		log.Printf("[Server] Shutdown signal received; draining HTTP server (timeout=%s)...", shutdownTimeout)
+		cancelReqs()
+		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancelShutdown()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("[Server] Warning: HTTP shutdown did not complete cleanly (%v); closing server", err)
+			_ = srv.Close()
+		}
+		return <-serveErrCh
+	}
+}
+
+func waitForPendingCommits(timeout time.Duration) bool {
+	if timeout <= 0 {
+		WaitForPendingCommits()
+		return true
+	}
+	done := make(chan struct{})
+	go func() {
+		WaitForPendingCommits()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+// ShutdownComponents cancels active coordinator workers, stops background pollers,
+// drains in-flight cache commits, flushes persistent index/telemetry stores, and
+// stops the log broker last so shutdown diagnostics are persisted.
+func ShutdownComponents(commitTimeout time.Duration) {
+	// 1. Cancel active coordinator worker contexts without destructive file deletion.
+	if GlobalRegistry != nil {
+		GlobalRegistry.Lock.RLock()
+		files := make([]*FileCacheState, 0, len(GlobalRegistry.Files))
+		for _, fs := range GlobalRegistry.Files {
+			if fs != nil {
+				files = append(files, fs)
+			}
+		}
+		GlobalRegistry.Lock.RUnlock()
+
+		for _, fs := range files {
+			fs.Lock.Lock()
+			cancel := fs.Cancel
+			fs.Lock.Unlock()
+			if cancel != nil {
+				cancel()
+			}
+		}
+	}
+
+	// 2. Stop background workers & pollers.
+	if GlobalPrehydrationManager != nil {
+		GlobalPrehydrationManager.Stop()
+	}
+	if d := getGlobalHybridDemoter(); d != nil {
+		d.Stop()
+	}
+	if GlobalRegistry != nil {
+		GlobalRegistry.Stop()
+	}
+	if h := getGlobalStorageHealth(); h != nil {
+		h.Stop()
+	}
+
+	// 3. Wait for in-flight async cache commits.
+	if !waitForPendingCommits(commitTimeout) {
+		log.Printf("[Main] Warning: timed out waiting for pending cache commits after %s", commitTimeout)
+	}
+
+	// 4. Stop & flush persistent index & telemetry stores.
+	idx := getGlobalCacheIndex()
+	if idx != nil {
+		idx.Stop()
+		if err := idx.Flush(); err != nil {
+			log.Printf("[Main] Warning: failed to flush cache index during shutdown: %v", err)
+		}
+	}
+	if GlobalS3Index != nil && GlobalS3Index != idx {
+		GlobalS3Index.Stop()
+		if err := GlobalS3Index.Flush(); err != nil {
+			log.Printf("[Main] Warning: failed to flush S3 index during shutdown: %v", err)
+		}
+	}
+	if ca := getCacheAnalytics(); ca != nil {
+		ca.Stop()
+	}
+	globalGraceTelemetryMu.Lock()
+	gt := GlobalGraceTelemetry
+	globalGraceTelemetryMu.Unlock()
+	if gt != nil {
+		gt.Stop()
+	}
+	globalDeadZoneTelemetryMu.Lock()
+	dt := GlobalDeadZoneTelemetry
+	globalDeadZoneTelemetryMu.Unlock()
+	if dt != nil {
+		dt.Stop()
+	}
+
+	// 5. Flush and stop LogBroker last so shutdown logs are persisted.
+	log.Println("[Main] Graceful shutdown complete.")
+	if GlobalLogBroker != nil {
+		GlobalLogBroker.Stop()
 	}
 }
 
