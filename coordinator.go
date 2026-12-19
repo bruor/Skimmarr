@@ -2394,7 +2394,7 @@ func runDownloadWorker(
 
 				var werr error
 				if pipeline != nil {
-					werr = pipeline.WriteChunk(currentOffset, chunk)
+					werr = pipeline.WriteChunkContext(ctx, currentOffset, chunk)
 				} else if file != nil {
 					state.partIOMu.RLock()
 					_, werr = file.WriteAt(chunk, currentOffset)

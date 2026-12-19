@@ -397,6 +397,7 @@ func (lb *LiveBuffer) FlushToFileAndTrack(file *os.File, rs *RangeSet) error {
 // StorageSink represents an abstraction for writing media chunks
 type StorageSink interface {
 	WriteChunk(offset int64, data []byte) error
+	WriteChunkContext(ctx context.Context, offset int64, data []byte) error
 	FlushAndClose() error
 }
 
@@ -421,8 +422,10 @@ type WritebackPipeline struct {
 	state      *FileCacheState
 	liveBuffer *LiveBuffer
 	queue      chan writeReq
-	mu         sync.RWMutex
+	stopCh     chan struct{}
+	mu         sync.Mutex
 	closed     bool
+	sendWg     sync.WaitGroup
 	wg         sync.WaitGroup
 	lastErr    error
 	errMu      sync.Mutex
@@ -471,6 +474,7 @@ func NewWritebackPipeline(file *os.File, state *FileCacheState, bufferBytes int6
 		state:      state,
 		liveBuffer: lb,
 		queue:      make(chan writeReq, queueCap),
+		stopCh:     make(chan struct{}),
 		fd:         fd,
 		windows:    make([]writeWindow, 0, 4),
 	}
@@ -492,17 +496,19 @@ func (wp *WritebackPipeline) WriteChunk(offset int64, data []byte) error {
 
 // WriteChunkContext adds context-aware cancellation to WriteChunk
 func (wp *WritebackPipeline) WriteChunkContext(ctx context.Context, offset int64, data []byte) error {
-	wp.mu.RLock()
+	wp.mu.Lock()
 	if wp.closed {
-		wp.mu.RUnlock()
+		wp.mu.Unlock()
 		return os.ErrClosed
 	}
+	wp.sendWg.Add(1)
+	wp.mu.Unlock()
+	defer wp.sendWg.Done()
 
 	wp.errMu.Lock()
 	if wp.lastErr != nil {
 		err := wp.lastErr
 		wp.errMu.Unlock()
-		wp.mu.RUnlock()
 		return err
 	}
 	wp.errMu.Unlock()
@@ -521,13 +527,16 @@ func (wp *WritebackPipeline) WriteChunkContext(ctx context.Context, offset int64
 		}
 	}
 
-	// Queue for asynchronous disk writing & kernel writeback
+	// Queue for asynchronous disk writing & kernel writeback without holding wp.mu.
 	select {
 	case wp.queue <- req:
-		wp.mu.RUnlock()
 		return nil
+	case <-wp.stopCh:
+		if req.owner != nil {
+			req.owner.release() // release consumer's reference
+		}
+		return os.ErrClosed
 	case <-ctx.Done():
-		wp.mu.RUnlock()
 		if req.owner != nil {
 			req.owner.release() // release consumer's reference
 		}
@@ -744,13 +753,19 @@ func (wp *WritebackPipeline) FlushAndClose() error {
 		return nil
 	}
 	wp.closed = true
-	close(wp.queue)
+	if wp.stopCh != nil {
+		close(wp.stopCh)
+	}
 	wp.mu.Unlock()
 
+	wp.sendWg.Wait()
+	close(wp.queue)
 	wp.wg.Wait()
 
-	if cm := wp.state.GetChunkManager(); cm != nil {
-		cm.SetTrackDiskFlushes(false)
+	if wp.state != nil {
+		if cm := wp.state.GetChunkManager(); cm != nil {
+			cm.SetTrackDiskFlushes(false)
+		}
 	}
 
 	if wp.liveBuffer != nil {
