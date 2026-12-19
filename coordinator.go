@@ -716,7 +716,9 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			state.Lock.Unlock()
 
 			if shouldMaterialize {
-				_ = state.MaterializeDiskFile()
+				if mErr := state.MaterializeDiskFile(); mErr != nil {
+					log.Printf("[Coord] Disk materialization failed during completion for %s: %v", state.Key, mErr)
+				}
 			}
 
 			state.Lock.Lock()
@@ -2374,7 +2376,14 @@ func runDownloadWorker(
 						if GlobalRegistry != nil && state.TotalSize > 0 && state.GetTargetTier() == TierDisk {
 							GlobalRegistry.PreEvict(state.TotalSize)
 						}
-						_ = state.MaterializeDiskFile()
+						if mErr := state.MaterializeDiskFile(); mErr != nil {
+							log.Printf("[Worker-%d] Disk materialization failed at %d: %v", w.id, currentOffset, mErr)
+							closeConnection()
+							if handleFailure(true, "[Worker-%d] Disk materialization failed at %d: %v", w.id, currentOffset, mErr) {
+								return
+							}
+							continue
+						}
 						state.Lock.Lock()
 						if state.File != nil {
 							file = state.File

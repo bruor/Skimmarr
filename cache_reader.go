@@ -848,9 +848,31 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 		if memN, ok := lb.ReadAt(p[:toRead], off); ok && memN > 0 {
 			isS3Chunked := r.state.UsesScratchManager() && cm != nil
 			if memN < int(toRead) && !isS3Chunked && (r.state.IsDiskMaterialized() || FileExists(r.state.PartPath) || FileExists(r.state.Path)) {
-				if f, ferr := r.getFile(); ferr == nil {
-					diskN, _ := f.ReadAt(p[memN:toRead], off+int64(memN))
-					memN += diskN
+				if f, fromPart, ferr := r.getFileWithOrigin(); ferr == nil {
+					if fromPart && r.state != nil {
+						r.state.partIOMu.RLock()
+					}
+					diskOff := off + int64(memN)
+					diskRem := toRead - int64(memN)
+					canReadDisk := true
+					if fromPart {
+						if r.state == nil || r.state.DiskRangeSet == nil {
+							canReadDisk = false
+						} else if availDisk := r.state.DiskRangeSet.AvailableFrom(diskOff); availDisk <= 0 {
+							canReadDisk = false
+						} else if diskRem > availDisk {
+							diskRem = availDisk
+						}
+					}
+					if canReadDisk && diskRem > 0 {
+						diskN, rerr := f.ReadAt(p[memN:memN+int(diskRem)], diskOff)
+						if diskN > 0 && (rerr == nil || errors.Is(rerr, io.EOF)) && (!fromPart || r.state.DiskRangeSet.HasAvailable(diskOff, int64(diskN))) {
+							memN += diskN
+						}
+					}
+					if fromPart && r.state != nil {
+						r.state.partIOMu.RUnlock()
+					}
 				}
 			}
 			return readAttemptResult{n: memN, readSource: "ram"}
