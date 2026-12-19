@@ -225,6 +225,25 @@ func canAcquireUpstreamSlotWithPM(priority SlotPriority, targetURL string, pm *P
 	}
 }
 
+// CanContinuePrehydrationSlot reports whether an already-active background prehydration
+// may open a retry/probe/heal connection without encroaching on reserved live headroom.
+// Unlike CanAcquireUpstreamSlot(SlotPriorityPrehydration, ...), unknown uncapped standalone
+// mode remains allowed even while the prehydration itself is in activePrehydrations.
+func CanContinuePrehydrationSlot(targetURL string) bool {
+	return canContinuePrehydrationSlotWithPM(targetURL, GlobalPrehydrationManager)
+}
+
+func canContinuePrehydrationSlotWithPM(targetURL string, pm *PrehydrationManager) bool {
+	view := snapshotUpstreamCapacityFromPM(targetURL, pm)
+	if !view.Known || view.MaxSlots == 0 {
+		return true
+	}
+	if view.Reservation == 0 && view.LiveClients > 0 && view.Available <= 1 {
+		return false
+	}
+	return view.Available >= view.Reservation+1
+}
+
 // EffectiveLiveSessionGrace caps LIVE_SESSION_GRACE to a short reconnect window when capacity is tight.
 func EffectiveLiveSessionGrace(targetURL string, configuredGrace time.Duration) time.Duration {
 	if configuredGrace <= 0 {

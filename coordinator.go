@@ -39,13 +39,47 @@ var (
 
 	probeNextReadableOffsetFn          = probeNextReadableOffset
 	probeNextReadableOffsetWithStateFn = defaultProbeNextReadableOffsetWithState
+
+	liveDeadZoneProbeHopTimeout       = 2 * time.Second
+	prehydrateDeadZoneProbeHopTimeout = 4 * time.Second
+	liveDeadZoneProbeHops             = []int64{
+		256 * 1024,
+		1 * 1024 * 1024,
+		2 * 1024 * 1024,
+		4 * 1024 * 1024,
+		8 * 1024 * 1024,
+		16 * 1024 * 1024,
+	}
+	prehydrateDeadZoneProbeHops = []int64{
+		1 * 1024 * 1024,
+		4 * 1024 * 1024,
+		16 * 1024 * 1024,
+	}
 )
+
+type deadZoneProbeOptions struct {
+	State          *FileCacheState
+	Hops           []int64
+	HopTimeout     time.Duration
+	SkipRefinement bool
+}
 
 func defaultProbeNextReadableOffsetWithState(ctx context.Context, state *FileCacheState, stallOffset int64) (int64, error) {
 	if reflect.ValueOf(probeNextReadableOffsetFn).Pointer() != reflect.ValueOf(probeNextReadableOffset).Pointer() {
 		return probeNextReadableOffsetFn(ctx, state.URL, stallOffset, state.TotalSize, state.UpstreamUserAgent)
 	}
-	goodOffset, _, err := probeNextReadableOffsetDetailed(ctx, state.URL, stallOffset, state.TotalSize, state.UpstreamUserAgent, state.RangeSet)
+	opts := deadZoneProbeOptions{
+		State:          state,
+		Hops:           liveDeadZoneProbeHops,
+		HopTimeout:     liveDeadZoneProbeHopTimeout,
+		SkipRefinement: false,
+	}
+	if state != nil && state.IsBackgroundPrehydrating() {
+		opts.Hops = prehydrateDeadZoneProbeHops
+		opts.HopTimeout = prehydrateDeadZoneProbeHopTimeout
+		opts.SkipRefinement = true
+	}
+	goodOffset, _, err := probeNextReadableOffsetWithOptions(ctx, state.URL, stallOffset, state.TotalSize, state.UpstreamUserAgent, state.RangeSet, opts)
 	return goodOffset, err
 }
 
@@ -58,6 +92,10 @@ func probeNextReadableOffset(ctx context.Context, targetURL string, stallOffset 
 // 2s per-hop context, strict HTTP 206 Partial Content validation, and 4KB payload verification,
 // then runs bounded binary-search refinement down to 256KB granularity and records telemetry.
 func probeNextReadableOffsetDetailed(ctx context.Context, targetURL string, stallOffset int64, totalSize int64, userAgent string, rs *RangeSet) (int64, deadZoneProbeRecord, error) {
+	return probeNextReadableOffsetWithOptions(ctx, targetURL, stallOffset, totalSize, userAgent, rs, deadZoneProbeOptions{})
+}
+
+func probeNextReadableOffsetWithOptions(ctx context.Context, targetURL string, stallOffset int64, totalSize int64, userAgent string, rs *RangeSet, opts deadZoneProbeOptions) (int64, deadZoneProbeRecord, error) {
 	startTime := time.Now()
 	rec := deadZoneProbeRecord{
 		TargetURL: targetURL,
@@ -66,13 +104,13 @@ func probeNextReadableOffsetDetailed(ctx context.Context, targetURL string, stal
 		stallOffset = 0
 	}
 
-	hops := []int64{
-		256 * 1024,
-		1 * 1024 * 1024,
-		2 * 1024 * 1024,
-		4 * 1024 * 1024,
-		8 * 1024 * 1024,
-		16 * 1024 * 1024,
+	hops := opts.Hops
+	if len(hops) == 0 {
+		hops = liveDeadZoneProbeHops
+	}
+	hopTimeout := opts.HopTimeout
+	if hopTimeout <= 0 {
+		hopTimeout = liveDeadZoneProbeHopTimeout
 	}
 
 	var cachedBound int64
@@ -85,14 +123,41 @@ func probeNextReadableOffsetDetailed(ctx context.Context, targetURL string, stal
 	}
 
 	probeClient := &http.Client{Timeout: 0}
+	var baseCheckRedirect func(*http.Request, []*http.Request) error
 	if UpstreamHTTPClient != nil {
 		probeClient.Transport = UpstreamHTTPClient.Transport
 		probeClient.Jar = UpstreamHTTPClient.Jar
-		probeClient.CheckRedirect = UpstreamHTTPClient.CheckRedirect
+		baseCheckRedirect = UpstreamHTTPClient.CheckRedirect
 	} else {
 		probeClient.Transport = &http.Transport{
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		}
+	}
+	if baseCheckRedirect != nil {
+		if reflect.ValueOf(baseCheckRedirect).Pointer() == reflect.ValueOf(upstreamCheckRedirect).Pointer() {
+			probeClient.CheckRedirect = upstreamCheckRedirect
+		} else {
+			probeClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+				if err := baseCheckRedirect(req, via); err != nil {
+					return err
+				}
+				if len(via) > 0 && req.Response != nil {
+					if ttl, ok := isCacheableDispatcharrSessionRedirect(via[0].URL, req.URL, req.Response); ok {
+						if obs, ok := req.Context().Value(sessionRedirectObserverKey{}).(func(string, time.Duration)); ok && obs != nil {
+							obs(req.URL.String(), ttl)
+						}
+					}
+				}
+				return nil
+			}
+		}
+	} else {
+		probeClient.CheckRedirect = upstreamCheckRedirect
+	}
+
+	var probeSessionURL string
+	if opts.State != nil {
+		probeSessionURL = opts.State.GetUpstreamSessionURL()
 	}
 
 	var srcHeader http.Header
@@ -114,10 +179,32 @@ func probeNextReadableOffsetDetailed(ctx context.Context, targetURL string, stal
 			return false, false
 		}
 
-		hopCtx, hopCancel := context.WithTimeout(ctx, 2*time.Second)
-		defer hopCancel()
+		reqURL := targetURL
+		usingSessionURL := false
+		if opts.State != nil {
+			if sessURL := opts.State.GetUpstreamSessionURL(); sessURL != "" {
+				reqURL = sessURL
+				probeSessionURL = sessURL
+				usingSessionURL = true
+			} else if probeSessionURL != "" {
+				reqURL = probeSessionURL
+				usingSessionURL = true
+			}
+		} else if probeSessionURL != "" {
+			reqURL = probeSessionURL
+			usingSessionURL = true
+		}
 
-		req, err := http.NewRequestWithContext(hopCtx, "GET", targetURL, nil)
+		hopCtx, hopCancel := context.WithTimeout(ctx, hopTimeout)
+		defer hopCancel()
+		hopCtx = withSessionRedirectObserver(hopCtx, func(sessURL string, ttl time.Duration) {
+			probeSessionURL = sessURL
+			if opts.State != nil {
+				opts.State.SetUpstreamSessionURL(sessURL, ttl)
+			}
+		})
+
+		req, err := http.NewRequestWithContext(hopCtx, "GET", reqURL, nil)
 		if err != nil {
 			return false, false
 		}
@@ -131,8 +218,14 @@ func probeNextReadableOffsetDetailed(ctx context.Context, targetURL string, stal
 				return false, true
 			}
 			var ne net.Error
-			if errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) || (errors.As(err, &ne) && ne.Timeout()) {
+			isTimeout := errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) || (errors.As(err, &ne) && ne.Timeout())
+			if isTimeout {
 				rec.ProbeTimeouts++
+			} else if usingSessionURL {
+				probeSessionURL = ""
+				if opts.State != nil {
+					opts.State.ClearUpstreamSessionURL(reqURL)
+				}
 			}
 			log.Printf("[DeadZoneProbe] Probe at offset %d failed: %v", probeStart, err)
 			return false, false
@@ -149,14 +242,26 @@ func probeNextReadableOffsetDetailed(ctx context.Context, targetURL string, stal
 				return false, true
 			}
 			var ne net.Error
-			if errors.Is(rerr, context.DeadlineExceeded) || os.IsTimeout(rerr) || (errors.As(rerr, &ne) && ne.Timeout()) {
+			isTimeout := errors.Is(rerr, context.DeadlineExceeded) || os.IsTimeout(rerr) || (errors.As(rerr, &ne) && ne.Timeout())
+			if isTimeout {
 				rec.ProbeTimeouts++
+			} else if usingSessionURL {
+				probeSessionURL = ""
+				if opts.State != nil {
+					opts.State.ClearUpstreamSessionURL(reqURL)
+				}
 			}
 			log.Printf("[DeadZoneProbe] Probe body read at offset %d failed: %v", probeStart, rerr)
 			return false, false
 		}
 
 		_ = resp.Body.Close()
+		if usingSessionURL && shouldInvalidateSessionURLStatus(resp.StatusCode) {
+			probeSessionURL = ""
+			if opts.State != nil {
+				opts.State.ClearUpstreamSessionURL(reqURL)
+			}
+		}
 		log.Printf("[DeadZoneProbe] Probe at offset %d returned HTTP %d (expected 206)", probeStart, resp.StatusCode)
 		return false, false
 	}
@@ -212,7 +317,7 @@ func probeNextReadableOffsetDetailed(ctx context.Context, targetURL string, stal
 	}
 
 	refined := hi
-	if (hi - lo) > 512*1024 {
+	if !opts.SkipRefinement && (hi-lo) > 512*1024 {
 		refineDeadline := time.Now().Add(4 * time.Second)
 		for iter := 0; iter < 3 && (hi-lo) > 256*1024 && time.Now().Before(refineDeadline); iter++ {
 			if ctx != nil && ctx.Err() != nil {
@@ -894,26 +999,30 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 		state.WorkersLock.Unlock()
 
 		if activeCount == 0 {
-			gapStart, gapEnd, isHeal, found := state.findNextUnclaimedGap(0, state.GetRingFloorOffset())
-			if found {
-				if gapStart < state.GetRingFloorOffset() {
-					state.LowerRingFloorOffset(gapStart)
-				}
-				state.Lock.Lock()
-				coordIsPrehydrating := state.IsPrehydrating
-				state.Lock.Unlock()
-				if !coordIsPrehydrating {
-					PrepareForLiveUpstreamRequest(parentCtx, state.URL, state.Key)
-				}
-				log.Printf("[Coord] No active workers but hydration incomplete. Spawning worker at offset %d", gapStart)
-				spawnWorkerWithOpts(workerSpawnOpts{
-					startOffset:       gapStart,
-					targetEndOverride: gapEnd,
-					isHealingGap:      isHeal,
-				})
-			} else if state.Gaps != nil && state.Gaps.HasAny() {
-				// All remaining uncached ranges are tracked gaps cooling down; stay alive with 0 sockets.
+			if state.IsBackgroundPrehydrating() && !CanContinuePrehydrationSlot(state.URL) {
 				state.SetUpstreamStatus("Retrying")
+			} else {
+				gapStart, gapEnd, isHeal, found := state.findNextUnclaimedGap(0, state.GetRingFloorOffset())
+				if found {
+					if gapStart < state.GetRingFloorOffset() {
+						state.LowerRingFloorOffset(gapStart)
+					}
+					state.Lock.Lock()
+					coordIsPrehydrating := state.IsPrehydrating
+					state.Lock.Unlock()
+					if !coordIsPrehydrating {
+						PrepareForLiveUpstreamRequest(parentCtx, state.URL, state.Key)
+					}
+					log.Printf("[Coord] No active workers but hydration incomplete. Spawning worker at offset %d", gapStart)
+					spawnWorkerWithOpts(workerSpawnOpts{
+						startOffset:       gapStart,
+						targetEndOverride: gapEnd,
+						isHealingGap:      isHeal,
+					})
+				} else if state.Gaps != nil && state.Gaps.HasAny() {
+					// All remaining uncached ranges are tracked gaps cooling down; stay alive with 0 sockets.
+					state.SetUpstreamStatus("Retrying")
+				}
 			}
 		}
 
@@ -1386,7 +1495,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			}
 			isHealing := atomic.LoadInt32(&w.isHealingGap) == 1
 			threshold := prehydrateStallTimeout
-			if isHealing {
+			if isHealing && !(isPrehydrating && !hasClients && !hasLiveHold) {
 				threshold = baseStallTimeout
 			} else if hasClients && (!hasUnfinishedReader || minReadAhead < gapProximityHealBytes) {
 				threshold = baseStallTimeout
@@ -1419,10 +1528,19 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			}
 			if act.isHealing {
 				if state.Gaps != nil {
-					b, found := state.Gaps.MarkAttemptFailed(act.offset, time.Now())
-					if found {
-						log.Printf("[Coord] Healing worker %d stalled at %d for %s; backing off %s",
-							act.worker.id, act.offset, act.duration.Round(time.Millisecond), b)
+					if state.IsBackgroundPrehydrating() {
+						b, found := state.Gaps.MarkAttemptFailedWithBackoff(act.offset, time.Now(), prehydrateGapRetryBaseInterval, prehydrateGapRetryMaxInterval)
+						state.SetPrehydrateHealCooldown(prehydrateHealFailCooldown)
+						if found {
+							log.Printf("[Coord] Prehydrate healing worker %d stalled at %d for %s; backing off %s (file cooldown %s)",
+								act.worker.id, act.offset, act.duration.Round(time.Millisecond), b, prehydrateHealFailCooldown)
+						}
+					} else {
+						b, found := state.Gaps.MarkAttemptFailed(act.offset, time.Now())
+						if found {
+							log.Printf("[Coord] Healing worker %d stalled at %d for %s; backing off %s",
+								act.worker.id, act.offset, act.duration.Round(time.Millisecond), b)
+						}
 					}
 				}
 				continue
@@ -1471,6 +1589,12 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			log.Printf("[Coord] Worker %d stalled again at offset %d (%s >= %s). Probing forward for quarantine bypass...",
 				act.worker.id, S, act.duration.Round(time.Millisecond), act.threshold)
 
+			if state.IsBackgroundPrehydrating() && !CanContinuePrehydrationSlot(state.URL) {
+				if GlobalPrehydrationManager != nil {
+					GlobalPrehydrationManager.YieldState(state, "Insufficient capacity for prehydration dead-zone probe")
+				}
+				return
+			}
 			goodOffset, perr := probeNextReadableOffsetWithStateFn(parentCtx, state, S)
 			if perr == nil && goodOffset > S {
 				delete(stallReconnectTried, S)
@@ -1535,86 +1659,90 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 
 		// Proactive gap healing & single-worker return clamping when no starving seek is pending.
 		if len(starvingOffsets) == 0 && state.Gaps != nil && state.Gaps.HasAny() && !state.RangeSet.IsComplete(state.TotalSize) {
-			_, _, readerOffsets, _ := state.GetReaderOffsetBounds()
 			nowHeal := time.Now()
+			bgPrehydrate := state.IsBackgroundPrehydrating()
+			if !bgPrehydrate || (!state.IsPrehydrateHealCoolingDown(nowHeal) && CanContinuePrehydrationSlot(state.URL)) {
+				_, _, readerOffsets, _ := state.GetReaderOffsetBounds()
 
-			state.WorkersLock.Lock()
-			type wfSpan struct{ s, e int64 }
-			var inFlightSpans []wfSpan
-			activeCnt := len(state.ActiveWorkers)
-			var soleWorker *Worker
-			if activeCnt == 1 {
-				soleWorker = state.ActiveWorkers[0]
-			}
-			for _, aw := range state.ActiveWorkers {
-				c := atomic.LoadInt64(&aw.currentOffset)
-				e := atomic.LoadInt64(&aw.targetEndOffset)
-				if e <= 0 || e > state.TotalSize {
-					e = state.TotalSize
+				state.WorkersLock.Lock()
+				type wfSpan struct{ s, e int64 }
+				var inFlightSpans []wfSpan
+				activeCnt := len(state.ActiveWorkers)
+				var soleWorker *Worker
+				if activeCnt == 1 {
+					soleWorker = state.ActiveWorkers[0]
 				}
-				if c < e {
-					inFlightSpans = append(inFlightSpans, wfSpan{s: c, e: e})
-				}
-			}
-			state.WorkersLock.Unlock()
-
-			isSpanClaimed := func(gs, ge int64) bool {
-				for _, sp := range inFlightSpans {
-					if gs < sp.e && ge > sp.s {
-						return true
+				for _, aw := range state.ActiveWorkers {
+					c := atomic.LoadInt64(&aw.currentOffset)
+					e := atomic.LoadInt64(&aw.targetEndOffset)
+					if e <= 0 || e > state.TotalSize {
+						e = state.TotalSize
+					}
+					if c < e {
+						inFlightSpans = append(inFlightSpans, wfSpan{s: c, e: e})
 					}
 				}
-				return false
-			}
+				state.WorkersLock.Unlock()
 
-			gStart, gEnd, foundHeal := state.Gaps.NextApproachingQuarantinedGap(readerOffsets, gapProximityHealBytes, nowHeal, gapApproachingMinSpacing)
-			isQuarantinedTarget := foundHeal
-			if foundHeal && isSpanClaimed(gStart, gEnd) {
-				foundHeal = false
-				isQuarantinedTarget = false
-			}
-			if !foundHeal {
-				gStart, gEnd, foundHeal = state.Gaps.NextDueGap(nowHeal, GapQuarantined, isSpanClaimed)
-				isQuarantinedTarget = foundHeal
-			}
-			maxWorkers := GlobalConfig.GetMaxUpstreamWorkers()
-			if !foundHeal && activeCnt < maxWorkers {
-				gStart, gEnd, foundHeal = state.Gaps.NextDueGap(nowHeal, GapDeadZeroFill, isSpanClaimed)
-			}
-
-			if foundHeal {
-				floor := state.GetRingFloorOffset()
-				if gStart < floor {
-					gStart = floor
+				isSpanClaimed := func(gs, ge int64) bool {
+					for _, sp := range inFlightSpans {
+						if gs < sp.e && ge > sp.s {
+							return true
+						}
+					}
+					return false
 				}
-				if gEnd > gStart {
-					gapS, gapE, ok := state.RangeSet.FindNextGap(gStart, gEnd)
-					if ok && !isSpanClaimed(gapS, gapE) {
-						if activeCnt < maxWorkers && (activeCnt == 0 || CanAcquireUpstreamSlot(SlotPriorityBoost, state.URL)) {
-							if activeCnt == 0 && !isPrehydrating {
-								PrepareForLiveUpstreamRequest(parentCtx, state.URL, state.Key)
-							}
-							log.Printf("[Coord] Spawning gap-healing worker for [%d, %d) (Active: %d/%d)", gapS, gapE, activeCnt+1, maxWorkers)
-							spawnWorkerWithOpts(workerSpawnOpts{
-								startOffset:       gapS,
-								targetEndOverride: gapE,
-								isHealingGap:      true,
-							})
-						} else if isQuarantinedTarget && soleWorker != nil && atomic.LoadInt32(&soleWorker.isHealingGap) == 0 &&
-							(!hasClients || !hasUnfinishedReader || minReadAhead >= readerSafetyRunwayBytes || state.RangeSet.AvailableFrom(gapE) >= readerSafetyRunwayBytes) {
-							wCur := atomic.LoadInt64(&soleWorker.currentOffset)
-							wTarget := atomic.LoadInt64(&soleWorker.targetEndOffset)
-							if wTarget <= 0 || wTarget > state.TotalSize {
-								wTarget = state.TotalSize
-							}
-							clampAt := wCur + 4*1024*1024
-							if clampAt > state.TotalSize {
-								clampAt = state.TotalSize
-							}
-							if wCur > gapE && wTarget > clampAt {
-								if atomic.CompareAndSwapInt64(&soleWorker.targetEndOffset, wTarget, clampAt) {
-									log.Printf("[Coord] Clamping forward worker %d at %d to circle back for due gap [%d, %d)",
-										soleWorker.id, clampAt, gapS, gapE)
+
+				gStart, gEnd, foundHeal := state.Gaps.NextApproachingQuarantinedGap(readerOffsets, gapProximityHealBytes, nowHeal, gapApproachingMinSpacing)
+				isQuarantinedTarget := foundHeal
+				if foundHeal && isSpanClaimed(gStart, gEnd) {
+					foundHeal = false
+					isQuarantinedTarget = false
+				}
+				if !foundHeal {
+					gStart, gEnd, foundHeal = state.Gaps.NextDueGap(nowHeal, GapQuarantined, isSpanClaimed)
+					isQuarantinedTarget = foundHeal
+				}
+				maxWorkers := GlobalConfig.GetMaxUpstreamWorkers()
+				if !foundHeal && activeCnt < maxWorkers {
+					gStart, gEnd, foundHeal = state.Gaps.NextDueGap(nowHeal, GapDeadZeroFill, isSpanClaimed)
+				}
+
+				if foundHeal {
+					floor := state.GetRingFloorOffset()
+					if gStart < floor {
+						gStart = floor
+					}
+					if gEnd > gStart {
+						gapS, gapE, ok := state.RangeSet.FindNextGap(gStart, gEnd)
+						if ok && !isSpanClaimed(gapS, gapE) {
+							canSpawnHeal := activeCnt < maxWorkers && ((!bgPrehydrate && (activeCnt == 0 || CanAcquireUpstreamSlot(SlotPriorityBoost, state.URL))) || (bgPrehydrate && activeCnt == 0 && CanContinuePrehydrationSlot(state.URL)))
+							if canSpawnHeal {
+								if activeCnt == 0 && !isPrehydrating {
+									PrepareForLiveUpstreamRequest(parentCtx, state.URL, state.Key)
+								}
+								log.Printf("[Coord] Spawning gap-healing worker for [%d, %d) (Active: %d/%d)", gapS, gapE, activeCnt+1, maxWorkers)
+								spawnWorkerWithOpts(workerSpawnOpts{
+									startOffset:       gapS,
+									targetEndOverride: gapE,
+									isHealingGap:      true,
+								})
+							} else if isQuarantinedTarget && soleWorker != nil && atomic.LoadInt32(&soleWorker.isHealingGap) == 0 &&
+								(!hasClients || !hasUnfinishedReader || minReadAhead >= readerSafetyRunwayBytes || state.RangeSet.AvailableFrom(gapE) >= readerSafetyRunwayBytes) {
+								wCur := atomic.LoadInt64(&soleWorker.currentOffset)
+								wTarget := atomic.LoadInt64(&soleWorker.targetEndOffset)
+								if wTarget <= 0 || wTarget > state.TotalSize {
+									wTarget = state.TotalSize
+								}
+								clampAt := wCur + 4*1024*1024
+								if clampAt > state.TotalSize {
+									clampAt = state.TotalSize
+								}
+								if wCur > gapE && wTarget > clampAt {
+									if atomic.CompareAndSwapInt64(&soleWorker.targetEndOffset, wTarget, clampAt) {
+										log.Printf("[Coord] Clamping forward worker %d at %d to circle back for due gap [%d, %d)",
+											soleWorker.id, clampAt, gapS, gapE)
+									}
 								}
 							}
 						}
@@ -1805,6 +1933,18 @@ func runDownloadWorker(
 
 	finishHealingAttemptFailure := func(reason string) bool {
 		closeConnection()
+		if state.IsBackgroundPrehydrating() {
+			if state.Gaps != nil {
+				if b, found := state.Gaps.MarkAttemptFailedWithBackoff(currentOffset, time.Now(), prehydrateGapRetryBaseInterval, prehydrateGapRetryMaxInterval); found {
+					log.Printf("[Worker-%d] Prehydrate gap heal attempt at %d failed (%s); scheduled cooldown %s (file cooldown %s)",
+						w.id, currentOffset, reason, b, prehydrateHealFailCooldown)
+				}
+			}
+			state.SetPrehydrateHealCooldown(prehydrateHealFailCooldown)
+			atomic.StoreInt32(&w.isHealingGap, 0)
+			log.Printf("[Worker-%d] Releasing background prehydrate healing worker after failure.", w.id)
+			return true
+		}
 		if state.Gaps != nil {
 			if b, found := state.Gaps.MarkAttemptFailed(currentOffset, time.Now()); found {
 				log.Printf("[Worker-%d] Gap heal attempt at %d failed (%s); scheduled cooldown %s",
@@ -1848,6 +1988,12 @@ func runDownloadWorker(
 		// Dead-Zone Skip: After 3 consecutive failures at the exact same offset without payload bytes,
 		// probe forward to bypass the dead sector and establish post-gap runway!
 		if consecutiveFailures >= 3 && currentOffset < state.TotalSize {
+			if state.IsBackgroundPrehydrating() && !CanContinuePrehydrationSlot(state.URL) {
+				if GlobalPrehydrationManager != nil {
+					GlobalPrehydrationManager.YieldState(state, "Insufficient capacity for prehydration dead-zone probe")
+				}
+				return true
+			}
 			log.Printf("[Worker-%d] Worker reached %d consecutive failures at offset %d. Probing forward for dead zone...",
 				w.id, consecutiveFailures, currentOffset)
 			goodOffset, err := probeNextReadableOffsetWithStateFn(ctx, state, currentOffset)
@@ -1967,7 +2113,30 @@ func runDownloadWorker(
 		}
 
 		if activeRespBody == nil {
-			req, err := http.NewRequestWithContext(ctx, "GET", state.URL, nil)
+			otherWorkersActive := false
+			state.WorkersLock.Lock()
+			for _, other := range state.ActiveWorkers {
+				if other.id != w.id {
+					otherWorkersActive = true
+					break
+				}
+			}
+			state.WorkersLock.Unlock()
+
+			reqURL := state.URL
+			usingSessionURL := false
+			reqCtx := ctx
+			if !otherWorkersActive {
+				if sessURL := state.GetUpstreamSessionURL(); sessURL != "" {
+					reqURL = sessURL
+					usingSessionURL = true
+				}
+				reqCtx = withSessionRedirectObserver(ctx, func(sessURL string, ttl time.Duration) {
+					state.SetUpstreamSessionURL(sessURL, ttl)
+				})
+			}
+
+			req, err := http.NewRequestWithContext(reqCtx, "GET", reqURL, nil)
 			if err != nil {
 				if handleFailure(false, "[Worker-%d] Error creating request: %v", w.id, err) {
 					return
@@ -1996,6 +2165,9 @@ func runDownloadWorker(
 			log.Printf("[Worker-%d] Connecting upstream for offset %d (Range: %s)", w.id, currentOffset, rangeHeader)
 			resp, err := UpstreamHTTPClient.Do(req)
 			if err != nil {
+				if usingSessionURL && ctx.Err() == nil {
+					state.ClearUpstreamSessionURL(reqURL)
+				}
 				hadFailure = true
 				if handleFailure(false, "[Worker-%d] Upstream connection failed: %v", w.id, err) {
 					return
@@ -2004,6 +2176,9 @@ func runDownloadWorker(
 			}
 
 			if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+				if usingSessionURL && shouldInvalidateSessionURLStatus(resp.StatusCode) {
+					state.ClearUpstreamSessionURL(reqURL)
+				}
 				hadFailure = true
 				_ = resp.Body.Close()
 				state.Lock.Lock()
@@ -2373,6 +2548,7 @@ func (s *FileCacheState) findNextUnclaimedGap(workerID int, fromOffset int64) (s
 	floor := s.GetRingFloorOffset()
 	gt := s.Gaps
 	now := time.Now()
+	bgPrehydrateHealBlocked := s.IsBackgroundPrehydrating() && s.IsPrehydrateHealCoolingDown(now)
 
 	scanUncooled := func(scanStart, scanEnd int64) (int64, int64, bool) {
 		curr := scanStart
@@ -2485,7 +2661,7 @@ func (s *FileCacheState) findNextUnclaimedGap(workerID int, fromOffset int64) (s
 	}
 
 	// Level 3: Due or reader-approaching GapQuarantined gap.
-	if gt != nil && gt.HasAny() {
+	if !bgPrehydrateHealBlocked && gt != nil && gt.HasAny() {
 		if gStart, gEnd, ok := gt.NextApproachingQuarantinedGap(readerOffsets, gapProximityHealBytes, now, gapApproachingMinSpacing); ok {
 			if gStart < floor {
 				gStart = floor
@@ -2525,7 +2701,7 @@ func (s *FileCacheState) findNextUnclaimedGap(workerID int, fromOffset int64) (s
 	}
 
 	// Level 5: Due GapDeadZeroFill gap (EOF backfill until healed or abandoned).
-	if gt != nil && gt.HasAny() {
+	if !bgPrehydrateHealBlocked && gt != nil && gt.HasAny() {
 		if gStart, gEnd, ok := gt.NextDueGap(now, GapDeadZeroFill, isAnyClaimed); ok {
 			if gStart < floor {
 				gStart = floor

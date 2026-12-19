@@ -8,10 +8,125 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
+
+const (
+	upstreamSessionURLDefaultTTL = 1 * time.Hour
+	upstreamSessionURLMaxTTL     = 1 * time.Hour
+)
+
+type sessionRedirectObserverKey struct{}
+
+func withSessionRedirectObserver(ctx context.Context, fn func(sessionURL string, ttl time.Duration)) context.Context {
+	if ctx == nil || fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, sessionRedirectObserverKey{}, fn)
+}
+
+func isCacheableDispatcharrSessionRedirect(origURL, nextURL *url.URL, resp *http.Response) (time.Duration, bool) {
+	if resp == nil || origURL == nil || nextURL == nil {
+		return 0, false
+	}
+	if resp.StatusCode != http.StatusMovedPermanently && resp.StatusCode != http.StatusPermanentRedirect {
+		return 0, false
+	}
+
+	cc := strings.ToLower(resp.Header.Get("Cache-Control"))
+	if strings.Contains(cc, "no-store") {
+		return 0, false
+	}
+
+	if !strings.EqualFold(origURL.Scheme, nextURL.Scheme) || !strings.EqualFold(origURL.Host, nextURL.Host) {
+		return 0, false
+	}
+	if nextURL.String() == origURL.String() {
+		return 0, false
+	}
+
+	isSessionURL := false
+	if strings.HasPrefix(nextURL.Path, "/proxy/vod/") {
+		for _, seg := range strings.Split(nextURL.Path, "/") {
+			if strings.HasPrefix(seg, "vod_") {
+				isSessionURL = true
+				break
+			}
+		}
+	}
+	if !isSessionURL && strings.HasPrefix(nextURL.Query().Get("session_id"), "vod_") {
+		isSessionURL = true
+	}
+	if !isSessionURL {
+		return 0, false
+	}
+
+	ttl := upstreamSessionURLDefaultTTL
+	if cc != "" {
+		for _, part := range strings.Split(cc, ",") {
+			part = strings.TrimSpace(part)
+			if strings.HasPrefix(part, "max-age=") {
+				raw := strings.TrimSpace(strings.TrimPrefix(part, "max-age="))
+				raw = strings.Trim(raw, "\"")
+				if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
+					ttl = time.Duration(secs) * time.Second
+					if ttl > upstreamSessionURLMaxTTL {
+						ttl = upstreamSessionURLMaxTTL
+					}
+				}
+				break
+			}
+		}
+	}
+	return ttl, true
+}
+
+func shouldInvalidateSessionURLStatus(statusCode int) bool {
+	return statusCode == http.StatusUnauthorized ||
+		statusCode == http.StatusForbidden ||
+		statusCode == http.StatusNotFound ||
+		statusCode == http.StatusGone ||
+		statusCode == http.StatusTooManyRequests ||
+		statusCode >= 500
+}
+
+func upstreamCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+
+	// Copy request headers from the last hop
+	lastReq := via[len(via)-1]
+
+	// Explicitly carry over the User-Agent
+	if ua := lastReq.Header.Get("User-Agent"); ua != "" {
+		req.Header.Set("User-Agent", ua)
+	}
+
+	// Copy other common media headers
+	headersToCopy := []string{
+		"Referer", "Accept", "Accept-Language",
+		"Accept-Encoding", "X-Playback-Session-Id",
+	}
+	for _, h := range headersToCopy {
+		if v := lastReq.Header.Get(h); v != "" {
+			req.Header.Set(h, v)
+		}
+	}
+
+	if len(via) > 0 && req.Response != nil {
+		if ttl, ok := isCacheableDispatcharrSessionRedirect(via[0].URL, req.URL, req.Response); ok {
+			if obs, ok := req.Context().Value(sessionRedirectObserverKey{}).(func(string, time.Duration)); ok && obs != nil {
+				obs(req.URL.String(), ttl)
+			}
+		}
+	}
+
+	return nil
+}
 
 var UpstreamHTTPClient *http.Client
 
@@ -44,33 +159,8 @@ func InitHTTPClient() {
 	UpstreamHTTPClient = &http.Client{
 		Transport: transport,
 		Jar:       jar,
-		Timeout:   0, // Unlimited timeout for long-lived streams (handled by Transport timeouts)
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return errors.New("stopped after 10 redirects")
-			}
-
-			// Copy request headers from the last hop
-			lastReq := via[len(via)-1]
-
-			// Explicitly carry over the User-Agent
-			if ua := lastReq.Header.Get("User-Agent"); ua != "" {
-				req.Header.Set("User-Agent", ua)
-			}
-
-			// Copy other common media headers
-			headersToCopy := []string{
-				"Referer", "Accept", "Accept-Language", 
-				"Accept-Encoding", "X-Playback-Session-Id",
-			}
-			for _, h := range headersToCopy {
-				if v := lastReq.Header.Get(h); v != "" {
-					req.Header.Set(h, v)
-				}
-			}
-
-			return nil
-		},
+		Timeout:       0, // Unlimited timeout for long-lived streams (handled by Transport timeouts)
+		CheckRedirect: upstreamCheckRedirect,
 	}
 }
 

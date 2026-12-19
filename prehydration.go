@@ -932,6 +932,8 @@ func (pm *PrehydrationManager) YieldState(state *FileCacheState, reason string) 
 	state.Cancel = nil
 	state.IsYielding = true
 	state.IsPrehydrating = true
+	state.upstreamSessionURL = ""
+	state.upstreamSessionURLExpiry = time.Time{}
 	wasInHold := !state.LiveHoldUntil.IsZero()
 	state.LiveHoldUntil = time.Time{}
 	state.LiveHoldStartedAt = time.Time{}

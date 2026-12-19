@@ -159,6 +159,9 @@ type FileCacheState struct {
 	ClientOffsets        map[string]int64 // Per-client current/requested byte offsets guarded by Lock
 	coordMu              sync.Mutex
 	coordGen             uint64
+	upstreamSessionURL          string
+	upstreamSessionURLExpiry    time.Time
+	prehydrateHealCooldownUntil time.Time
 	// partIOMu coordinates PartPath disk I/O with range state/hole-punching.
 	// Lock ordering: MUST always be acquired outermost with no other locks held
 	// (above Lock, WorkersLock, RangeSet, DiskRangeSet, LiveBuffer, cm.mu, and GlobalRegistry.Lock),
@@ -860,8 +863,102 @@ func (s *FileCacheState) RecordQuarantinedGap(start, end int64) (created bool) {
 	if gt == nil {
 		return false
 	}
+	if s.IsBackgroundPrehydrating() {
+		created, _ = gt.RecordWithBackoff(start, end, GapQuarantined, time.Now(), prehydrateGapRetryBaseInterval, prehydrateGapRetryMaxInterval)
+		return created
+	}
 	created, _ = gt.Record(start, end, GapQuarantined, time.Now())
 	return created
+}
+
+func (s *FileCacheState) GetUpstreamSessionURL() string {
+	if s == nil {
+		return ""
+	}
+	s.Lock.Lock()
+	defer s.Lock.Unlock()
+	if s.upstreamSessionURL == "" {
+		return ""
+	}
+	if !s.upstreamSessionURLExpiry.IsZero() && !time.Now().Before(s.upstreamSessionURLExpiry) {
+		s.upstreamSessionURL = ""
+		s.upstreamSessionURLExpiry = time.Time{}
+		return ""
+	}
+	return s.upstreamSessionURL
+}
+
+func (s *FileCacheState) SetUpstreamSessionURL(sessionURL string, ttl time.Duration) {
+	if s == nil {
+		return
+	}
+	sessionURL = strings.TrimSpace(sessionURL)
+	if sessionURL == "" {
+		return
+	}
+	if ttl <= 0 {
+		ttl = upstreamSessionURLDefaultTTL
+	} else if ttl > upstreamSessionURLMaxTTL {
+		ttl = upstreamSessionURLMaxTTL
+	}
+	s.Lock.Lock()
+	s.upstreamSessionURL = sessionURL
+	s.upstreamSessionURLExpiry = time.Now().Add(ttl)
+	s.Lock.Unlock()
+}
+
+func (s *FileCacheState) ClearUpstreamSessionURL(expectedURL string) {
+	if s == nil {
+		return
+	}
+	s.Lock.Lock()
+	if expectedURL == "" || s.upstreamSessionURL == expectedURL {
+		s.upstreamSessionURL = ""
+		s.upstreamSessionURLExpiry = time.Time{}
+	}
+	s.Lock.Unlock()
+}
+
+func (s *FileCacheState) IsBackgroundPrehydrating() bool {
+	if s == nil {
+		return false
+	}
+	s.Lock.Lock()
+	defer s.Lock.Unlock()
+	return s.IsPrehydrating && len(s.Clients) == 0 && (s.LiveHoldUntil.IsZero() || !time.Now().Before(s.LiveHoldUntil))
+}
+
+func (s *FileCacheState) SetPrehydrateHealCooldown(d time.Duration) {
+	if s == nil || d <= 0 {
+		return
+	}
+	until := time.Now().Add(d)
+	s.Lock.Lock()
+	if until.After(s.prehydrateHealCooldownUntil) {
+		s.prehydrateHealCooldownUntil = until
+	}
+	s.Lock.Unlock()
+}
+
+func (s *FileCacheState) IsPrehydrateHealCoolingDown(now time.Time) bool {
+	if s == nil {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	s.Lock.Lock()
+	defer s.Lock.Unlock()
+	return !s.prehydrateHealCooldownUntil.IsZero() && now.Before(s.prehydrateHealCooldownUntil)
+}
+
+func (s *FileCacheState) ClearPrehydrateHealCooldown() {
+	if s == nil {
+		return
+	}
+	s.Lock.Lock()
+	s.prehydrateHealCooldownUntil = time.Time{}
+	s.Lock.Unlock()
 }
 
 // PromoteGapToDead upgrades an existing quarantined gap containing offset to GapDeadZeroFill.
@@ -982,6 +1079,9 @@ func (s *FileCacheState) PromoteToLivePlayback(materialize bool) bool {
 	s.IsPrehydrating = false
 	s.IsYielding = false
 	s.IsProbe = false
+	s.prehydrateHealCooldownUntil = time.Time{}
+	gt := s.Gaps
+	notifyCh := s.NotifyChan
 	key := s.Key
 	isWriterActive := s.WriterActive
 	totalSize := s.TotalSize
@@ -990,6 +1090,11 @@ func (s *FileCacheState) PromoteToLivePlayback(materialize bool) bool {
 	cm := s.ChunkManager
 	prevStatus := s.UpstreamStatus
 	s.Lock.Unlock()
+
+	if wasPrehydrating && gt != nil {
+		gt.ClampRetryAfter(time.Now().Add(gapRetryBaseInterval))
+		safeSignal(notifyCh)
+	}
 
 	if hadHold {
 		getGraceTelemetry().RecordLiveHydrationReconnect(holdReconnectGap)

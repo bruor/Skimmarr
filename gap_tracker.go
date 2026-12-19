@@ -19,21 +19,46 @@ const (
 	GapDeadZeroFill GapStatus = "dead"
 )
 
-var gapRetryBaseInterval = 15 * time.Second
+var (
+	gapRetryBaseInterval            = 15 * time.Second
+	prehydrateGapRetryBaseInterval  = 45 * time.Second
+	prehydrateGapRetryMaxInterval   = 5 * time.Minute
+	prehydrateHealFailCooldown      = 30 * time.Second
+)
 
 func gapRetryBackoff(attempts int) time.Duration {
 	base := gapRetryBaseInterval
 	if base <= 0 {
 		base = 15 * time.Second
 	}
+	return gapRetryBackoffWithLimits(attempts, base, base<<3)
+}
+
+func gapRetryBackoffWithLimits(attempts int, base, maxBackoff time.Duration) time.Duration {
+	if base <= 0 {
+		base = 15 * time.Second
+	}
 	if attempts <= 1 {
+		if maxBackoff > 0 && base > maxBackoff {
+			return maxBackoff
+		}
 		return base
 	}
 	shift := attempts - 1
-	if shift > 3 {
-		shift = 3 // 1x -> 2x -> 4x -> 8x (15s -> 30s -> 60s -> 120s)
+	if shift > 30 {
+		shift = 30
 	}
-	return base << shift
+	d := base
+	for i := 0; i < shift; i++ {
+		if maxBackoff > 0 && d >= maxBackoff/2 {
+			return maxBackoff
+		}
+		d <<= 1
+	}
+	if maxBackoff > 0 && d > maxBackoff {
+		return maxBackoff
+	}
+	return d
 }
 
 // TrackedGap represents a disjoint [Start, End) byte range that stalled upstream.
@@ -112,6 +137,15 @@ func (gt *GapTracker) sortAndUpdateFlagLocked() {
 // sorted, disjoint, and individually <= MaxDeadZoneSkip.
 // Never downgrades GapDeadZeroFill back to GapQuarantined.
 func (gt *GapTracker) Record(start, end int64, status GapStatus, now time.Time) (created bool, promotedToDead bool) {
+	base := gapRetryBaseInterval
+	if base <= 0 {
+		base = 15 * time.Second
+	}
+	return gt.RecordWithBackoff(start, end, status, now, base, base<<3)
+}
+
+// RecordWithBackoff inserts or updates [start, end) using caller-supplied retry backoff bounds.
+func (gt *GapTracker) RecordWithBackoff(start, end int64, status GapStatus, now time.Time, base, maxBackoff time.Duration) (created bool, promotedToDead bool) {
 	if gt == nil || start < 0 || start >= end || (end-start) > MaxDeadZoneSkip {
 		return false, false
 	}
@@ -147,7 +181,7 @@ func (gt *GapTracker) Record(start, end int64, status GapStatus, now time.Time) 
 			Status:        status,
 			DetectedAt:    now,
 			LastAttemptAt: now,
-			RetryAfter:    now.Add(gapRetryBackoff(1)),
+			RetryAfter:    now.Add(gapRetryBackoffWithLimits(1, base, maxBackoff)),
 			Attempts:      1,
 		}
 		gt.gaps = append(gt.gaps, g)
@@ -164,7 +198,7 @@ func (gt *GapTracker) Record(start, end int64, status GapStatus, now time.Time) 
 		}
 		g.LastAttemptAt = now
 		if g.RetryAfter.IsZero() {
-			g.RetryAfter = now.Add(gapRetryBackoff(g.Attempts))
+			g.RetryAfter = now.Add(gapRetryBackoffWithLimits(g.Attempts, base, maxBackoff))
 		}
 		return false, promotedToDead
 	}
@@ -208,7 +242,7 @@ func (gt *GapTracker) Record(start, end int64, status GapStatus, now time.Time) 
 			}
 		}
 		if merged.RetryAfter.IsZero() {
-			merged.RetryAfter = now.Add(gapRetryBackoff(merged.Attempts))
+			merged.RetryAfter = now.Add(gapRetryBackoffWithLimits(merged.Attempts, base, maxBackoff))
 		}
 		gt.gaps = append(untouched, merged)
 		gt.sortAndUpdateFlagLocked()
@@ -249,7 +283,7 @@ func (gt *GapTracker) Record(start, end int64, status GapStatus, now time.Time) 
 				Status:        status,
 				DetectedAt:    now,
 				LastAttemptAt: now,
-				RetryAfter:    now.Add(gapRetryBackoff(1)),
+				RetryAfter:    now.Add(gapRetryBackoffWithLimits(1, base, maxBackoff)),
 				Attempts:      1,
 			})
 		}
@@ -390,6 +424,15 @@ func (gt *GapTracker) MarkAttemptStarted(offset int64, now time.Time) {
 
 // MarkAttemptFailed records a failed heal attempt for the gap covering offset and schedules the next RetryAfter.
 func (gt *GapTracker) MarkAttemptFailed(offset int64, now time.Time) (backoff time.Duration, found bool) {
+	base := gapRetryBaseInterval
+	if base <= 0 {
+		base = 15 * time.Second
+	}
+	return gt.MarkAttemptFailedWithBackoff(offset, now, base, base<<3)
+}
+
+// MarkAttemptFailedWithBackoff records a failed heal attempt using caller-supplied retry backoff bounds.
+func (gt *GapTracker) MarkAttemptFailedWithBackoff(offset int64, now time.Time, base, maxBackoff time.Duration) (backoff time.Duration, found bool) {
 	if gt == nil || !gt.hasAny.Load() {
 		return 0, false
 	}
@@ -402,7 +445,7 @@ func (gt *GapTracker) MarkAttemptFailed(offset int64, now time.Time) (backoff ti
 		if offset >= g.Start && offset < g.End {
 			g.Attempts++
 			g.LastAttemptAt = now
-			b := gapRetryBackoff(g.Attempts)
+			b := gapRetryBackoffWithLimits(g.Attempts, base, maxBackoff)
 			g.RetryAfter = now.Add(b)
 			return b, true
 		}
@@ -411,6 +454,21 @@ func (gt *GapTracker) MarkAttemptFailed(offset int64, now time.Time) (backoff ti
 		}
 	}
 	return 0, false
+}
+
+// ClampRetryAfter shortens any tracked gap RetryAfter timestamps beyond deadline
+// (used when a background prehydrate is promoted to live playback).
+func (gt *GapTracker) ClampRetryAfter(deadline time.Time) {
+	if gt == nil || !gt.hasAny.Load() || deadline.IsZero() {
+		return
+	}
+	gt.mu.Lock()
+	defer gt.mu.Unlock()
+	for _, g := range gt.gaps {
+		if g.RetryAfter.After(deadline) {
+			g.RetryAfter = deadline
+		}
+	}
 }
 
 // NextDueGap returns the earliest tracked gap matching statusFilter (or any status if empty)

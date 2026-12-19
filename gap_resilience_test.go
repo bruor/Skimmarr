@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -868,5 +869,560 @@ func TestDashboardFileSerializesTrackedGaps(t *testing.T) {
 	}
 	if gaps[1].Status != GapDeadZeroFill || gaps[1].Start != 20*1024*1024 || gaps[1].End != 22*1024*1024 {
 		t.Fatalf("Unexpected second serialized gap: %+v", gaps[1])
+	}
+}
+
+func TestDispatcharr301SessionURLCaptureReuseAndInvalidation(t *testing.T) {
+	saveAndRestoreResilienceGlobals(t)
+	tmpDir := t.TempDir()
+	GlobalConfig = &Config{
+		CacheDir:       tmpDir,
+		TmpDir:         tmpDir,
+		StorageBackend: "disk",
+	}
+	GlobalStorage = NewLocalStorageBackend(tmpDir, tmpDir)
+	GlobalRegistry = &CacheRegistry{
+		Files:       make(map[string]*FileCacheState),
+		Connections: make(map[string]*ClientConnection),
+		Sessions:    make(map[string]*ClientSession),
+	}
+	InitHTTPClient()
+
+	oldLiveTimeout := liveDeadZoneProbeHopTimeout
+	liveDeadZoneProbeHopTimeout = 150 * time.Millisecond
+	defer func() { liveDeadZoneProbeHopTimeout = oldLiveTimeout }()
+
+	const (
+		barePath    = "/proxy/vod/episode/11111111-2222-3333-4444-555555555555"
+		sessionPath = barePath + "/vod_1797653486123_4821"
+		totalSize   = int64(4 * 1024 * 1024)
+	)
+	var (
+		bareHits    atomic.Int32
+		sessionHits atomic.Int32
+		modeMu      sync.Mutex
+		mode        = "timeout_first_then_hit_1mb"
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		modeMu.Lock()
+		curMode := mode
+		modeMu.Unlock()
+
+		if r.URL.Path == barePath {
+			bareHits.Add(1)
+			if curMode == "no_store_301" {
+				w.Header().Set("Cache-Control", "no-store")
+			} else {
+				w.Header().Set("Cache-Control", "private, max-age=21600")
+			}
+			w.Header().Set("Location", sessionPath)
+			w.WriteHeader(http.StatusMovedPermanently)
+			return
+		}
+		if r.URL.Path == sessionPath {
+			hit := sessionHits.Add(1)
+			if curMode == "return_429" {
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			if curMode == "return_503" {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			if curMode == "timeout_first_then_hit_1mb" && hit == 1 {
+				select {
+				case <-time.After(500 * time.Millisecond):
+				case <-r.Context().Done():
+				}
+				return
+			}
+			if curMode == "serve_ok" {
+				payload := bytes.Repeat([]byte{0xAB}, 4096)
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-4095/%d", totalSize))
+				w.Header().Set("Content-Length", "4096")
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(payload)
+				return
+			}
+			var start, end int64
+			_, _ = fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end)
+			if start >= 1024*1024 {
+				n := int(end - start + 1)
+				if n <= 0 || n > 65536 {
+					n = 4096
+				}
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, start+int64(n)-1, totalSize))
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", n))
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(bytes.Repeat([]byte{0x42}, n))
+				return
+			}
+			select {
+			case <-time.After(500 * time.Millisecond):
+			case <-r.Context().Done():
+			}
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	// Cross-host 302 and Cache-Control: no-store 301 must NOT be cached
+	crossSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusPartialContent)
+	}))
+	defer crossSrv.Close()
+	red302 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", crossSrv.URL+"/cdn/file.mkv")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer red302.Close()
+
+	bareURL := srv.URL + barePath
+	expectedSessionURL := srv.URL + sessionPath
+	state := NewFileCacheState("sess_reuse.mkv", bareURL, filepath.Join(tmpDir, "sess_reuse.mkv"), filepath.Join(tmpDir, "sess_reuse.mkv.part"), filepath.Join(tmpDir, "sess_reuse.mkv.json"), "video/x-matroska", "", "", totalSize)
+	state.DiskMaterialized = true
+	partFile, err := os.Create(state.PartPath)
+	if err != nil {
+		t.Fatalf("create part file: %v", err)
+	}
+	defer partFile.Close()
+	state.File = partFile
+
+	// 1. Direct check: cross-host 302 and no-store 301 rejected
+	modeMu.Lock()
+	mode = "no_store_301"
+	modeMu.Unlock()
+	obsCtx := withSessionRedirectObserver(context.Background(), func(u string, ttl time.Duration) {
+		state.SetUpstreamSessionURL(u, ttl)
+	})
+	req, _ := http.NewRequestWithContext(obsCtx, "GET", bareURL, nil)
+	if resp, err := UpstreamHTTPClient.Do(req); err == nil {
+		_ = resp.Body.Close()
+	}
+	if got := state.GetUpstreamSessionURL(); got != "" {
+		t.Fatalf("Expected no-store 301 NOT to be cached, got %q", got)
+	}
+	req302, _ := http.NewRequestWithContext(obsCtx, "GET", red302.URL+barePath, nil)
+	if resp, err := UpstreamHTTPClient.Do(req302); err == nil {
+		_ = resp.Body.Close()
+	}
+	if got := state.GetUpstreamSessionURL(); got != "" {
+		t.Fatalf("Expected cross-host 302 NOT to be cached, got %q", got)
+	}
+
+	// 2. Probe hop 1 times out after 301; session URL must STILL be captured and reused on hop 2+
+	bareHits.Store(0)
+	sessionHits.Store(0)
+	modeMu.Lock()
+	mode = "timeout_first_then_hit_1mb"
+	modeMu.Unlock()
+	goodOff, rec, err := probeNextReadableOffsetWithOptions(context.Background(), bareURL, 0, totalSize, "TestUA", state.RangeSet, deadZoneProbeOptions{
+		State:          state,
+		Hops:           liveDeadZoneProbeHops,
+		HopTimeout:     liveDeadZoneProbeHopTimeout,
+		SkipRefinement: true,
+	})
+	if err != nil || goodOff != 1024*1024 {
+		t.Fatalf("Expected probe to find 1MB offset, got off=%d err=%v", goodOff, err)
+	}
+	if rec.ProbeTimeouts != 1 {
+		t.Fatalf("Expected 1 timeout on hop 1, got %d", rec.ProbeTimeouts)
+	}
+	if bareHits.Load() != 1 {
+		t.Fatalf("Expected bare URL hit exactly once across probe hops, got %d", bareHits.Load())
+	}
+	if sessionHits.Load() < 2 {
+		t.Fatalf("Expected session URL reused on subsequent hop(s), got %d hits", sessionHits.Load())
+	}
+	if got := state.GetUpstreamSessionURL(); got != expectedSessionURL {
+		t.Fatalf("Expected cached session URL %q, got %q", expectedSessionURL, got)
+	}
+
+	// 3. Single-worker reconnect reuses cached session URL
+	bareHits.Store(0)
+	sessionHits.Store(0)
+	modeMu.Lock()
+	mode = "serve_ok"
+	modeMu.Unlock()
+	state.RangeSet.Add(4096, totalSize)
+	w1 := &Worker{id: 1, startOffset: 0, currentOffset: 0, targetEndOffset: 4096, done: make(chan struct{})}
+	state.WorkersLock.Lock()
+	state.ActiveWorkers = []*Worker{w1}
+	state.WorkersLock.Unlock()
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	runDownloadWorker(ctx1, w1, state, make(http.Header), partFile, nil, func(*Worker) {
+		state.WorkersLock.Lock()
+		state.ActiveWorkers = nil
+		state.WorkersLock.Unlock()
+	}, cancel1)
+	if bareHits.Load() != 0 || sessionHits.Load() != 1 {
+		t.Fatalf("Expected single worker to reuse session URL (bare=0, session=1), got bare=%d session=%d", bareHits.Load(), sessionHits.Load())
+	}
+
+	// 4. 2nd concurrent worker must bypass cached session URL and hit bare URL
+	state.RangeSet = NewRangeSet()
+	state.RangeSet.Add(4096, totalSize)
+	bareHits.Store(0)
+	sessionHits.Store(0)
+	otherW := &Worker{id: 99, startOffset: 4096, currentOffset: 4096, targetEndOffset: totalSize, done: make(chan struct{})}
+	w2 := &Worker{id: 2, startOffset: 0, currentOffset: 0, targetEndOffset: 4096, done: make(chan struct{})}
+	state.WorkersLock.Lock()
+	state.ActiveWorkers = []*Worker{otherW, w2}
+	state.WorkersLock.Unlock()
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	runDownloadWorker(ctx2, w2, state, make(http.Header), partFile, nil, func(*Worker) {
+		state.WorkersLock.Lock()
+		state.ActiveWorkers = []*Worker{otherW}
+		state.WorkersLock.Unlock()
+	}, cancel2)
+	if bareHits.Load() != 1 || sessionHits.Load() != 1 {
+		t.Fatalf("Expected 2nd concurrent worker to hit bare URL (bare=1, session=1 via 301 follow), got bare=%d session=%d", bareHits.Load(), sessionHits.Load())
+	}
+
+	// 5. HTTP 429 and 503 invalidate cached session URL
+	for _, tc := range []struct {
+		name string
+		mode string
+	}{
+		{"429", "return_429"},
+		{"503", "return_503"},
+	} {
+		state.SetUpstreamSessionURL(expectedSessionURL, time.Hour)
+		modeMu.Lock()
+		mode = tc.mode
+		modeMu.Unlock()
+		_, _, _ = probeNextReadableOffsetWithOptions(context.Background(), bareURL, 0, totalSize, "TestUA", NewRangeSet(), deadZoneProbeOptions{
+			State:          state,
+			Hops:           []int64{1024 * 1024},
+			HopTimeout:     liveDeadZoneProbeHopTimeout,
+			SkipRefinement: true,
+		})
+		if got := state.GetUpstreamSessionURL(); got != "" {
+			t.Fatalf("Expected HTTP %s to clear cached session URL, got %q", tc.name, got)
+		}
+	}
+
+	// 6. YieldState clears cached session URL
+	state.SetUpstreamSessionURL(expectedSessionURL, time.Hour)
+	pm := &PrehydrationManager{activePrehydrations: map[string]bool{state.Key: true}}
+	pm.YieldState(state, "test yield")
+	if got := state.GetUpstreamSessionURL(); got != "" {
+		t.Fatalf("Expected YieldState to clear cached session URL, got %q", got)
+	}
+}
+
+func TestPrehydrateDeadZoneProbeProfile(t *testing.T) {
+	saveAndRestoreResilienceGlobals(t)
+	tmpDir := t.TempDir()
+	GlobalConfig = &Config{
+		CacheDir:       tmpDir,
+		TmpDir:         tmpDir,
+		StorageBackend: "disk",
+	}
+	GlobalStorage = NewLocalStorageBackend(tmpDir, tmpDir)
+	GlobalRegistry = &CacheRegistry{
+		Files:       make(map[string]*FileCacheState),
+		Connections: make(map[string]*ClientConnection),
+		Sessions:    make(map[string]*ClientSession),
+	}
+	InitHTTPClient()
+
+	oldPreTimeout := prehydrateDeadZoneProbeHopTimeout
+	oldLiveTimeout := liveDeadZoneProbeHopTimeout
+	prehydrateDeadZoneProbeHopTimeout = 150 * time.Millisecond
+	liveDeadZoneProbeHopTimeout = 150 * time.Millisecond
+	defer func() {
+		prehydrateDeadZoneProbeHopTimeout = oldPreTimeout
+		liveDeadZoneProbeHopTimeout = oldLiveTimeout
+	}()
+
+	const totalSize = int64(20 * 1024 * 1024)
+	var mu sync.Mutex
+	var requestedStarts []int64
+	var failAll atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var start, end int64
+		_, _ = fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end)
+		mu.Lock()
+		requestedStarts = append(requestedStarts, start)
+		mu.Unlock()
+		// Readable starting at 3MB (triggers refinement in live mode, coarse 4MB hit with 0 refinement in prehydrate mode)
+		if !failAll.Load() && start >= 3*1024*1024 {
+			n := int(end - start + 1)
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, start+int64(n)-1, totalSize))
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", n))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(bytes.Repeat([]byte{0x33}, n))
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	state := NewFileCacheState("probe_profile.mkv", srv.URL+"/ep.mkv", filepath.Join(tmpDir, "p.mkv"), filepath.Join(tmpDir, "p.mkv.part"), filepath.Join(tmpDir, "p.mkv.json"), "video/x-matroska", "", "", totalSize)
+	state.IsPrehydrating = true
+
+	// Background prehydrate: probes 1MB, 4MB (hits 4MB, skips refinement -> 2 requests total)
+	goodOff, err := defaultProbeNextReadableOffsetWithState(context.Background(), state, 0)
+	if err != nil {
+		t.Fatalf("prehydrate probe error: %v", err)
+	}
+	mu.Lock()
+	preStarts := append([]int64{}, requestedStarts...)
+	requestedStarts = nil
+	mu.Unlock()
+	if goodOff != 4*1024*1024 {
+		t.Fatalf("Expected prehydrate coarse hit at 4MB without refinement, got %d", goodOff)
+	}
+	if len(preStarts) != 2 || preStarts[0] != 1*1024*1024 || preStarts[1] != 4*1024*1024 {
+		t.Fatalf("Unexpected prehydrate probe sequence: %v", preStarts)
+	}
+
+	// Unreadable everywhere: prehydrate sends exactly 3 hops (1MB, 4MB, 16MB)
+	failAll.Store(true)
+	mu.Lock()
+	requestedStarts = nil
+	mu.Unlock()
+	_, _ = defaultProbeNextReadableOffsetWithState(context.Background(), state, 0)
+	mu.Lock()
+	missStarts := append([]int64{}, requestedStarts...)
+	requestedStarts = nil
+	mu.Unlock()
+	if len(missStarts) != 3 || missStarts[0] != 1*1024*1024 || missStarts[1] != 4*1024*1024 || missStarts[2] != 16*1024*1024 {
+		t.Fatalf("Expected prehydrate full-miss probe hops [1MB,4MB,16MB], got %v", missStarts)
+	}
+
+	// Live playback (client attached): uses 256KB..4MB coarse hops + binary-search refinement
+	failAll.Store(false)
+	state.Lock.Lock()
+	state.Clients["live-c1"] = make(chan struct{}, 1)
+	state.Lock.Unlock()
+	liveOff, err := defaultProbeNextReadableOffsetWithState(context.Background(), state, 0)
+	if err != nil {
+		t.Fatalf("live probe error: %v", err)
+	}
+	mu.Lock()
+	liveStarts := append([]int64{}, requestedStarts...)
+	mu.Unlock()
+	if liveStarts[0] != 256*1024 {
+		t.Fatalf("Expected live probe to start at 256KB, got %v", liveStarts)
+	}
+	if liveOff >= 4*1024*1024 {
+		t.Fatalf("Expected live probe refinement below 4MB, got %d (requests=%v)", liveOff, liveStarts)
+	}
+}
+
+func TestPrehydrateGapHealingBackoffCooldownAndLivePromotion(t *testing.T) {
+	saveAndRestoreResilienceGlobals(t)
+	tmpDir := t.TempDir()
+	GlobalConfig = &Config{
+		CacheDir:              tmpDir,
+		TmpDir:                tmpDir,
+		MaxUpstreamWorkers:    1,
+		MaxUpstreamRetries:    2,
+		StarvationStallTimeout: 120 * time.Millisecond,
+		StallTeardownCooldown: 20 * time.Millisecond,
+		StorageBackend:        "disk",
+	}
+	GlobalStorage = NewLocalStorageBackend(tmpDir, tmpDir)
+	GlobalRegistry = &CacheRegistry{
+		Files:       make(map[string]*FileCacheState),
+		Connections: make(map[string]*ClientConnection),
+		Sessions:    make(map[string]*ClientSession),
+	}
+	InitHTTPClient()
+
+	oldLiveBase := gapRetryBaseInterval
+	oldPreBase := prehydrateGapRetryBaseInterval
+	oldPreMax := prehydrateGapRetryMaxInterval
+	oldFailCD := prehydrateHealFailCooldown
+	gapRetryBaseInterval = 15 * time.Second
+	prehydrateGapRetryBaseInterval = 45 * time.Second
+	prehydrateGapRetryMaxInterval = 5 * time.Minute
+	prehydrateHealFailCooldown = 30 * time.Second
+	defer func() {
+		gapRetryBaseInterval = oldLiveBase
+		prehydrateGapRetryBaseInterval = oldPreBase
+		prehydrateGapRetryMaxInterval = oldPreMax
+		prehydrateHealFailCooldown = oldFailCD
+	}()
+
+	// 1. Backoff progression: 45s -> 90s -> 180s -> 300s (capped at 5m)
+	if got := gapRetryBackoffWithLimits(1, prehydrateGapRetryBaseInterval, prehydrateGapRetryMaxInterval); got != 45*time.Second {
+		t.Fatalf("Expected attempt 1 = 45s, got %s", got)
+	}
+	if got := gapRetryBackoffWithLimits(2, prehydrateGapRetryBaseInterval, prehydrateGapRetryMaxInterval); got != 90*time.Second {
+		t.Fatalf("Expected attempt 2 = 90s, got %s", got)
+	}
+	if got := gapRetryBackoffWithLimits(3, prehydrateGapRetryBaseInterval, prehydrateGapRetryMaxInterval); got != 180*time.Second {
+		t.Fatalf("Expected attempt 3 = 180s, got %s", got)
+	}
+	if got := gapRetryBackoffWithLimits(4, prehydrateGapRetryBaseInterval, prehydrateGapRetryMaxInterval); got != 5*time.Minute {
+		t.Fatalf("Expected attempt 4 = 5m, got %s", got)
+	}
+	if got := gapRetryBackoffWithLimits(5, prehydrateGapRetryBaseInterval, prehydrateGapRetryMaxInterval); got != 5*time.Minute {
+		t.Fatalf("Expected attempt 5 capped at 5m, got %s", got)
+	}
+
+	// 2. Background prehydrate RecordQuarantinedGap uses 45s initial backoff
+	const totalSize = int64(4 * 1024 * 1024)
+	state := NewFileCacheState("pre_heal.mkv", "http://unused.invalid/ep.mkv", filepath.Join(tmpDir, "ph.mkv"), filepath.Join(tmpDir, "ph.mkv.part"), filepath.Join(tmpDir, "ph.mkv.json"), "video/x-matroska", "", "", totalSize)
+	state.IsPrehydrating = true
+	state.DiskMaterialized = true
+	state.RangeSet.Add(0, 1024*1024)
+	state.RangeSet.Add(1536*1024, 2560*1024)
+	state.RangeSet.Add(3072*1024, totalSize)
+	if !state.RecordQuarantinedGap(1024*1024, 1536*1024) {
+		t.Fatalf("Expected gap 1 quarantined")
+	}
+	if !state.RecordQuarantinedGap(2560*1024, 3072*1024) {
+		t.Fatalf("Expected gap 2 quarantined")
+	}
+	tg1, ok := state.Gaps.Contains(1024 * 1024)
+	if !ok {
+		t.Fatalf("Expected gap 1 tracked")
+	}
+	if rem := time.Until(tg1.RetryAfter); rem < 40*time.Second || rem > 46*time.Second {
+		t.Fatalf("Expected prehydrate gap 1 initial RetryAfter ~45s, got %s", rem)
+	}
+
+	// 3. finishHealingAttemptFailure releases worker after gap 1 fails (does NOT chain into due gap 2)
+	var gapReqs atomic.Int32
+	var hitOffsetsMu sync.Mutex
+	var hitOffsets []string
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gapReqs.Add(1)
+		hitOffsetsMu.Lock()
+		hitOffsets = append(hitOffsets, r.Header.Get("Range"))
+		hitOffsetsMu.Unlock()
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer failSrv.Close()
+	state.URL = failSrv.URL + "/ep.mkv"
+
+	// Force both gaps due now
+	state.Gaps.ClampRetryAfter(time.Now().Add(-time.Second))
+	partFile, err := os.Create(state.PartPath)
+	if err != nil {
+		t.Fatalf("create part file: %v", err)
+	}
+	defer partFile.Close()
+	state.File = partFile
+
+	wHeal := &Worker{id: 1, startOffset: 1024 * 1024, currentOffset: 1024 * 1024, targetEndOffset: 1536 * 1024, isHealingGap: 1, done: make(chan struct{})}
+	state.WorkersLock.Lock()
+	state.ActiveWorkers = []*Worker{wHeal}
+	state.WorkersLock.Unlock()
+	wCtx, wCancel := context.WithCancel(context.Background())
+	defer wCancel()
+	runDownloadWorker(wCtx, wHeal, state, make(http.Header), partFile, nil, func(*Worker) {
+		state.WorkersLock.Lock()
+		state.ActiveWorkers = nil
+		state.WorkersLock.Unlock()
+	}, wCancel)
+
+	if gapReqs.Load() != 1 {
+		hitOffsetsMu.Lock()
+		seen := append([]string{}, hitOffsets...)
+		hitOffsetsMu.Unlock()
+		t.Fatalf("Expected prehydrate healing worker to exit after 1 failed gap without chaining to gap 2, got %d requests: %v", gapReqs.Load(), seen)
+	}
+	if !state.IsPrehydrateHealCoolingDown(time.Now()) {
+		t.Fatalf("Expected file-level prehydrate heal cooldown to be active after failure")
+	}
+	if _, _, _, found := state.findNextUnclaimedGap(0, 0); found {
+		t.Fatalf("Expected findNextUnclaimedGap to suppress due gaps during prehydrate heal cooldown")
+	}
+	tg1After, _ := state.Gaps.Contains(1024 * 1024)
+	if rem := time.Until(tg1After.RetryAfter); rem < 85*time.Second || rem > 91*time.Second {
+		t.Fatalf("Expected gap 1 attempt 2 backoff ~90s, got %s", rem)
+	}
+
+	// 4. PromoteToLivePlayback clears file cooldown and clamps long RetryAfter back to live cadence
+	state.PromoteToLivePlayback(false)
+	defer stopTestCoordinator(t, state)
+	if state.IsPrehydrateHealCoolingDown(time.Now()) {
+		t.Fatalf("Expected PromoteToLivePlayback to clear prehydrate heal cooldown")
+	}
+	tg1Promoted, _ := state.Gaps.Contains(1024 * 1024)
+	if rem := time.Until(tg1Promoted.RetryAfter); rem > gapRetryBaseInterval+time.Second {
+		t.Fatalf("Expected PromoteToLivePlayback to clamp RetryAfter <= %s, got %s", gapRetryBaseInterval, rem)
+	}
+
+	// 5. Background prehydrate healing worker uses prehydrateStallTimeout (3x = 360ms), NOT baseStallTimeout (120ms)
+	stallState := NewFileCacheState("pre_stall.mkv", "", filepath.Join(tmpDir, "ps.mkv"), filepath.Join(tmpDir, "ps.mkv.part"), filepath.Join(tmpDir, "ps.mkv.json"), "video/x-matroska", "", "", totalSize)
+	stallState.IsPrehydrating = true
+	stallState.DiskMaterialized = true
+	psFile, err := os.Create(stallState.PartPath)
+	if err != nil {
+		t.Fatalf("create stall part file: %v", err)
+	}
+	_ = psFile.Close()
+	stallState.RangeSet.Add(0, 1024*1024)
+	stallState.RangeSet.Add(1536*1024, totalSize)
+	stallState.RecordQuarantinedGap(1024*1024, 1536*1024)
+	stallState.Gaps.ClampRetryAfter(time.Now().Add(-time.Second))
+
+	stallSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var start, end int64
+		_, _ = fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end)
+		if end <= start || end >= totalSize {
+			end = totalSize - 1
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, totalSize))
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", end-start+1))
+		w.WriteHeader(http.StatusPartialContent)
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		select {
+		case <-time.After(2 * time.Second):
+		case <-r.Context().Done():
+		}
+	}))
+	defer stallSrv.Close()
+	stallState.URL = stallSrv.URL + "/ep.mkv"
+	GlobalRegistry.Lock.Lock()
+	GlobalRegistry.Files[stallState.Key] = stallState
+	GlobalRegistry.Lock.Unlock()
+
+	StartCoordinator(stallState, make(http.Header))
+	defer stopTestCoordinator(t, stallState)
+
+	// Wait past baseStallTimeout (120ms) -> worker must still be alive (~220ms elapsed)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		stallState.WorkersLock.Lock()
+		n := len(stallState.ActiveWorkers)
+		stallState.WorkersLock.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond)
+	stallState.WorkersLock.Lock()
+	aliveAt200ms := len(stallState.ActiveWorkers)
+	stallState.WorkersLock.Unlock()
+	if aliveAt200ms == 0 {
+		t.Fatalf("Expected prehydrate healing worker to survive past baseStallTimeout (120ms) using prehydrateStallTimeout (360ms)")
+	}
+
+	// Wait past prehydrateStallTimeout (360ms + 500ms tick slack) -> coordinator must cancel and set cooldown
+	coolDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(coolDeadline) {
+		if stallState.IsPrehydrateHealCoolingDown(time.Now()) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !stallState.IsPrehydrateHealCoolingDown(time.Now()) {
+		t.Fatalf("Expected prehydrate heal cooldown after healing worker hit prehydrateStallTimeout")
+	}
+	if !strings.HasPrefix(stallState.URL, "http://") {
+		t.Fatalf("Sanity check: canonical URL preserved")
 	}
 }

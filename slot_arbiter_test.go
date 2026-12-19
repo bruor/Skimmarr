@@ -768,3 +768,72 @@ func TestSlotArbiterBlindStandaloneReactivePreemption(t *testing.T) {
 		stopTestCoordinator(t, fs)
 	}
 }
+
+func TestCanContinuePrehydrationSlot(t *testing.T) {
+	saveArbiterTestGlobals(t)
+	tmpDir := t.TempDir()
+	GlobalConfig = &Config{
+		CacheDir:           tmpDir,
+		TmpDir:             tmpDir,
+		MaxUpstreamWorkers: 1,
+		StorageBackend:     "disk",
+	}
+	GlobalRegistry = &CacheRegistry{
+		Files:       make(map[string]*FileCacheState),
+		Connections: make(map[string]*ClientConnection),
+		Sessions:    make(map[string]*ClientSession),
+	}
+
+	// 1. Standalone uncapped (!Known): activePrehydrations non-empty blocks new P4,
+	//    but CanContinuePrehydrationSlot allows the active prehydration to continue.
+	pm := &PrehydrationManager{
+		activePrehydrations: map[string]bool{"ep1.mkv": true},
+	}
+	target := "http://origin.example/ep1.mkv"
+	if canAcquireUpstreamSlotWithPM(SlotPriorityPrehydration, target, pm) {
+		t.Fatalf("Expected CanAcquireUpstreamSlot(P4) to return false when !Known and activePrehydrations is non-empty")
+	}
+	if !canContinuePrehydrationSlotWithPM(target, pm) {
+		t.Fatalf("Expected CanContinuePrehydrationSlot to allow continuation in uncapped standalone mode")
+	}
+
+	// 2. Dispatcharr known capacity: enforces Available >= Reservation + 1
+	GlobalConfig.Lock()
+	GlobalConfig.DispatcharrURL = "http://dispatcharr:9191"
+	GlobalConfig.Unlock()
+	GlobalConfig.SetPrehydrateCapacityReservation(1)
+
+	pm.mu.Lock()
+	pm.latestCapacity = &ProviderCapacityReport{
+		Status:                 "ok",
+		TotalMaxStreams:        3,
+		TotalActiveStreams:     2,
+		TotalAvailableStreams:  1,
+		TargetAvailableStreams: 1,
+	}
+	pm.mu.Unlock()
+	if canContinuePrehydrationSlotWithPM("http://dispatcharr:9191/proxy/vod/episode/ep1", pm) {
+		t.Fatalf("Expected CanContinuePrehydrationSlot false when Available=1 <= Reservation=1")
+	}
+
+	pm.mu.Lock()
+	pm.latestCapacity.TotalActiveStreams = 1
+	pm.latestCapacity.TotalAvailableStreams = 2
+	pm.latestCapacity.TargetAvailableStreams = 2
+	pm.mu.Unlock()
+	if !canContinuePrehydrationSlotWithPM("http://dispatcharr:9191/proxy/vod/episode/ep1", pm) {
+		t.Fatalf("Expected CanContinuePrehydrationSlot true when Available=2 >= Reservation+1=2")
+	}
+
+	// 3. Explicit Reservation=0 with active LiveClients and Available=1 blocks continuation
+	GlobalConfig.SetPrehydrateCapacityReservation(0)
+	pm.mu.Lock()
+	pm.latestCapacity.TotalActiveStreams = 2
+	pm.latestCapacity.TotalAvailableStreams = 1
+	pm.latestCapacity.TargetAvailableStreams = 1
+	pm.latestCapacity.LiveClients = 1
+	pm.mu.Unlock()
+	if canContinuePrehydrationSlotWithPM("http://dispatcharr:9191/proxy/vod/episode/ep1", pm) {
+		t.Fatalf("Expected CanContinuePrehydrationSlot false when Reservation=0, LiveClients=1, Available=1")
+	}
+}
