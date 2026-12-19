@@ -21,8 +21,12 @@ Follow these rules whenever creating, modifying, testing, or packaging a Dispatc
    - Plugins are distributed as ZIP archives (`build/<slug>/` containing `plugin.json`, `plugin.py`, `README.md`, and optional `logo.png`).
    - Keep runtime dependencies self-contained: use only the Python standard library or packages already bundled by Dispatcharr (such as `requests`, `django`, `redis`, `celery`). Do not rely on `external_dependencies` to auto-install third-party packages.
 
-4. **Lifecycle & Safety:**
-   - Always implement `stop(context)` to cleanly unhook/restore any wrapped Dispatcharr functions and clear module-level references on disable, reload, or delete. Keep `stop()` fast and avoid closing DB connections.
+4. **Lifecycle, Streaming & Safety:**
+   - Always implement `stop(context)` to cleanly unhook/restore wrapped Dispatcharr functions (only overwriting an attribute if it is still your wrapper), remove injected routes, and call `django.urls.clear_url_caches()` whenever mutating `urlpatterns`. Keep `stop()` fast and avoid closing DB connections.
    - Always import Dispatcharr modules via `importlib.import_module(...)` rather than reading `sys.modules.get(...)` before importing, so Python's per-module import lock waits for any concurrent startup initialization across `PluginManager` / `plugin-leader-election` threads and never returns a partially initialized module.
-   - Read settings dynamically (or refresh from `PluginConfig`) so UI setting updates take effect across worker processes without stale caching.
+   - Read settings dynamically from `PluginConfig`, but snapshot settings before entering streaming generators (never query ORM inside `stream_iterator` log helpers) and close stale DB connections cleanly in `finally`. Handle falsy `0` values explicitly (`is None`, not `or default`), preserve HTTP methods (`HEAD` vs `GET`), and account for `ServerGroup` shared credential pools (`apps.m3u.connection_pool`) in capacity reporting.
+   - Remember Dispatcharr v0.34+ multi-worker realities: manual `run()` actions run on **Celery workers** (not HTTP/uWSGI proxy workers), and sibling workers unload deleted plugins without calling `stop()`—fail closed if `PluginConfig` is queryable and absent. Prefer pooled `requests.Session()` over unpooled `requests.get()`, and avoid forbidden hop-by-hop WSGI headers like `Connection`.
    - Log through `context.get("logger")` in `run()` actions when provided, and never log credentials or stream passwords.
+
+5. **Testing Against Reality:**
+   - Verify hook signatures, Redis keys, and `ServerGroup`/stream-limit behavior against `../Dispatcharr/` rather than encoding assumptions into mirror mocks. Cover `0` settings, `HEAD` requests, DB cleanup after streaming, and `stop()` restoration.
