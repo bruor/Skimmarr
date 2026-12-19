@@ -11,10 +11,10 @@ RUN go mod download
 COPY . .
 
 # Compile static binary for Linux
-RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -o skimmarr .
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o skimmarr .
 
 # Stage 2: Final minimal runtime image
-FROM alpine:latest
+FROM alpine:3.21
 RUN apk --no-cache add ca-certificates tzdata
 
 WORKDIR /app
@@ -27,6 +27,9 @@ COPY --from=builder /app/web ./web
 
 # Expose default port
 EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD wget -qO- "http://127.0.0.1:${PORT#:}/api/version" >/dev/null || exit 1
 
 # Set standard environment variables (can be overridden in docker-compose)
 ENV PORT=8080

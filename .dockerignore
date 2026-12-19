@@ -1,0 +1,13 @@
+.git
+.gitignore
+.agents
+.github
+integrations
+*_test.go
+skimmarr
+test_cache
+**/__pycache__
+*.pyc
+docs
+*.md
+docker-compose*.yml
