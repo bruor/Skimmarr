@@ -1033,8 +1033,8 @@ func TestSimulateCapacitySweepAndHTTP(t *testing.T) {
 		t.Fatalf("expected current L1 marker at 4 GB in %+v", getResp.L1Sweep)
 	}
 
-	// POST sweep with explicit capacities and partial weights
-	postBody := `{"tier":"s3","s3_base_bytes":6442450944,"weights":{"size_penalty_weight":3.5}}`
+	// POST sweep with explicit capacities, max_idle_hours, and partial weights
+	postBody := `{"tier":"s3","s3_base_bytes":6442450944,"max_idle_hours":24,"weights":{"size_penalty_weight":3.5}}`
 	reqPost := httptest.NewRequest(http.MethodPost, "/api/cache/simulate/sweep", bytes.NewBufferString(postBody))
 	recPost := httptest.NewRecorder()
 	handleAPICacheSimulateSweep(recPost, reqPost)
@@ -1045,7 +1045,7 @@ func TestSimulateCapacitySweepAndHTTP(t *testing.T) {
 	if err := json.Unmarshal(recPost.Body.Bytes(), &postResp); err != nil {
 		t.Fatal(err)
 	}
-	if postResp.Tier != "s3" || len(postResp.S3Sweep) != 5 || len(postResp.L1Sweep) != 0 {
+	if postResp.Tier != "s3" || len(postResp.S3Sweep) != 5 || len(postResp.L1Sweep) != 0 || postResp.MaxIdleHours != 24 {
 		t.Fatalf("unexpected s3 sweep response: %+v", postResp)
 	}
 }

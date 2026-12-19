@@ -1201,6 +1201,7 @@ type SimulateSweepResponse struct {
 	TraceSpanHours float64              `json:"trace_span_hours"`
 	LowDataWarning string               `json:"low_data_warning,omitempty"`
 	Tier           string               `json:"tier"`
+	MaxIdleHours   float64              `json:"max_idle_hours,omitempty"`
 	CurrentL1Bytes int64                `json:"current_l1_bytes,omitempty"`
 	CurrentS3Bytes int64                `json:"current_s3_bytes,omitempty"`
 	L1Sweep        []CapacitySweepPoint `json:"l1_sweep,omitempty"`
@@ -1331,6 +1332,7 @@ func SimulateCapacitySweep(stateDir string, req SimulateSweepRequest) (SimulateS
 		EventsScanned:  int64(len(events)),
 		TraceSpanHours: spanHours,
 		Tier:           tier,
+		MaxIdleHours:   req.MaxIdleHours,
 	}
 
 	switch tier {

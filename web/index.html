@@ -4292,6 +4292,7 @@
                 tier: '',
                 l1GB: '',
                 s3GB: '',
+                idleHours: null,
                 weights: null,
                 weightsOpen: false,
                 preset: 'defaults',
@@ -4360,6 +4361,13 @@
             };
         }
 
+        function formatSimIdleHint(val) {
+            const h = parseFloat(val);
+            if (!Number.isFinite(h) || h <= 0) return '· No TTL';
+            const label = (formatTTLShort(h * 3600) || `${h}h`).replace(/\s*TTL$/i, '');
+            return `· ${label}`;
+        }
+
         function ensureSimDefaults(d) {
             const st = (latestServerState && latestServerState.storage) || {};
             const backend = getActiveBackendName(d);
@@ -4373,6 +4381,16 @@
             if (ratioModalState.sim.s3GB === '') {
                 const s3Bytes = st.s3_max_bytes || ((d && d.runtime_config && d.runtime_config.s3_configured_cap_bytes) || 0);
                 ratioModalState.sim.s3GB = s3Bytes > 0 ? String(Math.max(1, Math.round(s3Bytes / (1024 * 1024 * 1024)))) : (st.s3_enabled ? '1024' : '');
+            }
+            if (ratioModalState.sim.idleHours === null) {
+                const liveIdleSecs = (d && d.runtime_config && typeof d.runtime_config.max_idle_age_seconds === 'number')
+                    ? d.runtime_config.max_idle_age_seconds
+                    : ((st && typeof st.cache_max_idle_age_seconds === 'number') ? st.cache_max_idle_age_seconds : -1);
+                if (liveIdleSecs > 0) {
+                    ratioModalState.sim.idleHours = String(Math.round((liveIdleSecs / 3600) * 100) / 100);
+                } else if (liveIdleSecs === 0) {
+                    ratioModalState.sim.idleHours = '0';
+                }
             }
             if (!ratioModalState.sim.weights) {
                 ratioModalState.sim.weights = getSimDefaultWeights(d, ratioModalState.sim.tier);
@@ -4481,6 +4499,10 @@
                     if (l1GB > 0) body.capacity_bytes = Math.round(l1GB * 1024 * 1024 * 1024);
                     if (body.tier === 'hybrid' && s3GB > 0) body.s3_capacity_bytes = Math.round(s3GB * 1024 * 1024 * 1024);
                 }
+                const idleH = parseFloat(sim.idleHours);
+                if (Number.isFinite(idleH) && idleH > 0) {
+                    body.max_idle_hours = idleH;
+                }
                 if (useCustomWeights && sim.weights) {
                     body.weights = Object.assign({}, sim.weights);
                 }
@@ -4520,6 +4542,10 @@
                 const s3GB = parseFloat(sim.s3GB);
                 if (l1GB > 0 && body.tier !== 's3') body.l1_base_bytes = Math.round(l1GB * 1024 * 1024 * 1024);
                 if (s3GB > 0 && body.tier !== 'disk') body.s3_base_bytes = Math.round(s3GB * 1024 * 1024 * 1024);
+                const idleH = parseFloat(sim.idleHours);
+                if (Number.isFinite(idleH) && idleH > 0) {
+                    body.max_idle_hours = idleH;
+                }
                 if (sim.preset !== 'defaults' && sim.weights) {
                     body.weights = Object.assign({}, sim.weights);
                 }
@@ -5079,7 +5105,7 @@
                 const isHybrid = res.tier === 'hybrid';
                 compareHtml = `
                     <div style="display:flex;flex-direction:column;gap:8px;">
-                        <div class="sec-lbl" style="margin-bottom:0;"><span>Policy Comparison Matrix · ${escapeHtmlStr(res.tier.toUpperCase())}</span><span>${res.events_scanned || 0} events · ${(res.trace_span_hours || 0).toFixed(1)}h trace</span></div>
+                        <div class="sec-lbl" style="margin-bottom:0;"><span>Policy Comparison Matrix · ${escapeHtmlStr(res.tier.toUpperCase())}</span><span>${res.events_scanned || 0} events · ${(res.trace_span_hours || 0).toFixed(1)}h trace · ${res.max_idle_hours > 0 ? formatTTLShort(res.max_idle_hours * 3600) : 'No TTL'}</span></div>
                         ${res.low_data_warning ? `<div class="sub-box" style="color:var(--amber);font-family:var(--mono);font-size:0.72rem;">${escapeHtmlStr(res.low_data_warning)}</div>` : ''}
                         <div class="table-wrapper" tabindex="0" role="region" aria-label="Simulation policy comparison">
                             <table class="analytics-table">
@@ -5110,6 +5136,7 @@
                 const sd = sw.data;
                 sweepHtml = `
                     <div style="display:flex;flex-direction:column;gap:12px;">
+                        <div class="sec-lbl" style="margin-bottom:0;"><span>Capacity Sweep · ${escapeHtmlStr((sd.tier || tier).toUpperCase())}</span><span>${sd.events_scanned || 0} events · ${(sd.trace_span_hours || 0).toFixed(1)}h trace · ${sd.max_idle_hours > 0 ? formatTTLShort(sd.max_idle_hours * 3600) : 'No TTL'}</span></div>
                         ${sd.low_data_warning ? `<div class="sub-box" style="color:var(--amber);font-family:var(--mono);font-size:0.72rem;">${escapeHtmlStr(sd.low_data_warning)}</div>` : ''}
                         ${renderSweepTableHtml('L1 Disk Scaling Sweep', sd.l1_sweep, false)}
                         ${renderSweepTableHtml('L2 S3 Scaling Sweep', sd.s3_sweep, true)}
@@ -5132,6 +5159,7 @@
                         </div>
                         ${showL1 ? `<div class="sim-field"><label for="sim-l1-gb">L1 Cap (GB)</label><input id="sim-l1-gb" class="sim-input" type="number" min="1" step="1" value="${escapeHtmlStr(sim.l1GB)}" placeholder="30"></div>` : ''}
                         ${showS3 ? `<div class="sim-field"><label for="sim-s3-gb">S3 Cap (GB)</label><input id="sim-s3-gb" class="sim-input" type="number" min="1" step="1" value="${escapeHtmlStr(sim.s3GB)}" placeholder="2048"></div>` : ''}
+                        <div class="sim-field"><label for="sim-idle-hours">Idle TTL (h) <span id="sim-idle-hint" style="color:var(--dim);font-weight:400;">${escapeHtmlStr(formatSimIdleHint(sim.idleHours))}</span></label><input id="sim-idle-hours" class="sim-input" type="number" min="0" step="1" value="${escapeHtmlStr(sim.idleHours ?? '')}" placeholder="0 = off" title="Idle expiry TTL in hours (defaults to live CACHE_MAX_IDLE_AGE; 0 disables TTL)"></div>
                         <div style="display:flex;gap:7px;flex-wrap:wrap;margin-inline-start:auto;">
                             <button type="button" class="btn-action primary" data-sim-action="run-compare" ${sim.loading ? 'disabled' : ''}>Run Policy Comparison</button>
                             <button type="button" class="btn-action" data-sim-action="run-sweep" ${sw.loading ? 'disabled' : ''}>Run Capacity Sweep</button>
@@ -5660,6 +5688,9 @@
                         ratioModalState.sim.l1GB = ev.target.value;
                     } else if (ev.target.id === 'sim-s3-gb') {
                         ratioModalState.sim.s3GB = ev.target.value;
+                    } else if (ev.target.id === 'sim-idle-hours') {
+                        ratioModalState.sim.idleHours = ev.target.value;
+                        setTextIfChanged(document.getElementById('sim-idle-hint'), formatSimIdleHint(ev.target.value));
                     } else if (ev.target.dataset && ev.target.dataset.simWeight) {
                         if (!ratioModalState.sim.weights) ratioModalState.sim.weights = getSimDefaultWeights(getLatestAnalyticsData(), ratioModalState.sim.tier || 'hybrid');
                         const num = parseFloat(ev.target.value);
