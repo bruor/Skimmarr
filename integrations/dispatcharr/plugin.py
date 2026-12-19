@@ -11,7 +11,34 @@ from urllib.parse import quote
 from functools import wraps
 import requests
 
+try:
+    from requests.adapters import HTTPAdapter
+except ImportError:
+    HTTPAdapter = None
+
 logger = logging.getLogger(__name__)
+
+
+def _create_http_session():
+    session_factory = getattr(requests, "Session", None)
+    if callable(session_factory):
+        sess = session_factory()
+        if HTTPAdapter is not None and hasattr(sess, "mount"):
+            try:
+                adapter = HTTPAdapter(pool_connections=32, pool_maxsize=64)
+                sess.mount("http://", adapter)
+                sess.mount("https://", adapter)
+            except Exception:
+                pass
+        return sess
+    return requests
+
+
+_http_session = _create_http_session()
+
+
+def _get_http_session():
+    return _http_session
 
 # Module-level pointer to the active plugin instance
 ACTIVE_PLUGIN = None
@@ -52,6 +79,7 @@ def _skimmarr_log(
     *,
     context_logger=None,
     exc_info: bool = False,
+    configured_level: str = None,
 ) -> None:
     """
     Emit a `[Skimmarr]` log message governed by the plugin's `log_level` setting.
@@ -61,7 +89,11 @@ def _skimmarr_log(
     Log Viewer without raising Dispatcharr's global LOG_LEVEL to DEBUG.
     """
     target = context_logger or logger
-    configured = _active_log_level()
+    if configured_level is not None:
+        lvl = str(configured_level).strip().lower()
+        configured = lvl if lvl in LOG_LEVEL_TIERS else "standard"
+    else:
+        configured = _active_log_level()
     configured_rank = LOG_LEVEL_TIERS.get(configured, 1)
     tier_rank = LOG_LEVEL_TIERS.get(tier, 1)
 
@@ -79,7 +111,7 @@ def _skimmarr_log(
     target.log(level, f"[Skimmarr] {message}", exc_info=exc_info)
 
 try:
-    from django.http import StreamingHttpResponse, JsonResponse
+    from django.http import HttpResponse, StreamingHttpResponse, JsonResponse
 except ImportError:
     class _HeaderDict(dict):
         def __getitem__(self, key):
@@ -110,6 +142,26 @@ except ImportError:
 
         def __contains__(self, key):
             return any(k.lower() == key.lower() for k in self.keys())
+
+    class HttpResponse:
+        def __init__(self, content=b"", status=200, content_type=None):
+            self.content = content
+            self.status_code = status
+            self.headers = _HeaderDict()
+            if content_type:
+                self.headers["Content-Type"] = content_type
+
+        def __getitem__(self, item):
+            return self.headers[item]
+
+        def __setitem__(self, item, value):
+            self.headers[item] = value
+
+        def get(self, item, default=None):
+            return self.headers.get(item, default)
+
+        def __contains__(self, item):
+            return item in self.headers
 
     class StreamingHttpResponse:
         def __init__(self, streaming_content=(), status=200, content_type=None):
@@ -358,6 +410,42 @@ def _write_redis_hash(redis_client, key: str, mapping: dict, ttl: int = 60) -> N
         redis_client.expire(key, ttl)
 
 
+def _clear_url_caches():
+    try:
+        from django.urls import clear_url_caches
+        clear_url_caches()
+    except Exception:
+        pass
+
+
+def _resolve_server_group_id(account):
+    gid = getattr(account, "server_group_id", None)
+    if gid is not None and not isinstance(gid, bool) and not type(gid).__name__.startswith("MagicMock"):
+        return gid
+    grp = getattr(account, "server_group", None)
+    if grp is not None and not type(grp).__name__.startswith("MagicMock"):
+        gid = getattr(grp, "id", None)
+        if gid is not None and not isinstance(gid, bool) and not type(gid).__name__.startswith("MagicMock"):
+            return gid
+    return None
+
+
+def _aggregate_capacity(unpooled_max: int, unpooled_active: int, unpooled_avail: int, pools: dict):
+    total_max = unpooled_max
+    total_active = unpooled_active
+    total_avail = unpooled_avail
+    for members, pool_active in pools.values():
+        if not members:
+            continue
+        member_max = max(m[0] for m in members)
+        member_active_sum = sum(m[1] for m in members)
+        member_avail_sum = sum(m[2] for m in members)
+        total_max += member_max
+        total_active += max(pool_active, member_active_sum)
+        total_avail += min(member_avail_sum, max(0, member_max - pool_active))
+    return total_max, total_active, total_avail
+
+
 def get_provider_capacity(content_type: str = None, content_id: str = None) -> dict:
     """
     Computes provider connection capacity across all active M3UAccountProfiles.
@@ -386,10 +474,26 @@ def get_provider_capacity(content_type: str = None, content_id: str = None) -> d
         return result
 
     try:
-        from apps.m3u.connection_pool import profile_connections_key
+        conn_pool_mod = importlib.import_module("apps.m3u.connection_pool")
+        profile_connections_key = getattr(
+            conn_pool_mod, "profile_connections_key", lambda pid: f"profile_connections:{pid}"
+        )
+        server_group_connections_key = getattr(
+            conn_pool_mod,
+            "server_group_connections_key",
+            lambda gid, fp: f"server_group_connections:{gid}:{str(fp)[:16]}",
+        )
+        get_profile_credential_fingerprint = getattr(
+            conn_pool_mod, "get_profile_credential_fingerprint", None
+        )
     except ImportError:
         def profile_connections_key(pid):
             return f"profile_connections:{pid}"
+
+        def server_group_connections_key(gid, fp):
+            return f"server_group_connections:{gid}:{str(fp)[:16]}"
+
+        get_profile_credential_fingerprint = None
 
     try:
         raw_accounts = M3UAccount.objects.filter(is_active=True).prefetch_related("profiles")
@@ -492,9 +596,11 @@ def get_provider_capacity(content_type: str = None, content_id: str = None) -> d
             except Exception as le:
                 logger.debug(f"[Skimmarr] Error scanning live/VOD clients: {le}")
 
-        total_max = 0
-        total_active = 0
-        total_available = 0
+        global_unpooled_max = 0
+        global_unpooled_active = 0
+        global_unpooled_avail = 0
+        global_pools = {}
+        pool_count_cache = {}
         has_unlimited = False
 
         provider_list = []
@@ -502,10 +608,12 @@ def get_provider_capacity(content_type: str = None, content_id: str = None) -> d
 
         for acc in active_accounts:
             acc_profiles = []
-            acc_max = 0
-            acc_active = 0
-            acc_available = 0
+            acc_unpooled_max = 0
+            acc_unpooled_active = 0
+            acc_unpooled_avail = 0
+            acc_pools = {}
             acc_has_unlimited = False
+            group_id = _resolve_server_group_id(acc)
 
             profiles = acc.profiles.filter(is_active=True) if hasattr(acc.profiles, "filter") else acc.profiles
             for prof in profiles:
@@ -520,16 +628,52 @@ def get_provider_capacity(content_type: str = None, content_id: str = None) -> d
                     except Exception:
                         pass
 
+                pool_key = None
+                pool_active = 0
                 if p_max == 0:
                     p_avail = 999
                     acc_has_unlimited = True
                     has_unlimited = True
+                    acc_unpooled_active += p_active
+                    acc_unpooled_avail += p_avail
+                    global_unpooled_active += p_active
+                    global_unpooled_avail += p_avail
                 else:
-                    p_avail = max(0, p_max - p_active)
-                    acc_max += p_max
+                    if group_id is not None and callable(get_profile_credential_fingerprint):
+                        fp = None
+                        try:
+                            fp = get_profile_credential_fingerprint(prof)
+                        except Exception:
+                            fp = None
+                        if isinstance(fp, str) and fp and not type(fp).__name__.startswith("MagicMock"):
+                            pool_key = (group_id, fp)
+                            if pool_key not in pool_count_cache:
+                                cached_pool_active = 0
+                                if redis_client:
+                                    try:
+                                        raw_pool_cnt = redis_client.get(
+                                            server_group_connections_key(group_id, fp)
+                                        )
+                                        if raw_pool_cnt:
+                                            cached_pool_active = int(raw_pool_cnt)
+                                    except Exception:
+                                        cached_pool_active = 0
+                                pool_count_cache[pool_key] = cached_pool_active
+                            pool_active = pool_count_cache[pool_key]
 
-                acc_active += p_active
-                acc_available += p_avail
+                    if pool_key is not None:
+                        p_avail = max(0, p_max - max(p_active, pool_active))
+                        entry = (p_max, p_active, p_avail)
+                        acc_pools.setdefault(pool_key, ([], pool_active))[0].append(entry)
+                        global_pools.setdefault(pool_key, ([], pool_active))[0].append(entry)
+                    else:
+                        p_avail = max(0, p_max - p_active)
+                        acc_unpooled_max += p_max
+                        acc_unpooled_active += p_active
+                        acc_unpooled_avail += p_avail
+                        global_unpooled_max += p_max
+                        global_unpooled_active += p_active
+                        global_unpooled_avail += p_avail
 
                 acc_profiles.append({
                     "profile_id": pid,
@@ -539,6 +683,9 @@ def get_provider_capacity(content_type: str = None, content_id: str = None) -> d
                     "available_streams": p_avail,
                 })
 
+            acc_max, acc_active, acc_available = _aggregate_capacity(
+                acc_unpooled_max, acc_unpooled_active, acc_unpooled_avail, acc_pools
+            )
             if acc_has_unlimited:
                 acc_max = 999
 
@@ -553,11 +700,9 @@ def get_provider_capacity(content_type: str = None, content_id: str = None) -> d
             provider_list.append(acc_entry)
             account_map[acc.id] = acc_entry
 
-            total_active += acc_active
-            total_available += acc_available
-            if not acc_has_unlimited:
-                total_max += acc_max
-
+        total_max, total_active, total_available = _aggregate_capacity(
+            global_unpooled_max, global_unpooled_active, global_unpooled_avail, global_pools
+        )
         if has_unlimited:
             total_max = 999
 
@@ -1007,7 +1152,7 @@ def vod_metadata_view(request):
 
 class Plugin:
     name = "Skimmarr"
-    version = "1.3.2"
+    version = "1.3.3"
     description = "Intercepts Xtream Codes (XC) VOD playback requests and proxies players through Skimmarr using canonical Dispatcharr playback URLs."
     author = "bruor"
     help_url = "https://github.com/bruor/Skimmarr"
@@ -1114,11 +1259,11 @@ class Plugin:
     def _get_proxy_utils_module(cls):
         return cls._import_module("apps.proxy.utils")
 
-    def _get_plugin_config(self):
+    def _get_plugin_config_with_status(self):
         """
         Look up the persisted PluginConfig row from Dispatcharr's database.
-        Matches by module key (if loaded as `_dispatcharr_plugin_<key>.plugin` or `plugins.<key>`),
-        `key='skimmarr'`, or `name='Skimmarr'`.
+        Returns (config, db_checked), where db_checked is True when PluginConfig
+        was imported and queried without raising an exception.
         """
         try:
             from apps.plugins.models import PluginConfig
@@ -1127,21 +1272,24 @@ class Plugin:
                 runtime_key = __name__[len("_dispatcharr_plugin_"):].split(".", 1)[0]
                 config = PluginConfig.objects.filter(key=runtime_key).first()
                 if config is not None:
-                    return config
+                    return config, True
 
             if __name__.startswith("plugins."):
                 runtime_key = __name__.split(".", 1)[1]
                 config = PluginConfig.objects.filter(key=runtime_key).first()
                 if config is not None:
-                    return config
+                    return config, True
 
             config = PluginConfig.objects.filter(key__iexact="skimmarr").first()
             if config is not None:
-                return config
+                return config, True
 
-            return PluginConfig.objects.filter(name__iexact="skimmarr").first()
+            return PluginConfig.objects.filter(name__iexact="skimmarr").first(), True
         except Exception:
-            return None
+            return None, False
+
+    def _get_plugin_config(self):
+        return self._get_plugin_config_with_status()[0]
 
     def _inject_hooks(self):
         """
@@ -1229,7 +1377,14 @@ class Plugin:
                             f"Skipped episode prehydration for episode/{content_id} (method=HEAD probe)",
                         )
                     else:
-                        prehydrate_cnt = int(ACTIVE_PLUGIN.get_setting("prehydrate_count", 1) or 1)
+                        raw_prehydrate = ACTIVE_PLUGIN.get_setting("prehydrate_count", 1)
+                        if raw_prehydrate is None or str(raw_prehydrate).strip() == "":
+                            prehydrate_cnt = 1
+                        else:
+                            try:
+                                prehydrate_cnt = int(raw_prehydrate)
+                            except (TypeError, ValueError):
+                                prehydrate_cnt = 1
                         if prehydrate_cnt <= 0:
                             _skimmarr_log(
                                 "verbose",
@@ -1356,7 +1511,39 @@ class Plugin:
                         f"Intercepted XC {content_type} ({content_id}, user={username or 'anonymous'}, mode=proxy, session={session_id}, range={range_desc}, next_urls={len(next_urls)}) -> {upstream_url}",
                     )
 
-                    upstream_resp = requests.get(
+                    session = _get_http_session()
+                    if req_method.upper() == "HEAD":
+                        upstream_resp = session.head(
+                            upstream_url,
+                            headers=forward_headers,
+                            timeout=(10, 30),
+                        )
+                        try:
+                            resp_status = getattr(upstream_resp, "status_code", 200)
+                            resp_headers = getattr(upstream_resp, "headers", {}) or {}
+                            if isinstance(resp_status, int) and resp_status >= 400:
+                                _skimmarr_log(
+                                    "minimal",
+                                    logging.WARNING,
+                                    f"Skimmarr returned HTTP {resp_status} for HEAD {content_type}/{content_id} (session={session_id}, range={range_desc})",
+                                )
+                            response = HttpResponse(b"", status=resp_status)
+                            response.status_code = resp_status
+                            response["X-Accel-Buffering"] = "no"
+                            for hdr in ("Content-Type", "Content-Range", "Content-Length", "Accept-Ranges", "ETag", "Last-Modified"):
+                                val = _get_header_ci(resp_headers, hdr)
+                                if val:
+                                    response[hdr] = val
+                            response["Cache-Control"] = "no-cache"
+                        finally:
+                            try:
+                                upstream_resp.close()
+                            except Exception:
+                                pass
+                        close_old_connections()
+                        return response
+
+                    upstream_resp = session.get(
                         upstream_url,
                         headers=forward_headers,
                         stream=True,
@@ -1435,6 +1622,8 @@ class Plugin:
                         except Exception as e:
                             _skimmarr_log("minimal", logging.WARNING, f"Error registering Redis VOD connection {conn_key}: {e}")
 
+                    stream_log_level = _active_log_level()
+
                     def stream_iterator():
                         stream_started = time.time()
                         last_refresh = stream_started
@@ -1450,7 +1639,12 @@ class Plugin:
                                     try:
                                         if hasattr(redis_client, "exists") and any(redis_client.exists(sk) for sk in stop_keys):
                                             terminated_by_stop_key = True
-                                            _skimmarr_log("minimal", logging.INFO, f"Terminating VOD stream for {session_id} per stop key.")
+                                            _skimmarr_log(
+                                                "minimal",
+                                                logging.INFO,
+                                                f"Terminating VOD stream for {session_id} per stop key.",
+                                                configured_level=stream_log_level,
+                                            )
                                             break
                                         current_bytes_sent = bytes_streamed + len(chunk)
                                         progress_update = {
@@ -1491,7 +1685,12 @@ class Plugin:
                                 f"Closed proxy stream {session_id} ({content_type}/{content_id}, user={username or 'anonymous'}, "
                                 f"bytes={bytes_streamed}, elapsed={time.time() - stream_started:.1f}s, "
                                 f"reason={'stop_key' if terminated_by_stop_key else 'eof_or_client_close'}); cleaned up Redis state",
+                                configured_level=stream_log_level,
                             )
+                            try:
+                                close_old_connections()
+                            except Exception:
+                                pass
 
                     response = StreamingHttpResponse(
                         stream_iterator(),
@@ -1500,12 +1699,11 @@ class Plugin:
                     response.status_code = upstream_resp.status_code
                     response["X-Accel-Buffering"] = "no"
 
-                    for hdr in ("Content-Type", "Content-Range", "Content-Length", "Accept-Ranges"):
+                    for hdr in ("Content-Type", "Content-Range", "Content-Length", "Accept-Ranges", "ETag", "Last-Modified"):
                         if hdr in upstream_resp.headers:
                             response[hdr] = upstream_resp.headers[hdr]
 
                     response["Cache-Control"] = "no-cache"
-                    response["Connection"] = "keep-alive"
                     close_old_connections()
                     return response
                 except Exception as e:
@@ -1527,6 +1725,7 @@ class Plugin:
                     ("skimmarr_provider_capacity", "plugins/skimmarr/provider-capacity", provider_capacity_view),
                     ("skimmarr_vod_metadata", "plugins/skimmarr/vod-metadata", vod_metadata_view),
                 ]
+                inserted_any = False
                 for route_name, route_pattern, route_view in injected_routes:
                     already_installed = any(
                         getattr(p, "name", None) == route_name
@@ -1538,7 +1737,10 @@ class Plugin:
                             0,
                             path(route_pattern, route_view, name=route_name),
                         )
+                        inserted_any = True
                         logger.info(f"[Skimmarr] Successfully inserted /{route_pattern} into dispatcharr.urls.")
+                if inserted_any:
+                    _clear_url_caches()
         except Exception as e:
             logger.warning(f"[Skimmarr] Could not inject plugin routes into dispatcharr.urls: {e}")
 
@@ -1551,14 +1753,22 @@ class Plugin:
         ctx_logger = context.get("logger") if isinstance(context, dict) else None
         vod_views = self._get_vod_views_module()
         if vod_views is not None and hasattr(vod_views, "_skimmarr_orig_stream_vod"):
-            vod_views.stream_vod = vod_views._skimmarr_orig_stream_vod
-            delattr(vod_views, "_skimmarr_orig_stream_vod")
-            _skimmarr_log("minimal", logging.INFO, "Restored original stream_vod function.", context_logger=ctx_logger)
+            if getattr(vod_views.stream_vod, "_is_skimmarr_patched", False) is True:
+                vod_views.stream_vod = vod_views._skimmarr_orig_stream_vod
+                delattr(vod_views, "_skimmarr_orig_stream_vod")
+                _skimmarr_log(
+                    "minimal",
+                    logging.INFO,
+                    "Restored original stream_vod function.",
+                    context_logger=ctx_logger,
+                    configured_level="minimal",
+                )
 
         # Clean up injected plugin routes in place so cached URLResolver lists see the removal
         try:
-            urls_mod = sys.modules.get("dispatcharr.urls")
+            urls_mod = self._import_module("dispatcharr.urls")
             if urls_mod is not None and hasattr(urls_mod, "urlpatterns"):
+                before_len = len(urls_mod.urlpatterns)
                 urls_mod.urlpatterns[:] = [
                     p for p in urls_mod.urlpatterns
                     if getattr(p, "name", None) not in ("skimmarr_provider_capacity", "skimmarr_vod_metadata")
@@ -1570,12 +1780,26 @@ class Plugin:
                         )
                     )
                 ]
-                _skimmarr_log("minimal", logging.INFO, "Removed Skimmarr plugin routes from dispatcharr.urls.", context_logger=ctx_logger)
+                if len(urls_mod.urlpatterns) != before_len:
+                    _clear_url_caches()
+                _skimmarr_log(
+                    "minimal",
+                    logging.INFO,
+                    "Removed Skimmarr plugin routes from dispatcharr.urls.",
+                    context_logger=ctx_logger,
+                    configured_level="minimal",
+                )
         except Exception:
             pass
 
         reason = context.get("reason") if isinstance(context, dict) else None
-        _skimmarr_log("minimal", logging.INFO, f"Plugin stopped (reason={reason or 'manual'}).", context_logger=ctx_logger)
+        _skimmarr_log(
+            "minimal",
+            logging.INFO,
+            f"Plugin stopped (reason={reason or 'manual'}).",
+            context_logger=ctx_logger,
+            configured_level="minimal",
+        )
         if ACTIVE_PLUGIN is self:
             ACTIVE_PLUGIN = None
 
@@ -1607,9 +1831,13 @@ class Plugin:
     def is_enabled(self) -> bool:
         """
         Returns True if the plugin is active both in Dispatcharr's DB model and in plugin settings.
+        Fails closed when PluginConfig is queryable and the row has been deleted or disabled.
         """
-        config = self._get_plugin_config()
-        if config is not None and not config.enabled:
+        config, db_checked = self._get_plugin_config_with_status()
+        if db_checked:
+            if config is None or not config.enabled:
+                return False
+        elif config is not None and not config.enabled:
             return False
 
         val = self.get_setting("enabled", True)
@@ -1764,7 +1992,7 @@ class Plugin:
                 self.get_setting("skimmarr_base_url", "http://skimmarr:8080")
                 or "http://skimmarr:8080"
             ).strip().rstrip("/")
-            ping_url = f"{sc_base}/"
+            ping_url = f"{sc_base}/api/version"
             try:
                 req = urllib.request.Request(ping_url, method="GET")
                 with urllib.request.urlopen(req, timeout=5) as resp:

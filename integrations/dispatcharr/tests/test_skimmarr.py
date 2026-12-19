@@ -12,6 +12,16 @@ try:
 except ModuleNotFoundError:
     _mock_requests = types.ModuleType("requests")
     _mock_requests.get = MagicMock()
+    _mock_requests.head = MagicMock()
+
+    def _mock_session_factory():
+        sess = MagicMock()
+        sess.get = MagicMock()
+        sess.head = MagicMock()
+        sess.mount = MagicMock()
+        return sess
+
+    _mock_requests.Session = _mock_session_factory
     sys.modules["requests"] = _mock_requests
 
 
@@ -95,7 +105,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
         mock_upstream.headers = {"Content-Type": "video/x-matroska"}
         mock_upstream.iter_content.return_value = [b"mkvbytes"]
 
-        with patch("requests.get", return_value=mock_upstream) as mock_get:
+        with patch.object(self.plugin_mod._http_session, "get", return_value=mock_upstream) as mock_get:
             resp = vod_views.stream_vod(req, "episode", "ep-uuid-456")
             chunks = list(resp.streaming_content)
 
@@ -125,16 +135,39 @@ class TestSkimmarrPlugin(unittest.TestCase):
 
         mock_upstream = MagicMock()
         mock_upstream.status_code = 200
-        mock_upstream.headers = {"Content-Type": "video/x-matroska", "Content-Length": "12345"}
-        mock_upstream.iter_content.return_value = []
+        mock_upstream.headers = {
+            "Content-Type": "video/x-matroska",
+            "Content-Length": "12345",
+            "ETag": '"ep-etag"',
+            "Last-Modified": "Wed, 21 Oct 2015 07:28:00 GMT",
+        }
 
-        with patch.object(self.plugin, "get_next_episode_urls", return_value=["http://dp/next1", "http://dp/next2"]) as mock_next, \
-             patch("requests.get", return_value=mock_upstream) as mock_get:
+        mock_redis = MagicMock()
+        mock_core_utils = types.ModuleType("core.utils")
+        mock_redis_cls = MagicMock()
+        mock_redis_cls.get_client.return_value = mock_redis
+        mock_core_utils.RedisClient = mock_redis_cls
+
+        with patch.dict(sys.modules, {"core.utils": mock_core_utils}), \
+             patch.object(self.plugin, "get_next_episode_urls", return_value=["http://dp/next1", "http://dp/next2"]) as mock_next, \
+             patch.object(self.plugin_mod._http_session, "head", return_value=mock_upstream) as mock_head, \
+             patch.object(self.plugin_mod._http_session, "get") as mock_get:
             resp = vod_views.stream_vod(req, "episode", "ep-uuid-456")
             mock_next.assert_not_called()
 
+        mock_head.assert_called_once()
+        mock_get.assert_not_called()
+        mock_upstream.close.assert_called_once()
+        mock_redis.hset.assert_not_called()
+        mock_redis.hmset.assert_not_called()
         self.assertEqual(resp.status_code, 200)
-        call_url = mock_get.call_args[0][0]
+        self.assertEqual(resp.content, b"")
+        self.assertEqual(resp["Content-Type"], "video/x-matroska")
+        self.assertEqual(resp["Content-Length"], "12345")
+        self.assertEqual(resp["ETag"], '"ep-etag"')
+        self.assertEqual(resp["Last-Modified"], "Wed, 21 Oct 2015 07:28:00 GMT")
+        self.assertNotIn("Connection", resp)
+        call_url = mock_head.call_args[0][0]
         self.assertNotIn("next_url", call_url)
         self.assertIn("url=", call_url)
 
@@ -165,10 +198,12 @@ class TestSkimmarrPlugin(unittest.TestCase):
             "Content-Range": "bytes 100-200/5000",
             "Content-Length": "101",
             "Accept-Ranges": "bytes",
+            "ETag": '"movie-etag-1"',
+            "Last-Modified": "Wed, 21 Oct 2015 07:28:00 GMT",
         }
         mock_upstream.iter_content.return_value = [b"chunk1", b"chunk2"]
 
-        with patch("requests.get", return_value=mock_upstream) as mock_get:
+        with patch.object(self.plugin_mod._http_session, "get", return_value=mock_upstream) as mock_get:
             resp = vod_views.stream_vod(req, "movie", "movie-uuid-999")
 
             self.orig_stream_vod_mock.assert_not_called()
@@ -195,8 +230,10 @@ class TestSkimmarrPlugin(unittest.TestCase):
             self.assertEqual(resp["Content-Range"], "bytes 100-200/5000")
             self.assertEqual(resp["Content-Length"], "101")
             self.assertEqual(resp["Accept-Ranges"], "bytes")
+            self.assertEqual(resp["ETag"], '"movie-etag-1"')
+            self.assertEqual(resp["Last-Modified"], "Wed, 21 Oct 2015 07:28:00 GMT")
             self.assertEqual(resp["Cache-Control"], "no-cache")
-            self.assertEqual(resp["Connection"], "keep-alive")
+            self.assertNotIn("Connection", resp)
 
             # Verify chunk streaming and close
             chunks = list(resp.streaming_content)
@@ -241,7 +278,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
         mock_redis_client_cls.get_client.return_value = mock_redis
         mock_core_utils.RedisClient = mock_redis_client_cls
 
-        with patch("requests.get", return_value=mock_upstream):
+        with patch.object(self.plugin_mod._http_session, "get", return_value=mock_upstream):
             resp = vod_views.stream_vod(req, "movie", "movie-uuid-999", session_id="test_sess_1", user=user_mock)
 
             self.assertEqual(resp.status_code, 200)
@@ -313,7 +350,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
         mock_upstream.headers = {"Content-Type": "video/mp4"}
         mock_upstream.iter_content.return_value = [b"data"]
 
-        with patch("requests.get", return_value=mock_upstream) as mock_get:
+        with patch.object(self.plugin_mod._http_session, "get", return_value=mock_upstream) as mock_get:
             resp = vod_views.stream_vod(req, "movie", "movie-uuid-999")
 
             mock_get.assert_called_once()
@@ -344,7 +381,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
         req_no_ua.user = None
 
         with patch.dict(sys.modules, {"dispatcharr.utils": None}), \
-             patch("requests.get", return_value=mock_upstream) as mock_get:
+             patch.object(self.plugin_mod._http_session, "get", return_value=mock_upstream) as mock_get:
             resp = vod_views.stream_vod(req_no_ua, "episode", "ep-uuid-1")
             list(resp.streaming_content)
             headers_sent = mock_get.call_args[1]["headers"]
@@ -362,7 +399,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
             req_ua.user = None
 
             with patch.dict(sys.modules, {"dispatcharr.utils": None}), \
-                 patch("requests.get", return_value=mock_upstream) as mock_get:
+                 patch.object(self.plugin_mod._http_session, "get", return_value=mock_upstream) as mock_get:
                 resp = vod_views.stream_vod(req_ua, "movie", "mov-uuid-2")
                 list(resp.streaming_content)
                 headers_sent = mock_get.call_args[1]["headers"]
@@ -399,7 +436,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
         mock_upstream.iter_content.return_value = [b"ok"]
 
         with patch.dict(sys.modules, {"apps.plugins.models": mock_models}), \
-             patch("requests.get", return_value=mock_upstream) as mock_get:
+             patch.object(self.plugin_mod._http_session, "get", return_value=mock_upstream) as mock_get:
             resp = vod_views.stream_vod(req, "movie", "movie-uuid-legacy")
             chunks = list(resp.streaming_content)
 
@@ -504,7 +541,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
         mock_upstream.headers = {"Content-Type": "video/mp4"}
         mock_upstream.iter_content.return_value = [b"ok"]
 
-        with patch("requests.get", return_value=mock_upstream) as mock_get:
+        with patch.object(self.plugin_mod._http_session, "get", return_value=mock_upstream) as mock_get:
             vod_views.stream_vod(req, "movie", "movie-uuid-999")
             self.assertIn("http://old-cache:8080/stream?url=", mock_get.call_args[0][0])
 
@@ -547,7 +584,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
             "dispatcharr_stream_url": "http://dispatcharr:9191",
         }
 
-        with patch("requests.get", side_effect=Exception("Skimmarr connection failed")):
+        with patch.object(self.plugin_mod._http_session, "get", side_effect=Exception("Skimmarr connection failed")):
             res = vod_views.stream_vod(req, "movie", "movie-uuid-999")
             self.orig_stream_vod_mock.assert_called_once()
             self.assertEqual(res, "ORIGINAL_STREAM_CALLED")
@@ -578,7 +615,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
         mock_upstream.headers = {"Content-Type": "video/mp4"}
         mock_upstream.iter_content.return_value = [b"ok"]
 
-        with patch("requests.get", return_value=mock_upstream) as mock_get:
+        with patch.object(self.plugin_mod._http_session, "get", return_value=mock_upstream) as mock_get:
             # stream_vod signature: (request, content_type, content_id, session_id, profile_id, user)
             resp = vod_views.stream_vod(req, "movie", "movie-uuid-123", "session-xyz", 1, user_mock)
             list(resp.streaming_content)
@@ -1079,7 +1116,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
         self.assertEqual(manifest.get("manifest_version"), 2)
         self.assertEqual(manifest.get("name"), "Skimmarr")
         self.assertEqual(manifest.get("name"), self.plugin.name)
-        self.assertEqual(manifest.get("version"), "1.3.2")
+        self.assertEqual(manifest.get("version"), "1.3.3")
         self.assertEqual(manifest.get("version"), self.plugin.version)
         self.assertEqual(manifest.get("help_url"), self.plugin.help_url)
         caps = set(manifest.get("capabilities", []))
@@ -1127,7 +1164,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
             return tick["t"]
 
         with patch.dict(sys.modules, {"core.utils": mock_core_utils}), \
-             patch("requests.get", return_value=mock_upstream), \
+             patch.object(self.plugin_mod._http_session, "get", return_value=mock_upstream), \
              patch("plugin.time.time", side_effect=fake_time):
             resp = vod_views.stream_vod(req, "movie", "movie-uuid-1", session_id="test_sess_stop", user=user_mock)
             chunks = list(resp.streaming_content)
@@ -1168,7 +1205,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
         mock_core_utils.RedisClient = mock_redis_cls
 
         with patch.dict(sys.modules, {"core.utils": mock_core_utils}), \
-             patch("requests.get", return_value=mock_upstream):
+             patch.object(self.plugin_mod._http_session, "get", return_value=mock_upstream):
             resp = vod_views.stream_vod(req, "episode", "ep-uuid-2", "pos_sess_99", None, user_mock, check_network=False)
             list(resp.streaming_content)
 
@@ -1246,7 +1283,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
             "skimmarr_base_url": "http://skimmarr:8080",
             "dispatcharr_stream_url": "http://dispatcharr:9191",
         }
-        with patch("requests.get", return_value=mock_upstream), \
+        with patch.object(self.plugin_mod._http_session, "get", return_value=mock_upstream), \
              self.assertLogs(self.plugin_mod.logger, level="DEBUG") as cm_min:
             vod_views.stream_vod(req_xc, "movie", "movie-uuid-999")
             req_xc.user.stream_limit = 1
@@ -1261,7 +1298,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
         # 2. Standard logs XC interception, suppresses verbose passthroughs at INFO
         req_xc.user.stream_limit = 0
         self.plugin._cached_settings["log_level"] = "standard"
-        with patch("requests.get", return_value=mock_upstream), \
+        with patch.object(self.plugin_mod._http_session, "get", return_value=mock_upstream), \
              self.assertLogs(self.plugin_mod.logger, level="INFO") as cm_std:
             vod_views.stream_vod(req_xc, "movie", "movie-uuid-999")
             vod_views.stream_vod(req_internal, "movie", "movie-uuid-999")
@@ -1280,7 +1317,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
         req_head.GET = {}
         req_head.user = MagicMock(id=5, username="alice", stream_limit=0)
 
-        with patch("requests.get", return_value=mock_upstream), \
+        with patch.object(self.plugin_mod._http_session, "get", return_value=mock_upstream), \
              self.assertLogs(self.plugin_mod.logger, level="INFO") as cm_verb:
             vod_views.stream_vod(req_internal, "movie", "movie-uuid-999")
             vod_views.stream_vod(req_head, "episode", "ep-uuid-2")
@@ -1415,7 +1452,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
         with patch.dict(
             sys.modules,
             {"core.utils": mock_core_utils, "dispatcharr.utils": mock_dispatcharr_utils},
-        ), patch("requests.get", return_value=mock_upstream) as mock_get:
+        ), patch.object(self.plugin_mod._http_session, "get", return_value=mock_upstream) as mock_get:
             resp = vod_views.stream_vod(
                 req, "episode", "ep-uuid-303", session_id="xff_sess_1", user=user_mock
             )
@@ -1675,7 +1712,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
                 "core.utils": mock_core_utils,
                 "apps.proxy.vod_proxy.multi_worker_connection_manager": mock_mgr_mod,
             },
-        ), patch("requests.get", return_value=mock_upstream), patch("plugin.time.time", return_value=2000.0):
+        ), patch.object(self.plugin_mod._http_session, "get", return_value=mock_upstream), patch("plugin.time.time", return_value=2000.0):
             resp = vod_views.stream_vod(req, "movie", "movie-seek-1", session_id="seek_sess_1", user=user_mock)
             self.assertEqual(resp.status_code, 206)
 
@@ -1743,7 +1780,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
                 "core.utils": mock_core_utils,
                 "apps.proxy.vod_proxy.multi_worker_connection_manager": mock_mgr_mod,
             },
-        ), patch("requests.get", return_value=mock_upstream), patch("plugin.time.time", side_effect=lambda: next(times)):
+        ), patch.object(self.plugin_mod._http_session, "get", return_value=mock_upstream), patch("plugin.time.time", side_effect=lambda: next(times)):
             resp = vod_views.stream_vod(req, "movie", "movie-prog-1", session_id="prog_sess_1", user=user_mock)
             chunks = list(resp.streaming_content)
 
@@ -1764,6 +1801,264 @@ class TestSkimmarrPlugin(unittest.TestCase):
         mock_redis.expire.assert_called_with("vod_persistent_connection:prog_sess_1", 60)
         # Triggered at registration, periodic update, and cleanup
         self.assertEqual(mock_mgr_instance._trigger_vod_stats_update.call_count, 3)
+
+    def test_prehydrate_count_zero_is_respected(self):
+        """Verify explicit prehydrate_count 0 or '0' disables prehydration instead of falling back to 1."""
+        vod_views = sys.modules["apps.proxy.vod_proxy.views"]
+        for raw_val in (0, "0"):
+            with self.subTest(prehydrate_count=raw_val):
+                req = MagicMock()
+                req.path = "/series/testuser/testpass/555.mkv"
+                req.method = "GET"
+                req.headers = {}
+                req.META = {}
+                req.GET = {}
+                req.user = None
+
+                self.plugin._cached_settings = {
+                    "enabled": True,
+                    "skimmarr_base_url": "http://skimmarr:8080",
+                    "dispatcharr_stream_url": "https://dp.domain.ca",
+                    "prehydrate_count": raw_val,
+                }
+                mock_upstream = MagicMock()
+                mock_upstream.status_code = 200
+                mock_upstream.headers = {"Content-Type": "video/x-matroska"}
+                mock_upstream.iter_content.return_value = [b"data"]
+
+                with patch.object(self.plugin, "get_next_episode_urls", return_value=["http://dp/next1"]) as mock_next, \
+                     patch.object(self.plugin_mod._http_session, "get", return_value=mock_upstream) as mock_get:
+                    resp = vod_views.stream_vod(req, "episode", "ep-uuid-zero")
+                    list(resp.streaming_content)
+                    mock_next.assert_not_called()
+                    self.assertNotIn("next_url", mock_get.call_args[0][0])
+
+    def test_stream_iterator_snapshots_log_level_and_closes_db_in_finally(self):
+        """Verify stream_iterator makes zero PluginConfig ORM queries and closes DB connections in finally."""
+        vod_views = sys.modules["apps.proxy.vod_proxy.views"]
+
+        mock_config = MagicMock()
+        mock_config.enabled = True
+        mock_config.settings = {
+            "enabled": True,
+            "skimmarr_base_url": "http://skimmarr:8080",
+            "dispatcharr_stream_url": "http://dispatcharr:9191",
+            "log_level": "verbose",
+        }
+        mock_models = types.ModuleType("apps.plugins.models")
+        mock_plugin_config_cls = MagicMock()
+        mock_plugin_config_cls.objects.filter.return_value.first.return_value = mock_config
+        mock_models.PluginConfig = mock_plugin_config_cls
+
+        for scenario in ("eof", "stop_key"):
+            with self.subTest(scenario=scenario):
+                mock_plugin_config_cls.objects.filter.reset_mock()
+                req = MagicMock()
+                req.path = "/movie/testuser/testpass/101.mp4"
+                req.method = "GET"
+                req.headers = {}
+                req.META = {}
+                req.GET = {}
+                user_mock = MagicMock(id=7, username="alice", stream_limit=0)
+
+                mock_upstream = MagicMock()
+                mock_upstream.status_code = 200
+                mock_upstream.headers = {"Content-Type": "video/mp4", "Content-Length": "10"}
+                if scenario == "stop_key":
+                    mock_upstream.iter_content.return_value = [b"chunk1", b"chunk2"]
+                else:
+                    mock_upstream.iter_content.return_value = [b"chunk1"]
+
+                mock_redis = MagicMock()
+                mock_redis.exists.return_value = (scenario == "stop_key")
+                mock_core_utils = types.ModuleType("core.utils")
+                mock_redis_cls = MagicMock()
+                mock_redis_cls.get_client.return_value = mock_redis
+                mock_core_utils.RedisClient = mock_redis_cls
+
+                times = iter([1000.0, 1000.0, 1006.0, 1007.0, 1008.0])
+                with patch.dict(sys.modules, {"apps.plugins.models": mock_models, "core.utils": mock_core_utils}), \
+                     patch.object(self.plugin_mod._http_session, "get", return_value=mock_upstream), \
+                     patch.object(self.plugin_mod, "close_old_connections") as mock_close_db, \
+                     patch("plugin.time.time", side_effect=lambda: next(times, 1010.0)):
+                    resp = vod_views.stream_vod(req, "movie", "movie-db-1", session_id="sess_db_1", user=user_mock)
+                    self.assertEqual(mock_close_db.call_count, 1)
+                    calls_before_iter = mock_plugin_config_cls.objects.filter.call_count
+                    list(resp.streaming_content)
+                    self.assertEqual(mock_plugin_config_cls.objects.filter.call_count, calls_before_iter)
+                    self.assertEqual(mock_close_db.call_count, 2)
+
+    def test_ping_skimmarr_hits_api_version(self):
+        """Verify ping_skimmarr probes /api/version instead of /."""
+        self.plugin._cached_settings = {"skimmarr_base_url": "http://skimmarr:8080/"}
+        mock_resp = MagicMock()
+        mock_resp.getcode.return_value = 200
+        mock_resp.__enter__.return_value = mock_resp
+        mock_resp.__exit__.return_value = False
+
+        with patch("urllib.request.urlopen", return_value=mock_resp) as mock_urlopen:
+            res = self.plugin.run("ping_skimmarr")
+
+        self.assertEqual(res.get("status"), "ok")
+        req_obj = mock_urlopen.call_args[0][0]
+        self.assertEqual(req_obj.full_url, "http://skimmarr:8080/api/version")
+
+    def test_route_injection_and_stop_clear_url_caches_and_guard_restore(self):
+        """Verify clear_url_caches is called on inject/stop, stop skips DB queries, and foreign wrappers are preserved."""
+        mock_urls_mod = types.ModuleType("dispatcharr.urls")
+        mock_urls_mod.urlpatterns = []
+        mock_django_urls = types.ModuleType("django.urls")
+        mock_clear_caches = MagicMock()
+        mock_django_urls.clear_url_caches = mock_clear_caches
+
+        mock_models = types.ModuleType("apps.plugins.models")
+        mock_plugin_config_cls = MagicMock()
+        mock_models.PluginConfig = mock_plugin_config_cls
+
+        with patch.dict(sys.modules, {
+            "dispatcharr.urls": mock_urls_mod,
+            "django.urls": mock_django_urls,
+            "apps.plugins.models": mock_models,
+        }):
+            self.plugin._inject_hooks()
+            self.assertEqual(mock_clear_caches.call_count, 1)
+
+            mock_plugin_config_cls.objects.filter.reset_mock()
+            self.plugin.stop()
+            self.assertEqual(mock_clear_caches.call_count, 2)
+            mock_plugin_config_cls.objects.filter.assert_not_called()
+
+        # Now ensure stop() does NOT clobber a non-Skimmarr wrapper on stream_vod
+        vod_views = sys.modules["apps.proxy.vod_proxy.views"]
+        vod_views._skimmarr_orig_stream_vod = self.orig_stream_vod_mock
+        foreign_wrapper = MagicMock(return_value="FOREIGN_WRAPPER")
+        vod_views.stream_vod = foreign_wrapper
+
+        self.plugin.stop()
+        self.assertIs(vod_views.stream_vod, foreign_wrapper)
+        self.assertTrue(hasattr(vod_views, "_skimmarr_orig_stream_vod"))
+
+    def test_is_enabled_fails_closed_when_plugin_config_deleted(self):
+        """Verify is_enabled returns False when PluginConfig is queryable and returns None."""
+        mock_models = types.ModuleType("apps.plugins.models")
+        mock_plugin_config_cls = MagicMock()
+        mock_plugin_config_cls.objects.filter.return_value.first.return_value = None
+        mock_models.PluginConfig = mock_plugin_config_cls
+
+        self.plugin._cached_settings = {"enabled": True}
+        with patch.dict(sys.modules, {"apps.plugins.models": mock_models}):
+            self.assertFalse(self.plugin.is_enabled())
+
+    def test_get_provider_capacity_server_group_shared_credential_pool(self):
+        """Verify ServerGroup accounts sharing credentials deduplicate pool limits while distinct logins remain independent."""
+        mock_m3u_mod = types.ModuleType("apps.m3u.models")
+        mock_account_cls = MagicMock()
+        mock_m3u_mod.M3UAccount = mock_account_cls
+        mock_m3u_mod.M3UAccountProfile = MagicMock()
+
+        p_shared_1 = MagicMock(id=101, name="A1", max_streams=3, is_active=True)
+        p_shared_2 = MagicMock(id=102, name="B1", max_streams=3, is_active=True)
+        p_other = MagicMock(id=103, name="C1", max_streams=2, is_active=True)
+        p_unlimited = MagicMock(id=104, name="U1", max_streams=0, is_active=True)
+
+        acc_a = MagicMock(id=1, name="AccA", locked=False, server_group_id=7)
+        acc_a.profiles.filter.return_value = [p_shared_1]
+        acc_b = MagicMock(id=2, name="AccB", locked=False, server_group_id=7)
+        acc_b.profiles.filter.return_value = [p_shared_2]
+        acc_c = MagicMock(id=3, name="AccC", locked=False, server_group_id=7)
+        acc_c.profiles.filter.return_value = [p_other]
+        acc_u = MagicMock(id=4, name="AccU", locked=False, server_group_id=7)
+        acc_u.profiles.filter.return_value = [p_unlimited]
+        mock_account_cls.objects.filter.return_value.prefetch_related.return_value = [acc_a, acc_b, acc_c]
+
+        fp_shared = "aaaaaaaaaaaaaaaa1111111111111111"
+        fp_other = "bbbbbbbbbbbbbbbb2222222222222222"
+        mock_conn_pool = types.ModuleType("apps.m3u.connection_pool")
+        mock_conn_pool.profile_connections_key = lambda pid: f"profile_connections:{pid}"
+        mock_conn_pool.server_group_connections_key = lambda gid, fp: f"server_group_connections:{gid}:{fp[:16]}"
+        mock_conn_pool.get_profile_credential_fingerprint = lambda prof: (
+            fp_other if prof.id == 103 else fp_shared
+        )
+
+        redis_data = {
+            "profile_connections:101": "1",
+            "profile_connections:102": "1",
+            "profile_connections:103": "0",
+            f"server_group_connections:7:{fp_shared[:16]}": "2",
+            f"server_group_connections:7:{fp_other[:16]}": "0",
+        }
+        mock_redis = MagicMock()
+        mock_redis.get.side_effect = lambda k: redis_data.get(k)
+        mock_redis.scan_iter.return_value = iter([])
+        mock_core_utils = types.ModuleType("core.utils")
+        mock_redis_cls = MagicMock()
+        mock_redis_cls.get_client.return_value = mock_redis
+        mock_core_utils.RedisClient = mock_redis_cls
+
+        with patch.dict(sys.modules, {
+            "apps.m3u.models": mock_m3u_mod,
+            "apps.m3u.connection_pool": mock_conn_pool,
+            "core.utils": mock_core_utils,
+        }):
+            data = self.plugin_mod.get_provider_capacity()
+
+        self.assertEqual(data["status"], "ok")
+        # Shared pool (max 3, active 2, avail 1) + distinct login (max 2, active 0, avail 2)
+        self.assertEqual(data["total_max_streams"], 5)
+        self.assertEqual(data["total_active_streams"], 2)
+        self.assertEqual(data["total_available_streams"], 3)
+        by_id = {p["account_id"]: p for p in data["providers"]}
+        self.assertEqual(by_id[1]["available_streams"], 1)
+        self.assertEqual(by_id[2]["available_streams"], 1)
+        self.assertEqual(by_id[3]["available_streams"], 2)
+
+        # Verify max_streams=0 skips credential cap (remains unlimited)
+        mock_account_cls.objects.filter.return_value.prefetch_related.return_value = [acc_a, acc_u]
+        with patch.dict(sys.modules, {
+            "apps.m3u.models": mock_m3u_mod,
+            "apps.m3u.connection_pool": mock_conn_pool,
+            "core.utils": mock_core_utils,
+        }):
+            data_u = self.plugin_mod.get_provider_capacity()
+        self.assertEqual(data_u["total_max_streams"], 999)
+        self.assertGreaterEqual(data_u["total_available_streams"], 999)
+
+    def test_dispatcharr_upstream_contract_parity(self):
+        """AST-check sibling Dispatcharr repo signatures and Redis key constants when present."""
+        import ast
+        import os
+
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
+        dispatcharr_dir = os.path.join(repo_root, "Dispatcharr")
+        if not os.path.isdir(dispatcharr_dir):
+            self.skipTest("Sibling Dispatcharr repo not present")
+
+        views_path = os.path.join(dispatcharr_dir, "apps", "proxy", "vod_proxy", "views.py")
+        with open(views_path, "r", encoding="utf-8") as f:
+            views_tree = ast.parse(f.read(), filename=views_path)
+        stream_vod_fn = next(
+            node for node in views_tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "stream_vod"
+        )
+        pos_args = [a.arg for a in stream_vod_fn.args.args]
+        self.assertEqual(pos_args[:3], ["request", "content_type", "content_id"])
+        self.assertIn("session_id", pos_args)
+        self.assertIn("user", pos_args)
+
+        pool_path = os.path.join(dispatcharr_dir, "apps", "m3u", "connection_pool.py")
+        with open(pool_path, "r", encoding="utf-8") as f:
+            pool_tree = ast.parse(f.read(), filename=pool_path)
+        constants = {}
+        for node in pool_tree.body:
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        constants[tgt.id] = node.value.value
+        self.assertEqual(constants.get("PROFILE_CONNECTIONS_KEY"), "profile_connections:{profile_id}")
+        self.assertEqual(
+            constants.get("SERVER_GROUP_CONNECTIONS_KEY"),
+            "server_group_connections:{group_id}:{fingerprint}",
+        )
 
 
 if __name__ == "__main__":
