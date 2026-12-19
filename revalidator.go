@@ -327,12 +327,10 @@ func evictCachedFile(path, metaPath string) {
 		GlobalRegistry.UpdateSize(-size)
 	}
 
-	go func() {
-		_ = os.Remove(path)
-		if metaPath != "" {
-			_ = os.Remove(metaPath)
-		}
-	}()
+	_ = os.Remove(path)
+	if metaPath != "" {
+		_ = os.Remove(metaPath)
+	}
 }
 
 func parseTotalSizeFromHeaders(header http.Header) (int64, error) {

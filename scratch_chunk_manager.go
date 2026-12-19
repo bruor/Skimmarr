@@ -1288,16 +1288,18 @@ func (m *ScratchChunkManager) AttemptRecompose() {
 			}
 		}
 
+		m.state.Lock.Lock()
 		meta := FileMeta{
-			URL:            m.state.URL,
-			TotalSize:      m.state.TotalSize,
-			ContentType:    m.state.ContentType,
-			ETag:           m.state.ETag,
-			LastModified:   m.state.LastModified,
-			LastValidated:  m.state.LastValidated,
-			Completed:      true,
-			TailMetaOffset: m.state.GetTailMetaOffset(),
+			URL:           m.state.URL,
+			TotalSize:     m.state.TotalSize,
+			ContentType:   m.state.ContentType,
+			ETag:          m.state.ETag,
+			LastModified:  m.state.LastModified,
+			LastValidated: m.state.LastValidated,
+			Completed:     true,
 		}
+		m.state.Lock.Unlock()
+		meta.TailMetaOffset = m.state.GetTailMetaOffset()
 
 		targetName := m.target.Name()
 		if !m.isMultipart {

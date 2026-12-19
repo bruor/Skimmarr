@@ -64,9 +64,29 @@ type deadZoneProbeOptions struct {
 	SkipRefinement bool
 }
 
+var finalizeCommitWg sync.WaitGroup
+
+// WaitForPendingCommits blocks until all asynchronous finalizeAndCommitCache goroutines exit.
+func WaitForPendingCommits() {
+	finalizeCommitWg.Wait()
+}
+
 func defaultProbeNextReadableOffsetWithState(ctx context.Context, state *FileCacheState, stallOffset int64) (int64, error) {
+	var targetURL, userAgent string
+	var totalSize int64
+	var rs *RangeSet
+	var isPrehydrating bool
+	if state != nil {
+		state.Lock.Lock()
+		targetURL = state.URL
+		totalSize = state.TotalSize
+		userAgent = state.UpstreamUserAgent
+		rs = state.RangeSet
+		state.Lock.Unlock()
+		isPrehydrating = state.IsBackgroundPrehydrating()
+	}
 	if reflect.ValueOf(probeNextReadableOffsetFn).Pointer() != reflect.ValueOf(probeNextReadableOffset).Pointer() {
-		return probeNextReadableOffsetFn(ctx, state.URL, stallOffset, state.TotalSize, state.UpstreamUserAgent)
+		return probeNextReadableOffsetFn(ctx, targetURL, stallOffset, totalSize, userAgent)
 	}
 	opts := deadZoneProbeOptions{
 		State:          state,
@@ -74,12 +94,12 @@ func defaultProbeNextReadableOffsetWithState(ctx context.Context, state *FileCac
 		HopTimeout:     liveDeadZoneProbeHopTimeout,
 		SkipRefinement: false,
 	}
-	if state != nil && state.IsBackgroundPrehydrating() {
+	if isPrehydrating {
 		opts.Hops = prehydrateDeadZoneProbeHops
 		opts.HopTimeout = prehydrateDeadZoneProbeHopTimeout
 		opts.SkipRefinement = true
 	}
-	goodOffset, _, err := probeNextReadableOffsetWithOptions(ctx, state.URL, stallOffset, state.TotalSize, state.UpstreamUserAgent, state.RangeSet, opts)
+	goodOffset, _, err := probeNextReadableOffsetWithOptions(ctx, targetURL, stallOffset, totalSize, userAgent, rs, opts)
 	return goodOffset, err
 }
 
@@ -713,7 +733,11 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			}
 			log.Printf("[Coord] Committing completed cache file to disk: %s", state.Key)
 
-			go finalizeAndCommitCache(state, fileToClose, pipelineToClose)
+			finalizeCommitWg.Add(1)
+			go func(s *FileCacheState, f *os.File, p StorageSink) {
+				defer finalizeCommitWg.Done()
+				finalizeAndCommitCache(s, f, p)
+			}(state, fileToClose, pipelineToClose)
 		} else {
 			var fileToClose *os.File
 			var cmToClose *ScratchChunkManager
@@ -2977,16 +3001,18 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 		}
 	}
 
+	state.Lock.Lock()
 	meta := FileMeta{
-		URL:            state.URL,
-		TotalSize:      state.TotalSize,
-		ContentType:    state.ContentType,
-		ETag:           state.ETag,
-		LastModified:   state.LastModified,
-		LastValidated:  time.Now().Unix(),
-		Completed:      true,
-		TailMetaOffset: state.GetTailMetaOffset(),
+		URL:           state.URL,
+		TotalSize:     state.TotalSize,
+		ContentType:   state.ContentType,
+		ETag:          state.ETag,
+		LastModified:  state.LastModified,
+		LastValidated: time.Now().Unix(),
+		Completed:     true,
 	}
+	state.Lock.Unlock()
+	meta.TailMetaOffset = state.GetTailMetaOffset()
 
 	tier := state.GetTargetTier()
 

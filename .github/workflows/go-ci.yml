@@ -1,0 +1,23 @@
+name: Go CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  go-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Go vet
+        run: go vet ./...
+      - name: Go race tests
+        run: go test -race -count=1 ./...
+      - name: Static CGO-free build
+        run: CGO_ENABLED=0 go build -o /tmp/skimmarr-check . && rm -f /tmp/skimmarr-check

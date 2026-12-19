@@ -30,6 +30,7 @@ func saveArbiterTestGlobals(t *testing.T) {
 	oldLogOut := log.Writer()
 
 	t.Cleanup(func() {
+		WaitForPendingCommits()
 		log.SetOutput(oldLogOut)
 		resetArbiterWarningStateForTest()
 		setGlobalStorageHealth(nil)
