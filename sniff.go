@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/binary"
+	"math"
 )
 
 // IsMp4FastStart parses the start of an MP4/MOV container.
@@ -14,17 +15,31 @@ func IsMp4FastStart(data []byte) (isFastStart bool, moovOffset int64, hasMdatSiz
 	length := int64(len(data))
 
 	for currentOffset+8 <= length {
-		boxSize := int64(binary.BigEndian.Uint32(data[currentOffset : currentOffset+4]))
+		raw32 := binary.BigEndian.Uint32(data[currentOffset : currentOffset+4])
 		boxType := string(data[currentOffset+4 : currentOffset+8])
 
-		if boxSize == 1 {
-			// 64-bit size box
+		var rawSize uint64
+		if raw32 == 1 {
+			// 64-bit largesize box
 			if currentOffset+16 > length {
-				// We don't have enough data to read the 64-bit size.
-				// Since we saw mdat size of 1, it's not faststart (mdat is here).
+				// Not enough data to read the 64-bit size.
 				return false, 0, false
 			}
-			boxSize = int64(binary.BigEndian.Uint64(data[currentOffset+8 : currentOffset+16]))
+			rawSize = binary.BigEndian.Uint64(data[currentOffset+8 : currentOffset+16])
+			if rawSize < 16 {
+				return false, 0, false
+			}
+		} else if raw32 == 0 {
+			// Box extends to EOF
+			if boxType == "moov" {
+				return true, 0, true
+			}
+			return false, 0, false
+		} else {
+			if raw32 < 8 {
+				return false, 0, false
+			}
+			rawSize = uint64(raw32)
 		}
 
 		if boxType == "moov" {
@@ -34,18 +49,17 @@ func IsMp4FastStart(data []byte) (isFastStart bool, moovOffset int64, hasMdatSiz
 
 		if boxType == "mdat" {
 			// Found mdat first, meaning moov is at the end.
-			if boxSize <= 0 {
-				// Box goes to EOF, so moov cannot follow mdat
+			// Guard against int64 overflow while still allowing real >4GB mdat boxes exceeding the sniff buffer.
+			if rawSize > uint64(math.MaxInt64-currentOffset) {
 				return false, 0, false
 			}
-			// moovOffset is right after mdat
-			return false, currentOffset + boxSize, true
+			return false, currentOffset + int64(rawSize), true
 		}
 
-		if boxSize <= 0 {
-			break
+		if rawSize > uint64(length-currentOffset) {
+			return false, 0, false
 		}
-		currentOffset += boxSize
+		currentOffset += int64(rawSize)
 	}
 
 	// Default fallback (e.g. invalid file or couldn't determine)
@@ -157,7 +171,11 @@ func GetMkvCuesOffset(data []byte) (hasCues bool, cuesOffset int64) {
 	if !ok {
 		return false, 0
 	}
-	offset += n + int(size) // Skip the entire EBML header
+	offset += n
+	if size < 0 || size > int64(length-offset) {
+		return false, 0
+	}
+	offset += int(size) // Skip the entire EBML header
 
 	// Step 2: Parse Segment Header
 	id, n, ok = ReadVintID(data, offset)
@@ -186,13 +204,13 @@ func GetMkvCuesOffset(data []byte) (hasCues bool, cuesOffset int64) {
 			break
 		}
 		offset += n
+		if childSize < 0 || childSize > int64(length-offset) {
+			break
+		}
 
 		if childID == ID_SEEKHEAD {
 			// Found SeekHead! Let's parse its contents.
 			seekHeadEnd := offset + int(childSize)
-			if seekHeadEnd > length {
-				seekHeadEnd = length
-			}
 
 			// Scan the SeekHead for Seek elements
 			seekOffset := offset
@@ -208,13 +226,13 @@ func GetMkvCuesOffset(data []byte) (hasCues bool, cuesOffset int64) {
 					break
 				}
 				seekOffset += sn
+				if seekElSize < 0 || seekElSize > int64(seekHeadEnd-seekOffset) {
+					break
+				}
 
 				if seekElID == ID_SEEK {
 					// Parse a Seek element
 					seekEnd := seekOffset + int(seekElSize)
-					if seekEnd > seekHeadEnd {
-						seekEnd = seekHeadEnd
-					}
 
 					var currentSeekID uint32 = 0
 					var currentSeekPos int64 = -1
@@ -232,31 +250,30 @@ func GetMkvCuesOffset(data []byte) (hasCues bool, cuesOffset int64) {
 							break
 						}
 						seekChildOffset += scn
+						if scSize < 0 || scSize > int64(seekEnd-seekChildOffset) {
+							break
+						}
 
-						if scID == ID_SEEKID {
+						if scID == ID_SEEKID && scSize <= 4 {
 							// Parse binary payload of SeekID
-							if seekChildOffset+int(scSize) <= length {
-								var parsedID uint32 = 0
-								for i := 0; i < int(scSize); i++ {
-									parsedID = (parsedID << 8) | uint32(data[seekChildOffset+i])
-								}
-								currentSeekID = parsedID
+							var parsedID uint32 = 0
+							for i := 0; i < int(scSize); i++ {
+								parsedID = (parsedID << 8) | uint32(data[seekChildOffset+i])
 							}
-						} else if scID == ID_SEEKPOS {
+							currentSeekID = parsedID
+						} else if scID == ID_SEEKPOS && scSize <= 8 {
 							// Parse integer payload of SeekPosition
-							if seekChildOffset+int(scSize) <= length {
-								var parsedPos int64 = 0
-								for i := 0; i < int(scSize); i++ {
-									parsedPos = (parsedPos << 8) | int64(data[seekChildOffset+i])
-								}
-								currentSeekPos = parsedPos
+							var parsedPos int64 = 0
+							for i := 0; i < int(scSize); i++ {
+								parsedPos = (parsedPos << 8) | int64(data[seekChildOffset+i])
 							}
+							currentSeekPos = parsedPos
 						}
 						seekChildOffset += int(scSize)
 					}
 
 					// Check if this Seek entry points to Cues
-					if currentSeekID == ID_CUES && currentSeekPos >= 0 {
+					if currentSeekID == ID_CUES && currentSeekPos >= 0 && currentSeekPos <= math.MaxInt64-segmentDataStart {
 						// Absolute offset = Segment data start + SeekPosition
 						return true, segmentDataStart + currentSeekPos
 					}

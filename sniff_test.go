@@ -207,3 +207,79 @@ func TestGetMkvCuesOffsetPrefetchCase(t *testing.T) {
 		t.Errorf("Failed to find Cues in prefetch mock")
 	}
 }
+
+func makeLargeMp4Box(boxType string, largeSize uint64) []byte {
+	hdr := make([]byte, 16)
+	binary.BigEndian.PutUint32(hdr[0:4], 1)
+	copy(hdr[4:8], boxType)
+	binary.BigEndian.PutUint64(hdr[8:16], largeSize)
+	return hdr
+}
+
+func TestIsMp4FastStart_MalformedOverflow(t *testing.T) {
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{"non_mdat_largesize_max_int64", makeLargeMp4Box("ftyp", 0x7fffffffffffffff)},
+		{"non_mdat_largesize_max_uint64", makeLargeMp4Box("ftyp", 0xffffffffffffffff)},
+		{"mdat_largesize_max_uint64", makeLargeMp4Box("mdat", 0xffffffffffffffff)},
+		{"mdat_largesize_overflow_with_offset", append(buildMp4Box("ftyp", 16, 8), makeLargeMp4Box("mdat", 0x7fffffffffffffff)...)},
+		{"non_mdat_largesize_0", makeLargeMp4Box("ftyp", 0)},
+		{"non_mdat_largesize_1", makeLargeMp4Box("ftyp", 1)},
+		{"non_mdat_largesize_15", makeLargeMp4Box("ftyp", 15)},
+		{"box32_size_2", buildMp4Box("ftyp", 2, 0)},
+		{"box32_size_7", buildMp4Box("ftyp", 7, 0)},
+		{"truncated_64bit_header", []byte{0, 0, 0, 1, 'f', 't', 'y', 'p', 0, 0}},
+		{"box32_size_0_ftyp", buildMp4Box("ftyp", 0, 0)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fast, moovOff, hasMdat := IsMp4FastStart(tc.data)
+			if fast || hasMdat || moovOff != 0 {
+				t.Fatalf("expected (false, 0, false) for %s, got (%v, %d, %v)", tc.name, fast, moovOff, hasMdat)
+			}
+		})
+	}
+
+	// Huge 64-bit VINT in EBML header must fail closed without panic.
+	badEBML := []byte{0x1A, 0x45, 0xDF, 0xA3, 0x01, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
+	if hasCues, off := GetMkvCuesOffset(badEBML); hasCues || off != 0 {
+		t.Fatalf("expected (false, 0) for oversized EBML header, got (%v, %d)", hasCues, off)
+	}
+}
+
+func FuzzIsMp4FastStart(f *testing.F) {
+	f.Add(append(buildMp4Box("ftyp", 16, 8), buildMp4Box("moov", 8, 0)...))
+	f.Add(append(buildMp4Box("ftyp", 16, 8), buildMp4Box("mdat", 500, 0)...))
+	f.Add(append(buildMp4Box("ftyp", 16, 8), buildMp4Box("mdat", 5000000000, 0)...))
+	f.Add(makeLargeMp4Box("ftyp", 0x7fffffffffffffff))
+	f.Add(makeLargeMp4Box("mdat", 0xffffffffffffffff))
+	f.Add([]byte{0, 0, 0, 1, 'f', 't', 'y', 'p'})
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		fast, moovOff, hasMdat := IsMp4FastStart(data)
+		if !fast && hasMdat && moovOff < 0 {
+			t.Fatalf("negative moovOffset %d for input len %d", moovOff, len(data))
+		}
+	})
+}
+
+func FuzzGetMkvCuesOffset(f *testing.F) {
+	ebmlHeader := makeEbmlElement(ID_EBML, []byte{0x42, 0x86, 0x81, 0x01})
+	seekID := makeEbmlElement(ID_SEEKID, []byte{0x1C, 0x53, 0xBB, 0x6B})
+	seekPos := makeEbmlElement(ID_SEEKPOS, []byte{0x01, 0xF4})
+	seek := makeEbmlElement(ID_SEEK, append(seekID, seekPos...))
+	seekHead := makeEbmlElement(ID_SEEKHEAD, seek)
+	seg := append(makeVintID(ID_SEGMENT), makeVint(2000)...)
+	f.Add(append(append(ebmlHeader, seg...), seekHead...))
+	f.Add([]byte{0x1A, 0x45, 0xDF, 0xA3, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF})
+	f.Add([]byte{})
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		hasCues, cuesOff := GetMkvCuesOffset(data)
+		if hasCues && cuesOff < 0 {
+			t.Fatalf("negative cuesOffset %d for input len %d", cuesOff, len(data))
+		}
+	})
+}
