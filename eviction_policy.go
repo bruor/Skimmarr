@@ -270,9 +270,10 @@ func isFreshDrop(c EvictionCandidate, now time.Time) bool {
 	return false
 }
 
-// ScoreCandidate calculates a Unified v2 retention score (higher = keep longer, lower = evict first).
+// ExplainCandidateScore calculates a Unified v2 retention score along with the zone/band
+// ("1A", "1B", "1C", or "cooling") and concise human-readable reason tags (up to 3 in cooling).
 // Missing VOD metadata evaluates to strictly neutral (0 adjustment).
-func ScoreCandidate(ctx EvictionContext, c EvictionCandidate, weights ScoringWeights, now time.Time) float64 {
+func ExplainCandidateScore(ctx EvictionContext, c EvictionCandidate, weights ScoringWeights, now time.Time) (float64, string, []string) {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -340,12 +341,22 @@ func ScoreCandidate(ctx EvictionContext, c EvictionCandidate, weights ScoringWei
 	if effHot > 0 && idleHours < effHot {
 		recFrac := (1.0 - idleHours/effHot) * 100.0
 		if activePartial || unwatchedLive {
-			return 1200.0 + recFrac
+			tags := []string{"Band 1A · Active"}
+			if c.MaxCompletionPct > 0 {
+				tags = append(tags, "Partial")
+			} else {
+				tags = append(tags, "Live")
+			}
+			return 1200.0 + recFrac, "1A", tags
 		}
 		if unwatchedPrehydrate {
-			return 1100.0 + recFrac
+			return 1100.0 + recFrac, "1B", []string{"Band 1B · Prehydrate"}
 		}
-		return 1000.0 + recFrac
+		tags := []string{"Band 1C · Hot"}
+		if multiWatch {
+			tags = append(tags, "Multi-Watch")
+		}
+		return 1000.0 + recFrac, "1C", tags
 	}
 
 	// Zone 2: Unified Cooling Pool
@@ -377,6 +388,7 @@ func ScoreCandidate(ctx EvictionContext, c EvictionCandidate, weights ScoringWei
 
 	// Series Watch Progress
 	seriesScore := 0.0
+	inPrehydrateGrace := false
 	if unwatchedPrehydrate && c.CreatedAt > 0 && weights.UnwatchedPrehydrateGraceHours > 0 {
 		ageHours := float64(nowUnix-c.CreatedAt) / 3600.0
 		if ageHours < 0 {
@@ -384,6 +396,7 @@ func ScoreCandidate(ctx EvictionContext, c EvictionCandidate, weights ScoringWei
 		}
 		if ageHours < weights.UnwatchedPrehydrateGraceHours {
 			seriesScore += weights.UnwatchedPrehydrateGraceBonus * (1.0 - ageHours/weights.UnwatchedPrehydrateGraceHours)
+			inPrehydrateGrace = true
 		}
 	}
 	if c.TrailingCursorAhead {
@@ -406,17 +419,21 @@ func ScoreCandidate(ctx EvictionContext, c EvictionCandidate, weights ScoringWei
 	isAbandoned := (hasLowCompWatch || unwatchedLive) && idleHours >= weights.AbandonIdleHours && !multiWatch && !c.TrailingCursorAhead
 
 	compScore := 0.0
+	isPausedResume := false
 	if isAbandoned {
 		compScore -= weights.AbandonPenalty
 	} else if accesses > 0 && c.MaxCompletionPct >= 10.0 && c.MaxCompletionPct < 85.0 && weights.ResumeMaxIdleHours > 0 && idleHours < weights.ResumeMaxIdleHours {
 		compScore += weights.ResumeBonus * (1.0 - idleHours/weights.ResumeMaxIdleHours)
+		isPausedResume = true
 	}
 
 	// Graduated Release Recency (strictly stripped when abandoned)
 	releaseScore := 0.0
+	hasFreshBonus := false
 	if !isAbandoned {
 		if freshDrop {
 			releaseScore += weights.FreshDropBonus
+			hasFreshBonus = true
 		} else if c.ReleaseYear > 0 {
 			ageYears := now.UTC().Year() - c.ReleaseYear
 			if ageYears >= 1 && ageYears <= 2 {
@@ -434,9 +451,61 @@ func ScoreCandidate(ctx EvictionContext, c EvictionCandidate, weights ScoringWei
 
 	total := recencyScore + demandScore + seriesScore + compScore + releaseScore + sizeScore
 	if math.IsNaN(total) || math.IsInf(total, 0) {
-		return 0
+		total = 0
 	}
-	return total
+
+	tags := make([]string, 0, 3)
+	addTag := func(label string) {
+		if len(tags) < 3 && label != "" {
+			tags = append(tags, label)
+		}
+	}
+	if (ctx == EvictCtxL1Evict || ctx == EvictCtxL1Demote) && c.AlreadyOnS3 {
+		addTag("On S3")
+	}
+	if isAbandoned {
+		addTag("Abandoned")
+	}
+	if reentries > 0 {
+		addTag("Ghost Re-entry")
+	}
+	if multiWatch {
+		addTag("Multi-Watch")
+	}
+	if c.TrailingCursorAhead {
+		addTag("Trailing Ahead")
+	} else if c.SeriesMomentum {
+		addTag("Series Momentum")
+	}
+	if inPrehydrateGrace {
+		addTag("Prehydrate Grace")
+	} else if unwatchedPrehydrate {
+		addTag("Unwatched")
+	}
+	if isPausedResume {
+		addTag("Paused Resume")
+	}
+	if finishedSingle {
+		if isSeries && c.BehindSeriesFrontier {
+			addTag("Behind Frontier")
+		} else {
+			addTag("Finished")
+		}
+	}
+	if hasFreshBonus {
+		addTag("Fresh Drop")
+	}
+	if len(tags) == 0 {
+		addTag("Cooling")
+	}
+	return total, "cooling", tags
+}
+
+// ScoreCandidate calculates a Unified v2 retention score (higher = keep longer, lower = evict first).
+// Missing VOD metadata evaluates to strictly neutral (0 adjustment).
+func ScoreCandidate(ctx EvictionContext, c EvictionCandidate, weights ScoringWeights, now time.Time) float64 {
+	score, _, _ := ExplainCandidateScore(ctx, c, weights, now)
+	return score
 }
 
 // RankCandidates orders candidates in eviction order (index 0 = evict/demote first).
@@ -513,23 +582,15 @@ func ComputeShadowPercentiles(ctx EvictionContext, candidates []EvictionCandidat
 	return res
 }
 
-// PreviewEvictionQueue generates the side-by-side upcoming eviction comparison (live LRU vs Scored)
-// surfaced by GET /api/cache/analytics.
-func PreviewEvictionQueue(idx *CacheIndex, tierFilter string, limit int, now time.Time) *EvictionPreviewBlock {
+func previewQueueForContext(idx *CacheIndex, tierFilter string, ctx EvictionContext, limit int, now time.Time) *EvictionPreviewBlock {
 	if idx == nil {
 		return nil
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	if limit <= 0 {
-		limit = 15
-	}
+	limit = clampAnalyticsQueueLimit(limit)
 	tier := normalizeTierFilter(tierFilter)
-	ctx := EvictCtxL1Evict
-	if tier == "s3" {
-		ctx = EvictCtxS3Evict
-	}
 
 	entries := idx.SnapshotEntries()
 	cands := make([]EvictionCandidate, 0, len(entries))
@@ -538,27 +599,50 @@ func PreviewEvictionQueue(idx *CacheIndex, tierFilter string, limit int, now tim
 			continue
 		}
 		alreadyOnS3 := false
-		if ctx == EvictCtxL1Evict {
+		if ctx == EvictCtxL1Evict || ctx == EvictCtxL1Demote {
 			alreadyOnS3 = e.Tier == IndexTierBoth
 		}
 		cands = append(cands, NewEvictionCandidateFromIndex(e, alreadyOnS3))
 	}
 
-	EnrichCandidatesWithScoringContext(cands, idx.SnapshotScoringContext(), DefaultScoringWeightsForContext(ctx).TrailingAheadWindowHours, now)
+	weights := DefaultScoringWeightsForContext(ctx)
+	EnrichCandidatesWithScoringContext(cands, idx.SnapshotScoringContext(), weights.TrailingAheadWindowHours, now)
 
 	block := &EvictionPreviewBlock{
-		LivePolicy: activeEvictionPolicy(GlobalConfig),
-		Context:    string(ctx),
-		TotalPool:  len(cands),
-		LRUQueue:   []EvictionPreviewItem{},
-		ScoredKeep: []EvictionPreviewItem{},
+		LivePolicy:    activeEvictionPolicy(GlobalConfig),
+		Context:       string(ctx),
+		TotalPool:     len(cands),
+		Limit:         limit,
+		LRUQueue:      []EvictionPreviewItem{},
+		ScoredKeep:    []EvictionPreviewItem{},
+		MostProtected: []EvictionPreviewItem{},
 	}
 	if len(cands) == 0 {
 		return block
 	}
 
-	lruRanked := RankCandidates(ctx, cands, "lru", nil, now)
-	scoredRanked := RankCandidates(ctx, cands, "scored", nil, now)
+	type explainedMeta struct {
+		band string
+		tags []string
+	}
+	metaByKey := make(map[string]explainedMeta, len(cands))
+	for _, c := range cands {
+		_, band, tags := ExplainCandidateScore(ctx, c, weights, now)
+		metaByKey[c.Key] = explainedMeta{band: band, tags: tags}
+		switch band {
+		case "1A":
+			block.BandCounts.Band1A++
+		case "1B":
+			block.BandCounts.Band1B++
+		case "1C":
+			block.BandCounts.Band1C++
+		default:
+			block.BandCounts.Cooling++
+		}
+	}
+
+	lruRanked := RankCandidates(ctx, cands, "lru", &weights, now)
+	scoredRanked := RankCandidates(ctx, cands, "scored", &weights, now)
 
 	lruPos := make(map[string]int, len(lruRanked))
 	for i, item := range lruRanked {
@@ -576,13 +660,17 @@ func PreviewEvictionQueue(idx *CacheIndex, tierFilter string, limit int, now tim
 			title = sc.Key
 		}
 		mt := MediaTypeBucket(sc.MediaType)
-		var ageH, idleH float64
+		var ageH, idleH, playEq float64
 		if sc.CreatedAt > 0 && nowUnix > sc.CreatedAt {
 			ageH = float64(nowUnix-sc.CreatedAt) / 3600.0
 		}
 		if sc.LastAccessed > 0 && nowUnix > sc.LastAccessed {
 			idleH = float64(nowUnix-sc.LastAccessed) / 3600.0
 		}
+		if sc.Size > 0 && sc.BytesServed > 0 {
+			playEq = math.Round((float64(sc.BytesServed)/float64(sc.Size))*100) / 100
+		}
+		em := metaByKey[sc.Key]
 		return EvictionPreviewItem{
 			Key:              sc.Key,
 			Title:            title,
@@ -590,11 +678,17 @@ func PreviewEvictionQueue(idx *CacheIndex, tierFilter string, limit int, now tim
 			Tier:             sc.Tier,
 			Size:             sc.Size,
 			AccessCount:      sc.AccessCount,
+			DistinctViewers:  sc.DistinctViewers,
+			PlayEquivalents:  playEq,
+			SpacedHits:       sc.SpacedHits,
+			ReentryCount:     sc.ReentryCount,
 			MaxCompletionPct: sc.MaxCompletionPct,
 			OriginSource:     sc.OriginSource,
 			AgeHours:         ageH,
 			IdleHours:        idleH,
 			Score:            math.Round(sc.Score*10) / 10,
+			Band:             em.band,
+			ReasonTags:       em.tags,
 			LRURank:          lruPos[sc.Key],
 			ScoredRank:       scoredPos[sc.Key],
 		}
@@ -612,11 +706,66 @@ func PreviewEvictionQueue(idx *CacheIndex, tierFilter string, limit int, now tim
 	for i := 0; i < maxItems; i++ {
 		block.ScoredKeep = append(block.ScoredKeep, toPreview(scoredRanked[i]))
 	}
+	block.MostProtected = make([]EvictionPreviewItem, 0, maxItems)
+	for i := len(scoredRanked) - 1; i >= len(scoredRanked)-maxItems; i-- {
+		block.MostProtected = append(block.MostProtected, toPreview(scoredRanked[i]))
+	}
 	return block
 }
 
-func init() {
-	buildEvictionPreviewHook = func(idx *CacheIndex, tierFilter string) *EvictionPreviewBlock {
-		return PreviewEvictionQueue(idx, tierFilter, 15, time.Now().UTC())
+// PreviewEvictionQueue generates the side-by-side upcoming eviction comparison (live LRU vs Scored)
+// surfaced by GET /api/cache/analytics.
+func PreviewEvictionQueue(idx *CacheIndex, tierFilter string, limit int, now time.Time) *EvictionPreviewBlock {
+	tier := normalizeTierFilter(tierFilter)
+	ctx := EvictCtxL1Evict
+	if tier == "s3" || (tier == "all" && GlobalConfig != nil && strings.EqualFold(GlobalConfig.GetStorageBackend(), "s3")) {
+		ctx = EvictCtxS3Evict
 	}
+	return previewQueueForContext(idx, tier, ctx, limit, now)
+}
+
+// PreviewTieredQueues returns separate L1 Disk and L2 S3 eviction queues, each scored with its own real context.
+func PreviewTieredQueues(idx *CacheIndex, limit int, now time.Time) *TieredEvictionQueues {
+	if idx == nil {
+		return nil
+	}
+	l1Ctx := EvictCtxL1Evict
+	if GlobalConfig != nil && strings.EqualFold(GlobalConfig.GetStorageBackend(), "hybrid") {
+		l1Ctx = EvictCtxL1Demote
+	}
+	return &TieredEvictionQueues{
+		LivePolicy: activeEvictionPolicy(GlobalConfig),
+		Disk:       previewQueueForContext(idx, "disk", l1Ctx, limit, now),
+		S3:         previewQueueForContext(idx, "s3", EvictCtxS3Evict, limit, now),
+	}
+}
+
+func buildAnalyticsRuntimeInfo() *AnalyticsRuntimeInfo {
+	info := &AnalyticsRuntimeInfo{
+		EffectiveBackend: "disk",
+		EvictionPolicy:   activeEvictionPolicy(GlobalConfig),
+		L1Weights:        DefaultL1ScoringWeights(),
+		S3Weights:        DefaultS3ScoringWeights(),
+	}
+	if GlobalConfig != nil {
+		if b := strings.TrimSpace(GlobalConfig.GetStorageBackend()); b != "" {
+			info.EffectiveBackend = strings.ToLower(b)
+		}
+		info.L1ConfiguredCapBytes = GlobalConfig.GetCacheMaxBytes()
+		info.L1DemoteThresholdPct = GlobalConfig.GetHybridDemoteThreshold()
+		info.S3ConfiguredCapBytes = GlobalConfig.GetS3MaxBytes()
+		info.MaxIdleAgeSeconds = int64(GlobalConfig.GetCacheMaxIdleAge() / time.Second)
+		info.EagerS3Backup = GlobalConfig.GetHybridEagerS3Backup()
+	}
+	return info
+}
+
+func init() {
+	buildEvictionPreviewHook = func(idx *CacheIndex, tierFilter string, limit int) *EvictionPreviewBlock {
+		return PreviewEvictionQueue(idx, tierFilter, limit, time.Now().UTC())
+	}
+	buildTieredQueuesHook = func(idx *CacheIndex, limit int) *TieredEvictionQueues {
+		return PreviewTieredQueues(idx, limit, time.Now().UTC())
+	}
+	buildRuntimeInfoHook = buildAnalyticsRuntimeInfo
 }

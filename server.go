@@ -121,6 +121,7 @@ func StartServer() {
 	mux.HandleFunc("/api/sessions", handleAPISessions)
 	mux.HandleFunc("/api/cache/analytics", handleAPICacheAnalytics)
 	mux.HandleFunc("/api/cache/simulate", handleAPICacheSimulate)
+	mux.HandleFunc("/api/cache/simulate/sweep", handleAPICacheSimulateSweep)
 	mux.HandleFunc("/api/cache/backfill-metadata", handleAPICacheBackfillMetadata)
 
 	// Live Diagnostics Suite
@@ -710,10 +711,17 @@ func handleAPICacheAnalytics(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	tier := r.URL.Query().Get("tier")
+	q := r.URL.Query()
+	tier := q.Get("tier")
+	queueLimit := 50
+	if rawLimit := strings.TrimSpace(q.Get("queue_limit")); rawLimit != "" {
+		if parsed, err := strconv.Atoi(rawLimit); err == nil && parsed > 0 {
+			queueLimit = parsed
+		}
+	}
 	ca := getCacheAnalytics()
 	idx := getGlobalCacheIndex()
-	resp := ca.BuildAnalyticsResponse(idx, tier)
+	resp := ca.BuildAnalyticsResponseWithLimit(idx, tier, queueLimit)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
 }
@@ -821,6 +829,93 @@ func handleAPICacheSimulate(w http.ResponseWriter, r *http.Request) {
 	resp, err := SimulateFromEventLog(stateDir, req)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("Failed to run cache simulation: %v", err), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func handleAPICacheSimulateSweep(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var rawReq struct {
+		Tier         string          `json:"tier"`
+		L1BaseBytes  int64           `json:"l1_base_bytes"`
+		S3BaseBytes  int64           `json:"s3_base_bytes"`
+		L1Capacities []int64         `json:"l1_capacities"`
+		S3Capacities []int64         `json:"s3_capacities"`
+		MaxIdleHours float64         `json:"max_idle_hours"`
+		Weights      json.RawMessage `json:"weights"`
+	}
+	if r.Method == http.MethodPost && r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&rawReq); err != nil && err.Error() != "EOF" {
+			http.Error(w, "Invalid JSON sweep request: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+
+	req := SimulateSweepRequest{
+		Tier:         rawReq.Tier,
+		L1BaseBytes:  rawReq.L1BaseBytes,
+		S3BaseBytes:  rawReq.S3BaseBytes,
+		L1Capacities: rawReq.L1Capacities,
+		S3Capacities: rawReq.S3Capacities,
+		MaxIdleHours: rawReq.MaxIdleHours,
+	}
+	q := r.URL.Query()
+	if req.Tier == "" {
+		req.Tier = q.Get("tier")
+	}
+	if req.L1BaseBytes <= 0 {
+		if v := strings.TrimSpace(q.Get("l1_base_bytes")); v != "" {
+			if parsed, err := strconv.ParseInt(v, 10, 64); err == nil && parsed > 0 {
+				req.L1BaseBytes = parsed
+			}
+		}
+	}
+	if req.S3BaseBytes <= 0 {
+		if v := strings.TrimSpace(q.Get("s3_base_bytes")); v != "" {
+			if parsed, err := strconv.ParseInt(v, 10, 64); err == nil && parsed > 0 {
+				req.S3BaseBytes = parsed
+			}
+		}
+	}
+	if req.MaxIdleHours <= 0 {
+		if v := strings.TrimSpace(q.Get("ttl_hours")); v != "" {
+			if parsed, err := strconv.ParseFloat(v, 64); err == nil && parsed > 0 {
+				req.MaxIdleHours = parsed
+			}
+		}
+	}
+
+	if trimmedWeights := strings.TrimSpace(string(rawReq.Weights)); trimmedWeights != "" && trimmedWeights != "null" {
+		effTier := strings.ToLower(strings.TrimSpace(req.Tier))
+		if effTier != "hybrid" && effTier != "disk" && effTier != "s3" {
+			effTier = inferDefaultSweepTier()
+		}
+		ctx := EvictCtxL1Evict
+		if effTier == "s3" || effTier == "hybrid" {
+			ctx = EvictCtxS3Evict
+		}
+		wCopy := DefaultScoringWeightsForContext(ctx)
+		if err := json.Unmarshal([]byte(trimmedWeights), &wCopy); err != nil {
+			http.Error(w, "Invalid scoring weights in sweep request: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		req.Weights = &wCopy
+	}
+
+	stateDir := ""
+	if GlobalConfig != nil {
+		stateDir = GlobalConfig.GetStateDir()
+	}
+	resp, err := SimulateCapacitySweep(stateDir, req)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("Failed to run capacity sweep: %v", err), http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

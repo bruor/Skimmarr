@@ -3,9 +3,11 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -1165,6 +1167,260 @@ func SimulateFromEventLog(stateDir string, req SimulateRequest) (SimulateRespons
 		resp.LowDataWarning = "Trace spans less than 1 hour; collect a longer workload window for reliable counterfactuals."
 	case baseline.Evictions == 0 && simulated.Evictions == 0 && baseline.L1Demotions == 0 && simulated.L1Demotions == 0:
 		resp.LowDataWarning = "Simulated capacity was not exceeded during this trace (0 evictions); collect a longer trace or pass a smaller capacity_bytes to compare policies."
+	}
+	return resp, nil
+}
+
+// SimulateSweepRequest configures a single-read capacity upgrade sweep across L1 and/or L2 tiers.
+type SimulateSweepRequest struct {
+	Tier         string          `json:"tier"`                    // "hybrid", "disk", "s3", or "" (auto-detect)
+	L1BaseBytes  int64           `json:"l1_base_bytes,omitempty"` // Optional L1 baseline override
+	S3BaseBytes  int64           `json:"s3_base_bytes,omitempty"` // Optional S3 baseline override
+	L1Capacities []int64         `json:"l1_capacities,omitempty"` // Optional explicit L1 sweep points
+	S3Capacities []int64         `json:"s3_capacities,omitempty"` // Optional explicit S3 sweep points
+	MaxIdleHours float64         `json:"max_idle_hours,omitempty"`
+	Weights      *ScoringWeights `json:"weights,omitempty"`
+}
+
+// CapacitySweepPoint compares LRU vs Scored at one tier capacity point.
+type CapacitySweepPoint struct {
+	Label           string                 `json:"label"`
+	CapacityBytes   int64                  `json:"capacity_bytes"`
+	S3CapacityBytes int64                  `json:"s3_capacity_bytes,omitempty"`
+	IsCurrent       bool                   `json:"is_current"`
+	LRU             SimulatedPolicyOutcome `json:"lru"`
+	Scored          SimulatedPolicyOutcome `json:"scored"`
+	Delta           SimulateDelta          `json:"delta"`
+}
+
+// SimulateSweepResponse summarizes L1 and/or S3 capacity scaling outcomes from one trace scan.
+type SimulateSweepResponse struct {
+	SchemaVersion  int                  `json:"schema_version"`
+	GeneratedAt    string               `json:"generated_at"`
+	EventsScanned  int64                `json:"events_scanned"`
+	TraceSpanHours float64              `json:"trace_span_hours"`
+	LowDataWarning string               `json:"low_data_warning,omitempty"`
+	Tier           string               `json:"tier"`
+	CurrentL1Bytes int64                `json:"current_l1_bytes,omitempty"`
+	CurrentS3Bytes int64                `json:"current_s3_bytes,omitempty"`
+	L1Sweep        []CapacitySweepPoint `json:"l1_sweep,omitempty"`
+	S3Sweep        []CapacitySweepPoint `json:"s3_sweep,omitempty"`
+}
+
+func formatSweepCapLabel(b int64) string {
+	const (
+		gib = 1024.0 * 1024.0 * 1024.0
+		tib = gib * 1024.0
+	)
+	fb := float64(b)
+	if fb >= tib {
+		val := fb / tib
+		if val >= 10 || val == float64(int64(val)) {
+			return fmt.Sprintf("%.0f TB", val)
+		}
+		return fmt.Sprintf("%.1f TB", val)
+	}
+	val := fb / gib
+	if val >= 10 || val == float64(int64(val)) {
+		return fmt.Sprintf("%.0f GB", val)
+	}
+	return fmt.Sprintf("%.1f GB", val)
+}
+
+func buildSweepCapacities(base int64, explicit []int64, mults []float64) []int64 {
+	raw := make([]int64, 0, 6)
+	if len(explicit) > 0 {
+		for _, v := range explicit {
+			if v > 0 {
+				raw = append(raw, v)
+			}
+		}
+	} else if base > 0 {
+		for _, m := range mults {
+			v := int64(float64(base) * m)
+			if v > 0 {
+				raw = append(raw, v)
+			}
+		}
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	sort.Slice(raw, func(i, j int) bool { return raw[i] < raw[j] })
+	dedup := make([]int64, 0, len(raw))
+	for _, v := range raw {
+		if len(dedup) > 0 && dedup[len(dedup)-1] == v {
+			continue
+		}
+		dedup = append(dedup, v)
+		if len(dedup) >= 6 {
+			break
+		}
+	}
+	return dedup
+}
+
+func computeSimulateDelta(baseline, simulated SimulatedPolicyOutcome) SimulateDelta {
+	return SimulateDelta{
+		HitRatePctDelta:       simulated.HitRatePct - baseline.HitRatePct,
+		ByteHitRatioPctDelta:  simulated.ByteHitRatioPct - baseline.ByteHitRatioPct,
+		OriginBytesSavedDelta: baseline.BytesDownloaded - simulated.BytesDownloaded,
+		EvictionsDelta:        simulated.Evictions - baseline.Evictions,
+		RemissesDelta:         simulated.Remisses - baseline.Remisses,
+	}
+}
+
+func inferDefaultSweepTier() string {
+	if GlobalConfig != nil {
+		b := strings.ToLower(strings.TrimSpace(GlobalConfig.GetStorageBackend()))
+		if b == "hybrid" || b == "disk" || b == "s3" {
+			return b
+		}
+		if GlobalConfig.GetS3MaxBytes() > 0 {
+			return "hybrid"
+		}
+	}
+	return "disk"
+}
+
+// SimulateCapacitySweep loads cache_events.jsonl once and replays LRU vs Scored across
+// a bounded set of L1 and/or S3 capacity points around the active configuration.
+func SimulateCapacitySweep(stateDir string, req SimulateSweepRequest) (SimulateSweepResponse, error) {
+	now := time.Now().UTC()
+	tier := strings.ToLower(strings.TrimSpace(req.Tier))
+	if tier != "hybrid" && tier != "disk" && tier != "s3" {
+		tier = inferDefaultSweepTier()
+	}
+
+	var events []CacheEvent
+	if stateDir != "" {
+		eventLogPath := filepath.Join(stateDir, "cache_events.jsonl")
+		if err := readCacheEventFile(eventLogPath+".1", &events); err != nil {
+			return SimulateSweepResponse{}, err
+		}
+		if err := readCacheEventFile(eventLogPath, &events); err != nil {
+			return SimulateSweepResponse{}, err
+		}
+	}
+
+	var spanHours float64
+	var minTS, maxTS int64
+	for i, ev := range events {
+		if ev.TS <= 0 {
+			continue
+		}
+		if i == 0 || minTS == 0 || ev.TS < minTS {
+			minTS = ev.TS
+		}
+		if ev.TS > maxTS {
+			maxTS = ev.TS
+		}
+	}
+	if minTS > 0 && maxTS > minTS {
+		spanHours = float64(maxTS-minTS) / 3600.0
+	}
+
+	var maxIdleSecs int64
+	if req.MaxIdleHours > 0 {
+		maxIdleSecs = int64(req.MaxIdleHours * 3600.0)
+	}
+
+	resp := SimulateSweepResponse{
+		SchemaVersion:  cacheSimulatorSchemaVersion,
+		GeneratedAt:    now.Format(time.RFC3339),
+		EventsScanned:  int64(len(events)),
+		TraceSpanHours: spanHours,
+		Tier:           tier,
+	}
+
+	switch tier {
+	case "hybrid":
+		curL1 := inferSimulationCapacity(events, "hybrid", req.L1BaseBytes)
+		curS3 := inferHybridS3Capacity(req.S3BaseBytes)
+		resp.CurrentL1Bytes = curL1
+		resp.CurrentS3Bytes = curS3
+
+		l1Caps := buildSweepCapacities(curL1, req.L1Capacities, []float64{0.5, 1.0, 2.0, 4.0})
+		for _, c := range l1Caps {
+			lruOut := runHybridSimulation(events, "lru", c, curS3, maxIdleSecs, nil, nil)
+			scOut := runHybridSimulation(events, "scored", c, curS3, maxIdleSecs, nil, req.Weights)
+			resp.L1Sweep = append(resp.L1Sweep, CapacitySweepPoint{
+				Label:           formatSweepCapLabel(c),
+				CapacityBytes:   c,
+				S3CapacityBytes: curS3,
+				IsCurrent:       c == curL1,
+				LRU:             lruOut,
+				Scored:          scOut,
+				Delta:           computeSimulateDelta(lruOut, scOut),
+			})
+		}
+
+		s3Caps := buildSweepCapacities(curS3, req.S3Capacities, []float64{0.75, 1.0, 1.5, 2.0})
+		for _, sc := range s3Caps {
+			lruOut := runHybridSimulation(events, "lru", curL1, sc, maxIdleSecs, nil, nil)
+			scOut := runHybridSimulation(events, "scored", curL1, sc, maxIdleSecs, nil, req.Weights)
+			resp.S3Sweep = append(resp.S3Sweep, CapacitySweepPoint{
+				Label:           formatSweepCapLabel(sc),
+				CapacityBytes:   curL1,
+				S3CapacityBytes: sc,
+				IsCurrent:       sc == curS3,
+				LRU:             lruOut,
+				Scored:          scOut,
+				Delta:           computeSimulateDelta(lruOut, scOut),
+			})
+		}
+
+	case "disk":
+		curL1 := inferSimulationCapacity(events, "disk", req.L1BaseBytes)
+		resp.CurrentL1Bytes = curL1
+		weights := DefaultScoringWeightsForContext(EvictCtxL1Evict)
+		if req.Weights != nil {
+			weights = *req.Weights
+		}
+		l1Caps := buildSweepCapacities(curL1, req.L1Capacities, []float64{0.5, 0.75, 1.0, 1.5, 2.0})
+		for _, c := range l1Caps {
+			lruOut := runPolicySimulation(events, "disk", "lru", c, maxIdleSecs, EvictCtxL1Evict, &weights)
+			scOut := runPolicySimulation(events, "disk", "scored", c, maxIdleSecs, EvictCtxL1Evict, &weights)
+			resp.L1Sweep = append(resp.L1Sweep, CapacitySweepPoint{
+				Label:         formatSweepCapLabel(c),
+				CapacityBytes: c,
+				IsCurrent:     c == curL1,
+				LRU:           lruOut,
+				Scored:        scOut,
+				Delta:         computeSimulateDelta(lruOut, scOut),
+			})
+		}
+
+	case "s3":
+		curS3 := inferSimulationCapacity(events, "s3", req.S3BaseBytes)
+		resp.CurrentS3Bytes = curS3
+		weights := DefaultScoringWeightsForContext(EvictCtxS3Evict)
+		if req.Weights != nil {
+			weights = *req.Weights
+		}
+		s3Caps := buildSweepCapacities(curS3, req.S3Capacities, []float64{0.5, 0.75, 1.0, 1.5, 2.0})
+		for _, sc := range s3Caps {
+			lruOut := runPolicySimulation(events, "s3", "lru", sc, maxIdleSecs, EvictCtxS3Evict, &weights)
+			scOut := runPolicySimulation(events, "s3", "scored", sc, maxIdleSecs, EvictCtxS3Evict, &weights)
+			resp.S3Sweep = append(resp.S3Sweep, CapacitySweepPoint{
+				Label:           formatSweepCapLabel(sc),
+				CapacityBytes:   sc,
+				S3CapacityBytes: sc,
+				IsCurrent:       sc == curS3,
+				LRU:             lruOut,
+				Scored:          scOut,
+				Delta:           computeSimulateDelta(lruOut, scOut),
+			})
+		}
+	}
+
+	switch {
+	case len(events) == 0:
+		resp.LowDataWarning = "No cache lifecycle events recorded yet in cache_events.jsonl; accumulate active playback history before sweeping."
+	case len(events) < 20:
+		resp.LowDataWarning = "Trace contains fewer than 20 events (" + strconv.Itoa(len(events)) + "); sweep projections have low statistical confidence."
+	case spanHours < 1.0:
+		resp.LowDataWarning = "Trace spans less than 1 hour; collect a longer workload window for reliable capacity projections."
 	}
 	return resp, nil
 }

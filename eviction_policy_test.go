@@ -781,3 +781,271 @@ func TestEvictionPolicy_ConfigDefaultsAndUnifiedV2Invariants(t *testing.T) {
 		}
 	})
 }
+
+func TestExplainCandidateScoreParityAndTags(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	wL1 := DefaultL1ScoringWeights()
+	wS3 := DefaultS3ScoringWeights()
+
+	cases := []struct {
+		name     string
+		ctx      EvictionContext
+		w        ScoringWeights
+		cand     EvictionCandidate
+		wantBand string
+		wantTag  string
+	}{
+		{
+			name: "band_1a_partial",
+			ctx:  EvictCtxL1Demote,
+			w:    wL1,
+			cand: EvictionCandidate{
+				Key: "a", Size: 2 << 30, OriginSource: "live", AccessCount: 1,
+				BytesServed: 1 << 30, MaxCompletionPct: 45, LastServedAt: now.Add(-15 * time.Minute).Unix(),
+			},
+			wantBand: "1A",
+			wantTag:  "Band 1A · Active",
+		},
+		{
+			name: "band_1b_prehydrate",
+			ctx:  EvictCtxL1Demote,
+			w:    wL1,
+			cand: EvictionCandidate{
+				Key: "b", Size: 2 << 30, OriginSource: "prehydrate", AccessCount: 0,
+				CreatedAt: now.Add(-20 * time.Minute).Unix(),
+			},
+			wantBand: "1B",
+			wantTag:  "Band 1B · Prehydrate",
+		},
+		{
+			name: "band_1c_hot_multiwatch",
+			ctx:  EvictCtxS3Evict,
+			w:    wS3,
+			cand: EvictionCandidate{
+				Key: "c", Size: 4 << 30, OriginSource: "live", AccessCount: 2, DistinctViewers: 2,
+				BytesServed: 8 << 30, MaxCompletionPct: 100, LastServedAt: now.Add(-30 * time.Minute).Unix(),
+			},
+			wantBand: "1C",
+			wantTag:  "Multi-Watch",
+		},
+		{
+			name: "cooling_abandoned",
+			ctx:  EvictCtxS3Evict,
+			w:    wS3,
+			cand: EvictionCandidate{
+				Key: "d", Size: 4 << 30, OriginSource: "live", AccessCount: 1,
+				BytesServed: 100 << 20, MaxCompletionPct: 3.0, LastServedAt: now.Add(-48 * time.Hour).Unix(),
+			},
+			wantBand: "cooling",
+			wantTag:  "Abandoned",
+		},
+		{
+			name: "cooling_ghost_reentry_and_trailing",
+			ctx:  EvictCtxS3Evict,
+			w:    wS3,
+			cand: EvictionCandidate{
+				Key: "e", Size: 3 << 30, OriginSource: "prehydrate", AccessCount: 1,
+				BytesServed: 3 << 30, MaxCompletionPct: 100, ReentryCount: 1, TrailingCursorAhead: true,
+				LastServedAt: now.Add(-12 * time.Hour).Unix(),
+			},
+			wantBand: "cooling",
+			wantTag:  "Ghost Re-entry",
+		},
+		{
+			name: "cooling_behind_frontier_on_s3",
+			ctx:  EvictCtxL1Demote,
+			w:    wL1,
+			cand: EvictionCandidate{
+				Key: "f", Size: 2 << 30, MediaType: "series", OriginSource: "live", AlreadyOnS3: true,
+				AccessCount: 1, BytesServed: 2 << 30, MaxCompletionPct: 100, BehindSeriesFrontier: true,
+				LastServedAt: now.Add(-6 * time.Hour).Unix(),
+			},
+			wantBand: "cooling",
+			wantTag:  "On S3",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			score, band, tags := ExplainCandidateScore(tc.ctx, tc.cand, tc.w, now)
+			legacy := ScoreCandidate(tc.ctx, tc.cand, tc.w, now)
+			if score != legacy {
+				t.Fatalf("score mismatch: explain=%v legacy=%v", score, legacy)
+			}
+			if band != tc.wantBand {
+				t.Fatalf("band=%q, want %q (tags=%v)", band, tc.wantBand, tags)
+			}
+			found := false
+			for _, tag := range tags {
+				if tag == tc.wantTag {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("expected tag %q in %v", tc.wantTag, tags)
+			}
+		})
+	}
+}
+
+func TestPreviewTieredQueuesAndLimits(t *testing.T) {
+	saveAndRestoreAnalyticsGlobals(t)
+	stateDir := t.TempDir()
+	GlobalConfig = &Config{StateDir: stateDir, StorageBackend: "hybrid", EvictionPolicy: "scored"}
+	now := time.Now().UTC()
+	idx := NewCacheIndex(stateDir)
+
+	// Add 8 L1 disk items and 8 L2 S3 items spanning hot bands and cooling pool.
+	for i := 0; i < 8; i++ {
+		diskKey := "disk_" + string(rune('a'+i)) + ".mkv"
+		comp := 100.0
+		acc := int64(1)
+		last := now.Add(-time.Duration(i+2) * time.Hour).Unix()
+		origin := "live"
+		if i == 0 {
+			comp = 40.0
+			last = now.Add(-10 * time.Minute).Unix()
+		} else if i == 1 {
+			acc = 0
+			origin = "prehydrate"
+			last = now.Add(-10 * time.Minute).Unix()
+		}
+		idx.mu.Lock()
+		idx.entries[diskKey] = &CacheIndexEntry{
+			Key:              diskKey,
+			Tier:             IndexTierDisk,
+			Size:             int64(i+1) << 30,
+			CreatedAt:        last,
+			LastAccessed:     last,
+			LastServedAt:     last,
+			AccessCount:      acc,
+			BytesServed:      acc * (int64(i+1) << 30),
+			MaxCompletionPct: comp,
+			OriginSource:     origin,
+			MediaType:        "series",
+			Title:            "Disk " + diskKey,
+		}
+		idx.mu.Unlock()
+
+		s3Key := "s3_" + string(rune('a'+i)) + ".mkv"
+		s3Last := now.Add(-time.Duration(i*12+24) * time.Hour).Unix()
+		s3Acc := int64(1 + (i % 3))
+		s3Served := s3Acc * (int64(i+2) << 30)
+		s3Comp := 100.0
+		if i == 7 {
+			s3Served = 50 << 20
+			s3Comp = 2.0
+		}
+		idx.mu.Lock()
+		idx.entries[s3Key] = &CacheIndexEntry{
+			Key:              s3Key,
+			Tier:             IndexTierS3,
+			Size:             int64(i+2) << 30,
+			CreatedAt:        s3Last,
+			LastAccessed:     s3Last,
+			LastServedAt:     s3Last,
+			AccessCount:      s3Acc,
+			BytesServed:      s3Served,
+			MaxCompletionPct: s3Comp,
+			OriginSource:     "live",
+			MediaType:        "movie",
+			Title:            "S3 " + s3Key,
+		}
+		idx.mu.Unlock()
+	}
+
+	tiered := PreviewTieredQueues(idx, 5, now)
+	if tiered == nil || tiered.Disk == nil || tiered.S3 == nil {
+		t.Fatalf("expected non-nil disk and s3 queues, got %+v", tiered)
+	}
+	if tiered.Disk.Context != string(EvictCtxL1Demote) || tiered.S3.Context != string(EvictCtxS3Evict) {
+		t.Fatalf("unexpected contexts: disk=%s s3=%s", tiered.Disk.Context, tiered.S3.Context)
+	}
+	if tiered.Disk.TotalPool != 8 || len(tiered.Disk.ScoredKeep) != 5 || len(tiered.Disk.MostProtected) != 5 {
+		t.Fatalf("unexpected disk queue sizing: total=%d evict=%d prot=%d", tiered.Disk.TotalPool, len(tiered.Disk.ScoredKeep), len(tiered.Disk.MostProtected))
+	}
+	if tiered.Disk.BandCounts.Band1A != 1 || tiered.Disk.BandCounts.Band1B != 1 || tiered.Disk.BandCounts.Cooling != 6 {
+		t.Fatalf("unexpected disk band counts: %+v", tiered.Disk.BandCounts)
+	}
+	if tiered.Disk.MostProtected[0].Score < tiered.Disk.MostProtected[len(tiered.Disk.MostProtected)-1].Score {
+		t.Fatalf("expected MostProtected sorted descending: %+v", tiered.Disk.MostProtected)
+	}
+	// Limit clamping: <5 clamps to 5, >200 clamps to 200.
+	if clampedLo := PreviewTieredQueues(idx, 1, now); clampedLo.Disk.Limit != 5 {
+		t.Fatalf("expected lower clamp 5, got %d", clampedLo.Disk.Limit)
+	}
+	if clampedHi := PreviewTieredQueues(idx, 999, now); clampedHi.S3.Limit != 200 {
+		t.Fatalf("expected upper clamp 200, got %d", clampedHi.S3.Limit)
+	}
+}
+
+func TestSimulateCapacitySweepAndHTTP(t *testing.T) {
+	saveAndRestoreAnalyticsGlobals(t)
+	stateDir := t.TempDir()
+	const gb = int64(1024 * 1024 * 1024)
+	GlobalConfig = &Config{
+		StateDir:       stateDir,
+		StorageBackend: "hybrid",
+		CacheMaxBytes:  4 * gb,
+		S3Config:       S3Config{MaxBytes: 12 * gb},
+	}
+
+	base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC).Unix()
+	events := []CacheEvent{
+		{Type: "commit", TS: base, Key: "m1.mkv", Tier: IndexTierDisk, Size: 3 * gb, Origin: "live", MediaType: "movie"},
+		{Type: "playback_end", TS: base + 1200, Key: "m1.mkv", Tier: IndexTierDisk, Reason: "miss", ServedBytes: 3 * gb, MaxCompletionPct: 100, Size: 3 * gb},
+		{Type: "commit", TS: base + 3600, Key: "m2.mkv", Tier: IndexTierDisk, Size: 3 * gb, Origin: "live", MediaType: "movie"},
+		{Type: "playback_end", TS: base + 4800, Key: "m2.mkv", Tier: IndexTierDisk, Reason: "miss", ServedBytes: 3 * gb, MaxCompletionPct: 100, Size: 3 * gb},
+		{Type: "playback_end", TS: base + 7200, Key: "m1.mkv", Tier: IndexTierS3, Reason: "hit", ServedBytes: 3 * gb, MaxCompletionPct: 100, Size: 3 * gb},
+	}
+	var buf bytes.Buffer
+	for _, ev := range events {
+		b, _ := json.Marshal(ev)
+		buf.Write(b)
+		buf.WriteByte('\n')
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "cache_events.jsonl"), buf.Bytes(), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// GET sweep
+	reqGet := httptest.NewRequest(http.MethodGet, "/api/cache/simulate/sweep?tier=hybrid", nil)
+	recGet := httptest.NewRecorder()
+	handleAPICacheSimulateSweep(recGet, reqGet)
+	if recGet.Code != http.StatusOK {
+		t.Fatalf("GET sweep status %d: %s", recGet.Code, recGet.Body.String())
+	}
+	var getResp SimulateSweepResponse
+	if err := json.Unmarshal(recGet.Body.Bytes(), &getResp); err != nil {
+		t.Fatal(err)
+	}
+	if getResp.Tier != "hybrid" || len(getResp.L1Sweep) != 4 || len(getResp.S3Sweep) != 4 {
+		t.Fatalf("unexpected hybrid sweep response: tier=%s l1=%d s3=%d", getResp.Tier, len(getResp.L1Sweep), len(getResp.S3Sweep))
+	}
+	curL1Found := false
+	for _, pt := range getResp.L1Sweep {
+		if pt.IsCurrent && pt.CapacityBytes == 4*gb {
+			curL1Found = true
+		}
+	}
+	if !curL1Found {
+		t.Fatalf("expected current L1 marker at 4 GB in %+v", getResp.L1Sweep)
+	}
+
+	// POST sweep with explicit capacities and partial weights
+	postBody := `{"tier":"s3","s3_base_bytes":6442450944,"weights":{"size_penalty_weight":3.5}}`
+	reqPost := httptest.NewRequest(http.MethodPost, "/api/cache/simulate/sweep", bytes.NewBufferString(postBody))
+	recPost := httptest.NewRecorder()
+	handleAPICacheSimulateSweep(recPost, reqPost)
+	if recPost.Code != http.StatusOK {
+		t.Fatalf("POST sweep status %d: %s", recPost.Code, recPost.Body.String())
+	}
+	var postResp SimulateSweepResponse
+	if err := json.Unmarshal(recPost.Body.Bytes(), &postResp); err != nil {
+		t.Fatal(err)
+	}
+	if postResp.Tier != "s3" || len(postResp.S3Sweep) != 5 || len(postResp.L1Sweep) != 0 {
+		t.Fatalf("unexpected s3 sweep response: %+v", postResp)
+	}
+}

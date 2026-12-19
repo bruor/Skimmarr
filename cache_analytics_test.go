@@ -368,8 +368,8 @@ func TestCacheAnalytics_HTTPEndpointsAndReset(t *testing.T) {
 	ca.RecordCommit("series_s3.mkv", FileMeta{TotalSize: 400 * 1024 * 1024}, IndexTierS3, "prehydrate", VODMetadata{Title: "Lost · S01E01", MediaType: "series", Year: 2004})
 	ca.RecordTransferDelta(1500, 4000, 1500)
 
-	// 1. tier=all
-	reqAll := httptest.NewRequest(http.MethodGet, "/api/cache/analytics?tier=all", nil)
+	// 1. tier=all with queue_limit
+	reqAll := httptest.NewRequest(http.MethodGet, "/api/cache/analytics?tier=all&queue_limit=25", nil)
 	recAll := httptest.NewRecorder()
 	handleAPICacheAnalytics(recAll, reqAll)
 	if recAll.Code != http.StatusOK {
@@ -381,6 +381,18 @@ func TestCacheAnalytics_HTTPEndpointsAndReset(t *testing.T) {
 	}
 	if respAll.LiveComposition.TotalItems != 2 || respAll.LiveComposition.MetadataCoverage.Resolved != 2 {
 		t.Fatalf("unexpected tier=all composition: %+v", respAll.LiveComposition)
+	}
+	if respAll.EvictionQueues == nil || respAll.EvictionQueues.Disk == nil || respAll.EvictionQueues.S3 == nil {
+		t.Fatalf("expected eviction_queues populated in analytics response, got %+v", respAll.EvictionQueues)
+	}
+	if respAll.EvictionQueues.Disk.Limit != 25 || respAll.EvictionQueues.S3.Limit != 25 {
+		t.Fatalf("expected queue_limit=25 applied, got disk=%d s3=%d", respAll.EvictionQueues.Disk.Limit, respAll.EvictionQueues.S3.Limit)
+	}
+	if respAll.RuntimeConfig == nil || respAll.RuntimeConfig.EvictionPolicy == "" {
+		t.Fatalf("expected runtime_config populated, got %+v", respAll.RuntimeConfig)
+	}
+	if respAll.EvictionPreview == nil {
+		t.Fatalf("expected backwards-compatible eviction_preview populated")
 	}
 
 	// 2. tier=disk filter

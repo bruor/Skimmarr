@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -254,31 +255,72 @@ type CacheEvent struct {
 
 // EvictionPreviewItem compares live LRU order against Scored order (populated in Stage 3).
 type EvictionPreviewItem struct {
-	Key              string  `json:"key"`
-	Title            string  `json:"title,omitempty"`
-	MediaType        string  `json:"media_type,omitempty"`
-	Tier             string  `json:"tier"`
-	Size             int64   `json:"size"`
-	AccessCount      int64   `json:"access_count"`
-	MaxCompletionPct float64 `json:"max_completion_pct"`
-	OriginSource     string  `json:"origin_source,omitempty"`
-	AgeHours         float64 `json:"age_hours"`
-	IdleHours        float64 `json:"idle_hours"`
-	Score            float64 `json:"score"`
-	LRURank          int     `json:"lru_rank"`
-	ScoredRank       int     `json:"scored_rank"`
+	Key              string   `json:"key"`
+	Title            string   `json:"title,omitempty"`
+	MediaType        string   `json:"media_type,omitempty"`
+	Tier             string   `json:"tier"`
+	Size             int64    `json:"size"`
+	AccessCount      int64    `json:"access_count"`
+	DistinctViewers  int      `json:"distinct_viewers,omitempty"`
+	PlayEquivalents  float64  `json:"play_equivalents,omitempty"`
+	SpacedHits       int      `json:"spaced_hits,omitempty"`
+	ReentryCount     int      `json:"reentry_count,omitempty"`
+	MaxCompletionPct float64  `json:"max_completion_pct"`
+	OriginSource     string   `json:"origin_source,omitempty"`
+	AgeHours         float64  `json:"age_hours"`
+	IdleHours        float64  `json:"idle_hours"`
+	Score            float64  `json:"score"`
+	Band             string   `json:"band,omitempty"`
+	ReasonTags       []string `json:"reason_tags,omitempty"`
+	LRURank          int      `json:"lru_rank"`
+	ScoredRank       int      `json:"scored_rank"`
+}
+
+// EvictionBandCounts summarizes how many items in a tier pool sit in each Unified v2 zone/band.
+type EvictionBandCounts struct {
+	Band1A  int `json:"band_1a"`
+	Band1B  int `json:"band_1b"`
+	Band1C  int `json:"band_1c"`
+	Cooling int `json:"cooling"`
 }
 
 // EvictionPreviewBlock holds side-by-side upcoming eviction queues (populated in Stage 3).
 type EvictionPreviewBlock struct {
-	LivePolicy string                `json:"live_policy"`
-	Context    string                `json:"context"`
-	TotalPool  int                   `json:"total_pool"`
-	LRUQueue   []EvictionPreviewItem `json:"lru_queue"`
-	ScoredKeep []EvictionPreviewItem `json:"scored_evict_first"`
+	LivePolicy    string                `json:"live_policy"`
+	Context       string                `json:"context"`
+	TotalPool     int                   `json:"total_pool"`
+	Limit         int                   `json:"limit,omitempty"`
+	BandCounts    EvictionBandCounts    `json:"band_counts,omitempty"`
+	LRUQueue      []EvictionPreviewItem `json:"lru_queue"`
+	ScoredKeep    []EvictionPreviewItem `json:"scored_evict_first"`
+	MostProtected []EvictionPreviewItem `json:"most_protected,omitempty"`
 }
 
-var buildEvictionPreviewHook func(idx *CacheIndex, tierFilter string) *EvictionPreviewBlock
+// TieredEvictionQueues exposes separate L1 Disk and L2 S3 queues using each tier's real context.
+type TieredEvictionQueues struct {
+	LivePolicy string                `json:"live_policy"`
+	Disk       *EvictionPreviewBlock `json:"disk,omitempty"`
+	S3         *EvictionPreviewBlock `json:"s3,omitempty"`
+}
+
+// AnalyticsRuntimeInfo exposes active policy/capacity settings for the Efficiency & Lifecycle UI.
+type AnalyticsRuntimeInfo struct {
+	EffectiveBackend     string         `json:"effective_backend"`
+	EvictionPolicy       string         `json:"eviction_policy"`
+	L1ConfiguredCapBytes int64          `json:"l1_configured_cap_bytes"`
+	L1DemoteThresholdPct int            `json:"l1_demote_threshold_pct"`
+	S3ConfiguredCapBytes int64          `json:"s3_configured_cap_bytes"`
+	MaxIdleAgeSeconds    int64          `json:"max_idle_age_seconds"`
+	EagerS3Backup        bool           `json:"eager_s3_backup"`
+	L1Weights            ScoringWeights `json:"l1_weights"`
+	S3Weights            ScoringWeights `json:"s3_weights"`
+}
+
+var (
+	buildEvictionPreviewHook func(idx *CacheIndex, tierFilter string, limit int) *EvictionPreviewBlock
+	buildTieredQueuesHook    func(idx *CacheIndex, limit int) *TieredEvictionQueues
+	buildRuntimeInfoHook     func() *AnalyticsRuntimeInfo
+)
 
 // TopHitItem represents a high-value item currently in the cache index.
 type TopHitItem struct {
@@ -291,6 +333,7 @@ type TopHitItem struct {
 	Quality          string  `json:"quality,omitempty"`
 	AccessCount      int64   `json:"access_count"`
 	DistinctViewers  int     `json:"distinct_viewers"`
+	PlayEquivalents  float64 `json:"play_equivalents,omitempty"`
 	MaxCompletionPct float64 `json:"max_completion_pct"`
 	BytesServedTotal int64   `json:"bytes_served_total"`
 	OriginSource     string  `json:"origin_source,omitempty"`
@@ -397,6 +440,8 @@ type CacheAnalyticsResponse struct {
 	RecentEvictions []AnalyticsEvictionRecord `json:"recent_evictions"`
 	RecentRemisses  []AnalyticsRemissRecord   `json:"recent_remisses"`
 	EvictionPreview *EvictionPreviewBlock     `json:"eviction_preview,omitempty"`
+	EvictionQueues  *TieredEvictionQueues     `json:"eviction_queues,omitempty"`
+	RuntimeConfig   *AnalyticsRuntimeInfo     `json:"runtime_config,omitempty"`
 	EventLog        EventLogSnapshot          `json:"event_log"`
 }
 
@@ -1797,6 +1842,10 @@ func buildLiveComposition(idx *CacheIndex, tierFilter string, now time.Time) Liv
 		if displayTitle == "" {
 			displayTitle = e.Key
 		}
+		var playEq float64
+		if e.Size > 0 && e.BytesServed > 0 {
+			playEq = math.Round((float64(e.BytesServed)/float64(e.Size))*100) / 100
+		}
 		topPool = append(topPool, TopHitItem{
 			Key:              e.Key,
 			Title:            displayTitle,
@@ -1807,6 +1856,7 @@ func buildLiveComposition(idx *CacheIndex, tierFilter string, now time.Time) Liv
 			Quality:          e.Quality,
 			AccessCount:      e.AccessCount,
 			DistinctViewers:  len(e.DistinctViewers),
+			PlayEquivalents:  playEq,
 			MaxCompletionPct: e.MaxCompletionPct,
 			BytesServedTotal: e.BytesServed,
 			OriginSource:     origin,
@@ -1855,15 +1905,34 @@ func buildLiveComposition(idx *CacheIndex, tierFilter string, now time.Time) Liv
 		}
 		return topPool[i].Key < topPool[j].Key
 	})
-	if len(topPool) > 10 {
-		topPool = topPool[:10]
+	if len(topPool) > 50 {
+		topPool = topPool[:50]
 	}
 	comp.TopHitItems = topPool
 	return comp
 }
 
+func clampAnalyticsQueueLimit(limit int) int {
+	if limit <= 0 {
+		return 50
+	}
+	if limit < 5 {
+		return 5
+	}
+	if limit > 200 {
+		return 200
+	}
+	return limit
+}
+
 // BuildAnalyticsResponse builds the full structured analytics response for /api/cache/analytics.
 func (ca *CacheAnalytics) BuildAnalyticsResponse(idx *CacheIndex, tierFilter string) CacheAnalyticsResponse {
+	return ca.BuildAnalyticsResponseWithLimit(idx, tierFilter, 50)
+}
+
+// BuildAnalyticsResponseWithLimit builds /api/cache/analytics with a configurable per-tier queue limit (default 50, clamped 5..200).
+func (ca *CacheAnalytics) BuildAnalyticsResponseWithLimit(idx *CacheIndex, tierFilter string, queueLimit int) CacheAnalyticsResponse {
+	queueLimit = clampAnalyticsQueueLimit(queueLimit)
 	now := time.Now().UTC()
 	if ca != nil {
 		now = ca.nowFn().UTC()
@@ -1999,7 +2068,13 @@ func (ca *CacheAnalytics) BuildAnalyticsResponse(idx *CacheIndex, tierFilter str
 	ca.mu.Unlock()
 
 	if buildEvictionPreviewHook != nil {
-		resp.EvictionPreview = buildEvictionPreviewHook(idx, tier)
+		resp.EvictionPreview = buildEvictionPreviewHook(idx, tier, queueLimit)
+	}
+	if buildTieredQueuesHook != nil {
+		resp.EvictionQueues = buildTieredQueuesHook(idx, queueLimit)
+	}
+	if buildRuntimeInfoHook != nil {
+		resp.RuntimeConfig = buildRuntimeInfoHook()
 	}
 
 	resp.EventLog = ca.snapshotEventLog()
