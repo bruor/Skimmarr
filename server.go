@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -143,6 +144,52 @@ func newServerMux() *http.ServeMux {
 	return mux
 }
 
+func normalizeHTTPETag(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, `"`) || strings.HasPrefix(trimmed, `W/"`) {
+		return trimmed
+	}
+	return `"` + trimmed + `"`
+}
+
+func resolveServeContentValidators(meta *FileMeta, localFilePath string) (etag string, modTime time.Time) {
+	if meta != nil {
+		etag = normalizeHTTPETag(meta.ETag)
+		if lm := strings.TrimSpace(meta.LastModified); lm != "" {
+			if parsed, err := http.ParseTime(lm); err == nil {
+				modTime = parsed.UTC()
+			}
+		}
+		if modTime.IsZero() && meta.LastValidated > 0 {
+			modTime = time.Unix(meta.LastValidated, 0).UTC()
+		}
+	}
+	if modTime.IsZero() && localFilePath != "" {
+		if fi, err := os.Stat(localFilePath); err == nil {
+			modTime = fi.ModTime().UTC()
+		}
+	}
+	return etag, modTime
+}
+
+// serveMediaContent delegates byte-range and If-Range handling to http.ServeContent
+// while suppressing 304 Not Modified responses on media streams so deterministic
+// ETag/Last-Modified validators enable 206 If-Range seeks without stalling clients
+// that reconnect with stale If-None-Match or If-Modified-Since headers.
+func serveMediaContent(w http.ResponseWriter, r *http.Request, name string, modTime time.Time, content io.ReadSeeker) {
+	serveReq := r
+	if r.Header.Get("If-None-Match") != "" || r.Header.Get("If-Modified-Since") != "" {
+		cloned := r.Clone(r.Context())
+		cloned.Header.Del("If-None-Match")
+		cloned.Header.Del("If-Modified-Since")
+		serveReq = cloned
+	}
+	http.ServeContent(w, serveReq, name, modTime, content)
+}
+
 func StartServer() {
 	if err := StartServerWithContext(context.Background(), defaultHTTPShutdownTimeout); err != nil {
 		log.Fatalf("[Server] Failed to start server: %v", err)
@@ -175,6 +222,8 @@ func ServeWithContext(ctx context.Context, ln net.Listener, handler http.Handler
 		},
 	}
 
+	srv.RegisterOnShutdown(cancelReqs)
+
 	serveErrCh := make(chan error, 1)
 	go func() {
 		err := srv.Serve(ln)
@@ -189,7 +238,6 @@ func ServeWithContext(ctx context.Context, ln net.Listener, handler http.Handler
 		return err
 	case <-ctx.Done():
 		log.Printf("[Server] Shutdown signal received; draining HTTP server (timeout=%s)...", shutdownTimeout)
-		cancelReqs()
 		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancelShutdown()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
@@ -589,18 +637,49 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("X-Cache", "HIT")
 				w.Header().Set("Accept-Ranges", "bytes")
 
-				if cacheMeta != nil && cacheMeta.ContentType != "" {
-					w.Header().Set("Content-Type", cacheMeta.ContentType)
-				} else if hitTier != TierS3 && cacheSource != string(TierS3) && cacheFilePath != "" && (GlobalConfig == nil || GlobalConfig.UsesCacheDir()) {
-					metaPath := cacheFilePath + ".json"
-					if metaBytes, err := os.ReadFile(metaPath); err == nil {
-						var meta FileMeta
-						if json.Unmarshal(metaBytes, &meta) == nil && meta.ContentType != "" {
-							w.Header().Set("Content-Type", meta.ContentType)
+				var effectiveMeta *FileMeta
+				if cacheMeta != nil {
+					copied := *cacheMeta
+					effectiveMeta = &copied
+				}
+				if hitTier != TierS3 && cacheSource != string(TierS3) && cacheFilePath != "" && (GlobalConfig == nil || GlobalConfig.UsesCacheDir()) {
+					if effectiveMeta == nil || effectiveMeta.ContentType == "" || effectiveMeta.ETag == "" || (effectiveMeta.LastModified == "" && effectiveMeta.LastValidated <= 0) {
+						metaPath := cacheFilePath + ".json"
+						if metaBytes, err := os.ReadFile(metaPath); err == nil {
+							var meta FileMeta
+							if json.Unmarshal(metaBytes, &meta) == nil {
+								if effectiveMeta == nil {
+									effectiveMeta = &meta
+								} else {
+									if effectiveMeta.ContentType == "" {
+										effectiveMeta.ContentType = meta.ContentType
+									}
+									if effectiveMeta.ETag == "" {
+										effectiveMeta.ETag = meta.ETag
+									}
+									if effectiveMeta.LastModified == "" {
+										effectiveMeta.LastModified = meta.LastModified
+									}
+									if effectiveMeta.LastValidated <= 0 {
+										effectiveMeta.LastValidated = meta.LastValidated
+									}
+								}
+							}
 						}
 					}
 				}
-				http.ServeContent(w, r, cacheFileName, time.Now(), tracker)
+				if effectiveMeta != nil && effectiveMeta.ContentType != "" {
+					w.Header().Set("Content-Type", effectiveMeta.ContentType)
+				}
+				localPathForStat := ""
+				if hitTier != TierS3 && cacheSource != string(TierS3) {
+					localPathForStat = cacheFilePath
+				}
+				etag, modTime := resolveServeContentValidators(effectiveMeta, localPathForStat)
+				if etag != "" {
+					w.Header().Set("ETag", etag)
+				}
+				serveMediaContent(w, r, cacheFileName, modTime, tracker)
 				return
 			}
 		}
@@ -779,8 +858,8 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 			if state.TotalSize > 0 {
 				w.Header().Set("Content-Length", strconv.FormatInt(state.TotalSize, 10))
 			}
-			if state.ETag != "" {
-				w.Header().Set("ETag", state.ETag)
+			if etag := normalizeHTTPETag(state.ETag); etag != "" {
+				w.Header().Set("ETag", etag)
 			}
 			if state.LastModified != "" {
 				w.Header().Set("Last-Modified", state.LastModified)
@@ -822,11 +901,18 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Cache", "MISS")
 	w.Header().Set("Accept-Ranges", "bytes")
 	state.Lock.Lock()
-	if state.ContentType != "" {
-		w.Header().Set("Content-Type", state.ContentType)
-	}
+	contentType := state.ContentType
+	rawETag := state.ETag
+	rawLastMod := state.LastModified
 	state.Lock.Unlock()
-	http.ServeContent(w, r, cacheFileName, time.Now(), reader)
+	if contentType != "" {
+		w.Header().Set("Content-Type", contentType)
+	}
+	etag, modTime := resolveServeContentValidators(&FileMeta{ETag: rawETag, LastModified: rawLastMod}, "")
+	if etag != "" {
+		w.Header().Set("ETag", etag)
+	}
+	serveMediaContent(w, r, cacheFileName, modTime, reader)
 }
 
 func handleDebugState(w http.ResponseWriter, r *http.Request) {

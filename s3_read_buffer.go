@@ -1336,7 +1336,7 @@ func (m *s3ReadBufferManager) Acquire(
 		}
 	}
 	isProbe := info.IsProbe || (info.HasBoundedRange && (limitEnd <= startOffset || (limitEnd-startOffset) <= s3ProbeMaxBytes))
-	disabled := m == nil || m.maxTotalBytes <= 0
+	disabled := m == nil || m.bufSize <= 0
 
 	if isProbe || disabled {
 		var bufCap, ahead int64

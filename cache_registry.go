@@ -1289,6 +1289,7 @@ type CacheRegistry struct {
 	Evicting         bool
 	pendingEvict     bool
 	lastProbeTime    int64
+	cfg              *Config
 	stopCh           chan struct{}
 	stopOnce         sync.Once
 	wg               sync.WaitGroup
@@ -1394,6 +1395,7 @@ func InitRegistry() {
 		Sessions:     make(map[string]*ClientSession),
 		FailedProbes: make(map[string]failedProbeEntry),
 		probeLRU:     make([]string, 0, 128),
+		cfg:          cfg,
 		stopCh:       make(chan struct{}),
 	}
 
@@ -2059,21 +2061,28 @@ func recordPlaybackEndEvent(pe *playbackEndEvent) {
 	}
 }
 
-func effectiveSessionIdleTTL() time.Duration {
+func effectiveSessionIdleTTLFor(cfg *Config) time.Duration {
 	sessionIdleTTL := 120 * time.Second
-	if GlobalConfig != nil {
-		if g := GlobalConfig.GetLiveSessionGrace(); g > 0 {
+	if cfg == nil {
+		cfg = GlobalConfig
+	}
+	if cfg != nil {
+		if g := cfg.GetLiveSessionGrace(); g > 0 {
 			sessionIdleTTL = g
 		}
 	}
 	return sessionIdleTTL
 }
 
+func effectiveSessionIdleTTL() time.Duration {
+	return effectiveSessionIdleTTLFor(GlobalConfig)
+}
+
 func (r *CacheRegistry) sweepExpiredSessionsLocked(now time.Time) []expiredSessionRecord {
 	if r == nil || r.Sessions == nil {
 		return nil
 	}
-	sessionIdleTTL := effectiveSessionIdleTTL()
+	sessionIdleTTL := effectiveSessionIdleTTLFor(r.cfg)
 	var expired []expiredSessionRecord
 	for id, session := range r.Sessions {
 		if len(session.Conns) != 0 {
@@ -2926,7 +2935,7 @@ func (r *CacheRegistry) LoadExistingCache() {
 				if base == "s3_index.json" || base == "cache_index.json" {
 					return nil
 				}
-				if strings.HasPrefix(base, "s3_index.json.tmp.") || strings.HasPrefix(base, "cache_index.json.tmp.") {
+				if strings.Contains(base, ".json.tmp.") {
 					_ = os.Remove(path)
 					return nil
 				}

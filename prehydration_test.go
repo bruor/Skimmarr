@@ -3073,3 +3073,63 @@ func TestCacheMissProbeDoesNotClearPredecessorOrPruneQueue(t *testing.T) {
 		t.Fatalf("Expected confirmed playback on ep7 to clear predecessor ep6 NextURLs, got %d entries", chainLenPlay)
 	}
 }
+
+func TestAutoDiscoverDispatcharrURLRequiresProxyVodPath(t *testing.T) {
+	origConfig := GlobalConfig
+	origCacheIndex := GlobalCacheIndex
+	origS3Index := GlobalS3Index
+	defer func() {
+		GlobalConfig = origConfig
+		GlobalCacheIndex = origCacheIndex
+		GlobalS3Index = origS3Index
+	}()
+
+	GlobalConfig = &Config{}
+	GlobalCacheIndex = nil
+	GlobalS3Index = nil
+
+	pm := &PrehydrationManager{
+		activePrehydrations: make(map[string]bool),
+		stopCh:              make(chan struct{}),
+	}
+
+	ignored := []string{
+		"http://iptv.example:8080/movie/u/p/1.mkv",
+		"https://cdn.example/series/2.mp4",
+		"http://dispatcharr:9191/proxy/live/1",
+		"/proxy/vod/movie/no-host",
+	}
+	for _, raw := range ignored {
+		pm.AutoDiscoverDispatcharrURL(raw)
+		if got := pm.getEffectiveDispatcharrURL(); got != "" {
+			t.Fatalf("expected %q to be ignored by AutoDiscoverDispatcharrURL, got %q", raw, got)
+		}
+	}
+
+	// Explicit DISPATCHARR_URL must skip auto-discovery.
+	GlobalConfig = &Config{DispatcharrURL: "http://explicit.local:9191/"}
+	pm.AutoDiscoverDispatcharrURL("http://dispatcharr:9191/proxy/vod/movie/123")
+	pm.mu.RLock()
+	discoveredWhileExplicit := pm.discoveredDispatcharrURL
+	pm.mu.RUnlock()
+	if discoveredWhileExplicit != "" {
+		t.Fatalf("expected auto-discovery to be skipped when explicit DispatcharrURL is set, got %q", discoveredWhileExplicit)
+	}
+
+	// Standard Dispatcharr /proxy/vod/ URL.
+	GlobalConfig = &Config{}
+	pm.AutoDiscoverDispatcharrURL("http://dispatcharr:9191/proxy/vod/movie/123")
+	if got := pm.getEffectiveDispatcharrURL(); got != "http://dispatcharr:9191" {
+		t.Fatalf("expected http://dispatcharr:9191, got %q", got)
+	}
+
+	// Reverse-proxied subpath Dispatcharr URL.
+	pmSub := &PrehydrationManager{
+		activePrehydrations: make(map[string]bool),
+		stopCh:              make(chan struct{}),
+	}
+	pmSub.AutoDiscoverDispatcharrURL("https://tv.example.com/dispatcharr/proxy/vod/series/456")
+	if got := pmSub.getEffectiveDispatcharrURL(); got != "https://tv.example.com/dispatcharr" {
+		t.Fatalf("expected https://tv.example.com/dispatcharr, got %q", got)
+	}
+}

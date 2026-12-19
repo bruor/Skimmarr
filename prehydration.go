@@ -160,10 +160,15 @@ func (pm *PrehydrationManager) AutoDiscoverDispatcharrURL(targetURL string) {
 		return
 	}
 	u, err := url.Parse(targetURL)
-	if err != nil {
+	if err != nil || u.Scheme == "" || u.Host == "" {
 		return
 	}
-	baseURL := fmt.Sprintf("%s://%s", u.Scheme, u.Host)
+	idx := strings.Index(u.Path, "/proxy/vod/")
+	if idx == -1 {
+		return
+	}
+	basePath := strings.TrimRight(u.Path[:idx], "/")
+	baseURL := fmt.Sprintf("%s://%s%s", u.Scheme, u.Host, basePath)
 	pm.mu.Lock()
 	newlyDiscovered := pm.discoveredDispatcharrURL == ""
 	if newlyDiscovered {

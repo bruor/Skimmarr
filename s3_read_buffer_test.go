@@ -621,46 +621,62 @@ func TestS3SlidingBufferProbeGatingScrubbingJumpEvictionAndDisabled(t *testing.T
 		assertNoPrefetchGoroutinesLeaked(t)
 	})
 
-	t.Run("DisabledKillSwitch", func(t *testing.T) {
+	t.Run("UncappedGlobalMaxBytesKeepsSlidingBufferActive", func(t *testing.T) {
 		totalSize := int64(4 * 1024 * 1024)
 		payload := makeDeterministicPayload(int(totalSize))
 		_, backend := newTestS3BackendWithMock(t, func(cfg *S3Config) {
 			cfg.ReadBufferMaxBytes = 0
 			cfg.ReadBufferMaxBytesSet = true
 		})
-		putMockObjectFromBytes(t, backend, "disabled.mkv", payload)
+		putMockObjectFromBytes(t, backend, "uncapped.mkv", payload)
 
-		_, _, _, maxCap := effectiveS3ReadBufferConfig(S3Config{
+		bufSize, _, _, maxCap := effectiveS3ReadBufferConfig(S3Config{
 			ReadBufferMaxBytes:    0,
 			ReadBufferMaxBytesSet: true,
 		})
 		if maxCap != 0 {
-			t.Fatalf("Expected effective maxTotalBytes == 0 when disabled, got %d", maxCap)
+			t.Fatalf("Expected effective maxTotalBytes == 0 when uncapped, got %d", maxCap)
+		}
+		if bufSize <= 0 {
+			t.Fatalf("Expected sliding buffer size > 0 when only maxTotalBytes is 0, got %d", bufSize)
 		}
 
 		ctx := WithS3ReadClientInfo(context.Background(), S3ReadClientInfo{
 			ClientIP:  "10.0.0.5",
 			UserAgent: "VLC/3.0",
 		})
-		r, err := backend.OpenWithMeta(ctx, "disabled.mkv", &FileMeta{TotalSize: totalSize}, TierS3)
+		r, err := backend.OpenWithMeta(ctx, "uncapped.mkv", &FileMeta{TotalSize: totalSize}, TierS3)
 		if err != nil {
 			t.Fatalf("OpenWithMeta failed: %v", err)
 		}
 		sr := r.(*s3ReadSeeker)
-		if !sr.buf.ephemeral {
-			t.Fatalf("Expected ephemeral buffer when S3_READ_BUFFER_MAX_BYTES=0")
+		if sr.buf.ephemeral {
+			t.Fatalf("Expected active (non-ephemeral) sliding buffer when S3_READ_BUFFER_MAX_BYTES=0")
 		}
 		got, err := io.ReadAll(r)
-		_ = r.Close()
 		if err != nil || !bytes.Equal(got, payload) {
-			t.Fatalf("ReadAll with buffer cap disabled failed: len=%d err=%v", len(got), err)
+			_ = r.Close()
+			t.Fatalf("ReadAll with global RAM cap disabled failed: len=%d err=%v", len(got), err)
 		}
+		backend.readBuffers.EnforceGlobalCap()
 		backend.readBuffers.mu.Lock()
 		bucketCount := len(backend.readBuffers.buckets)
 		backend.readBuffers.mu.Unlock()
-		if bucketCount != 0 {
-			t.Fatalf("Expected 0 registered buckets when disabled, got %d", bucketCount)
+		if bucketCount != 1 {
+			_ = r.Close()
+			t.Fatalf("Expected 1 registered bucket when global RAM cap is 0, got %d", bucketCount)
 		}
+		_ = r.Close()
+
+		zeroSizeMgr := &s3ReadBufferManager{bufSize: 0}
+		ephemeralBuf := zeroSizeMgr.Acquire(context.Background(), "zero-buf.mkv", totalSize, 1024*1024, S3ReadClientInfo{
+			ClientIP:  "10.0.0.5",
+			UserAgent: "VLC/3.0",
+		}, nil)
+		if !ephemeralBuf.ephemeral {
+			t.Fatalf("Expected ephemeral fallback when bufSize <= 0")
+		}
+		zeroSizeMgr.Release(ephemeralBuf)
 		assertNoPrefetchGoroutinesLeaked(t)
 	})
 }

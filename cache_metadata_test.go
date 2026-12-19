@@ -577,3 +577,63 @@ func TestExtractParenthesizedYearAndBackfillOnLoad(t *testing.T) {
 		t.Fatalf("expected BackfillMetadata to backfill ReleaseYear=2024, got %+v", jep)
 	}
 }
+
+func TestLoadExistingCacheCleansStaleJSONTmpFilesWithoutCountingThem(t *testing.T) {
+	origConfig := GlobalConfig
+	defer func() { GlobalConfig = origConfig }()
+
+	cacheDir := t.TempDir()
+	tmpDir := t.TempDir()
+	stateDir := t.TempDir()
+	GlobalConfig = &Config{
+		StorageBackend: "disk",
+		CacheDir:       cacheDir,
+		TmpDir:         tmpDir,
+		StateDir:       stateDir,
+	}
+
+	validMedia := filepath.Join(cacheDir, "movie1.mkv")
+	validMeta := filepath.Join(cacheDir, "movie1.mkv.json")
+	if err := os.WriteFile(validMedia, make([]byte, 1000), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(validMeta, []byte(`{"completed":true}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	staleTmpNames := []string{
+		"abc123.mkv.json.tmp.12345",
+		"orphan.mkv.json.tmp.99999",
+		"s3_index.json.tmp.42",
+		"cache_index.json.tmp.42",
+	}
+	for _, name := range staleTmpNames {
+		if err := os.WriteFile(filepath.Join(cacheDir, name), []byte("partial"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	reg := &CacheRegistry{
+		Files:        make(map[string]*FileCacheState),
+		Connections:  make(map[string]*ClientConnection),
+		Sessions:     make(map[string]*ClientSession),
+		FailedProbes: make(map[string]failedProbeEntry),
+		stopCh:       make(chan struct{}),
+	}
+	reg.LoadExistingCache()
+
+	for _, name := range staleTmpNames {
+		if _, err := os.Stat(filepath.Join(cacheDir, name)); !os.IsNotExist(err) {
+			t.Fatalf("expected stale tmp file %s to be deleted, stat err=%v", name, err)
+		}
+	}
+	if _, err := os.Stat(validMedia); err != nil {
+		t.Fatalf("expected valid media file to remain: %v", err)
+	}
+	if _, err := os.Stat(validMeta); err != nil {
+		t.Fatalf("expected valid metadata file to remain: %v", err)
+	}
+	if got := reg.GetTotalSize(); got != 1000 {
+		t.Fatalf("expected total cache size 1000 bytes, got %d", got)
+	}
+}

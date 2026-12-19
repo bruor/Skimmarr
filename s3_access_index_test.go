@@ -399,6 +399,9 @@ func TestS3PrehydrationChainsBeforeRecomposeCompletes(t *testing.T) {
 			GlobalS3Index.Stop()
 		}
 		GlobalS3Index = oldS3Index
+		if GlobalRegistry != nil && GlobalRegistry != oldRegistry {
+			GlobalRegistry.Stop()
+		}
 		GlobalConfig = oldConfig
 		GlobalStorage = oldStorage
 		GlobalRegistry = oldRegistry

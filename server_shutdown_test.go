@@ -56,17 +56,23 @@ func TestServeWithContextGracefulShutdownDrainsSSEAndInFlightRequests(t *testing
 		serveDone <- ServeWithContext(ctx, ln, newServerMux(), 3*time.Second)
 	}()
 
-	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Get(baseURL + "/api/version")
+	apiClient := &http.Client{
+		Timeout:   3 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+	resp, err := apiClient.Get(baseURL + "/api/version")
 	if err != nil {
 		t.Fatalf("GET /api/version failed: %v", err)
 	}
+	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 OK from /api/version, got %d", resp.StatusCode)
 	}
 
-	sseClient := &http.Client{Timeout: 0}
+	sseTransport := &http.Transport{}
+	defer sseTransport.CloseIdleConnections()
+	sseClient := &http.Client{Timeout: 0, Transport: sseTransport}
 	sseResp, err := sseClient.Get(baseURL + "/dashboard/sse")
 	if err != nil {
 		t.Fatalf("GET /dashboard/sse failed: %v", err)
@@ -117,7 +123,7 @@ func TestServeWithContextGracefulShutdownDrainsSSEAndInFlightRequests(t *testing
 
 	_ = sseResp.Body.Close()
 
-	if postResp, err := client.Get(baseURL + "/api/version"); err == nil {
+	if postResp, err := apiClient.Get(baseURL + "/api/version"); err == nil {
 		_ = postResp.Body.Close()
 		t.Fatal("expected connection error after shutdown, but /api/version succeeded")
 	}
