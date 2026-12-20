@@ -307,13 +307,13 @@ type TieredEvictionQueues struct {
 type AnalyticsRuntimeInfo struct {
 	EffectiveBackend     string         `json:"effective_backend"`
 	EvictionPolicy       string         `json:"eviction_policy"`
-	L1ConfiguredCapBytes int64          `json:"l1_configured_cap_bytes"`
-	L1DemoteThresholdPct int            `json:"l1_demote_threshold_pct"`
-	S3ConfiguredCapBytes int64          `json:"s3_configured_cap_bytes"`
-	MaxIdleAgeSeconds    int64          `json:"max_idle_age_seconds"`
-	EagerS3Backup        bool           `json:"eager_s3_backup"`
-	L1Weights            ScoringWeights `json:"l1_weights"`
-	S3Weights            ScoringWeights `json:"s3_weights"`
+	L1ConfiguredCapBytes    int64          `json:"l1_configured_cap_bytes"`
+	L1BackedBytes           int64          `json:"l1_backed_bytes"`
+	HybridLifecyclePrestage bool           `json:"hybrid_lifecycle_prestage"`
+	S3ConfiguredCapBytes    int64          `json:"s3_configured_cap_bytes"`
+	MaxIdleAgeSeconds       int64          `json:"max_idle_age_seconds"`
+	L1Weights               ScoringWeights `json:"l1_weights"`
+	S3Weights               ScoringWeights `json:"s3_weights"`
 }
 
 // TopHitItem represents a high-value item currently in the cache index.

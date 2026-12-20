@@ -731,12 +731,12 @@ func TestEvictionPolicy_ConfigDefaultsAndUnifiedV2Invariants(t *testing.T) {
 		t0 := now.Add(-48 * time.Hour).Unix()
 
 		events := []CacheEvent{
-			{TS: t0, Type: "commit", Key: "ep1.mkv", Tier: IndexTierDisk, Size: 2 * gb, Origin: "prehydrate", MediaType: "unknown"},
+			{TS: t0, Type: "commit", Key: "ep1.mkv", Tier: IndexTierDisk, Size: 1 * gb, Origin: "prehydrate", MediaType: "unknown"},
 			{TS: t0 + 1800, Type: "commit", Key: "dud.mkv", Tier: IndexTierDisk, Size: 2 * gb, Origin: "live", MediaType: "unknown"},
 			{TS: t0 + 1900, Type: "playback_end", Key: "dud.mkv", Tier: IndexTierDisk, Reason: "miss", Size: 2 * gb, ServedBytes: 100 * 1024 * 1024, MediaType: "movie", Year: 2010, MaxCompletionPct: 4},
-			{TS: t0 + 18000, Type: "commit", Key: "filler.mkv", Tier: IndexTierDisk, Size: 1 * gb, Origin: "live", MediaType: "movie"},
-			{TS: t0 + 18060, Type: "playback_end", Key: "filler.mkv", Tier: IndexTierDisk, Reason: "miss", Size: 1 * gb, ServedBytes: 1 * gb, MaxCompletionPct: 100},
-			{TS: t0 + 19000, Type: "playback_end", Key: "ep1.mkv", Tier: IndexTierS3, Reason: "hit", Size: 2 * gb, ServedBytes: 2 * gb, MediaType: "series", SeasonNumber: 1, EpisodeNumber: 2, MaxCompletionPct: 100},
+			{TS: t0 + 18000, Type: "commit", Key: "filler.mkv", Tier: IndexTierDisk, Size: 2 * gb, Origin: "live", MediaType: "movie"},
+			{TS: t0 + 18060, Type: "playback_end", Key: "filler.mkv", Tier: IndexTierDisk, Reason: "miss", Size: 2 * gb, ServedBytes: 2 * gb, MaxCompletionPct: 100},
+			{TS: t0 + 19000, Type: "playback_end", Key: "ep1.mkv", Tier: IndexTierS3, Reason: "hit", Size: 1 * gb, ServedBytes: 1 * gb, MediaType: "series", SeasonNumber: 1, EpisodeNumber: 2, MaxCompletionPct: 100},
 		}
 		var buf bytes.Buffer
 		for _, ev := range events {

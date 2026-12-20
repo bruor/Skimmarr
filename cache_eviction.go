@@ -105,6 +105,7 @@ type backedL1Candidate struct {
 	Path         string
 	Size         int64
 	LastAccessed time.Time
+	AlreadyOnS3  bool
 }
 
 type l1DiskSnapshot struct {
@@ -113,6 +114,7 @@ type l1DiskSnapshot struct {
 	UnwrittenActiveL1Bytes int64
 	InactiveBackedBytes    int64
 	BackedCandidates       []backedL1Candidate
+	InactiveCandidates     []backedL1Candidate
 }
 
 func (s l1DiskSnapshot) onDiskL1Bytes() int64 {
@@ -173,32 +175,41 @@ func (r *CacheRegistry) snapshotL1DiskState(cacheDir string, idx *CacheIndex) l1
 
 			sz := info.Size()
 			snap.InactiveEvictableBytes += sz
+			fullPath := filepath.Join(cacheDir, name)
+			var lastAccessed time.Time
+			alreadyOnS3 := false
 			if idx != nil {
-				if idxEntry, ok := idx.Get(name); ok && (idxEntry.Tier == IndexTierBoth || idxEntry.Tier == IndexTierS3) {
-					var lastAccessed time.Time
+				if idxEntry, ok := idx.Get(name); ok && idxEntry != nil {
+					if idxEntry.Tier == IndexTierBoth || idxEntry.Tier == IndexTierS3 {
+						alreadyOnS3 = true
+					}
 					if idxEntry.LastAccessed > 0 {
 						lastAccessed = time.Unix(idxEntry.LastAccessed, 0)
 					}
-					fullPath := filepath.Join(cacheDir, name)
-					if lastAccessed.IsZero() {
-						if metaBytes, merr := os.ReadFile(fullPath + ".json"); merr == nil {
-							var meta FileMeta
-							if json.Unmarshal(metaBytes, &meta) == nil && meta.LastValidated > 0 {
-								lastAccessed = time.Unix(meta.LastValidated, 0)
-							}
-						}
-					}
-					if lastAccessed.IsZero() {
-						lastAccessed = info.ModTime()
-					}
-					snap.InactiveBackedBytes += sz
-					snap.BackedCandidates = append(snap.BackedCandidates, backedL1Candidate{
-						Name:         name,
-						Path:         fullPath,
-						Size:         sz,
-						LastAccessed: lastAccessed,
-					})
 				}
+			}
+			if lastAccessed.IsZero() {
+				if metaBytes, merr := os.ReadFile(fullPath + ".json"); merr == nil {
+					var meta FileMeta
+					if json.Unmarshal(metaBytes, &meta) == nil && meta.LastValidated > 0 {
+						lastAccessed = time.Unix(meta.LastValidated, 0)
+					}
+				}
+			}
+			if lastAccessed.IsZero() {
+				lastAccessed = info.ModTime()
+			}
+			cand := backedL1Candidate{
+				Name:         name,
+				Path:         fullPath,
+				Size:         sz,
+				LastAccessed: lastAccessed,
+				AlreadyOnS3:  alreadyOnS3,
+			}
+			snap.InactiveCandidates = append(snap.InactiveCandidates, cand)
+			if alreadyOnS3 {
+				snap.InactiveBackedBytes += sz
+				snap.BackedCandidates = append(snap.BackedCandidates, cand)
 			}
 		}
 	}
@@ -241,25 +252,34 @@ func (r *CacheRegistry) snapshotL1DiskState(cacheDir string, idx *CacheIndex) l1
 // files still block admission of an L1-eligible item, the current stream bypasses cleanly to
 // TierS3 while HybridDemoter is nudged asynchronously to clear one item's worth of headroom.
 func (r *CacheRegistry) AdmitToHybridL1(totalSize int64) (bool, string) {
+	return r.AdmitToHybridL1WithContext(totalSize, "", "", "", VODMetadata{})
+}
+
+// AdmitToHybridL1WithContext evaluates hard physical bounds, optional Unified v2 L1 admission
+// scoring (when origin, media type, or Dispatcharr VOD URL context is supplied), and instant
+// <1ms reclaim of pre-staged Tier=="both" local copies up to 100% of effectiveCap.
+func (r *CacheRegistry) AdmitToHybridL1WithContext(totalSize int64, key, targetURL, origin string, meta VODMetadata) (bool, string) {
 	if r == nil {
 		return (*CacheRegistry)(nil).CanAdmitToHybridL1(totalSize)
 	}
 
 	idx := getGlobalCacheIndex()
-	admit, shouldNudge, flushedNeeded, reason := r.tryAdmitHybridL1Locked(totalSize, idx)
+	admit, shouldNudge, flushedNeeded, reason := r.tryAdmitHybridL1Locked(totalSize, key, targetURL, origin, meta, idx)
 	if flushedNeeded && idx != nil {
 		_ = idx.Flush()
 	}
-	if !admit && shouldNudge {
-		if demoter := getGlobalHybridDemoter(); demoter != nil && (demoter.registry == nil || demoter.registry == r) {
+	if demoter := getGlobalHybridDemoter(); demoter != nil && (demoter.registry == nil || demoter.registry == r) {
+		if !admit && shouldNudge {
 			log.Printf("[Admission] Nudging HybridDemoter for %.2f MB L1 headroom (%s)", float64(totalSize)/(1024*1024), reason)
 			demoter.RequestHeadroom(totalSize)
+		} else if flushedNeeded {
+			demoter.TriggerLifecycleScan()
 		}
 	}
 	return admit, reason
 }
 
-func (r *CacheRegistry) tryAdmitHybridL1Locked(totalSize int64, idx *CacheIndex) (admit bool, shouldNudge bool, flushIndex bool, reason string) {
+func (r *CacheRegistry) tryAdmitHybridL1Locked(totalSize int64, key, targetURL, origin string, meta VODMetadata, idx *CacheIndex) (admit bool, shouldNudge bool, flushIndex bool, reason string) {
 	r.hybridAdmitMu.Lock()
 	defer r.hybridAdmitMu.Unlock()
 
@@ -332,36 +352,95 @@ func (r *CacheRegistry) tryAdmitHybridL1Locked(totalSize int64, idx *CacheIndex)
 		return true, false, false, ""
 	}
 
+	// Free-space + marginal victim scoring gate (only evaluated when L1 must displace residents).
+	nowUTC := time.Now().UTC()
+	l1Weights := DefaultL1ScoringWeights()
+	policy := activeEvictionPolicy(GlobalConfig)
+	useAdmissionGate := policy == "scored" && hasCap && effectiveCap > 0 &&
+		(origin != "" || meta.MediaType != "" || strings.Contains(targetURL, "/proxy/vod/"))
+	var scoringCtx *ScoringContext
+	if idx != nil {
+		scoringCtx = idx.SnapshotScoringContext()
+	}
+	var admitScore float64
+	if useAdmissionGate {
+		mt := normalizeMediaType(meta.MediaType)
+		if mt == "" {
+			mt = inferFallbackMediaType(targetURL)
+		}
+		cand := EvictionCandidate{
+			Key:            key,
+			Size:           totalSize,
+			OriginSource:   origin,
+			MediaType:      mt,
+			Title:          meta.Title,
+			ReleaseYear:    meta.Year,
+			AirDate:        meta.AirDate,
+			CatalogAddedAt: meta.CatalogAddedAt,
+			SeriesID:       meta.SeriesID,
+			SeriesName:     meta.SeriesName,
+			SeasonNumber:   meta.SeasonNumber,
+			EpisodeNumber:  meta.EpisodeNumber,
+			L1CapBytes:     effectiveCap,
+		}
+		cands := []EvictionCandidate{cand}
+		EnrichCandidatesWithScoringContext(cands, scoringCtx, l1Weights.TrailingAheadWindowHours, nowUTC)
+		admitScore = ScoreL1Admission(cands[0], effectiveCap, l1Weights, nowUTC)
+	}
+
+	rankInactiveCandidates := func(cands []backedL1Candidate, evictCtx EvictionContext) ([]backedL1Candidate, []ScoredCandidate) {
+		evCands := make([]EvictionCandidate, 0, len(cands))
+		byName := make(map[string]backedL1Candidate, len(cands))
+		for _, bc := range cands {
+			byName[bc.Name] = bc
+			var ec EvictionCandidate
+			if idx != nil {
+				if ent, ok := idx.Get(bc.Name); ok && ent != nil {
+					ec = NewEvictionCandidateFromIndex(*ent, bc.AlreadyOnS3)
+				}
+			}
+			if ec.Key == "" {
+				tier := IndexTierDisk
+				if bc.AlreadyOnS3 {
+					tier = IndexTierBoth
+				}
+				ec = EvictionCandidate{Key: bc.Name, Size: bc.Size, Tier: tier, AlreadyOnS3: bc.AlreadyOnS3}
+			}
+			ec.Size = bc.Size
+			ec.LastAccessed = bc.LastAccessed.Unix()
+			ec.LastAccessedNano = bc.LastAccessed.UnixNano()
+			ec.AlreadyOnS3 = bc.AlreadyOnS3
+			if hasCap && effectiveCap > 0 {
+				ec.L1CapBytes = effectiveCap
+			}
+			evCands = append(evCands, ec)
+		}
+		EnrichCandidatesWithScoringContext(evCands, scoringCtx, l1Weights.TrailingAheadWindowHours, nowUTC)
+		ranked := RankCandidates(evictCtx, evCands, policy, &l1Weights, nowUTC)
+		reordered := make([]backedL1Candidate, 0, len(ranked))
+		for _, sc := range ranked {
+			if orig, ok := byName[sc.Key]; ok {
+				reordered = append(reordered, orig)
+			}
+		}
+		if len(reordered) == len(cands) {
+			return reordered, ranked
+		}
+		return cands, ranked
+	}
+
 	// Instant synchronous reclaim of inactive local copies already safely backed on S3.
 	var reclaimed int64
 	reclaimedCount := 0
+	var reclaimedKeys map[string]bool
 	if idx != nil && IsS3Healthy() && snap.InactiveBackedBytes >= bytesNeeded && len(snap.BackedCandidates) > 0 {
-		if len(snap.BackedCandidates) > 1 {
-			evCands := make([]EvictionCandidate, 0, len(snap.BackedCandidates))
-			byName := make(map[string]backedL1Candidate, len(snap.BackedCandidates))
-			for _, bc := range snap.BackedCandidates {
-				byName[bc.Name] = bc
-				var ec EvictionCandidate
-				if ent, ok := idx.Get(bc.Name); ok && ent != nil {
-					ec = NewEvictionCandidateFromIndex(*ent, true)
-				} else {
-					ec = EvictionCandidate{Key: bc.Name, Size: bc.Size, Tier: IndexTierBoth, AlreadyOnS3: true}
+		if len(snap.BackedCandidates) > 1 || useAdmissionGate {
+			reordered, rankedBacked := rankInactiveCandidates(snap.BackedCandidates, EvictCtxL1Reclaim)
+			snap.BackedCandidates = reordered
+			if useAdmissionGate {
+				if ok, _, gateReason := ShouldAdmitToL1AgainstVictims(admitScore, bytesNeeded, rankedBacked, l1Weights.L1AdmissionMargin); !ok {
+					return false, false, false, gateReason
 				}
-				ec.LastAccessed = bc.LastAccessed.Unix()
-				ec.LastAccessedNano = bc.LastAccessed.UnixNano()
-				evCands = append(evCands, ec)
-			}
-			nowUTC := time.Now().UTC()
-			EnrichCandidatesWithScoringContext(evCands, idx.SnapshotScoringContext(), DefaultL1ScoringWeights().TrailingAheadWindowHours, nowUTC)
-			ranked := RankCandidates(EvictCtxL1Reclaim, evCands, activeEvictionPolicy(GlobalConfig), nil, nowUTC)
-			reordered := make([]backedL1Candidate, 0, len(ranked))
-			for _, sc := range ranked {
-				if orig, ok := byName[sc.Key]; ok {
-					reordered = append(reordered, orig)
-				}
-			}
-			if len(reordered) == len(snap.BackedCandidates) {
-				snap.BackedCandidates = reordered
 			}
 		}
 		tieredStorage, _ := GlobalStorage.(*TieredStorageBackend)
@@ -397,6 +476,10 @@ func (r *CacheRegistry) tryAdmitHybridL1Locked(totalSize int64, idx *CacheIndex)
 				demEntry.Tier = IndexTierS3
 				ca.RecordDemotion(demEntry, IndexTierDisk, IndexTierS3, "l1_reclaim")
 			}
+			if reclaimedKeys == nil {
+				reclaimedKeys = make(map[string]bool)
+			}
+			reclaimedKeys[cand.Name] = true
 			reclaimed += cand.Size
 			reclaimedCount++
 			log.Printf("[Admission] Instant Tier=both reclaim of %s (%.2f MB)", cand.Name, float64(cand.Size)/(1024*1024))
@@ -421,6 +504,25 @@ func (r *CacheRegistry) tryAdmitHybridL1Locked(totalSize int64, idx *CacheIndex)
 	if remainingInactive < 0 {
 		remainingInactive = 0
 	}
+	if useAdmissionGate && hasCap && remainingInactive > 0 && len(snap.InactiveCandidates) > 0 {
+		remCands := snap.InactiveCandidates
+		if len(reclaimedKeys) > 0 {
+			remCands = make([]backedL1Candidate, 0, len(snap.InactiveCandidates))
+			for _, c := range snap.InactiveCandidates {
+				if !reclaimedKeys[c.Name] {
+					remCands = append(remCands, c)
+				}
+			}
+		}
+		remNeed := bytesNeeded - reclaimed
+		if remNeed > 0 && len(remCands) > 0 {
+			_, rankedAll := rankInactiveCandidates(remCands, EvictCtxL1Demote)
+			if ok, _, gateReason := ShouldAdmitToL1AgainstVictims(admitScore, remNeed, rankedAll, l1Weights.L1AdmissionMargin); !ok {
+				return false, false, reclaimedCount > 0, gateReason
+			}
+		}
+	}
+
 	committedL1 := snap.PinnedL1Bytes + remainingInactive
 	if maxBytes > 0 && committedL1+totalSize > maxBytes {
 		reason = fmt.Sprintf("L1 occupancy (%d) + item (%d) exceeds CACHE_MAX_BYTES (%d) (allowEviction=false, inactive=%d)",
@@ -685,6 +787,17 @@ func (r *CacheRegistry) evictInactiveFiles(bytesToFree int64) {
 
 	// Rank eviction candidates using the active eviction policy ("scored" v2 default, or "lru").
 	nowUTC := time.Now().UTC()
+	var totalLocalBytes int64
+	for _, fi := range files {
+		totalLocalBytes += fi.Size
+	}
+	fsSpace, fsErr := queryDiskFreeSpace(cacheDir)
+	minDiskFree := EffectiveCacheMinDiskFreeBytes(GlobalConfig, GetStorageTopology())
+	if effCap, hasCap := computeEffectiveL1CapBytes(GlobalConfig.GetCacheMaxBytes(), minDiskFree, totalLocalBytes, fsSpace, fsErr == nil); hasCap && effCap > 0 {
+		for i := range evCands {
+			evCands[i].L1CapBytes = effCap
+		}
+	}
 	if idx != nil {
 		EnrichCandidatesWithScoringContext(evCands, idx.SnapshotScoringContext(), DefaultL1ScoringWeights().TrailingAheadWindowHours, nowUTC)
 	}

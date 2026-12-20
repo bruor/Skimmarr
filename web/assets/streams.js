@@ -285,7 +285,8 @@
             // Rotating cache stays emerald under normal LRU/demotion cycling; alert only on health faults, reserve breach, or CACHE_MAX_BYTES > usable disk.
             const dDanger = st.cache_healthy === false || Boolean(data && data.nas_circuit_open) || (dMin > 0 && dFree < dMin);
             const dWarn = !dDanger && dBound;
-            const demotePct = (st.cache_enabled && st.s3_enabled) ? (st.hybrid_demote_threshold_pct || 0) : 0;
+            const l1BackedBytes = st.l1_backed_bytes || 0;
+            const l1BackedObjects = st.l1_backed_objects || 0;
 
             const tmpUsed = st.tmp_used_bytes || 0;
             const tmpFree = st.tmp_free_bytes || 0;
@@ -323,7 +324,7 @@
             return {
                 sameFS, diskLabel, diskLabelTitle,
                 sUsed, sMax, sPct, sDanger,
-                dUsed, dMax, dFree, dMin, dAvail, dPool, dBound, effCap, dHeadroom, dDanger, dWarn, demotePct,
+                dUsed, dMax, dFree, dMin, dAvail, dPool, dBound, effCap, dHeadroom, dDanger, dWarn, l1BackedBytes, l1BackedObjects,
                 tmpUsed, tmpFree, tmpMin,
                 volFree, volAvail, tmpLowShared, tmpTightShared, tmpPressShared, totalSpan, usableSpan, combinedUsed,
                 sharedDFillW, sharedDAllocW, sharedResW, sharedTmpW, sharedTmpRight,
@@ -548,15 +549,8 @@
                             }
                         }
                         if (dDemoteEl) {
-                            if (sm.demotePct > 0 && sm.effCap > 0 && sm.totalSpan > 0) {
-                                const demotePos = Math.min(100, ((sm.effCap * (sm.demotePct / 100)) / sm.totalSpan) * 100);
-                                dDemoteEl.style.display = 'block';
-                                dDemoteEl.style.left = demotePos >= 99.5 ? 'calc(100% - 2px)' : `${demotePos.toFixed(1)}%`;
-                                dDemoteEl.title = `S3 Demote Threshold · ${sm.demotePct}% (${formatBytes(sm.effCap * (sm.demotePct / 100))})`;
-                            } else {
-                                dDemoteEl.style.display = 'none';
-                                dDemoteEl.title = '';
-                            }
+                            dDemoteEl.style.display = 'none';
+                            dDemoteEl.title = '';
                         }
                     } else {
                         if (sharedTmpFillEl) {
@@ -594,15 +588,8 @@
                             }
                         }
                         if (dDemoteEl) {
-                            if (sm.demotePct > 0 && sm.effCap > 0 && sm.sepDSpan > 0) {
-                                const demotePos = Math.min(100, ((sm.effCap * (sm.demotePct / 100)) / sm.sepDSpan) * 100);
-                                dDemoteEl.style.display = 'block';
-                                dDemoteEl.style.left = demotePos >= 99.5 ? 'calc(100% - 2px)' : `${demotePos.toFixed(1)}%`;
-                                dDemoteEl.title = `S3 Demote Threshold · ${sm.demotePct}% (${formatBytes(sm.effCap * (sm.demotePct / 100))})`;
-                            } else {
-                                dDemoteEl.style.display = 'none';
-                                dDemoteEl.title = '';
-                            }
+                            dDemoteEl.style.display = 'none';
+                            dDemoteEl.title = '';
                         }
                     }
                 } else {

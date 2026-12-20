@@ -293,9 +293,21 @@ func isTailProbeConn(conn *ClientConnection, session *ClientSession, currentOffs
 // NewFileCacheState constructs a FileCacheState and evaluates L1 disk admission via GlobalRegistry.
 // Callers must NOT hold GlobalRegistry.Lock when calling this function.
 func NewFileCacheState(key, targetURL, cacheFilePath, partPath, metaPath, contentType, etag, lastMod string, totalSize int64) *FileCacheState {
+	return NewFileCacheStateWithMeta(key, targetURL, cacheFilePath, partPath, metaPath, contentType, etag, lastMod, totalSize, "", VODMetadata{})
+}
+
+// NewFileCacheStateWithMeta constructs a FileCacheState with explicit origin and VOD metadata context
+// so hybrid L1 admission scoring can evaluate size-share, movie/series, and binge-chain signals at t=0.
+// Callers must NOT hold GlobalRegistry.Lock when calling this function.
+func NewFileCacheStateWithMeta(key, targetURL, cacheFilePath, partPath, metaPath, contentType, etag, lastMod string, totalSize int64, origin string, meta VODMetadata) *FileCacheState {
 	bufSize := int64(64 * 1024 * 1024)
 	if GlobalConfig != nil {
 		bufSize = GlobalConfig.GetWritebackBufferSize()
+	}
+
+	originSource := origin
+	if originSource == "" {
+		originSource = "live"
 	}
 
 	s := &FileCacheState{
@@ -319,7 +331,8 @@ func NewFileCacheState(key, targetURL, cacheFilePath, partPath, metaPath, conten
 		ManualAddWorkerChan:       make(chan struct{}, 1),
 		UpstreamStatus:            "Idle",
 		PendingTailPrefetchOffset: -1,
-		OriginSource:              "live",
+		OriginSource:              originSource,
+		MetaHint:                  meta,
 		LiveBuffer:                NewLiveBuffer(bufSize),
 		LastProgressTimeNano:      time.Now().UnixNano(),
 		Gaps:                      NewGapTracker(),
@@ -393,7 +406,7 @@ func NewFileCacheState(key, targetURL, cacheFilePath, partPath, metaPath, conten
 			admit := true
 			reason := ""
 			if GlobalRegistry != nil {
-				admit, reason = GlobalRegistry.AdmitToHybridL1(totalSize)
+				admit, reason = GlobalRegistry.AdmitToHybridL1WithContext(totalSize, key, targetURL, origin, meta)
 			}
 			if admit {
 				targetTier = TierDisk

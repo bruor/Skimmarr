@@ -480,15 +480,11 @@ func (r *CacheRegistry) startDiskFreeMonitor(cfg *Config) {
 			if usesCacheDir {
 				diskDir = cfg.GetCacheDir()
 			}
-			var cacheSpace uint64
-			hasCacheSpace := false
 			if !(usesCacheDir && !IsNASHealthy()) {
 				space, err := queryDiskFreeSpace(diskDir)
 				if err == nil {
 					atomic.StoreUint64(&GlobalDiskFreeBytes, space)
 					if usesCacheDir {
-						cacheSpace = space
-						hasCacheSpace = true
 						minFree := EffectiveCacheMinDiskFreeBytes(cfg, GetStorageTopology())
 						if minFree > 0 && space < uint64(minFree) {
 							r.PreEvict(0)
@@ -498,16 +494,7 @@ func (r *CacheRegistry) startDiskFreeMonitor(cfg *Config) {
 			}
 			if cfg.EffectiveStorageBackend() == "hybrid" {
 				if demoter := getGlobalHybridDemoter(); demoter != nil && demoter.registry == r {
-					if thresholdPct := cfg.GetHybridDemoteThreshold(); thresholdPct > 0 {
-						totalCache := r.GetTotalCacheSize()
-						minFree := EffectiveCacheMinDiskFreeBytes(cfg, GetStorageTopology())
-						if effectiveCap, hasCap := computeEffectiveL1CapBytes(cfg.GetCacheMaxBytes(), minFree, totalCache, cacheSpace, hasCacheSpace); hasCap {
-							thresholdBytes := int64(float64(effectiveCap) * float64(thresholdPct) / 100.0)
-							if totalCache > thresholdBytes {
-								demoter.TriggerWatermarkDemotion()
-							}
-						}
-					}
+					demoter.TriggerLifecycleScan()
 				}
 			}
 			r.SweepExpiredProbes()

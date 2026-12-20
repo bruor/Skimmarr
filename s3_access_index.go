@@ -1855,6 +1855,22 @@ func (idx *CacheIndex) StatsByTier() (diskCount int, diskBytes int64, s3Count in
 	return diskCount, diskBytes, s3Count, s3Bytes, bothCount
 }
 
+// BothStats returns the count and total bytes of entries currently present on both L1 Disk and L2 S3.
+func (idx *CacheIndex) BothStats() (bothCount int, bothBytes int64) {
+	if idx == nil {
+		return 0, 0
+	}
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	for _, e := range idx.entries {
+		if e.Tier == IndexTierBoth {
+			bothCount++
+			bothBytes += e.Size
+		}
+	}
+	return bothCount, bothBytes
+}
+
 // Reconcile synchronizes the unified index against local disk, S3, or tiered storage.
 func (idx *CacheIndex) Reconcile(ctx context.Context, storage StorageBackend) error {
 	if idx == nil || storage == nil {

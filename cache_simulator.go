@@ -704,6 +704,14 @@ func runHybridSimulation(events []CacheEvent, policy string, l1CapBytes, s3CapBy
 	l1Weights := DefaultL1ScoringWeights()
 	if l1WeightsOverride != nil {
 		l1Weights = *l1WeightsOverride
+	} else if s3WeightsOverride != nil {
+		if s3WeightsOverride.L1SizeSharePenaltyWeight != 0 ||
+			s3WeightsOverride.L1MovieAdmissionPenalty != 0 ||
+			s3WeightsOverride.L1AdmissionMargin != 0 {
+			l1Weights.L1SizeSharePenaltyWeight = s3WeightsOverride.L1SizeSharePenaltyWeight
+			l1Weights.L1MovieAdmissionPenalty = s3WeightsOverride.L1MovieAdmissionPenalty
+			l1Weights.L1AdmissionMargin = s3WeightsOverride.L1AdmissionMargin
+		}
 	}
 	s3Weights := DefaultS3ScoringWeights()
 	if s3WeightsOverride != nil {
@@ -784,6 +792,62 @@ func runHybridSimulation(events []CacheEvent, policy string, l1CapBytes, s3CapBy
 		evictS3OverCap(cp.cand.Key, now)
 	}
 
+	canAdmitScoredL1 := func(ev CacheEvent, dlSize int64, origin string, now time.Time) bool {
+		if maxL1ItemBytes > 0 && dlSize > maxL1ItemBytes {
+			return false
+		}
+		if policy != "scored" || l1CapBytes <= 0 {
+			return true
+		}
+		need := (l1Used + dlSize) - l1CapBytes
+		if need <= 0 {
+			return true
+		}
+		m := metaMap[ev.Key]
+		mt := normalizeMediaType(ev.MediaType)
+		if mt == "" {
+			mt = normalizeMediaType(m.MediaType)
+		}
+		cand := EvictionCandidate{
+			Key:            ev.Key,
+			Size:           dlSize,
+			OriginSource:   origin,
+			MediaType:      mt,
+			Title:          m.Title,
+			ReleaseYear:    m.Year,
+			AirDate:        m.AirDate,
+			CatalogAddedAt: m.CatalogAddedAt,
+			SeriesID:       m.SeriesID,
+			SeasonNumber:   m.SeasonNumber,
+			EpisodeNumber:  m.EpisodeNumber,
+			L1CapBytes:     l1CapBytes,
+		}
+		if cand.Title == "" {
+			cand.Title = ev.Title
+		}
+		if cand.ReleaseYear == 0 {
+			cand.ReleaseYear = ev.Year
+		}
+		if cand.OriginSource == "" {
+			cand.OriginSource = m.Origin
+		}
+		sc := buildSimScoringContext(seriesState, ghostReentries)
+		cands := []EvictionCandidate{cand}
+		EnrichCandidatesWithScoringContext(cands, sc, l1Weights.TrailingAheadWindowHours, now)
+		admitScore := ScoreL1Admission(cands[0], l1CapBytes, l1Weights, now)
+
+		pool := make([]EvictionCandidate, 0, len(l1))
+		for _, it := range l1 {
+			ec := it.cand
+			ec.L1CapBytes = l1CapBytes
+			pool = append(pool, ec)
+		}
+		EnrichCandidatesWithScoringContext(pool, sc, l1Weights.TrailingAheadWindowHours, now)
+		ranked := RankCandidates(EvictCtxL1Demote, pool, policy, &l1Weights, now)
+		ok, _, _ := ShouldAdmitToL1AgainstVictims(admitScore, need, ranked, l1Weights.L1AdmissionMargin)
+		return ok
+	}
+
 	evictL1OverCap := func(protectedKey string, now time.Time) {
 		if l1CapBytes <= 0 || l1Used <= l1CapBytes {
 			return
@@ -793,7 +857,9 @@ func runHybridSimulation(events []CacheEvent, policy string, l1CapBytes, s3CapBy
 			if k == protectedKey {
 				continue
 			}
-			pool = append(pool, it.cand)
+			ec := it.cand
+			ec.L1CapBytes = l1CapBytes
+			pool = append(pool, ec)
 		}
 		if len(pool) == 0 {
 			return
@@ -913,7 +979,7 @@ func runHybridSimulation(events []CacheEvent, policy string, l1CapBytes, s3CapBy
 		case "commit":
 			if l1[ev.Key] == nil && s3[ev.Key] == nil {
 				out.BytesDownloaded += ev.Size
-				if ev.Tier == IndexTierDisk && (maxL1ItemBytes <= 0 || ev.Size <= maxL1ItemBytes) {
+				if canAdmitScoredL1(ev, ev.Size, ev.Origin, now) {
 					admitL1(ev, 0, now)
 				} else {
 					admitS3Direct(ev, 0, now)
@@ -986,7 +1052,7 @@ func runHybridSimulation(events []CacheEvent, policy string, l1CapBytes, s3CapBy
 					dlSize = served
 				}
 				out.BytesDownloaded += dlSize
-				if maxL1ItemBytes <= 0 || dlSize <= maxL1ItemBytes {
+				if canAdmitScoredL1(ev, dlSize, "live", now) {
 					admitL1(ev, 1, now)
 					if it, ok := l1[ev.Key]; ok {
 						if ev.MaxCompletionPct > it.cand.MaxCompletionPct {
@@ -1050,7 +1116,7 @@ func runHybridSimulation(events []CacheEvent, policy string, l1CapBytes, s3CapBy
 					ghostReentries[ev.Key]++
 				}
 				out.BytesDownloaded += sz
-				if maxL1ItemBytes <= 0 || sz <= maxL1ItemBytes {
+				if canAdmitScoredL1(ev, sz, "live", now) {
 					admitL1(ev, 1, now)
 				} else {
 					admitS3Direct(ev, 1, now)
@@ -1088,6 +1154,11 @@ func SimulateFromEventLog(stateDir string, req SimulateRequest) (SimulateRespons
 	weights := DefaultScoringWeightsForContext(ctx)
 	if req.Weights != nil {
 		weights = *req.Weights
+	} else if tier == "hybrid" {
+		l1Def := DefaultL1ScoringWeights()
+		weights.L1SizeSharePenaltyWeight = l1Def.L1SizeSharePenaltyWeight
+		weights.L1MovieAdmissionPenalty = l1Def.L1MovieAdmissionPenalty
+		weights.L1AdmissionMargin = l1Def.L1AdmissionMargin
 	}
 
 	var eventLogPath string

@@ -1560,7 +1560,7 @@ func (pm *PrehydrationManager) executePrehydration(task *PrehydrationTask) {
 		metaPath = cacheFilePath + ".json"
 	}
 
-	state = NewFileCacheState(cacheFileName, targetURL, cacheFilePath, partPath, metaPath, contentType, etag, lastMod, totalSize)
+	state = NewFileCacheStateWithMeta(cacheFileName, targetURL, cacheFilePath, partPath, metaPath, contentType, etag, lastMod, totalSize, "prehydrate", task.MetaHint)
 	if state.GetTargetTier() == TierTmp {
 		pm.mu.Lock()
 		if pm.prehydrationsStartedSinceLastPoll > 0 {

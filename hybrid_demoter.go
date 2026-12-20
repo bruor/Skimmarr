@@ -10,9 +10,11 @@ import (
 	"time"
 )
 
-// GlobalHybridDemoter manages asynchronous watermark-based L1->L2 demotion
-// and optional eager L2 backup in hybrid storage mode.
+// GlobalHybridDemoter manages watermark-free lifecycle S3 pre-staging (Tier="both")
+// and emergency headroom demotion in hybrid storage mode.
 var GlobalHybridDemoter *HybridDemoter
+
+var hybridLifecycleSweepInterval = 60 * time.Second
 
 var globalDemoterMu sync.RWMutex
 
@@ -45,8 +47,8 @@ type ActiveDemotionTransfer struct {
 	Speed         int64
 }
 
-// HybridDemoter handles L1 (local disk) -> L2 (S3) watermark demotion
-// and optional eager background S3 backup for freshly committed assets.
+// HybridDemoter handles lifecycle-readiness S3 pre-staging (keeping local SSD copies warm
+// as Tier="both") and on-demand headroom demotion in hybrid storage mode.
 type HybridDemoter struct {
 	storage  *TieredStorageBackend
 	index    *CacheIndex
@@ -54,8 +56,6 @@ type HybridDemoter struct {
 	cfg      *Config
 
 	triggerCh            chan struct{}
-	backupCh             chan string
-	backupPending        map[string]struct{}
 	activeTransfers      map[string]*ActiveDemotionTransfer
 	pendingHeadroomBytes int64
 
@@ -67,7 +67,7 @@ type HybridDemoter struct {
 	wg       sync.WaitGroup
 }
 
-// NewHybridDemoter creates and starts background workers for hybrid tier demotion and eager S3 backup.
+// NewHybridDemoter creates and starts the background lifecycle pre-staging and headroom worker.
 func NewHybridDemoter(storage *TieredStorageBackend, index *CacheIndex, registry *CacheRegistry, cfg *Config) *HybridDemoter {
 	ctx, cancel := context.WithCancel(context.Background())
 	d := &HybridDemoter{
@@ -76,15 +76,12 @@ func NewHybridDemoter(storage *TieredStorageBackend, index *CacheIndex, registry
 		registry:        registry,
 		cfg:             cfg,
 		triggerCh:       make(chan struct{}, 1),
-		backupCh:        make(chan string, 256),
-		backupPending:   make(map[string]struct{}),
 		activeTransfers: make(map[string]*ActiveDemotionTransfer),
 		ctx:             ctx,
 		cancel:          cancel,
 	}
-	d.wg.Add(2)
-	go d.watermarkWorker()
-	go d.backupWorker()
+	d.wg.Add(1)
+	go d.lifecycleWorker()
 	return d
 }
 
@@ -225,8 +222,8 @@ func (d *HybridDemoter) Stop() {
 	d.wg.Wait()
 }
 
-// TriggerWatermarkDemotion schedules an asynchronous watermark demotion check if one is not already queued.
-func (d *HybridDemoter) TriggerWatermarkDemotion() {
+// TriggerLifecycleScan schedules an asynchronous lifecycle S3 pre-staging and headroom check.
+func (d *HybridDemoter) TriggerLifecycleScan() {
 	if d == nil {
 		return
 	}
@@ -241,10 +238,14 @@ func (d *HybridDemoter) TriggerWatermarkDemotion() {
 	}
 }
 
+// TriggerWatermarkDemotion aliases TriggerLifecycleScan for compatibility.
+func (d *HybridDemoter) TriggerWatermarkDemotion() {
+	d.TriggerLifecycleScan()
+}
+
 // RequestHeadroom records a one-shot L1 free headroom target (in bytes) and triggers
-// asynchronous demotion so subsequent L1-eligible items are not wedged out when
-// HYBRID_DEMOTE_THRESHOLD is high. Concurrent requests retain the max rather than
-// summing so Disk is never over-evicted.
+// asynchronous emergency demotion when Tier="both" instant reclaim is exhausted.
+// Concurrent requests retain the max rather than summing so Disk is never over-evicted.
 func (d *HybridDemoter) RequestHeadroom(bytes int64) {
 	if d == nil || bytes <= 0 {
 		return
@@ -259,62 +260,29 @@ func (d *HybridDemoter) RequestHeadroom(bytes int64) {
 		d.pendingHeadroomBytes = bytes
 	}
 	d.mu.Unlock()
-	d.TriggerWatermarkDemotion()
+	d.TriggerLifecycleScan()
 }
 
-// EnqueueEagerBackup queues a freshly committed L1 asset for asynchronous S3 backup when enabled.
-func (d *HybridDemoter) EnqueueEagerBackup(key string) {
-	if d == nil || key == "" {
-		return
-	}
-	if d.cfg == nil || !d.cfg.GetHybridEagerS3Backup() {
-		return
-	}
-	select {
-	case <-d.ctx.Done():
-		return
-	default:
-	}
-
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if _, exists := d.backupPending[key]; exists {
-		return
-	}
-	select {
-	case d.backupCh <- key:
-		d.backupPending[key] = struct{}{}
-	default:
-		log.Printf("[HybridDemoter] Eager S3 backup queue full; skipping %s", key)
-	}
-}
-
-func (d *HybridDemoter) watermarkWorker() {
+func (d *HybridDemoter) lifecycleWorker() {
 	defer d.wg.Done()
+	interval := hybridLifecycleSweepInterval
+	if interval <= 0 {
+		interval = 60 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-d.ctx.Done():
 			return
 		case <-d.triggerCh:
 			if _, _, err := d.RunDemotionPass(d.ctx); err != nil && d.ctx.Err() == nil {
-				log.Printf("[HybridDemoter] Watermark demotion pass interrupted: %v", err)
+				log.Printf("[HybridDemoter] Lifecycle pass interrupted: %v", err)
 			}
-		}
-	}
-}
-
-func (d *HybridDemoter) backupWorker() {
-	defer d.wg.Done()
-	for {
-		select {
-		case <-d.ctx.Done():
-			return
-		case key := <-d.backupCh:
-			d.mu.Lock()
-			delete(d.backupPending, key)
-			d.mu.Unlock()
-
-			d.runEagerBackupKey(d.ctx, key)
+		case <-ticker.C:
+			if _, _, err := d.RunDemotionPass(d.ctx); err != nil && d.ctx.Err() == nil {
+				log.Printf("[HybridDemoter] Periodic lifecycle pass interrupted: %v", err)
+			}
 		}
 	}
 }
@@ -339,67 +307,25 @@ func (d *HybridDemoter) localFilePath(key string) string {
 	return ""
 }
 
-func (d *HybridDemoter) runEagerBackupKey(ctx context.Context, key string) {
-	if key == "" || d.storage == nil || d.storage.Local() == nil || d.storage.S3() == nil {
-		return
-	}
-	if !IsNASHealthy() || !IsS3Healthy() {
-		return
-	}
-	if d.index != nil {
-		if tier := d.index.GetTier(key); tier == IndexTierBoth || tier == IndexTierS3 {
-			return
-		}
-	}
-
-	localMeta, exists, err := d.storage.Local().Stat(ctx, key)
-	if err != nil || !exists || localMeta == nil {
-		return
-	}
-	localPath := d.localFilePath(key)
-	if localPath == "" {
-		return
-	}
-
-	d.startActiveTransfer(key, localMeta.URL, localMeta.TotalSize, "backup")
-	defer d.finishActiveTransfer(key)
-	log.Printf("[HybridDemoter] Starting eager S3 backup for %s (%.2f MB)", key, float64(localMeta.TotalSize)/(1024*1024))
-	if err := d.storage.S3().UploadFromFileWithProgress(
-		WithS3TransferLabel(ctx, "EagerBackup"),
-		key,
-		localPath,
-		*localMeta,
-		func(stage string, done, total int) {
-			d.updateActiveTransfer(key, stage, done, total)
-		},
-	); err != nil {
-		RecordS3Failure(err)
-		log.Printf("[HybridDemoter] Eager S3 backup failed for %s (L1 retained): %v", key, err)
-		return
-	}
-	RecordS3Success()
-
-	if d.index != nil {
-		if _, exists := d.index.Get(key); !exists {
-			d.index.RecordCommitForTier(key, *localMeta, IndexTierBoth)
-		} else {
-			d.index.MarkAddedToTier(key, IndexTierS3)
-		}
-	}
-	log.Printf("[HybridDemoter] Eager S3 backup complete for %s (Tier=both, %d bytes)", key, localMeta.TotalSize)
-}
-
 type demoteCandidate struct {
-	Key          string
-	Size         int64
-	AlreadyOnS3  bool
-	LastAccessed time.Time
+	Key            string
+	Size           int64
+	AlreadyOnS3    bool
+	LastAccessed   time.Time
+	IsBeingWatched bool
+	EvCand         EvictionCandidate
+	PrestageReason string
 }
 
-// RunDemotionPass checks L1 local cache occupancy against HYBRID_DEMOTE_THRESHOLD
-// and demotes least-recently-accessed inactive entries to L2 S3 until occupancy drops
-// to or below HYBRID_DEMOTE_THRESHOLD. If an S3 upload fails, the local file is
-// preserved and the pass aborts so L1 never loses unbacked data.
+// RunDemotionPass executes two watermark-free hybrid lifecycle phases:
+//  1. Emergency headroom reclaim (only when RequestHeadroom requested bytes): deletes
+//     inactive local L1 copies (preferring already-backed Tier="both" items first, then
+//     lowest-scored Disk-only items after uploading to S3).
+//  2. Lifecycle-readiness S3 pre-staging: uploads committed lifecycle-ready Disk-only L1
+//     assets (active watch, committed movies, finished/behind-frontier, cooling/abandoned)
+//     to S3 as Tier="both" while retaining their local SSD copies for fast L1 reads.
+//
+// Returns the count and bytes of local L1 copies freed during Phase 1.
 func (d *HybridDemoter) RunDemotionPass(ctx context.Context) (int, int64, error) {
 	if d == nil || d.storage == nil || d.storage.Local() == nil || d.storage.S3() == nil || d.cfg == nil {
 		return 0, 0, nil
@@ -413,11 +339,6 @@ func (d *HybridDemoter) RunDemotionPass(ctx context.Context) (int, int64, error)
 
 	d.passMu.Lock()
 	defer d.passMu.Unlock()
-
-	thresholdPct := d.cfg.GetHybridDemoteThreshold()
-	if thresholdPct <= 0 {
-		return 0, 0, nil
-	}
 
 	localObjs, err := d.storage.Local().List(ctx)
 	if err != nil {
@@ -439,62 +360,36 @@ func (d *HybridDemoter) RunDemotionPass(ctx context.Context) (int, int64, error)
 	}
 	minDiskFree := EffectiveCacheMinDiskFreeBytes(d.cfg, GetStorageTopology())
 	effectiveCap, hasCap := computeEffectiveL1CapBytes(d.cfg.GetCacheMaxBytes(), minDiskFree, localTotalBytes, freeSpace, hasFreeSpace)
-	if !hasCap {
-		return 0, 0, nil
-	}
-
-	thresholdBytes := int64(float64(effectiveCap) * float64(thresholdPct) / 100.0)
 
 	d.mu.Lock()
 	reqHeadroom := d.pendingHeadroomBytes
 	d.pendingHeadroomBytes = 0
 	d.mu.Unlock()
 
-	if reqHeadroom > 0 {
-		if maxItemPct := d.cfg.GetCacheMaxItemPct(); maxItemPct > 0 {
-			maxItemBytes := int64(math.Round(float64(effectiveCap) * float64(maxItemPct) / 100.0))
-			if reqHeadroom > maxItemBytes {
-				reqHeadroom = maxItemBytes
-			}
-		}
-		if maxNudgeBytes := effectiveCap / 2; maxNudgeBytes > 0 && reqHeadroom > maxNudgeBytes {
-			reqHeadroom = maxNudgeBytes
-		}
-		if reqHeadroom > effectiveCap {
-			reqHeadroom = effectiveCap
-		}
+	now := time.Now().UTC()
+	l1Weights := DefaultL1ScoringWeights()
+	var scoringCtx *ScoringContext
+	if d.index != nil {
+		scoringCtx = d.index.SnapshotScoringContext()
 	}
 
-	targetBytes := thresholdBytes
-	if reqHeadroom > 0 {
-		headroomTarget := effectiveCap - reqHeadroom
-		if headroomTarget < 0 {
-			headroomTarget = 0
-		}
-		if headroomTarget < targetBytes {
-			targetBytes = headroomTarget
-		}
-	}
-
-	if localTotalBytes <= targetBytes {
-		return 0, 0, nil
-	}
-
-	candidates := make([]demoteCandidate, 0, len(localObjs))
+	allCands := make([]demoteCandidate, 0, len(localObjs))
 	for _, obj := range localObjs {
-		if d.registry != nil && d.registry.IsKeyInUse(obj.Key) {
-			continue
-		}
-
+		inUse := d.registry != nil && d.registry.IsKeyInUse(obj.Key)
 		var alreadyOnS3 bool
 		var lastAccessed time.Time
+		var ec EvictionCandidate
 		if d.index != nil {
-			if entry, ok := d.index.Get(obj.Key); ok {
+			if entry, ok := d.index.Get(obj.Key); ok && entry != nil {
 				alreadyOnS3 = entry.Tier == IndexTierBoth || entry.Tier == IndexTierS3
+				ec = NewEvictionCandidateFromIndex(*entry, alreadyOnS3)
 				if entry.LastAccessed > 0 {
 					lastAccessed = time.Unix(entry.LastAccessed, 0)
 				}
 			}
+		}
+		if ec.Key == "" {
+			ec = EvictionCandidate{Key: obj.Key, Size: obj.Size, Tier: IndexTierDisk, AlreadyOnS3: alreadyOnS3}
 		}
 		if lastAccessed.IsZero() {
 			if meta, exists, statErr := d.storage.Local().Stat(ctx, obj.Key); statErr == nil && exists && meta != nil && meta.LastValidated > 0 {
@@ -504,59 +399,56 @@ func (d *HybridDemoter) RunDemotionPass(ctx context.Context) (int, int64, error)
 		if lastAccessed.IsZero() {
 			lastAccessed = obj.LastModified
 		}
-
-		candidates = append(candidates, demoteCandidate{
-			Key:          obj.Key,
-			Size:         obj.Size,
-			AlreadyOnS3:  alreadyOnS3,
-			LastAccessed: lastAccessed,
+		ec.Size = obj.Size
+		ec.LastAccessed = lastAccessed.Unix()
+		ec.LastAccessedNano = lastAccessed.UnixNano()
+		ec.AlreadyOnS3 = alreadyOnS3
+		if hasCap && effectiveCap > 0 {
+			ec.L1CapBytes = effectiveCap
+		}
+		allCands = append(allCands, demoteCandidate{
+			Key:            obj.Key,
+			Size:           obj.Size,
+			AlreadyOnS3:    alreadyOnS3,
+			LastAccessed:   lastAccessed,
+			IsBeingWatched: inUse,
+			EvCand:         ec,
 		})
 	}
 
-	// Free already-backed Tier=="both" local copies first (zero S3 upload cost),
-	// then oldest LastAccessed first via unified EvictionScorer ("lru" policy).
-	if len(candidates) > 1 {
-		now := time.Now().UTC()
-		evCands := make([]EvictionCandidate, 0, len(candidates))
-		candByKey := make(map[string]demoteCandidate, len(candidates))
-		for _, c := range candidates {
-			candByKey[c.Key] = c
-			var ec EvictionCandidate
-			if d.index != nil {
-				if ent, ok := d.index.Get(c.Key); ok && ent != nil {
-					ec = NewEvictionCandidateFromIndex(*ent, c.AlreadyOnS3)
-				}
-			}
-			if ec.Key == "" {
-				ec = EvictionCandidate{Key: c.Key, Size: c.Size, Tier: IndexTierDisk, AlreadyOnS3: c.AlreadyOnS3}
-			}
-			ec.LastAccessed = c.LastAccessed.Unix()
-			ec.LastAccessedNano = c.LastAccessed.UnixNano()
-			ec.AlreadyOnS3 = c.AlreadyOnS3
-			evCands = append(evCands, ec)
+	if len(allCands) > 0 && scoringCtx != nil {
+		evSlice := make([]EvictionCandidate, len(allCands))
+		for i := range allCands {
+			evSlice[i] = allCands[i].EvCand
 		}
-		if d.index != nil {
-			EnrichCandidatesWithScoringContext(evCands, d.index.SnapshotScoringContext(), DefaultL1ScoringWeights().TrailingAheadWindowHours, now)
-		}
-		ranked := RankCandidates(EvictCtxL1Demote, evCands, activeEvictionPolicy(d.cfg), nil, now)
-		reordered := make([]demoteCandidate, 0, len(ranked))
-		for _, sc := range ranked {
-			if orig, ok := candByKey[sc.Key]; ok {
-				reordered = append(reordered, orig)
-			}
-		}
-		if len(reordered) == len(candidates) {
-			candidates = reordered
+		EnrichCandidatesWithScoringContext(evSlice, scoringCtx, l1Weights.TrailingAheadWindowHours, now)
+		for i := range allCands {
+			allCands[i].EvCand = evSlice[i]
 		}
 	}
 
-	log.Printf("[HybridDemoter] Starting demotion pass: L1=%.2f GB > target=%.2f GB (cap=%.2f GB, threshold=%d%%, headroomReq=%.2f MB, candidates=%d)",
-		float64(localTotalBytes)/(1024*1024*1024),
-		float64(targetBytes)/(1024*1024*1024),
-		float64(effectiveCap)/(1024*1024*1024),
-		thresholdPct,
-		float64(reqHeadroom)/(1024*1024),
-		len(candidates))
+	rankCands := func(list []demoteCandidate) []demoteCandidate {
+		if len(list) <= 1 {
+			return list
+		}
+		evCands := make([]EvictionCandidate, len(list))
+		byKey := make(map[string]demoteCandidate, len(list))
+		for i, c := range list {
+			evCands[i] = c.EvCand
+			byKey[c.Key] = c
+		}
+		ranked := RankCandidates(EvictCtxL1Demote, evCands, activeEvictionPolicy(d.cfg), &l1Weights, now)
+		out := make([]demoteCandidate, 0, len(ranked))
+		for _, sc := range ranked {
+			if orig, ok := byKey[sc.Key]; ok {
+				out = append(out, orig)
+			}
+		}
+		if len(out) == len(list) {
+			return out
+		}
+		return list
+	}
 
 	restorePendingHeadroom := func() {
 		if reqHeadroom > 0 {
@@ -568,133 +460,246 @@ func (d *HybridDemoter) RunDemotionPass(ctx context.Context) (int, int64, error)
 		}
 	}
 
+	// Phase 1: Emergency headroom reclaim (only when RequestHeadroom requested space
+	// or physical L1 usage exceeds effectiveCap due to external disk-space pressure).
 	demoted := 0
 	var freed int64
-	for _, cand := range candidates {
-		if localTotalBytes <= targetBytes {
-			break
-		}
-		if err := ctx.Err(); err != nil {
-			restorePendingHeadroom()
-			return demoted, freed, err
-		}
-		if d.registry != nil && d.registry.IsKeyInUse(cand.Key) {
-			continue
-		}
-
-		alreadyOnS3 := cand.AlreadyOnS3
-		var localMeta *FileMeta
-		if !alreadyOnS3 {
-			meta, exists, statErr := d.storage.Local().Stat(ctx, cand.Key)
-			if statErr != nil || !exists || meta == nil {
-				continue
-			}
-			localMeta = meta
-
-			if _, existsInS3, s3StatErr := d.storage.S3().Stat(ctx, cand.Key); s3StatErr == nil && existsInS3 {
-				alreadyOnS3 = true
-				if d.index != nil {
-					d.index.MarkAddedToTier(cand.Key, IndexTierS3)
-				}
+	if hasCap && (reqHeadroom > 0 || localTotalBytes > effectiveCap) {
+		cappedHeadroom := reqHeadroom
+		if maxItemPct := d.cfg.GetCacheMaxItemPct(); maxItemPct > 0 {
+			maxItemBytes := int64(math.Round(float64(effectiveCap) * float64(maxItemPct) / 100.0))
+			if cappedHeadroom > maxItemBytes {
+				cappedHeadroom = maxItemBytes
 			}
 		}
+		if maxNudgeBytes := effectiveCap / 2; maxNudgeBytes > 0 && cappedHeadroom > maxNudgeBytes {
+			cappedHeadroom = maxNudgeBytes
+		}
+		if cappedHeadroom > effectiveCap {
+			cappedHeadroom = effectiveCap
+		}
+		targetBytes := effectiveCap - cappedHeadroom
+		if targetBytes < 0 {
+			targetBytes = 0
+		}
 
-		err := func() error {
-			if !alreadyOnS3 {
-				localPath := d.localFilePath(cand.Key)
-				if localPath == "" {
-					return nil
+		if localTotalBytes > targetBytes {
+			inactive := make([]demoteCandidate, 0, len(allCands))
+			for _, c := range allCands {
+				if !c.IsBeingWatched {
+					inactive = append(inactive, c)
 				}
-				d.startActiveTransfer(cand.Key, localMeta.URL, cand.Size, "demote")
-				defer d.finishActiveTransfer(cand.Key)
-				log.Printf("[HybridDemoter] Demoting %s (%.2f MB, lastAccessed=%s) from L1 disk to S3...",
-					cand.Key, float64(cand.Size)/(1024*1024), cand.LastAccessed.Format(time.RFC3339))
-				if uploadErr := d.storage.S3().UploadFromFileWithProgress(
-					WithS3TransferLabel(ctx, "Demote"),
-					cand.Key,
-					localPath,
-					*localMeta,
-					func(stage string, done, total int) {
-						d.updateActiveTransfer(cand.Key, stage, done, total)
-					},
-				); uploadErr != nil {
-					RecordS3Failure(uploadErr)
-					log.Printf("[HybridDemoter] S3 upload failed for %s during demotion; preserving local L1 copy: %v", cand.Key, uploadErr)
+			}
+			inactive = rankCands(inactive)
+			log.Printf("[HybridDemoter] Headroom demotion pass: L1=%.2f GB > target=%.2f GB (cap=%.2f GB, headroomReq=%.2f MB, candidates=%d)",
+				float64(localTotalBytes)/(1024*1024*1024),
+				float64(targetBytes)/(1024*1024*1024),
+				float64(effectiveCap)/(1024*1024*1024),
+				float64(cappedHeadroom)/(1024*1024),
+				len(inactive))
+
+			removedKeys := make(map[string]bool)
+			for _, cand := range inactive {
+				if localTotalBytes <= targetBytes {
+					break
+				}
+				if err := ctx.Err(); err != nil {
 					restorePendingHeadroom()
-					return uploadErr
+					return demoted, freed, err
 				}
-				RecordS3Success()
-				if d.index != nil {
-					if _, exists := d.index.Get(cand.Key); !exists {
-						d.index.RecordCommitForTier(cand.Key, *localMeta, IndexTierBoth)
+				if d.registry != nil && d.registry.IsKeyInUse(cand.Key) {
+					continue
+				}
+
+				alreadyOnS3 := cand.AlreadyOnS3
+				var localMeta *FileMeta
+				if !alreadyOnS3 {
+					meta, exists, statErr := d.storage.Local().Stat(ctx, cand.Key)
+					if statErr != nil || !exists || meta == nil {
+						continue
+					}
+					localMeta = meta
+					if _, existsInS3, s3StatErr := d.storage.S3().Stat(ctx, cand.Key); s3StatErr == nil && existsInS3 {
+						alreadyOnS3 = true
+						if d.index != nil {
+							d.index.MarkAddedToTier(cand.Key, IndexTierS3)
+						}
+					}
+				}
+
+				uploadErr := func() error {
+					if !alreadyOnS3 {
+						localPath := d.localFilePath(cand.Key)
+						if localPath == "" {
+							return nil
+						}
+						d.startActiveTransfer(cand.Key, localMeta.URL, cand.Size, "demote")
+						defer d.finishActiveTransfer(cand.Key)
+						log.Printf("[HybridDemoter] Demoting %s (%.2f MB, lastAccessed=%s) from L1 disk to S3...",
+							cand.Key, float64(cand.Size)/(1024*1024), cand.LastAccessed.Format(time.RFC3339))
+						if uerr := d.storage.S3().UploadFromFileWithProgress(
+							WithS3TransferLabel(ctx, "Demote"),
+							cand.Key,
+							localPath,
+							*localMeta,
+							func(stage string, done, total int) {
+								d.updateActiveTransfer(cand.Key, stage, done, total)
+							},
+						); uerr != nil {
+							RecordS3Failure(uerr)
+							log.Printf("[HybridDemoter] S3 upload failed for %s during demotion; preserving local L1 copy: %v", cand.Key, uerr)
+							restorePendingHeadroom()
+							return uerr
+						}
+						RecordS3Success()
+						if d.index != nil {
+							if _, exists := d.index.Get(cand.Key); !exists {
+								d.index.RecordCommitForTier(cand.Key, *localMeta, IndexTierBoth)
+							} else {
+								d.index.MarkAddedToTier(cand.Key, IndexTierS3)
+							}
+						}
 					} else {
+						log.Printf("[HybridDemoter] Evicting local L1 copy of %s (%.2f MB, lastAccessed=%s, already backed on S3)",
+							cand.Key, float64(cand.Size)/(1024*1024), cand.LastAccessed.Format(time.RFC3339))
+					}
+
+					if d.registry != nil && d.registry.IsKeyInUse(cand.Key) {
+						log.Printf("[HybridDemoter] Keeping local L1 copy of %s after S3 upload (active reader opened mid-upload; now Tier=both)", cand.Key)
+						return nil
+					}
+					if delErr := d.storage.DeleteLocal(ctx, cand.Key); delErr != nil {
+						log.Printf("[HybridDemoter] Failed to remove demoted local L1 file %s: %v", cand.Key, delErr)
+						return nil
+					}
+					if d.registry != nil {
+						d.registry.UpdateSize(-cand.Size)
+					}
+					if d.index != nil {
 						d.index.MarkAddedToTier(cand.Key, IndexTierS3)
+						d.index.MarkRemovedFromTier(cand.Key, IndexTierDisk)
+						d.index.RecordDemotionDiskToS3(1, cand.Size)
+						d.index.MarkDemoted(cand.Key)
 					}
+					if ca := getCacheAnalytics(); ca != nil {
+						var demotedEntry CacheIndexEntry
+						if d.index != nil {
+							if ent, ok := d.index.Get(cand.Key); ok && ent != nil {
+								demotedEntry = *ent
+							}
+						}
+						if demotedEntry.Key == "" {
+							demotedEntry = CacheIndexEntry{
+								Key:          cand.Key,
+								Size:         cand.Size,
+								Tier:         IndexTierS3,
+								LastAccessed: cand.LastAccessed.Unix(),
+							}
+						}
+						ca.RecordDemotion(demotedEntry, IndexTierDisk, IndexTierS3, "hybrid_demote")
+					}
+					localTotalBytes -= cand.Size
+					demoted++
+					freed += cand.Size
+					removedKeys[cand.Key] = true
+					log.Printf("[HybridDemoter] Removed local L1 copy of %s (freed %.2f MB, remaining L1=%.2f GB)",
+						cand.Key, float64(cand.Size)/(1024*1024), float64(localTotalBytes)/(1024*1024*1024))
+					return nil
+				}()
+				if uploadErr != nil {
+					return demoted, freed, uploadErr
 				}
-			} else {
-				log.Printf("[HybridDemoter] Evicting local L1 copy of %s (%.2f MB, lastAccessed=%s, already backed on S3)",
-					cand.Key, float64(cand.Size)/(1024*1024), cand.LastAccessed.Format(time.RFC3339))
 			}
-
-			// Re-check active usage after upload in case a reader opened the file mid-upload.
-			if d.registry != nil && d.registry.IsKeyInUse(cand.Key) {
-				log.Printf("[HybridDemoter] Keeping local L1 copy of %s after S3 upload (active reader opened mid-upload; now Tier=both)", cand.Key)
-				return nil
-			}
-
-			if delErr := d.storage.DeleteLocal(ctx, cand.Key); delErr != nil {
-				log.Printf("[HybridDemoter] Failed to remove demoted local L1 file %s: %v", cand.Key, delErr)
-				return nil
-			}
-
-			if d.registry != nil {
-				d.registry.UpdateSize(-cand.Size)
-			}
-			if d.index != nil {
-				d.index.MarkAddedToTier(cand.Key, IndexTierS3)
-				d.index.MarkRemovedFromTier(cand.Key, IndexTierDisk)
-				d.index.RecordDemotionDiskToS3(1, cand.Size)
-				d.index.MarkDemoted(cand.Key)
-			}
-			if ca := getCacheAnalytics(); ca != nil {
-				var demotedEntry CacheIndexEntry
+			if demoted > 0 {
 				if d.index != nil {
-					if ent, ok := d.index.Get(cand.Key); ok && ent != nil {
-						demotedEntry = *ent
-					}
+					_ = d.index.Flush()
 				}
-				if demotedEntry.Key == "" {
-					demotedEntry = CacheIndexEntry{
-						Key:          cand.Key,
-						Size:         cand.Size,
-						Tier:         IndexTierS3,
-						LastAccessed: cand.LastAccessed.Unix(),
-					}
-				}
-				ca.RecordDemotion(demotedEntry, IndexTierDisk, IndexTierS3, "hybrid_demote")
+				log.Printf("[HybridDemoter] Demoted %d asset(s) (%d bytes) from L1 to L2 S3 (remaining L1: %d bytes, target <= %d bytes, headroomReq=%d)", demoted, freed, localTotalBytes, targetBytes, reqHeadroom)
 			}
-
-			localTotalBytes -= cand.Size
-			demoted++
-			freed += cand.Size
-			log.Printf("[HybridDemoter] Removed local L1 copy of %s (freed %.2f MB, remaining L1=%.2f GB)",
-				cand.Key, float64(cand.Size)/(1024*1024), float64(localTotalBytes)/(1024*1024*1024))
-			return nil
-		}()
-		if err != nil {
-			return demoted, freed, err
+			if len(removedKeys) > 0 {
+				filtered := allCands[:0]
+				for _, c := range allCands {
+					if !removedKeys[c.Key] {
+						filtered = append(filtered, c)
+					}
+				}
+				allCands = filtered
+			}
 		}
 	}
 
-	if demoted > 0 {
-		if d.index != nil {
-			_ = d.index.Flush()
+	// Phase 2: Watermark-free lifecycle S3 pre-staging (keep local SSD copy warm as Tier="both").
+	prestageList := make([]demoteCandidate, 0, len(allCands))
+	for _, c := range allCands {
+		if c.AlreadyOnS3 {
+			continue
 		}
-		if reqHeadroom > 0 {
-			log.Printf("[HybridDemoter] Demoted %d asset(s) (%d bytes) from L1 to L2 S3 (remaining L1: %d bytes, target <= %d bytes, headroomReq=%d)", demoted, freed, localTotalBytes, targetBytes, reqHeadroom)
-		} else {
-			log.Printf("[HybridDemoter] Demoted %d asset(s) (%d bytes) from L1 to L2 S3 (remaining L1: %d bytes, target <= %d bytes)", demoted, freed, localTotalBytes, targetBytes)
+		inUse := d.registry != nil && d.registry.IsKeyInUse(c.Key)
+		if ready, reason := IsLifecycleReadyForS3Prestage(c.EvCand, inUse, l1Weights, now); ready {
+			c.IsBeingWatched = inUse
+			c.PrestageReason = reason
+			prestageList = append(prestageList, c)
 		}
+	}
+	prestageList = rankCands(prestageList)
+
+	prestaged := 0
+	for _, cand := range prestageList {
+		if err := ctx.Err(); err != nil {
+			return demoted, freed, err
+		}
+		if !IsNASHealthy() || !IsS3Healthy() {
+			return demoted, freed, ErrStorageCircuitOpen
+		}
+		localMeta, exists, statErr := d.storage.Local().Stat(ctx, cand.Key)
+		if statErr != nil || !exists || localMeta == nil {
+			continue
+		}
+		if _, existsInS3, s3StatErr := d.storage.S3().Stat(ctx, cand.Key); s3StatErr == nil && existsInS3 {
+			if d.index != nil {
+				d.index.MarkAddedToTier(cand.Key, IndexTierS3)
+			}
+			continue
+		}
+		localPath := d.localFilePath(cand.Key)
+		if localPath == "" {
+			continue
+		}
+		if err := func() error {
+			d.startActiveTransfer(cand.Key, localMeta.URL, cand.Size, "backup")
+			defer d.finishActiveTransfer(cand.Key)
+			log.Printf("[HybridDemoter] Pre-staging lifecycle-ready %s (%.2f MB, reason=%s) to S3 (keeping L1 warm)",
+				cand.Key, float64(cand.Size)/(1024*1024), cand.PrestageReason)
+			if uerr := d.storage.S3().UploadFromFileWithProgress(
+				WithS3TransferLabel(ctx, "Prestage"),
+				cand.Key,
+				localPath,
+				*localMeta,
+				func(stage string, done, total int) {
+					d.updateActiveTransfer(cand.Key, stage, done, total)
+				},
+			); uerr != nil {
+				RecordS3Failure(uerr)
+				log.Printf("[HybridDemoter] S3 pre-stage failed for %s (L1 retained): %v", cand.Key, uerr)
+				return uerr
+			}
+			RecordS3Success()
+			if d.index != nil {
+				if _, exists := d.index.Get(cand.Key); !exists {
+					d.index.RecordCommitForTier(cand.Key, *localMeta, IndexTierBoth)
+				} else {
+					d.index.MarkAddedToTier(cand.Key, IndexTierS3)
+				}
+			}
+			prestaged++
+			return nil
+		}(); err != nil {
+			return demoted, freed, err
+		}
+	}
+	if prestaged > 0 && d.index != nil {
+		_ = d.index.Flush()
+		log.Printf("[HybridDemoter] Lifecycle pre-staged %d asset(s) to S3 (local L1 copies retained as Tier=both)", prestaged)
 	}
 	return demoted, freed, nil
 }

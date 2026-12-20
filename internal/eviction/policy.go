@@ -1,6 +1,7 @@
 package eviction
 
 import (
+	"fmt"
 	"math"
 	"sort"
 	"strings"
@@ -99,6 +100,9 @@ type ScoringWeights struct {
 	FreshDropBonus                float64 `json:"fresh_drop_bonus"`
 	RecentReleaseBonus            float64 `json:"recent_release_bonus"`
 	SizePenaltyWeight             float64 `json:"size_penalty_weight"`
+	L1SizeSharePenaltyWeight      float64 `json:"l1_size_share_penalty_weight,omitempty"`
+	L1MovieAdmissionPenalty       float64 `json:"l1_movie_admission_penalty,omitempty"`
+	L1AdmissionMargin             float64 `json:"l1_admission_margin,omitempty"`
 }
 
 // DefaultL1ScoringWeights returns Unified v2 retention weights tuned for constrained L1 disk/NAS cache.
@@ -125,6 +129,9 @@ func DefaultL1ScoringWeights() ScoringWeights {
 		FreshDropBonus:                8.0,
 		RecentReleaseBonus:            3.0,
 		SizePenaltyWeight:             2.5,
+		L1SizeSharePenaltyWeight:      7.0,
+		L1MovieAdmissionPenalty:       14.0,
+		L1AdmissionMargin:             5.0,
 	}
 }
 
@@ -194,6 +201,7 @@ type EvictionCandidate struct {
 	TrailingCursorAhead  bool
 	SeriesMomentum       bool
 	BehindSeriesFrontier bool
+	L1CapBytes           int64 // Optional effective L1 capacity for quadratic size-share penalty
 }
 
 // EnrichCandidatesWithScoringContext populates cross-item SeriesProgress and GhostReentry signals onto cands.
@@ -456,6 +464,10 @@ func ExplainCandidateScore(ctx EvictionContext, c EvictionCandidate, weights Sco
 	if c.Size > 0 {
 		sizeGB := float64(c.Size) / (1024.0 * 1024.0 * 1024.0)
 		sizeScore = -weights.SizePenaltyWeight * math.Log1p(sizeGB)
+		if ctx != EvictCtxS3Evict && weights.L1SizeSharePenaltyWeight > 0 && c.L1CapBytes > 0 {
+			share := float64(c.Size) / float64(c.L1CapBytes)
+			sizeScore -= weights.L1SizeSharePenaltyWeight * share * share * 100.0
+		}
 	}
 
 	total := recencyScore + demandScore + seriesScore + compScore + releaseScore + sizeScore
@@ -584,4 +596,168 @@ func ComputeShadowPercentiles(ctx EvictionContext, candidates []EvictionCandidat
 		res[sc.Key] = (float64(pos+1) / float64(n)) * 100.0
 	}
 	return res
+}
+
+// ScoreL1Admission scores an incoming item's expected post-commit L1 reuse value (without
+// Band-1A active inflation), applying L1SizeSharePenaltyWeight and L1MovieAdmissionPenalty.
+func ScoreL1Admission(c EvictionCandidate, l1CapBytes int64, weights ScoringWeights, now time.Time) float64 {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	base := weights.RecencyWeight
+	if base <= 0 {
+		base = 40.0
+	}
+	mt := strings.ToLower(strings.TrimSpace(c.MediaType))
+	origin := strings.ToLower(strings.TrimSpace(c.OriginSource))
+	if origin == "prehydrate" {
+		base += weights.UnwatchedPrehydrateGraceBonus
+	} else if mt == "movie" {
+		base -= weights.L1MovieAdmissionPenalty
+	}
+
+	if c.TrailingCursorAhead {
+		base += weights.TrailingAheadBonus
+	} else if c.SeriesMomentum {
+		base += weights.SeriesMomentumBonus
+	}
+
+	if isFreshDrop(c, now) {
+		base += weights.FreshDropBonus
+	} else if c.ReleaseYear > 0 {
+		ageYears := now.UTC().Year() - c.ReleaseYear
+		if ageYears >= 1 && ageYears <= 2 {
+			base += weights.RecentReleaseBonus
+		}
+	}
+
+	reentries := c.ReentryCount
+	if reentries < 0 {
+		reentries = 0
+	}
+	if reentries > 3 {
+		reentries = 3
+	}
+	base += weights.ReentryWeight * float64(reentries)
+
+	if c.Size > 0 {
+		sizeGB := float64(c.Size) / (1024.0 * 1024.0 * 1024.0)
+		base -= weights.SizePenaltyWeight * math.Log1p(sizeGB)
+		if l1CapBytes > 0 && weights.L1SizeSharePenaltyWeight > 0 {
+			share := float64(c.Size) / float64(l1CapBytes)
+			base -= weights.L1SizeSharePenaltyWeight * share * share * 100.0
+		}
+	}
+	if math.IsNaN(base) || math.IsInf(base, 0) {
+		return 0
+	}
+	return base
+}
+
+// ShouldAdmitToL1AgainstVictims decides whether an incoming item should enter hybrid L1
+// based on free-space + marginal victim displacement cost: when bytesNeeded <= 0 it admits
+// immediately; otherwise admitScore must strictly exceed maxVictimScore + margin across the
+// coldest rankedVictims needed to free bytesNeeded.
+func ShouldAdmitToL1AgainstVictims(admitScore float64, bytesNeeded int64, rankedVictims []ScoredCandidate, margin float64) (admit bool, maxVictimScore float64, reason string) {
+	if bytesNeeded <= 0 {
+		return true, 0, ""
+	}
+	var freed int64
+	var maxVictim float64
+	displaced := 0
+	for _, v := range rankedVictims {
+		if v.Size <= 0 {
+			continue
+		}
+		if displaced == 0 || v.Score > maxVictim {
+			maxVictim = v.Score
+		}
+		freed += v.Size
+		displaced++
+		if freed >= bytesNeeded {
+			break
+		}
+	}
+	if freed < bytesNeeded || displaced == 0 {
+		return false, 0, fmt.Sprintf("insufficient reclaimable L1 candidates (%d < %d bytes needed)", freed, bytesNeeded)
+	}
+	if margin < 0 {
+		margin = 0
+	}
+	threshold := maxVictim + margin
+	if admitScore > threshold {
+		return true, maxVictim, ""
+	}
+	return false, maxVictim, fmt.Sprintf("L1 admission score %.1f <= victim threshold %.1f (max_victim=%.1f + margin=%.1f across %d victim(s))",
+		admitScore, threshold, maxVictim, margin, displaced)
+}
+
+// IsLifecycleReadyForS3Prestage reports whether a committed L1 Disk-only asset is ready
+// to be asynchronously pre-staged to S3 (Tier="both", retaining its local SSD copy).
+func IsLifecycleReadyForS3Prestage(c EvictionCandidate, isBeingWatched bool, weights ScoringWeights, now time.Time) (ready bool, reason string) {
+	if isBeingWatched {
+		return true, "active_watch"
+	}
+	mt := strings.ToLower(strings.TrimSpace(c.MediaType))
+	if mt == "movie" {
+		return true, "movie_on_l1"
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowUnix := now.Unix()
+	lastRef := c.LastAccessed
+	if lastRef <= 0 {
+		lastRef = c.CreatedAt
+	}
+	idleHours := 0.0
+	if lastRef > 0 && nowUnix > lastRef {
+		idleHours = float64(nowUnix-lastRef) / 3600.0
+	}
+
+	accesses := c.AccessCount
+	if accesses < 0 {
+		accesses = 0
+	}
+	origin := strings.ToLower(strings.TrimSpace(c.OriginSource))
+	unwatchedPrehydrate := accesses == 0 && origin == "prehydrate"
+	playEq := 0.0
+	if c.Size > 0 && c.BytesServed > 0 {
+		playEq = float64(c.BytesServed) / float64(c.Size)
+	}
+	spacedHits := c.SpacedHits
+	if accesses > 0 && spacedHits == 0 {
+		spacedHits = 1
+	}
+	multiWatch := c.DistinctViewers >= 2 || playEq >= 1.65 || spacedHits >= 2 || c.ReentryCount >= 1
+	freshDrop := isFreshDrop(c, now)
+	finishedSingle := accesses > 0 && c.MaxCompletionPct >= 85 && !multiWatch && !c.TrailingCursorAhead && !freshDrop
+
+	if finishedSingle || c.BehindSeriesFrontier {
+		return true, "finished_or_behind"
+	}
+
+	_, band, _ := ExplainCandidateScore(EvictCtxL1Demote, c, weights, now)
+	switch band {
+	case "1B":
+		return false, "prehydrate_hot"
+	case "1A":
+		return false, "live_hot"
+	case "1C":
+		return true, "post_watch_hot"
+	default:
+		if unwatchedPrehydrate && c.CreatedAt > 0 && weights.UnwatchedPrehydrateGraceHours > 0 {
+			ageHours := float64(nowUnix-c.CreatedAt) / 3600.0
+			if ageHours < 0 {
+				ageHours = 0
+			}
+			if ageHours < weights.UnwatchedPrehydrateGraceHours {
+				return false, "prehydrate_grace"
+			}
+		}
+		if accesses > 0 && c.MaxCompletionPct >= 10.0 && c.MaxCompletionPct < 85.0 && weights.ResumeMaxIdleHours > 0 && idleHours < weights.ResumeMaxIdleHours {
+			return false, "paused_resume"
+		}
+		return true, "cooling"
+	}
 }

@@ -643,6 +643,11 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 									if !skipSessionReg {
 										GlobalRegistry.MarkConnectionGraduated(connID)
 									}
+									if cacheSource == string(TierDisk) {
+										if demoter := getGlobalHybridDemoter(); demoter != nil {
+											demoter.TriggerLifecycleScan()
+										}
+									}
 								})
 								hitPrehydrateOnce.Do(func() {
 									if idx := getGlobalCacheIndex(); idx != nil {
@@ -849,10 +854,9 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 		}
 		partPath := filepath.Join(GlobalConfig.GetTmpDir(), cacheFileName+".part")
 
-		// Construct candidate outside GlobalRegistry.Lock because NewFileCacheState calls CanAdmitToDiskL1.
-		candidate := NewFileCacheState(cacheFileName, targetURL, cacheFilePath, partPath, metaPath, probeContentType, etag, lastMod, totalSize)
+		// Construct candidate outside GlobalRegistry.Lock because NewFileCacheStateWithMeta calls AdmitToHybridL1WithContext / CanAdmitToDiskL1.
+		candidate := NewFileCacheStateWithMeta(cacheFileName, targetURL, cacheFilePath, partPath, metaPath, probeContentType, etag, lastMod, totalSize, "live", metaHint)
 		candidate.NextURLs = nextURLs
-		candidate.MetaHint = metaHint
 		candidate.NextMetaHints = nextMetaHints
 
 		// Double-check if another concurrent request created FileCacheState during probe or admission check
@@ -1086,6 +1090,12 @@ func handleAPICacheSimulate(w http.ResponseWriter, r *http.Request) {
 			ctx = EvictCtxS3Evict
 		}
 		wCopy := DefaultScoringWeightsForContext(ctx)
+		if normTier == "hybrid" {
+			l1Def := DefaultL1ScoringWeights()
+			wCopy.L1SizeSharePenaltyWeight = l1Def.L1SizeSharePenaltyWeight
+			wCopy.L1MovieAdmissionPenalty = l1Def.L1MovieAdmissionPenalty
+			wCopy.L1AdmissionMargin = l1Def.L1AdmissionMargin
+		}
 		if err := json.Unmarshal([]byte(trimmedWeights), &wCopy); err != nil {
 			http.Error(w, "Invalid scoring weights in simulation request: "+err.Error(), http.StatusBadRequest)
 			return
@@ -1179,6 +1189,12 @@ func handleAPICacheSimulateSweep(w http.ResponseWriter, r *http.Request) {
 			ctx = EvictCtxS3Evict
 		}
 		wCopy := DefaultScoringWeightsForContext(ctx)
+		if effTier == "hybrid" {
+			l1Def := DefaultL1ScoringWeights()
+			wCopy.L1SizeSharePenaltyWeight = l1Def.L1SizeSharePenaltyWeight
+			wCopy.L1MovieAdmissionPenalty = l1Def.L1MovieAdmissionPenalty
+			wCopy.L1AdmissionMargin = l1Def.L1AdmissionMargin
+		}
 		if err := json.Unmarshal([]byte(trimmedWeights), &wCopy); err != nil {
 			http.Error(w, "Invalid scoring weights in sweep request: "+err.Error(), http.StatusBadRequest)
 			return

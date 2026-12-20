@@ -215,7 +215,7 @@ See [`integrations/dispatcharr/README.md`](integrations/dispatcharr/README.md) f
 
 | Variable | Default | Description |
 | :--- | :---: | :--- |
-| `CACHE_MAX_ITEM_PCT` | `50` | Max % of effective L1 capacity allowed for any single disk item (`0` disables; larger files stream via `tmp`/S3). |
+| `CACHE_MAX_ITEM_PCT` | `50` | Hard safety ceiling: max % of effective L1 capacity allowed for any single disk item (`0` disables; larger files stream via `tmp`/S3). |
 | `EVICTION_POLICY` | `scored` | Cache eviction/demotion ordering policy (`scored` uses the Unified v2 retention scorer across L1 & S3; `lru` enables legacy strict-LRU ordering). |
 | `CACHE_MIN_DISK_FREE_BYTES` | `10GB` | Physical free-space safety buffer reserved on `CACHE_DIR`. |
 | `CACHE_MAX_IDLE_AGE` | `720h` | Maximum idle age (`30d`) before unplayed cached files are evicted. |
@@ -227,7 +227,7 @@ See [`integrations/dispatcharr/README.md`](integrations/dispatcharr/README.md) f
 <details>
 <summary><strong>S3 &amp; Hybrid Tiered Storage</strong> — <em>Bucket credentials, S3 read-ahead RAM buffers, concurrency, and L1 → S3 demotion</em></summary>
 
-> **When to tune these:** Required for `s3` and `hybrid` modes. Tune `S3_READ_BUFFER_SIZE` / `S3_READ_BUFFER_MAX_BYTES` if many simultaneous S3 viewers push RAM usage up; adjust `S3_CHUNK_SIZE` / `S3_UPLOAD_CONCURRENCY` / `S3_RECOMPOSE_CONCURRENCY` for your S3 provider's throughput; adjust `HYBRID_DEMOTE_THRESHOLD` to control how full L1 disk gets before cold items move to S3.
+> **When to tune these:** Required for `s3` and `hybrid` modes. Tune `S3_READ_BUFFER_SIZE` / `S3_READ_BUFFER_MAX_BYTES` if many simultaneous S3 viewers push RAM usage up; adjust `S3_CHUNK_SIZE` / `S3_UPLOAD_CONCURRENCY` / `S3_RECOMPOSE_CONCURRENCY` for your S3 provider's throughput. In `hybrid` mode, L1 fills up to 100% of effective capacity using watermark-free lifecycle S3 pre-staging (`Tier="both"`) and score-based L1 admission.
 
 | Variable | Default | Description |
 | :--- | :---: | :--- |
@@ -247,8 +247,8 @@ See [`integrations/dispatcharr/README.md`](integrations/dispatcharr/README.md) f
 | `S3_REQUEST_TIMEOUT` | `120s` | Per-request S3 HTTP timeout. |
 | `S3_RESPONSE_HEADER_TIMEOUT` | `60s` | Timeout waiting for S3 response headers. |
 | `S3_RECOMPOSE_TIMEOUT` | `30m` | Overall timeout for server-side multipart recomposition. |
-| `HYBRID_DEMOTE_THRESHOLD` | `max(50, 100 - CACHE_MAX_ITEM_PCT)` (`50` default; `100` if `0`/`100`) | Effective L1 % above which cold files demote from Disk → S3 (`100` disables proactive demotion). |
-| `HYBRID_EAGER_S3_BACKUP` | `false` | In `hybrid` mode, asynchronously back up newly committed L1 files to S3 while keeping the warm disk copy. |
+
+*Note:* `HYBRID_DEMOTE_THRESHOLD` and `HYBRID_EAGER_S3_BACKUP` are deprecated and ignored (startup logs a warning if set). Hybrid mode now automatically pre-stages lifecycle-ready L1 items to S3 while keeping local SSD copies warm, admits arrivals whenever L1 has free space or when `ScoreL1Admission` beats the displaced resident(s) by `L1AdmissionMargin` (default `5.0`), and reclaims pre-staged local copies instantaneously up to 100% of effective L1 capacity.
 
 </details>
 

@@ -431,7 +431,6 @@ func recordLocalCommitToIndexAndDemoter(state *FileCacheState, meta FileMeta) {
 		ca.RecordCommit(state.Key, meta, IndexTierDisk, originSrc, metaHint)
 	}
 	if demoter := getGlobalHybridDemoter(); demoter != nil {
-		demoter.EnqueueEagerBackup(state.Key)
-		demoter.TriggerWatermarkDemotion()
+		demoter.TriggerLifecycleScan()
 	}
 }

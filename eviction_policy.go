@@ -3,6 +3,7 @@ package main
 import (
 	"math"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"skimmarr/internal/eviction"
@@ -59,6 +60,36 @@ func ComputeShadowPercentiles(ctx EvictionContext, candidates []EvictionCandidat
 	return eviction.ComputeShadowPercentiles(ctx, candidates, weights, now)
 }
 
+func ScoreL1Admission(c EvictionCandidate, l1CapBytes int64, weights ScoringWeights, now time.Time) float64 {
+	return eviction.ScoreL1Admission(c, l1CapBytes, weights, now)
+}
+
+func ShouldAdmitToL1AgainstVictims(admitScore float64, bytesNeeded int64, rankedVictims []ScoredCandidate, margin float64) (bool, float64, string) {
+	return eviction.ShouldAdmitToL1AgainstVictims(admitScore, bytesNeeded, rankedVictims, margin)
+}
+
+func IsLifecycleReadyForS3Prestage(c EvictionCandidate, isBeingWatched bool, weights ScoringWeights, now time.Time) (bool, string) {
+	return eviction.IsLifecycleReadyForS3Prestage(c, isBeingWatched, weights, now)
+}
+
+func currentEffectiveL1CapBytes() int64 {
+	if GlobalConfig == nil || !GlobalConfig.UsesCacheDir() {
+		return 0
+	}
+	var used int64
+	if GlobalRegistry != nil {
+		used = GlobalRegistry.GetTotalSize()
+	}
+	free := atomic.LoadUint64(&GlobalDiskFreeBytes)
+	hasFree := free > 0
+	minFree := EffectiveCacheMinDiskFreeBytes(GlobalConfig, GetStorageTopology())
+	capB, hasCap := computeEffectiveL1CapBytes(GlobalConfig.GetCacheMaxBytes(), minFree, used, free, hasFree)
+	if !hasCap || capB <= 0 {
+		return 0
+	}
+	return capB
+}
+
 // NewEvictionCandidateFromIndex converts a CacheIndexEntry snapshot into an EvictionCandidate.
 func NewEvictionCandidateFromIndex(e CacheIndexEntry, alreadyOnS3 bool) EvictionCandidate {
 	return EvictionCandidate{
@@ -108,6 +139,10 @@ func previewQueueForContext(idx *CacheIndex, tierFilter string, ctx EvictionCont
 	tier := normalizeTierFilter(tierFilter)
 
 	entries := idx.SnapshotEntries()
+	l1CapBytes := int64(0)
+	if ctx != EvictCtxS3Evict {
+		l1CapBytes = currentEffectiveL1CapBytes()
+	}
 	cands := make([]EvictionCandidate, 0, len(entries))
 	for _, e := range entries {
 		if e.PendingRecompose || !entryMatchesTierFilter(e, tier) {
@@ -117,7 +152,9 @@ func previewQueueForContext(idx *CacheIndex, tierFilter string, ctx EvictionCont
 		if ctx == EvictCtxL1Evict || ctx == EvictCtxL1Demote {
 			alreadyOnS3 = e.Tier == IndexTierBoth
 		}
-		cands = append(cands, NewEvictionCandidateFromIndex(e, alreadyOnS3))
+		ec := NewEvictionCandidateFromIndex(e, alreadyOnS3)
+		ec.L1CapBytes = l1CapBytes
+		cands = append(cands, ec)
 	}
 
 	weights := DefaultScoringWeightsForContext(ctx)
@@ -267,10 +304,13 @@ func buildAnalyticsRuntimeInfo() *AnalyticsRuntimeInfo {
 			info.EffectiveBackend = strings.ToLower(b)
 		}
 		info.L1ConfiguredCapBytes = GlobalConfig.GetCacheMaxBytes()
-		info.L1DemoteThresholdPct = GlobalConfig.GetHybridDemoteThreshold()
 		info.S3ConfiguredCapBytes = GlobalConfig.GetS3MaxBytes()
 		info.MaxIdleAgeSeconds = int64(GlobalConfig.GetCacheMaxIdleAge() / time.Second)
-		info.EagerS3Backup = GlobalConfig.GetHybridEagerS3Backup()
+		info.HybridLifecyclePrestage = GlobalConfig.EffectiveStorageBackend() == "hybrid"
+	}
+	if idx := getGlobalCacheIndex(); idx != nil {
+		_, bothBytes := idx.BothStats()
+		info.L1BackedBytes = bothBytes
 	}
 	return info
 }

@@ -658,11 +658,12 @@ type dashboardStorageInfo struct {
 	DemotedDiskToS3Bytes int64   `json:"demoted_disk_to_s3_bytes"`
 	EvictedCapacity      int64   `json:"evicted_capacity"`
 	EvictedCapacityBytes int64   `json:"evicted_capacity_bytes"`
-	EvictedTTL               int64   `json:"evicted_ttl"`
-	EvictedTTLBytes          int64   `json:"evicted_ttl_bytes"`
-	HybridDemoteThresholdPct int     `json:"hybrid_demote_threshold_pct,omitempty"`
-	HybridEagerS3Backup      bool    `json:"hybrid_eager_s3_backup,omitempty"`
-	EvictionPolicy           string  `json:"eviction_policy,omitempty"`
+	EvictedTTL              int64   `json:"evicted_ttl"`
+	EvictedTTLBytes         int64   `json:"evicted_ttl_bytes"`
+	L1BackedObjects         int     `json:"l1_backed_objects,omitempty"`
+	L1BackedBytes           int64   `json:"l1_backed_bytes,omitempty"`
+	HybridLifecyclePrestage bool    `json:"hybrid_lifecycle_prestage,omitempty"`
+	EvictionPolicy          string  `json:"eviction_policy,omitempty"`
 	SameFilesystem           bool    `json:"same_filesystem"`
 	CacheIsRemote            bool    `json:"cache_is_remote"`
 	CacheFSType              string  `json:"cache_fs_type,omitempty"`
@@ -1298,12 +1299,13 @@ func collectDashboardSnapshot() dashboardSnapshot {
 		healthSnap = hm.Snapshot()
 	}
 
-	var diskObjects, s3Objects int
-	var diskIdxBytes, s3UsedBytes int64
+	var diskObjects, s3Objects, l1BackedObjects int
+	var diskIdxBytes, s3UsedBytes, l1BackedBytes int64
 	var totalDL, totalSV, servedDisk, servedS3 int64
 	var lifecycleStats CacheLifecycleStats
 	if idx := getGlobalCacheIndex(); idx != nil {
 		diskObjects, diskIdxBytes, s3Objects, s3UsedBytes, _ = idx.StatsByTier()
+		l1BackedObjects, l1BackedBytes = idx.BothStats()
 		totalDL, totalSV, servedDisk, servedS3 = idx.TransferStats()
 		lifecycleStats = idx.LifecycleStats()
 	}
@@ -1345,12 +1347,7 @@ func collectDashboardSnapshot() dashboardSnapshot {
 	cacheUsedBytes += inFlightDiskBytes
 	s3Cfg := GlobalConfig.GetS3Config()
 
-	var hybridDemoteThresholdPct int
-	var hybridEagerS3Backup bool
-	if cacheEnabled && s3Enabled && GlobalConfig != nil {
-		hybridDemoteThresholdPct = GlobalConfig.GetHybridDemoteThreshold()
-		hybridEagerS3Backup = GlobalConfig.GetHybridEagerS3Backup()
-	}
+	hybridLifecyclePrestage := cacheEnabled && s3Enabled
 
 	sameFS := false
 	cacheFSType := ""
@@ -1400,11 +1397,12 @@ func collectDashboardSnapshot() dashboardSnapshot {
 		DemotedDiskToS3Bytes: lifecycleStats.DemotedDiskToS3Bytes,
 		EvictedCapacity:      lifecycleStats.EvictedCapacity,
 		EvictedCapacityBytes: lifecycleStats.EvictedCapacityBytes,
-		EvictedTTL:               lifecycleStats.EvictedTTL,
-		EvictedTTLBytes:          lifecycleStats.EvictedTTLBytes,
-		HybridDemoteThresholdPct: hybridDemoteThresholdPct,
-		HybridEagerS3Backup:      hybridEagerS3Backup,
-		EvictionPolicy:           GlobalConfig.GetEvictionPolicy(),
+		EvictedTTL:              lifecycleStats.EvictedTTL,
+		EvictedTTLBytes:         lifecycleStats.EvictedTTLBytes,
+		L1BackedObjects:         l1BackedObjects,
+		L1BackedBytes:           l1BackedBytes,
+		HybridLifecyclePrestage: hybridLifecyclePrestage,
+		EvictionPolicy:          GlobalConfig.GetEvictionPolicy(),
 		SameFilesystem:           sameFS,
 		CacheIsRemote:            cacheIsRemote,
 		CacheFSType:              cacheFSType,

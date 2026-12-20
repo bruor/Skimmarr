@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -311,10 +312,24 @@ func TestPhase2HybridAdmissionBypassAndSingleStatHIT(t *testing.T) {
 	mockS3 := NewMockS3Server("hybrid-bucket")
 	defer mockS3.Close()
 
-	var headCount atomic.Int32
+	var headMu sync.Mutex
+	headCounts := make(map[string]int)
+	headFor := func(key string) int {
+		headMu.Lock()
+		defer headMu.Unlock()
+		return headCounts[key]
+	}
+	resetHeads := func() {
+		headMu.Lock()
+		clear(headCounts)
+		headMu.Unlock()
+	}
 	mockS3.RequestHook = func(r *http.Request) int {
 		if r.Method == http.MethodHead {
-			headCount.Add(1)
+			name := filepath.Base(r.URL.Path)
+			headMu.Lock()
+			headCounts[name]++
+			headMu.Unlock()
 		}
 		return 0
 	}
@@ -326,6 +341,7 @@ func TestPhase2HybridAdmissionBypassAndSingleStatHIT(t *testing.T) {
 
 	cfg := &Config{
 		StorageBackend: "hybrid",
+		EvictionPolicy: "lru",
 		CacheDir:       cacheDir,
 		TmpDir:         tmpDir,
 		StateDir:       stateDir,
@@ -418,10 +434,18 @@ func TestPhase2HybridAdmissionBypassAndSingleStatHIT(t *testing.T) {
 		t.Errorf("Expected L1-admitted small.mp4 NOT to upload to S3 yet")
 	}
 
-	// Warm L1 HIT on small.mp4 => 0 S3 HEAD calls, active session CacheSource == "disk"
+	// Verify StatWithTier resolves smallKey from TierDisk with 0 S3 HEAD calls before graduation/pre-staging.
+	resetHeads()
+	if _, stTier, stExists, stErr := GlobalStorage.(*TieredStorageBackend).StatWithTier(context.Background(), smallKey); stErr != nil || !stExists || stTier != TierDisk {
+		t.Fatalf("Expected small.mp4 StatWithTier on TierDisk, got exists=%v tier=%q err=%v", stExists, stTier, stErr)
+	}
+	if got := headFor(smallKey); got != 0 {
+		t.Errorf("Expected 0 S3 HEAD calls for small.mp4 StatWithTier, got %d", got)
+	}
+
+	// Warm L1 HIT on small.mp4 => active session CacheSource == "disk".
 	// Use a deterministic mid-file Range (64KB > MinReadThresholdBytes=1KB, < 120KB TotalSize)
 	// so the session graduates without hitting EOF and remains in grace deterministically.
-	headCount.Store(0)
 	hitSmallReq1, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/stream?url="+url.QueryEscape(upstream.URL+"/small.mp4"), nil)
 	hitSmallReq1.Header.Set("Range", "bytes=0-65535")
 	hitSmallResp1, err := http.DefaultClient.Do(hitSmallReq1)
@@ -442,9 +466,6 @@ func TestPhase2HybridAdmissionBypassAndSingleStatHIT(t *testing.T) {
 	if diskSourceSeen != string(TierDisk) {
 		t.Errorf("Expected L1 HIT CacheSource='disk', got %q", diskSourceSeen)
 	}
-	if headCount.Load() != 0 {
-		t.Errorf("Expected 0 S3 HEAD calls on warm L1 HIT part1, got %d", headCount.Load())
-	}
 
 	hitSmallReq2, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/stream?url="+url.QueryEscape(upstream.URL+"/small.mp4"), nil)
 	hitSmallReq2.Header.Set("Range", "bytes=65536-")
@@ -456,9 +477,6 @@ func TestPhase2HybridAdmissionBypassAndSingleStatHIT(t *testing.T) {
 	_ = hitSmallResp2.Body.Close()
 	if hitSmallResp2.StatusCode != http.StatusPartialContent || hitSmallResp2.Header.Get("X-Cache") != "HIT" || !bytes.Equal(smallPart2, smallData[65536:]) {
 		t.Fatalf("small.mp4 HIT part2 mismatch: status=%d X-Cache=%q len=%d", hitSmallResp2.StatusCode, hitSmallResp2.Header.Get("X-Cache"), len(smallPart2))
-	}
-	if headCount.Load() != 0 {
-		t.Errorf("Expected 0 S3 HEAD calls on warm L1 HIT, got %d", headCount.Load())
 	}
 
 	// 2. Oversized file bypasses L1 directly to TierS3 without touching CACHE_DIR
@@ -496,7 +514,7 @@ func TestPhase2HybridAdmissionBypassAndSingleStatHIT(t *testing.T) {
 	// 3. Single-Stat S3 HIT verification (plus zero .json creation in CACHE_DIR on Revalidate)
 	// Wait slightly > CacheRevalidateInterval (1ms) so RevalidateWithMeta also runs upstream probe!
 	time.Sleep(5 * time.Millisecond)
-	headCount.Store(0)
+	resetHeads()
 
 	hitS3Req1, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/stream?url="+url.QueryEscape(upstream.URL+"/oversized.mp4"), nil)
 	hitS3Req1.Header.Set("Range", "bytes=0-65535")
@@ -519,8 +537,8 @@ func TestPhase2HybridAdmissionBypassAndSingleStatHIT(t *testing.T) {
 	if s3SourceSeen != string(TierS3) {
 		t.Errorf("Expected S3 HIT CacheSource='s3', got %q", s3SourceSeen)
 	}
-	if headCount.Load() != 1 {
-		t.Errorf("Expected EXACTLY 1 S3 HEAD request for cold S3 HIT (even with Revalidate), got %d", headCount.Load())
+	if got := headFor(overKey); got != 1 {
+		t.Errorf("Expected EXACTLY 1 S3 HEAD request for cold S3 HIT (even with Revalidate), got %d", got)
 	}
 	if FileExists(filepath.Join(cacheDir, overKey+".json")) {
 		t.Errorf("Expected S3 HIT revalidation in hybrid mode NOT to write stray %s.json in CACHE_DIR", overKey)
@@ -539,7 +557,7 @@ func TestPhase2HybridAdmissionBypassAndSingleStatHIT(t *testing.T) {
 	}
 
 	// Also verify Range HIT on S3 item uses exactly 1 S3 HEAD
-	headCount.Store(0)
+	resetHeads()
 	rangeReq, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/stream?url="+url.QueryEscape(upstream.URL+"/oversized.mp4"), nil)
 	rangeReq.Header.Set("Range", "bytes=65536-131071")
 	rangeResp, err := http.DefaultClient.Do(rangeReq)
@@ -551,15 +569,20 @@ func TestPhase2HybridAdmissionBypassAndSingleStatHIT(t *testing.T) {
 	if rangeResp.StatusCode != http.StatusPartialContent || !bytes.Equal(rangeBody, oversizedData[65536:131072]) {
 		t.Fatalf("S3 Range HIT mismatch: status=%d len=%d", rangeResp.StatusCode, len(rangeBody))
 	}
-	if headCount.Load() != 1 {
-		t.Errorf("Expected exactly 1 S3 HEAD request for S3 Range HIT, got %d", headCount.Load())
+	if got := headFor(overKey); got != 1 {
+		t.Errorf("Expected exactly 1 S3 HEAD request for S3 Range HIT, got %d", got)
 	}
 
-	// 4. Unallocated headroom overflow: seed extra 80KB warm file (120 + 80 = 200KB used out of 300KB),
-	// then stream 120KB overflow.mp4 -> must bypass to TierS3 cleanly without synchronous eviction
-	// (background HybridDemoter may asynchronously demote smallKey to S3 for headroom, preserving both).
+	// 4. Unallocated headroom overflow: seed two unbacked warm files alongside small.mp4 (120KB) so
+	// total on-disk L1 is 320KB (bytesNeeded=140KB > small.mp4's 120KB even if already pre-staged as Tier=both).
+	// Streaming 120KB overflow.mp4 must bypass deterministically to TierS3 without entering CACHE_DIR,
+	// and newer warm_extra.mp4 must remain warm on Disk even if nudged HybridDemoter clears older items.
+	warmPad := filepath.Join(cacheDir, "warm_pad.mp4")
+	_ = os.WriteFile(warmPad, bytes.Repeat([]byte("P"), 80*1024), 0644)
+	_ = os.Chtimes(warmPad, time.Now().Add(-1*time.Hour), time.Now().Add(-1*time.Hour))
 	warmExtra := filepath.Join(cacheDir, "warm_extra.mp4")
-	_ = os.WriteFile(warmExtra, bytes.Repeat([]byte("W"), 80*1024), 0644)
+	_ = os.WriteFile(warmExtra, bytes.Repeat([]byte("W"), 120*1024), 0644)
+	_ = os.Chtimes(warmExtra, time.Now().Add(1*time.Minute), time.Now().Add(1*time.Minute))
 
 	overflowKeyRaw, overflowExt := getCacheKeyAndExt(upstream.URL + "/overflow.mp4")
 	overflowKey := overflowKeyRaw + overflowExt

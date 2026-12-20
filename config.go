@@ -40,8 +40,6 @@ type Config struct {
 	WritebackBufferSize           int64
 	StorageBackend                string
 	NASSequentialStage            string
-	HybridDemoteThreshold         int
-	HybridEagerS3Backup           bool
 	S3Config                      S3Config
 	CacheMaxIdleAge               time.Duration
 	CacheEvictInterval            time.Duration
@@ -205,77 +203,6 @@ func (c *Config) SetNASSequentialStage(val string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.NASSequentialStage = val
-}
-
-func defaultHybridDemoteThreshold(cacheMaxItemPct int) int {
-	pct := normalizeCacheMaxItemPct(cacheMaxItemPct)
-	if pct >= 1 && pct <= 99 {
-		inv := 100 - pct
-		if inv < 50 {
-			return 50
-		}
-		return inv
-	}
-	return 100
-}
-
-func detectHybridThresholdWarning(cfg *Config) string {
-	if cfg == nil || cfg.EffectiveStorageBackend() != "hybrid" {
-		return ""
-	}
-	maxItemPct := cfg.GetCacheMaxItemPct()
-	demotePct := cfg.GetHybridDemoteThreshold()
-	if maxItemPct > 0 && demotePct < maxItemPct {
-		return fmt.Sprintf("HYBRID_DEMOTE_THRESHOLD (%d%%) is lower than CACHE_MAX_ITEM_PCT (%d%%); idle files larger than %d%% of CACHE_MAX_BYTES will be immediately demoted to S3 after playback instead of remaining warm on Disk",
-			demotePct, maxItemPct, demotePct)
-	}
-	return ""
-}
-
-func normalizeDemoteThreshold(val, cacheMaxItemPct int) int {
-	if val <= 0 {
-		return defaultHybridDemoteThreshold(cacheMaxItemPct)
-	}
-	if val > 100 {
-		return 100
-	}
-	return val
-}
-
-func (c *Config) GetHybridDemoteThreshold() int {
-	if c == nil {
-		return defaultHybridDemoteThreshold(50)
-	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return normalizeDemoteThreshold(c.HybridDemoteThreshold, c.CacheMaxItemPct)
-}
-
-func (c *Config) SetHybridDemoteThreshold(val int) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.HybridDemoteThreshold = normalizeDemoteThreshold(val, c.CacheMaxItemPct)
-}
-
-func (c *Config) GetHybridEagerS3Backup() bool {
-	if c == nil {
-		return false
-	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.HybridEagerS3Backup
-}
-
-func (c *Config) SetHybridEagerS3Backup(val bool) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.HybridEagerS3Backup = val
 }
 
 func (c *Config) GetMaxUpstreamWorkers() int {
@@ -1118,7 +1045,6 @@ var GlobalConfig *Config
 
 func parseConfigFromEnv() *Config {
 	cacheMaxItemPct := getEnvPercent("CACHE_MAX_ITEM_PCT", 50)
-	defaultDemoteThreshold := defaultHybridDemoteThreshold(cacheMaxItemPct)
 
 	prehydrateRes := 1
 	prehydrateResSet := false
@@ -1179,8 +1105,6 @@ func parseConfigFromEnv() *Config {
 		WritebackBufferSize:     getEnvSize("WRITEBACK_BUFFER_SIZE", 64*1024*1024), // 64MB
 		StorageBackend:          getEnv("STORAGE_BACKEND", "disk"),
 		NASSequentialStage:      getEnv("NAS_SEQUENTIAL_STAGE", "auto"),
-		HybridDemoteThreshold:   getEnvPercentClamped("HYBRID_DEMOTE_THRESHOLD", defaultDemoteThreshold, 1, 100),
-		HybridEagerS3Backup:       getEnvBool("HYBRID_EAGER_S3_BACKUP", false),
 		S3Config: func() S3Config {
 			rawMaxCap, hasMaxCap := os.LookupEnv("S3_READ_BUFFER_MAX_BYTES")
 			maxCapSet := hasMaxCap && strings.TrimSpace(rawMaxCap) != ""
@@ -1260,6 +1184,8 @@ func detectLegacyConfigWarnings() []string {
 		{"S3_SCRATCH_MIN_FREE_BYTES", "S3_SCRATCH_MIN_FREE_BYTES was renamed to TMP_MIN_DISK_FREE_BYTES and is ignored; update your config"},
 		{"S3_MAX_IDLE_AGE", "S3_MAX_IDLE_AGE was renamed to CACHE_MAX_IDLE_AGE and is ignored; update your config"},
 		{"S3_EVICT_INTERVAL", "S3_EVICT_INTERVAL was renamed to CACHE_EVICT_INTERVAL and is ignored; update your config"},
+		{"HYBRID_DEMOTE_THRESHOLD", "HYBRID_DEMOTE_THRESHOLD is deprecated and ignored; hybrid mode now uses watermark-free lifecycle S3 pre-staging and score-based L1 admission"},
+		{"HYBRID_EAGER_S3_BACKUP", "HYBRID_EAGER_S3_BACKUP is deprecated and ignored; hybrid mode now automatically pre-stages lifecycle-ready L1 items to S3 while keeping local SSD copies"},
 	}
 	for _, item := range renamedOrRemoved {
 		if val, ok := os.LookupEnv(item.env); ok && strings.TrimSpace(val) != "" {
@@ -1358,7 +1284,7 @@ func LoadConfig() {
 	GlobalConfig = cfg
 	s3Cfg := cfg.GetS3Config()
 	_, s3Ahead, s3Lookback, s3BufMax := effectiveS3ReadBufferConfig(s3Cfg)
-	log.Printf("[Config] Loaded configuration: Port=%s, CacheDir=%s, TmpDir=%s, StateDir=%s, StorageBackend=%s (Effective=%s), NASSequentialStage=%s, HybridDemoteThreshold=%d%%, HybridEagerS3Backup=%v, DispatcharrURL=%s, MaxCache=%dGB, CacheMaxItemPct=%d%%, CacheMinDiskFree=%dGB, TmpFileMax=%dMB, TmpMinDiskFree=%dMB, CacheMaxIdleAge=%s, CacheEvictInterval=%s, S3MaxBytes=%s, S3ReadBuffer=%dMB (Ahead=%dMB, Lookback=%dMB, GlobalCap=%s), S3UploadConcurrency=%d, S3RecomposeConcurrency=%d, UpstreamReadTimeout=%s, MaxUpstreamRetries=%d, UpstreamStallTimeout=%s, StallTeardownCooldown=%s, StallAbandonTimeout=%s, MaxUpstreamWorkers=%d, MaxUpstreamConns=%d, PrehydrateReservation=%d (explicit=%v), EnableTailPrefetch=%v, ClientHydrationWait=%s, ProbeFailureCooldown=%s, SchedulerMinTime=%s, UpstreamUserAgent=%q, UpstreamUserAgentMode=%s, MinReadThreshold=%dMB, MaxProbeBuffers=%d, LiveSessionGrace=%s, EvictionPolicy=%s, LogMaxBytes=%s, CacheEventLogMaxBytes=%s",
+	log.Printf("[Config] Loaded configuration: Port=%s, CacheDir=%s, TmpDir=%s, StateDir=%s, StorageBackend=%s (Effective=%s), NASSequentialStage=%s, HybridMode=lifecycle-prestage, DispatcharrURL=%s, MaxCache=%dGB, CacheMaxItemPct=%d%%, CacheMinDiskFree=%dGB, TmpFileMax=%dMB, TmpMinDiskFree=%dMB, CacheMaxIdleAge=%s, CacheEvictInterval=%s, S3MaxBytes=%s, S3ReadBuffer=%dMB (Ahead=%dMB, Lookback=%dMB, GlobalCap=%s), S3UploadConcurrency=%d, S3RecomposeConcurrency=%d, UpstreamReadTimeout=%s, MaxUpstreamRetries=%d, UpstreamStallTimeout=%s, StallTeardownCooldown=%s, StallAbandonTimeout=%s, MaxUpstreamWorkers=%d, MaxUpstreamConns=%d, PrehydrateReservation=%d (explicit=%v), EnableTailPrefetch=%v, ClientHydrationWait=%s, ProbeFailureCooldown=%s, SchedulerMinTime=%s, UpstreamUserAgent=%q, UpstreamUserAgentMode=%s, MinReadThreshold=%dMB, MaxProbeBuffers=%d, LiveSessionGrace=%s, EvictionPolicy=%s, LogMaxBytes=%s, CacheEventLogMaxBytes=%s",
 		cfg.Port,
 		cfg.CacheDir,
 		cfg.TmpDir,
@@ -1366,8 +1292,6 @@ func LoadConfig() {
 		cfg.GetStorageBackend(),
 		cfg.EffectiveStorageBackend(),
 		cfg.GetNASSequentialStage(),
-		cfg.GetHybridDemoteThreshold(),
-		cfg.GetHybridEagerS3Backup(),
 		cfg.GetDispatcharrURL(),
 		cfg.CacheMaxBytes/(1024*1024*1024),
 		cfg.GetCacheMaxItemPct(),
@@ -1410,9 +1334,6 @@ func LoadConfig() {
 	}
 	if cfg.GetUpstreamTLSInsecureSkipVerify() {
 		log.Printf("[Config] WARNING: UPSTREAM_TLS_INSECURE_SKIP_VERIFY=true (upstream TLS certificate verification disabled; set false to enforce strict TLS)")
-	}
-	if w := detectHybridThresholdWarning(cfg); w != "" {
-		log.Printf("[Config] WARNING: %s", w)
 	}
 	if maxConns := cfg.GetMaxUpstreamConnections(); maxConns > 0 {
 		effRes := cfg.GetEffectivePrehydrateCapacityReservation(strings.TrimSpace(cfg.GetDispatcharrURL()) != "")

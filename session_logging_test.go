@@ -450,13 +450,12 @@ func TestHybridDemoterOperationalAndS3ChunkLogs(t *testing.T) {
 	_ = os.MkdirAll(stateDir, 0755)
 
 	cfg := &Config{
-		StorageBackend:        "hybrid",
-		CacheDir:              cacheDir,
-		TmpDir:                tmpDir,
-		StateDir:              stateDir,
-		CacheMaxBytes:         120 * 1024, // 120KB L1 cap
-		CacheMaxItemPct:       100,
-		HybridDemoteThreshold: 50, // 60KB target
+		StorageBackend:  "hybrid",
+		CacheDir:        cacheDir,
+		TmpDir:          tmpDir,
+		StateDir:        stateDir,
+		CacheMaxBytes:   120 * 1024, // 120KB L1 cap
+		CacheMaxItemPct: 100,
 		S3Config: S3Config{
 			Endpoint:             mockS3.URL(),
 			Bucket:               bucket,
@@ -512,6 +511,10 @@ func TestHybridDemoterOperationalAndS3ChunkLogs(t *testing.T) {
 	log.SetOutput(&logBuf)
 	defer log.SetOutput(prevOut)
 
+	demoter.mu.Lock()
+	demoter.pendingHeadroomBytes = 60 * 1024 // 60KB target
+	demoter.mu.Unlock()
+
 	demoted, freed, err := demoter.RunDemotionPass(context.Background())
 	if err != nil {
 		t.Fatalf("RunDemotionPass error: %v", err)
@@ -522,7 +525,7 @@ func TestHybridDemoterOperationalAndS3ChunkLogs(t *testing.T) {
 
 	logs := logBuf.String()
 	expected := []string{
-		"[HybridDemoter] Starting demotion pass:",
+		"[HybridDemoter] Headroom demotion pass:",
 		"[HybridDemoter] Demoting " + key,
 		"[S3/Demote] Starting multipart upload for vod/" + key,
 		"[S3/Demote] Uploaded part ",
@@ -1475,7 +1478,6 @@ func TestDashboardSnapshotMultiTierWorkersAndDemotionCards(t *testing.T) {
 		MaxUpstreamWorkers:     4,
 		StarvationStallTimeout: 35 * time.Second,
 		StorageBackend:         "hybrid",
-		HybridDemoteThreshold:  80,
 		S3Config: S3Config{
 			Endpoint:             mockS3.URL(),
 			Bucket:               bucket,

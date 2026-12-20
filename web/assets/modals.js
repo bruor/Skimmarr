@@ -10,6 +10,9 @@
             { key: 'spaced_hits_weight', label: 'Spaced Hits Weight', step: '1' },
             { key: 'reentry_weight', label: 'Ghost Re-entry +', step: '1' },
             { key: 'size_penalty_weight', label: 'Size Penalty', step: '0.25' },
+            { key: 'l1_size_share_penalty_weight', label: 'L1 Size Share −', step: '0.5' },
+            { key: 'l1_movie_admission_penalty', label: 'L1 Movie Admit −', step: '1' },
+            { key: 'l1_admission_margin', label: 'L1 Admit Margin', step: '1' },
         ];
         const ratioModalState = {
             tab: 'overview',
@@ -84,15 +87,26 @@
             const rc = (d && d.runtime_config) || {};
             const useS3 = simTier === 's3' || simTier === 'hybrid';
             const src = useS3 ? rc.s3_weights : rc.l1_weights;
-            if (src && typeof src === 'object') return Object.assign({}, src);
+            if (src && typeof src === 'object') {
+                const out = Object.assign({}, src);
+                if (simTier === 'hybrid') {
+                    const l1 = (rc.l1_weights && typeof rc.l1_weights === 'object') ? rc.l1_weights : {};
+                    out.l1_size_share_penalty_weight = l1.l1_size_share_penalty_weight != null ? l1.l1_size_share_penalty_weight : 7;
+                    out.l1_movie_admission_penalty = l1.l1_movie_admission_penalty != null ? l1.l1_movie_admission_penalty : 14;
+                    out.l1_admission_margin = l1.l1_admission_margin != null ? l1.l1_admission_margin : 5;
+                }
+                return out;
+            }
             return useS3 ? {
                 hot_window_hours: 2, recency_half_life_hours: 48, unwatched_prehydrate_grace_hours: 72,
                 trailing_ahead_bonus: 26, behind_frontier_penalty: 6, abandon_penalty: 16,
                 play_equivalents_weight: 26, spaced_hits_weight: 24, reentry_weight: 20, size_penalty_weight: 2,
+                l1_size_share_penalty_weight: 7, l1_movie_admission_penalty: 14, l1_admission_margin: 5,
             } : {
                 hot_window_hours: 1.5, recency_half_life_hours: 3, unwatched_prehydrate_grace_hours: 6,
                 trailing_ahead_bonus: 26, behind_frontier_penalty: 18, abandon_penalty: 18,
                 play_equivalents_weight: 26, spaced_hits_weight: 24, reentry_weight: 20, size_penalty_weight: 2.5,
+                l1_size_share_penalty_weight: 7, l1_movie_admission_penalty: 14, l1_admission_margin: 5,
             };
         }
 
@@ -1078,7 +1092,7 @@
             const s3Pool = eq && eq.s3 ? eq.s3.total_pool : (stNow.s3_objects || 0);
             const l1CapStr = stNow.cache_max_bytes > 0 ? ` / ${formatBytes(stNow.cache_max_bytes)}` : '';
             const s3CapStr = stNow.s3_max_bytes > 0 ? ` / ${formatBytes(stNow.s3_max_bytes)}` : '';
-            const demPct = stNow.hybrid_demote_threshold_pct || rc.l1_demote_threshold_pct || 0;
+            const l1Backed = stNow.l1_backed_bytes || rc.l1_backed_bytes || 0;
 
             const queuesHtml = eq
                 ? `${stNow.cache_enabled !== false || (eq.disk && eq.disk.total_pool > 0) ? renderQueueSectionHtml('disk', 'L1 Disk Queue', eq.disk, livePol, ratioModalState.queueView, ratioModalState.queueSearch) : ''}
@@ -1090,7 +1104,7 @@
                     <div class="tier-flow-node l1">
                         <span class="tier-flow-k" style="color:var(--emerald)">L1 Disk / NAS</span>
                         <span class="tier-flow-v">${formatBytes(stNow.cache_used_bytes || 0)}${l1CapStr}</span>
-                        <span class="tier-flow-s">${diskPool} obj · ${l1Hot}h hot${demPct > 0 ? ` · demote @ ${demPct}%` : ''}</span>
+                        <span class="tier-flow-s">${diskPool} obj · ${l1Hot}h hot${stNow.s3_enabled ? ` · ${formatBytes(l1Backed)} pre-staged` : ''}</span>
                     </div>
                     <span class="tier-flow-arrow" aria-hidden="true">→</span>
                     <div class="tier-flow-node l2">
@@ -1584,8 +1598,6 @@
                     `;
                 }
 
-                const showSharedDemote = sm.sameFS && sm.demotePct > 0 && sm.effCap > 0 && sm.totalSpan > 0;
-                const sharedDemotePos = showSharedDemote ? Math.min(100, ((sm.effCap * (sm.demotePct / 100)) / sm.totalSpan) * 100) : 0;
                 const showSharedCap = sm.sameFS && sm.totalSpan > 0 && (sm.dMax > 0 || sm.dMin > 0);
                 const sharedCapPos = showSharedCap ? Math.min(100, (sm.effCap / sm.totalSpan) * 100) : 0;
                 const sharedCapCls = (sm.dDanger || sm.dUsed > sm.effCap) ? 'tier-cap-tick danger' : (sm.dBound ? 'tier-cap-tick warn' : 'tier-cap-tick');
@@ -1602,7 +1614,7 @@
                                 <span style="font-family:var(--mono);font-weight:700;color:var(--emerald);">SHARED VOLUME · ${sm.diskLabel} + TMP</span>
                                 <span class="pill ${sharedPillCls} pill-avail">${formatBytes(sm.volAvail)} avail</span>
                             </div>
-                            <div class="tier-track-wrap${showSharedDemote ? ' modal-has-caret' : ''}">
+                            <div class="tier-track-wrap">
                                 <div class="tier-track modal-lg">
                                     <div class="tier-alloc disk" style="width:${sm.sharedDAllocW.toFixed(1)}%;"></div>
                                     <div class="tier-fill ${sm.dDanger ? 'danger' : 'disk'}" style="width:${sm.sharedDFillW.toFixed(1)}%;" title="${sm.diskLabelTitle} Used · ${formatBytes(sm.dUsed)}"></div>
@@ -1610,7 +1622,6 @@
                                     ${sm.sharedResW > 0 ? `<div class="tier-res${sm.tmpLowShared ? ' danger' : ''}" style="width:${sm.sharedResW.toFixed(1)}%;" title="TMP Reserve · ${formatBytes(sm.tmpMin)}"></div>` : ''}
                                     ${showSharedCap ? `<div class="${sharedCapCls}" style="display:block;left:${sharedCapPos >= 99.5 ? 'calc(100% - 2px)' : `${sharedCapPos.toFixed(1)}%`};" title="${sm.diskLabelTitle} Effective Max · ${formatBytes(sm.effCap)}"></div>` : ''}
                                 </div>
-                                ${showSharedDemote ? `<div class="tier-demote-tick" style="display:block;left:${sharedDemotePos >= 99.5 ? 'calc(100% - 2px)' : `${sharedDemotePos.toFixed(1)}%`};" title="S3 Demote Threshold · ${sm.demotePct}% (${formatBytes(sm.effCap * (sm.demotePct / 100))})"></div>` : ''}
                             </div>
                             <div class="bar-labels-track" id="modal-storage-shared-labels">
                                 <span class="bar-lbl ${sm.dDanger ? 'bar-lbl-danger' : 'bar-lbl-disk'}" id="modal-storage-lbl-disk">${sm.diskLabelTitle} ${formatBytes(sm.dUsed)}</span>
@@ -1618,7 +1629,6 @@
                                 <span class="bar-lbl ${sm.tmpLowShared ? 'bar-lbl-danger' : 'bar-lbl-res'}" id="modal-storage-lbl-res"${sm.tmpMin > 0 ? '' : ' style="display:none;"'}>Res ${formatBytes(sm.tmpMin)}</span>
                             </div>
                             <div class="modal-bar-legend">
-                                ${showSharedDemote ? `<span style="color:var(--s3-light);">▲ Demote ${sm.demotePct}% (${formatBytes(sm.effCap * (sm.demotePct / 100))})</span>` : ''}
                                 ${showSharedCap ? `<span style="color:var(--emerald);">┃ Eff Max ${formatBytes(sm.effCap)}</span>` : ''}
                                 ${sm.tmpMin > 0 ? `<span style="color:var(--amber);">/// Reserve ${formatBytes(sm.tmpMin)}</span>` : ''}
                                 <span>Used ${formatBytes(sm.combinedUsed)} / ${formatBytes(sm.usableSpan)} available</span>
@@ -1630,8 +1640,6 @@
                 if (st.cache_enabled) {
                     const dHealthCls = sm.dDanger ? 'pill-red' : 'pill-green';
                     const dHealthTxt = data.nas_circuit_open ? 'Circuit Open' : (st.cache_healthy === false ? 'Unhealthy' : `${formatBytes(sm.dHeadroom)} avail`);
-                    const showSepDemote = !sm.sameFS && sm.demotePct > 0 && sm.effCap > 0 && sm.sepDSpan > 0;
-                    const sepDemotePos = showSepDemote ? Math.min(100, ((sm.effCap * (sm.demotePct / 100)) / sm.sepDSpan) * 100) : 0;
                     const showSepCap = !sm.sameFS && sm.dMax > 0 && sm.sepDSpan > 0;
                     const sepCapPos = showSepCap ? Math.min(100, (sm.effCap / sm.sepDSpan) * 100) : 0;
                     const sepCapCls = (sm.dDanger || sm.dUsed > sm.effCap) ? 'tier-cap-tick danger' : (sm.dBound ? 'tier-cap-tick warn' : 'tier-cap-tick');
@@ -1643,17 +1651,15 @@
                                 <span class="pill ${dHealthCls} pill-avail">${dHealthTxt}</span>
                             </div>
                             ${!sm.sameFS ? `
-                                <div class="tier-track-wrap${showSepDemote ? ' modal-has-caret' : ''}">
+                                <div class="tier-track-wrap">
                                     <div class="tier-track modal-lg">
                                         <div class="tier-alloc disk" style="width:${sm.sepDAllocW.toFixed(1)}%;"></div>
                                         <div class="tier-fill ${sm.dDanger ? 'danger' : 'disk'}" style="width:${sm.sepDFillW.toFixed(1)}%;" title="${sm.diskLabelTitle} Used · ${formatBytes(sm.dUsed)}"></div>
                                         ${sm.sepDResW > 0 ? `<div class="tier-res${sm.dDanger ? ' danger' : ''}" style="width:${sm.sepDResW.toFixed(1)}%;" title="${sm.diskLabelTitle} Reserve · ${formatBytes(sm.dMin)}"></div>` : ''}
                                         ${showSepCap ? `<div class="${sepCapCls}" style="display:block;left:${sepCapPos >= 99.5 ? 'calc(100% - 2px)' : `${sepCapPos.toFixed(1)}%`};" title="${sm.diskLabelTitle} Effective Max · ${formatBytes(sm.effCap)}"></div>` : ''}
                                     </div>
-                                    ${showSepDemote ? `<div class="tier-demote-tick" style="display:block;left:${sepDemotePos >= 99.5 ? 'calc(100% - 2px)' : `${sepDemotePos.toFixed(1)}%`};" title="S3 Demote Threshold · ${sm.demotePct}% (${formatBytes(sm.effCap * (sm.demotePct / 100))})"></div>` : ''}
                                 </div>
                                 <div class="modal-bar-legend">
-                                    ${showSepDemote ? `<span style="color:var(--s3-light);">▲ Demote ${sm.demotePct}% (${formatBytes(sm.effCap * (sm.demotePct / 100))})</span>` : ''}
                                     <span style="color:var(--emerald);">┃ Eff Max ${formatBytes(sm.effCap)}</span>
                                     ${sm.dMin > 0 ? `<span style="color:var(--amber);">/// Reserve ${formatBytes(sm.dMin)}</span>` : ''}
                                 </div>
@@ -1663,7 +1669,7 @@
                                 <span>Used: ${formatBytes(sm.dUsed)} / Eff Cap: ${formatBytes(sm.effCap)}${sm.dMax > 0 ? ` (Max ${formatBytes(sm.dMax)})` : ''}</span>
                                 <span>Free ${formatBytes(sm.dFree)} − ${formatBytes(sm.dMin)} res = ${formatBytes(sm.dAvail)}</span>
                             </div>
-                            ${st.s3_enabled && sm.demotePct > 0 ? `<div style="font-family:var(--mono);font-size:0.67rem;color:var(--s3-light);">S3 Demote Threshold: ${sm.demotePct}% · Eager Backup: ${st.hybrid_eager_s3_backup ? 'ON' : 'OFF'} · Eviction Policy: ${escapeHtmlStr((st.eviction_policy || 'scored').toUpperCase())}</div>` : `<div style="font-family:var(--mono);font-size:0.67rem;color:var(--muted);">Eviction Policy: ${escapeHtmlStr((st.eviction_policy || 'scored').toUpperCase())}</div>`}
+                            ${st.s3_enabled ? `<div style="font-family:var(--mono);font-size:0.67rem;color:var(--s3-light);">Hybrid: Lifecycle Pre-Stage · Pre-Staged on S3: ${formatBytes(sm.l1BackedBytes)} (${formatFileCount(sm.l1BackedObjects)}) · Eviction Policy: ${escapeHtmlStr((st.eviction_policy || 'scored').toUpperCase())}</div>` : `<div style="font-family:var(--mono);font-size:0.67rem;color:var(--muted);">Eviction Policy: ${escapeHtmlStr((st.eviction_policy || 'scored').toUpperCase())}</div>`}
                             ${data.nas_last_error ? `<div style="font-family:var(--mono);font-size:0.66rem;color:var(--red);">Last Error: ${escapeHtmlStr(data.nas_last_error)}</div>` : ''}
                         </div>
                     `;
