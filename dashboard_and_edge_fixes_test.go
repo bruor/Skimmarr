@@ -281,3 +281,123 @@ func TestFormatS3CopySourceAndRecomposeWithSpecialCharacters(t *testing.T) {
 		t.Fatalf("recomposed object bytes mismatch: got %d bytes, want %d bytes", len(gotBytes), len(wantBytes))
 	}
 }
+
+func TestStarvationDisplayGraceSuppressesHealthyLiveEdgeAndFlagsTrueStalls(t *testing.T) {
+	origReg := GlobalRegistry
+	origConfig := GlobalConfig
+	defer func() {
+		GlobalRegistry = origReg
+		GlobalConfig = origConfig
+	}()
+
+	GlobalConfig = &Config{StorageBackend: "disk"}
+	reg := &CacheRegistry{
+		Files:       make(map[string]*FileCacheState),
+		Connections: make(map[string]*ClientConnection),
+		Sessions:    make(map[string]*ClientSession),
+	}
+	GlobalRegistry = reg
+
+	now := time.Now()
+	const key = "starve_grace.mkv"
+	state := &FileCacheState{
+		Key:              key,
+		URL:              "http://origin.example/" + key,
+		TotalSize:        100000,
+		RangeSet:         NewRangeSet(),
+		DiskRangeSet:     NewRangeSet(),
+		DiskMaterialized: true,
+		UpstreamStatus:   "Downloading",
+		Starving:         map[string]int64{"c1": 50000},
+		StarvingSince:    map[string]time.Time{"c1": now.Add(-100 * time.Millisecond)},
+	}
+	reg.Files[key] = state
+	reg.Connections["c1"] = &ClientConnection{
+		ID:             "c1",
+		Key:            key,
+		Offset:         50000,
+		StarvingOffset: -1,
+	}
+	reg.Sessions["s1"] = &ClientSession{
+		ID:             "s1",
+		Key:            key,
+		Offset:         50000,
+		MaxOffset:      50000,
+		ActiveConns:    1,
+		StarvingOffset: -1,
+		LastActive:     now,
+		Conns:          map[string]*SessionConnInfo{"c1": {Opened: now}},
+	}
+	reg.UpdateConnectionStarvation("c1", 50000)
+
+	// 1. Brief wait (100ms) on healthy upstream: internal state retains client, UI/API stay healthy.
+	sessions := reg.GetActiveSessions()
+	if len(sessions) != 1 || sessions[0].StarvingOffset != -1 {
+		t.Fatalf("expected brief wait on healthy upstream to suppress external StarvingOffset, got %+v", sessions)
+	}
+	snap := collectDashboardSnapshot()
+	if len(snap.ActiveFiles) != 1 || len(snap.ActiveFiles[0].StarvingQueue) != 0 || len(snap.ActiveFiles[0].StarvingList) != 0 {
+		t.Fatalf("expected empty dashboard starvation lists during grace window, got %+v", snap.ActiveFiles)
+	}
+	if len(snap.ActiveFiles[0].ClientPositions) != 1 || snap.ActiveFiles[0].ClientPositions[0].IsStarving {
+		t.Fatalf("expected ClientPositions[0].IsStarving=false during grace window, got %+v", snap.ActiveFiles[0].ClientPositions)
+	}
+	if _, ok := state.Starving["c1"]; !ok {
+		t.Fatalf("expected internal FileCacheState.Starving to remain immediate")
+	}
+
+	// 2. Continuous wait >= 2s on healthy upstream: flags STARVING.
+	state.Lock.Lock()
+	state.StarvingSince["c1"] = now.Add(-2500 * time.Millisecond)
+	state.Lock.Unlock()
+	reg.Lock.Lock()
+	reg.Sessions["s1"].StarvingSince = now.Add(-2500 * time.Millisecond)
+	reg.Lock.Unlock()
+
+	sessions = reg.GetActiveSessions()
+	if len(sessions) != 1 || sessions[0].StarvingOffset != 50000 {
+		t.Fatalf("expected >=2s wait to surface StarvingOffset=50000, got %+v", sessions)
+	}
+	snap = collectDashboardSnapshot()
+	if len(snap.ActiveFiles[0].StarvingQueue) != 1 || !snap.ActiveFiles[0].ClientPositions[0].IsStarving {
+		t.Fatalf("expected dashboard to report STARVING after >=2s wait, got %+v", snap.ActiveFiles[0])
+	}
+
+	// 3. Fresh wait (50ms) on already-stalled upstream (ZeroSpeedSec >= 3): flags STARVING immediately.
+	state.Lock.Lock()
+	state.StarvingSince["c1"] = now.Add(-50 * time.Millisecond)
+	state.ZeroSpeedSec = 3
+	state.upstreamStalled.Store(true)
+	state.Lock.Unlock()
+	reg.Lock.Lock()
+	reg.Sessions["s1"].StarvingSince = now.Add(-50 * time.Millisecond)
+	reg.Lock.Unlock()
+
+	sessions = reg.GetActiveSessions()
+	if len(sessions) != 1 || sessions[0].StarvingOffset != 50000 {
+		t.Fatalf("expected stalled upstream to flag StarvingOffset=50000 immediately, got %+v", sessions)
+	}
+	snap = collectDashboardSnapshot()
+	if len(snap.ActiveFiles[0].StarvingQueue) != 1 || !snap.ActiveFiles[0].ClientPositions[0].IsStarving {
+		t.Fatalf("expected dashboard to report STARVING when ZeroSpeedSec>=3, got %+v", snap.ActiveFiles[0])
+	}
+
+	// 4. Legacy synthetic fixture (StarvingOffset set, StarvingSince zero): remains STARVING.
+	state.Lock.Lock()
+	state.ZeroSpeedSec = 0
+	state.upstreamStalled.Store(false)
+	delete(state.StarvingSince, "c1")
+	state.Lock.Unlock()
+	reg.Lock.Lock()
+	reg.Sessions["s1"].StarvingSince = time.Time{}
+	reg.Lock.Unlock()
+
+	sessions = reg.GetActiveSessions()
+	if len(sessions) != 1 || sessions[0].StarvingOffset != 50000 {
+		t.Fatalf("expected zero StarvingSince legacy fixture to remain STARVING, got %+v", sessions)
+	}
+	snap = collectDashboardSnapshot()
+	if len(snap.ActiveFiles[0].StarvingQueue) != 1 || !snap.ActiveFiles[0].ClientPositions[0].IsStarving {
+		t.Fatalf("expected dashboard to report STARVING for zero StarvingSince legacy fixture, got %+v", snap.ActiveFiles[0])
+	}
+}

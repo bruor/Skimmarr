@@ -40,9 +40,10 @@ type ClientConnection struct {
 	StartTime      int64  `json:"start_time"` // Unix timestamp
 	InCache        bool   `json:"in_cache"`
 	CacheSource    string `json:"cache_source,omitempty"`
-	ReadSource     string `json:"read_source,omitempty"`
-	StarvingOffset int64  `json:"starving_offset"` // -1 if not starving
-	PendingProbe   bool   `json:"-"`
+	ReadSource     string    `json:"read_source,omitempty"`
+	StarvingOffset int64     `json:"starving_offset"` // -1 if not starving
+	StarvingSince  time.Time `json:"-"`
+	PendingProbe   bool      `json:"-"`
 	TailMetaOffset int64  `json:"-"`
 	BytesServed    int64  `json:"-"`
 }
@@ -63,6 +64,7 @@ type ClientSession struct {
 	CacheSource      string                      `json:"cache_source,omitempty"`
 	ReadSource       string                      `json:"read_source,omitempty"`
 	StarvingOffset   int64                       `json:"starving_offset"` // -1 if not starving
+	StarvingSince    time.Time                   `json:"-"`
 	ActiveConns      int                         `json:"active_conns"`
 	PendingProbe     bool                        `json:"-"`
 	TailMetaOffset   int64                       `json:"-"`
@@ -119,6 +121,7 @@ type FileCacheState struct {
 	speedWindowIdx       int
 	speedWindowCount     int
 	ZeroSpeedSec         int
+	upstreamStalled      atomic.Bool
 	UpstreamStatus       string
 	UpstreamUserAgent    string
 	RecentConnections    map[string]*ConnectionInfo
@@ -174,6 +177,18 @@ const (
 	tailProbeMinFileBytes    int64 = 15 * 1024 * 1024
 	completedDataEndMaxSlack int64 = 2 * 1024 * 1024
 )
+
+const starvationDisplayDelay = 2 * time.Second
+
+func isDisplayStarving(starvingOffset int64, starvingSince time.Time, upstreamStalled bool, now time.Time) bool {
+	if starvingOffset < 0 {
+		return false
+	}
+	if upstreamStalled || starvingSince.IsZero() {
+		return true
+	}
+	return now.Sub(starvingSince) >= starvationDisplayDelay
+}
 
 func (s *FileCacheState) GetTailMetaOffset() int64 {
 	if s == nil {
@@ -1859,18 +1874,21 @@ func (r *CacheRegistry) tickSpeedMonitor() {
 			if fileState.WriterActive && !isAnyCommitting && fileState.UpstreamStatus != "Committing" {
 				if instantSpeed == 0 {
 					fileState.ZeroSpeedSec++
+					fileState.upstreamStalled.Store(fileState.ZeroSpeedSec >= 3)
 					if fileState.ZeroSpeedSec == 3 {
 						shouldBroadcast = true
 					}
 				} else {
 					wasStalled := fileState.ZeroSpeedSec >= 3
 					fileState.ZeroSpeedSec = 0
+					fileState.upstreamStalled.Store(false)
 					if wasStalled {
 						shouldBroadcast = true
 					}
 				}
 			} else {
 				fileState.ZeroSpeedSec = 0
+				fileState.upstreamStalled.Store(false)
 			}
 
 			fileState.Lock.Unlock()
@@ -2382,6 +2400,7 @@ func (r *CacheRegistry) RegisterConnection(connID string, conn *ClientConnection
 				matchedSession.CacheSource = conn.CacheSource
 			}
 			matchedSession.StarvingOffset = conn.StarvingOffset
+			matchedSession.StarvingSince = conn.StarvingSince
 			if wasIdle {
 				matchedSession.IdleSince = time.Time{}
 				reconnectEvent = &sessionReconnectTelemetry{
@@ -2443,6 +2462,7 @@ func (r *CacheRegistry) RegisterConnection(connID string, conn *ClientConnection
 			CacheSource:      conn.CacheSource,
 			ReadSource:       conn.ReadSource,
 			StarvingOffset:   conn.StarvingOffset,
+			StarvingSince:    conn.StarvingSince,
 			ActiveConns:      activeConns,
 			PendingProbe:     isPending,
 			TailMetaOffset:   conn.TailMetaOffset,
@@ -2529,6 +2549,7 @@ func (r *CacheRegistry) MarkConnectionGraduated(connID string) {
 						session.InCache = false
 					}
 					session.StarvingOffset = cc.StarvingOffset
+					session.StarvingSince = cc.StarvingSince
 					ccOffset := atomic.LoadInt64(&cc.Offset)
 					if !isTailProbeConn(cc, session, ccOffset) {
 						session.Offset = ccOffset
@@ -2777,17 +2798,26 @@ func (r *CacheRegistry) SetConnectionInCache(connID string, inCache bool) {
 }
 
 func (r *CacheRegistry) UpdateConnectionStarvation(connID string, starvingOffset int64) {
+	now := time.Now()
 	r.Lock.Lock()
 	defer r.Lock.Unlock()
 	if r.Connections != nil {
 		if conn, ok := r.Connections[connID]; ok {
 			conn.StarvingOffset = starvingOffset
+			if starvingOffset >= 0 {
+				if conn.StarvingSince.IsZero() {
+					conn.StarvingSince = now
+				}
+			} else {
+				conn.StarvingSince = time.Time{}
+			}
 			if r.Sessions != nil {
 				for _, session := range r.Sessions {
 					if _, exists := session.Conns[connID]; exists {
 						if !conn.PendingProbe && !isTailProbeConn(conn, session, atomic.LoadInt64(&conn.Offset)) {
 							session.StarvingOffset = starvingOffset
-							session.LastActive = time.Now()
+							session.StarvingSince = conn.StarvingSince
+							session.LastActive = now
 						}
 						break
 					}
@@ -2895,6 +2925,7 @@ func (r *CacheRegistry) GetActiveSessions() []ClientSession {
 								CacheSource:    cc.CacheSource,
 								ReadSource:     cc.ReadSource,
 								StarvingOffset: cc.StarvingOffset,
+								StarvingSince:  cc.StarvingSince,
 								ActiveConns:    activeConns,
 								PendingProbe:   isPending,
 								TailMetaOffset: cc.TailMetaOffset,
@@ -2931,7 +2962,17 @@ func (r *CacheRegistry) GetActiveSessions() []ClientSession {
 	if r.Sessions != nil {
 		for _, session := range r.Sessions {
 			if !session.PendingProbe && (session.ActiveConns > 0 || (!isSessionCompleted(session.Offset, session.TotalSize, session.TailMetaOffset) && now.Sub(session.LastActive) < sessionIdleTTL && session.MaxOffset > 0)) {
-				list = append(list, *session)
+				sessCopy := *session
+				fileStalled := false
+				if r.Files != nil {
+					if fs := r.Files[sessCopy.Key]; fs != nil {
+						fileStalled = fs.upstreamStalled.Load()
+					}
+				}
+				if !isDisplayStarving(sessCopy.StarvingOffset, sessCopy.StarvingSince, fileStalled, now) {
+					sessCopy.StarvingOffset = -1
+				}
+				list = append(list, sessCopy)
 			}
 		}
 	}

@@ -941,11 +941,16 @@ func collectDashboardSnapshot() dashboardSnapshot {
 
 		ranges := fileState.RangeSet.ToSlices()
 
-		// Collect unique starvation offsets and per-client starving map
+		// Collect display-starving offsets (gate transient live-edge waits behind 2s or upstream stall).
+		nowSnap := time.Now()
+		isUpstreamStalled := fileState.ZeroSpeedSec >= 3
 		starveSet := make(map[int64]bool)
 		var starveQueue []int64
-		starvingCopy := make(map[string]int64, len(fileState.Starving))
+		starvingCopy := make(map[string]int64)
 		for clientID, offset := range fileState.Starving {
+			if !isDisplayStarving(offset, fileState.StarvingSince[clientID], isUpstreamStalled, nowSnap) {
+				continue
+			}
 			starvingCopy[clientID] = offset
 			if !starveSet[offset] {
 				starveSet[offset] = true
