@@ -200,6 +200,8 @@ func (pm *PrehydrationManager) getEffectiveDispatcharrURL() string {
 	return pm.discoveredDispatcharrURL
 }
 
+const maxDispatcharrCapacityBodyBytes int64 = 4 << 20
+
 func (pm *PrehydrationManager) pollCapacityOnce() {
 	baseURL := pm.getEffectiveDispatcharrURL()
 	if baseURL == "" {
@@ -239,8 +241,18 @@ func (pm *PrehydrationManager) pollCapacityOnce() {
 		return
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDispatcharrCapacityBodyBytes+1))
 	if err != nil {
+		return
+	}
+	if int64(len(body)) > maxDispatcharrCapacityBodyBytes {
+		pm.mu.Lock()
+		pm.latestCapacity = &ProviderCapacityReport{
+			Status:    "unavailable",
+			Timestamp: time.Now().Unix(),
+			Error:     fmt.Sprintf("capacity response exceeded %d bytes", maxDispatcharrCapacityBodyBytes),
+		}
+		pm.mu.Unlock()
 		return
 	}
 

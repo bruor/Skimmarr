@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/md5"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -109,7 +110,36 @@ func getClientAddr(r *http.Request) string {
 const (
 	defaultHTTPShutdownTimeout   = 10 * time.Second
 	defaultCommitShutdownTimeout = 15 * time.Second
+	maxAdminJSONBodyBytes        = 1 << 20
 )
+
+func requireAdminAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		expected := GlobalConfig.GetAdminToken()
+		if expected == "" {
+			next(w, r)
+			return
+		}
+
+		provided := strings.TrimSpace(r.Header.Get("X-Admin-Token"))
+		if provided == "" {
+			authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+			if len(authHdr) > 7 && strings.EqualFold(authHdr[:7], "Bearer ") {
+				provided = strings.TrimSpace(authHdr[7:])
+			}
+		}
+
+		if len(provided) != len(expected) || subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("WWW-Authenticate", `Bearer realm="skimmarr-admin"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+			return
+		}
+
+		next(w, r)
+	}
+}
 
 func newServerMux() *http.ServeMux {
 	mux := http.NewServeMux()
@@ -122,24 +152,24 @@ func newServerMux() *http.ServeMux {
 	mux.HandleFunc("/", handleDashboardUI)
 	mux.HandleFunc("/dashboard/sse", handleSSE)
 	mux.HandleFunc("/api/version", handleAPIVersion)
-	mux.HandleFunc("/api/hydration/cancel", handleCancelHydration)
-	mux.HandleFunc("/api/hydration/add-worker", handleAddWorker)
-	mux.HandleFunc("/api/sessions", handleAPISessions)
-	mux.HandleFunc("/api/cache/analytics", handleAPICacheAnalytics)
-	mux.HandleFunc("/api/cache/simulate", handleAPICacheSimulate)
-	mux.HandleFunc("/api/cache/simulate/sweep", handleAPICacheSimulateSweep)
-	mux.HandleFunc("/api/cache/backfill-metadata", handleAPICacheBackfillMetadata)
+	mux.HandleFunc("/api/hydration/cancel", requireAdminAuth(handleCancelHydration))
+	mux.HandleFunc("/api/hydration/add-worker", requireAdminAuth(handleAddWorker))
+	mux.HandleFunc("/api/sessions", requireAdminAuth(handleAPISessions))
+	mux.HandleFunc("/api/cache/analytics", requireAdminAuth(handleAPICacheAnalytics))
+	mux.HandleFunc("/api/cache/simulate", requireAdminAuth(handleAPICacheSimulate))
+	mux.HandleFunc("/api/cache/simulate/sweep", requireAdminAuth(handleAPICacheSimulateSweep))
+	mux.HandleFunc("/api/cache/backfill-metadata", requireAdminAuth(handleAPICacheBackfillMetadata))
 
 	// Live Diagnostics Suite
-	mux.HandleFunc("/debug/state", handleDebugState)
-	mux.HandleFunc("/debug/grace-telemetry/reset", handleDebugGraceTelemetryReset)
-	mux.HandleFunc("/debug/dead-zone-telemetry/reset", handleDebugDeadZoneTelemetryReset)
-	mux.HandleFunc("/debug/cache-analytics/reset", handleDebugCacheAnalyticsReset)
-	mux.HandleFunc("/debug/pprof/", pprof.Index)
-	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
-	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
-	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
-	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	mux.HandleFunc("/debug/state", requireAdminAuth(handleDebugState))
+	mux.HandleFunc("/debug/grace-telemetry/reset", requireAdminAuth(handleDebugGraceTelemetryReset))
+	mux.HandleFunc("/debug/dead-zone-telemetry/reset", requireAdminAuth(handleDebugDeadZoneTelemetryReset))
+	mux.HandleFunc("/debug/cache-analytics/reset", requireAdminAuth(handleDebugCacheAnalyticsReset))
+	mux.HandleFunc("/debug/pprof/", requireAdminAuth(pprof.Index))
+	mux.HandleFunc("/debug/pprof/cmdline", requireAdminAuth(pprof.Cmdline))
+	mux.HandleFunc("/debug/pprof/profile", requireAdminAuth(pprof.Profile))
+	mux.HandleFunc("/debug/pprof/symbol", requireAdminAuth(pprof.Symbol))
+	mux.HandleFunc("/debug/pprof/trace", requireAdminAuth(pprof.Trace))
 
 	return mux
 }
@@ -1004,7 +1034,13 @@ func handleAPICacheSimulate(w http.ResponseWriter, r *http.Request) {
 		Weights         json.RawMessage `json:"weights"`
 	}
 	if r.Method == http.MethodPost && r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, maxAdminJSONBodyBytes)
 		if err := json.NewDecoder(r.Body).Decode(&rawReq); err != nil && err.Error() != "EOF" {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
 			http.Error(w, "Invalid JSON simulation request: "+err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -1091,7 +1127,13 @@ func handleAPICacheSimulateSweep(w http.ResponseWriter, r *http.Request) {
 		Weights      json.RawMessage `json:"weights"`
 	}
 	if r.Method == http.MethodPost && r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, maxAdminJSONBodyBytes)
 		if err := json.NewDecoder(r.Body).Decode(&rawReq); err != nil && err.Error() != "EOF" {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
 			http.Error(w, "Invalid JSON sweep request: "+err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -1378,12 +1420,19 @@ func handleCancelHydration(w http.ResponseWriter, r *http.Request) {
 			Force bool   `json:"force"`
 		}
 		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, maxAdminJSONBodyBytes)
 			if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
 				if key == "" {
 					key = body.Key
 				}
 				if body.Force {
 					force = true
+				}
+			} else {
+				var maxBytesErr *http.MaxBytesError
+				if errors.As(err, &maxBytesErr) {
+					http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+					return
 				}
 			}
 		}
@@ -1444,8 +1493,15 @@ func handleAddWorker(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Key string `json:"key"`
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxAdminJSONBodyBytes)
 		if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
 			key = body.Key
+		} else {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
 		}
 	}
 	if key == "" {

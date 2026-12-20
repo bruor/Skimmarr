@@ -4450,6 +4450,31 @@
             }).join('') + '</div>';
         }
 
+        async function adminFetch(url, options = {}) {
+            const buildInit = (token) => {
+                const headers = new Headers(options.headers || {});
+                if (token) {
+                    headers.set('X-Admin-Token', token);
+                }
+                return Object.assign({}, options, { headers });
+            };
+            let token = '';
+            try { token = sessionStorage.getItem('skimmarr_admin_token') || ''; } catch (_) {}
+            let resp = await fetch(url, buildInit(token));
+            if (resp.status === 401) {
+                const entered = window.prompt('Skimmarr ADMIN_TOKEN required:');
+                if (entered && entered.trim()) {
+                    const clean = entered.trim();
+                    try { sessionStorage.setItem('skimmarr_admin_token', clean); } catch (_) {}
+                    resp = await fetch(url, buildInit(clean));
+                    if (resp.status === 401) {
+                        try { sessionStorage.removeItem('skimmarr_admin_token'); } catch (_) {}
+                    }
+                }
+            }
+            return resp;
+        }
+
         async function fetchCacheAnalytics(tier, force = false) {
             const t = tier || ratioModalState.compTier || 'all';
             const lim = ratioModalState.queueLimit || 50;
@@ -4463,7 +4488,7 @@
             ratioModalState.error[ck] = '';
             updateRatioAnalyticsStatus();
             try {
-                const resp = await fetch(`/api/cache/analytics?tier=${encodeURIComponent(t)}&queue_limit=${encodeURIComponent(lim)}`);
+                const resp = await adminFetch(`/api/cache/analytics?tier=${encodeURIComponent(t)}&queue_limit=${encodeURIComponent(lim)}`);
                 if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
                 const data = await resp.json();
                 ratioModalState.cache[ck] = { fetchedAt: Date.now(), data };
@@ -4506,7 +4531,7 @@
                 if (useCustomWeights && sim.weights) {
                     body.weights = Object.assign({}, sim.weights);
                 }
-                const resp = await fetch('/api/cache/simulate', {
+                const resp = await adminFetch('/api/cache/simulate', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(body),
@@ -4549,7 +4574,7 @@
                 if (sim.preset !== 'defaults' && sim.weights) {
                     body.weights = Object.assign({}, sim.weights);
                 }
-                const resp = await fetch('/api/cache/simulate/sweep', {
+                const resp = await adminFetch('/api/cache/simulate/sweep', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(body),
@@ -5495,7 +5520,7 @@
             if (btn) btn.disabled = true;
             if (statusEl) setTextIfChanged(statusEl, 'Resolving cache metadata…');
             try {
-                const resp = await fetch('/api/cache/backfill-metadata?force=true', { method: 'POST' });
+                const resp = await adminFetch('/api/cache/backfill-metadata?force=true', { method: 'POST' });
                 if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
                 const rep = await resp.json();
                 const enriched = rep.enriched || 0;
@@ -6453,7 +6478,7 @@
             const btn = document.getElementById('modal-add-worker-btn');
             if (btn) btn.disabled = true;
             try {
-                const response = await fetch(`/api/hydration/add-worker?key=${encodeURIComponent(key)}`, { method: 'POST' });
+                const response = await adminFetch(`/api/hydration/add-worker?key=${encodeURIComponent(key)}`, { method: 'POST' });
                 if (response.ok) {
                     const data = await response.json().catch(() => ({}));
                     const midStr = (data && data.midpoint !== undefined) ? ` at ${formatBytes(data.midpoint)}` : '';
@@ -6479,7 +6504,7 @@
                 forceQuery = '&force=true';
             }
             try {
-                const response = await fetch(`/api/hydration/cancel?key=${encodeURIComponent(key)}${forceQuery}`, { method: 'POST' });
+                const response = await adminFetch(`/api/hydration/cancel?key=${encodeURIComponent(key)}${forceQuery}`, { method: 'POST' });
                 if (response.ok) {
                     appendLog(`[Admin] Cancelled hydration for key: ${key}`);
                     if (activeModal && activeModal.type === 'stream' && activeModal.key === key) closeModal();

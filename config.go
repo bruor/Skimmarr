@@ -59,6 +59,7 @@ type Config struct {
 	EvictionPolicy                string
 	LogMaxBytes                   int64
 	CacheEventLogMaxBytes         int64
+	AdminToken                    string
 }
 
 func (c *Config) Lock() {
@@ -1071,6 +1072,24 @@ func (c *Config) SetCacheEventLogMaxBytes(val int64) {
 	c.CacheEventLogMaxBytes = val
 }
 
+func (c *Config) GetAdminToken() string {
+	if c == nil {
+		return ""
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return strings.TrimSpace(c.AdminToken)
+}
+
+func (c *Config) SetAdminToken(val string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.AdminToken = strings.TrimSpace(val)
+}
+
 var GlobalConfig *Config
 
 func parseConfigFromEnv() *Config {
@@ -1178,6 +1197,7 @@ func parseConfigFromEnv() *Config {
 		EvictionPolicy:                normalizeEvictionPolicy(getEnv("EVICTION_POLICY", "scored")),
 		LogMaxBytes:                   getEnvSize("LOG_MAX_BYTES", 10*1024*1024),              // 10MB
 		CacheEventLogMaxBytes:         parseOptionalDisableSizeEnv("CACHE_EVENT_LOG_MAX_BYTES", 25*1024*1024), // 25MB
+		AdminToken:                    strings.TrimSpace(os.Getenv("ADMIN_TOKEN")),
 	}
 
 	// Format port if missing colon
@@ -1359,6 +1379,9 @@ func LoadConfig() {
 		formatLogMaxBytesLog(cfg.GetLogMaxBytes()),
 		formatLogMaxBytesLog(cfg.GetCacheEventLogMaxBytes()),
 	)
+	if cfg.GetAdminToken() != "" {
+		log.Printf("[Config] ADMIN_TOKEN: enabled")
+	}
 	if w := detectHybridThresholdWarning(cfg); w != "" {
 		log.Printf("[Config] WARNING: %s", w)
 	}
