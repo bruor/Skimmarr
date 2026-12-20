@@ -17,6 +17,7 @@ services:
       # --- Server & Access ---
       - PORT=8080
       # - ADMIN_TOKEN= # Optional token (X-Admin-Token / Bearer) guarding /api/* (except /api/version) and /debug/*; empty = open
+      # - UPSTREAM_TLS_INSECURE_SKIP_VERIFY=true # Set false to enforce strict TLS certificate verification on upstream HTTPS providers
       # - ALLOWED_HOSTS=cdn.example.com
       # - LOG_VERBOSE=false
       # - LOG_MAX_BYTES=10MB # Capped persistent log in STATE_DIR/skimmarr.log (+ .1); 0/off disables

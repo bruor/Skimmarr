@@ -173,7 +173,7 @@ func (pm *PrehydrationManager) AutoDiscoverDispatcharrURL(targetURL string) {
 	newlyDiscovered := pm.discoveredDispatcharrURL == ""
 	if newlyDiscovered {
 		pm.discoveredDispatcharrURL = baseURL
-		log.Printf("[Prehydration] Auto-discovered Dispatcharr base URL: %s", baseURL)
+		log.Printf("[Prehydration] Auto-discovered Dispatcharr base URL: %s", redactUpstreamURL(baseURL))
 	}
 	pm.mu.Unlock()
 	if newlyDiscovered {
@@ -1284,7 +1284,7 @@ func (pm *PrehydrationManager) EnqueueWithMeta(targetURL string, nextURLs []stri
 
 	// If already completed in storage (local disk or S3), chain immediately to the next one!
 	if isAssetCached(context.Background(), cacheFileName, cacheFilePath) {
-		log.Printf("[Prehydration] Episode %s is already cached (Cache HIT). Chaining to next in sequence.", targetURL)
+		log.Printf("[Prehydration] Episode %s is already cached (Cache HIT). Chaining to next in sequence.", redactUpstreamURL(targetURL))
 		if idx := getGlobalCacheIndex(); idx != nil {
 			if HasAnyMetadata(metaHint) {
 				idx.ApplyMetadata(cacheFileName, metaHint, HasRichMetadata(metaHint))
@@ -1343,7 +1343,7 @@ func (pm *PrehydrationManager) EnqueueWithMeta(targetURL string, nextURLs []stri
 		EnqueuedAt:    time.Now(),
 	}
 	pm.queue = append(pm.queue, task)
-	log.Printf("[Prehydration] Enqueued prehydration task: %s (Queue length: %d)", targetURL, len(pm.queue))
+	log.Printf("[Prehydration] Enqueued prehydration task: %s (Queue length: %d)", redactUpstreamURL(targetURL), len(pm.queue))
 	pm.mu.Unlock()
 
 	pm.notify()
@@ -1506,7 +1506,7 @@ func (pm *PrehydrationManager) executePrehydration(task *PrehydrationTask) {
 	header := make(http.Header)
 	header.Set("User-Agent", GlobalConfig.GetUpstreamUserAgent())
 
-	log.Printf("[Prehydration] Probing upstream for upcoming episode: %s", targetURL)
+	log.Printf("[Prehydration] Probing upstream for upcoming episode: %s", redactUpstreamURL(targetURL))
 	totalSize, contentType, etag, lastMod, _, err := probeUpstream(context.Background(), targetURL, header, nil)
 	if err != nil || totalSize <= 0 {
 		pm.mu.Lock()
@@ -1515,7 +1515,7 @@ func (pm *PrehydrationManager) executePrehydration(task *PrehydrationTask) {
 		}
 		pm.mu.Unlock()
 
-		log.Printf("[Prehydration] Probe error for %s (size=%d, err=%v). Deferring without registering hydration card or blocking live clients.", targetURL, totalSize, err)
+		log.Printf("[Prehydration] Probe error for %s (size=%d, err=%v). Deferring without registering hydration card or blocking live clients.", redactUpstreamURL(targetURL), totalSize, err)
 		// Do NOT record FailedProbe tombstone and do NOT register a TotalSize=0 card in GlobalRegistry.Files.
 		// Re-queue transient probe failures with backoff so they retry quietly when capacity/upstream recovers.
 		if !isPermanentProbeError(err) && task.ProbeAttempts < 5 {

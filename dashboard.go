@@ -780,14 +780,14 @@ func collectDashboardSnapshot() dashboardSnapshot {
 			probeTitle, probeMediaType := resolveMetadataForDashboard(fileState.Key, fileState.URL, &probeHint, &missingMetaURLs)
 			probeBuffers = append(probeBuffers, dashboardProbeBuffer{
 				Key:            fileState.Key,
-				URL:            fileState.URL,
+				URL:            redactUpstreamURL(fileState.URL),
 				Title:          probeTitle,
 				MediaType:      probeMediaType,
 				TotalSize:      fileState.TotalSize,
 				RAMBytes:       ramBytes,
 				UpstreamStatus: fileState.UpstreamStatus,
 				IdleSeconds:    idleSec,
-				NextURLs:       append([]string(nil), fileState.NextURLs...),
+				NextURLs:       redactUpstreamURLs(fileState.NextURLs),
 			})
 			fileActiveConns := 0
 			for _, conn := range fileState.RecentConnections {
@@ -953,7 +953,7 @@ func collectDashboardSnapshot() dashboardSnapshot {
 		fileTitle, fileMediaType := resolveMetadataForDashboard(k, fileState.URL, &fileHint, &missingMetaURLs)
 		activeFiles = append(activeFiles, dashboardFile{
 			Key:                  k,
-			URL:                  fileState.URL,
+			URL:                  redactUpstreamURL(fileState.URL),
 			Title:                fileTitle,
 			MediaType:            fileMediaType,
 			TotalSize:            fileState.TotalSize,
@@ -977,7 +977,7 @@ func collectDashboardSnapshot() dashboardSnapshot {
 			IsPrehydrating:       fileState.IsPrehydrating,
 			IsYielding:           fileState.IsYielding,
 			QueuedPrehydrations:  len(fileState.NextURLs),
-			NextURLs:             append([]string(nil), fileState.NextURLs...),
+			NextURLs:             redactUpstreamURLs(fileState.NextURLs),
 			CommitProgress:       commitProgress,
 			TargetTier:           targetTier,
 			StagingTarget:        stagingTarget,
@@ -1025,7 +1025,7 @@ func collectDashboardSnapshot() dashboardSnapshot {
 			trTitle, trMediaType := resolveMetadataForDashboard(tr.Key, transferURL, nil, &missingMetaURLs)
 			activeFiles = append(activeFiles, dashboardFile{
 				Key:              tr.Key,
-				URL:              transferURL,
+				URL:              redactUpstreamURL(transferURL),
 				Title:            trTitle,
 				MediaType:        trMediaType,
 				TotalSize:        tr.TotalSize,
@@ -1086,6 +1086,7 @@ func collectDashboardSnapshot() dashboardSnapshot {
 	dashSessions := make([]dashboardSession, 0, len(liveSessions))
 	for _, sess := range liveSessions {
 		sTitle, sMediaType := resolveMetadataForDashboard(sess.Key, sess.URL, nil, &missingMetaURLs)
+		sess.URL = redactUpstreamURL(sess.URL)
 		ds := dashboardSession{
 			ClientSession: sess,
 			Title:         sTitle,
@@ -1154,10 +1155,10 @@ func collectDashboardSnapshot() dashboardSnapshot {
 			}
 			queuedList = append(queuedList, dashboardQueuedPrehydration{
 				Key:       qKey + qExt,
-				URL:       qt.TargetURL,
+				URL:       redactUpstreamURL(qt.TargetURL),
 				Title:     qTitle,
 				MediaType: qMediaType,
-				NextURLs:  qt.NextURLs,
+				NextURLs:  redactUpstreamURLs(qt.NextURLs),
 				NotBefore: notBeforeUnix,
 				Attempts:  qt.ProbeAttempts,
 			})

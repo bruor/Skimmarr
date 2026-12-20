@@ -150,7 +150,7 @@ func probeNextReadableOffsetWithOptions(ctx context.Context, targetURL string, s
 		baseCheckRedirect = UpstreamHTTPClient.CheckRedirect
 	} else {
 		probeClient.Transport = &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: GlobalConfig.GetUpstreamTLSInsecureSkipVerify()},
 		}
 	}
 	if baseCheckRedirect != nil {

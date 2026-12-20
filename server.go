@@ -425,26 +425,16 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 		GlobalPrehydrationManager.AutoDiscoverDispatcharrURL(targetURL)
 	}
 
-	// 2. Validate Allowed Hosts
-	allowedHosts := GlobalConfig.GetAllowedHosts()
-	if len(allowedHosts) > 0 {
-		parsed, err := url.Parse(targetURL)
-		if err != nil {
-			http.Error(w, "Invalid target URL format", http.StatusBadRequest)
-			return
-		}
-		allowed := false
-		for _, host := range allowedHosts {
-			if parsed.Host == host {
-				allowed = true
-				break
-			}
-		}
-		if !allowed {
-			log.Printf("[Server] Blocked request to unauthorized host: %s", parsed.Host)
-			http.Error(w, "Forbidden Host", http.StatusForbidden)
-			return
-		}
+	// 2. Validate Allowed Hosts & URL scheme
+	parsedTarget, err := url.Parse(targetURL)
+	if err != nil {
+		http.Error(w, "Invalid target URL format", http.StatusBadRequest)
+		return
+	}
+	if !isAllowedUpstreamURL(parsedTarget) {
+		log.Printf("[Server] Blocked request to unauthorized host: %s", parsedTarget.Host)
+		http.Error(w, "Forbidden Host", http.StatusForbidden)
+		return
 	}
 
 	// Generate cache key and extension (stripping query parameters)
@@ -1242,6 +1232,7 @@ func handleAPISessions(w http.ResponseWriter, r *http.Request) {
 	activeSessions := GlobalRegistry.GetActiveSessions()
 	filtered := make([]ClientSession, 0)
 	for _, session := range activeSessions {
+		session.URL = redactUpstreamURL(session.URL)
 		if userFilter != "" {
 			if strings.EqualFold(session.Username, userFilter) {
 				filtered = append(filtered, session)

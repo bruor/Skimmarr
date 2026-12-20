@@ -57,9 +57,11 @@ type Config struct {
 	MaxProbeBuffers               int
 	LiveSessionGrace              time.Duration
 	EvictionPolicy                string
-	LogMaxBytes                   int64
-	CacheEventLogMaxBytes         int64
-	AdminToken                    string
+	LogMaxBytes                      int64
+	CacheEventLogMaxBytes            int64
+	AdminToken                       string
+	UpstreamTLSInsecureSkipVerify    bool
+	UpstreamTLSInsecureSkipVerifySet bool
 }
 
 func (c *Config) Lock() {
@@ -1090,6 +1092,28 @@ func (c *Config) SetAdminToken(val string) {
 	c.AdminToken = strings.TrimSpace(val)
 }
 
+func (c *Config) GetUpstreamTLSInsecureSkipVerify() bool {
+	if c == nil {
+		return true
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if !c.UpstreamTLSInsecureSkipVerifySet {
+		return true
+	}
+	return c.UpstreamTLSInsecureSkipVerify
+}
+
+func (c *Config) SetUpstreamTLSInsecureSkipVerify(val bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.UpstreamTLSInsecureSkipVerify = val
+	c.UpstreamTLSInsecureSkipVerifySet = true
+}
+
 var GlobalConfig *Config
 
 func parseConfigFromEnv() *Config {
@@ -1195,9 +1219,11 @@ func parseConfigFromEnv() *Config {
 		MaxProbeBuffers:               getEnvInt("MAX_PROBE_BUFFERS", 128),
 		LiveSessionGrace:              getEnvDuration("LIVE_SESSION_GRACE", 2*time.Minute),
 		EvictionPolicy:                normalizeEvictionPolicy(getEnv("EVICTION_POLICY", "scored")),
-		LogMaxBytes:                   getEnvSize("LOG_MAX_BYTES", 10*1024*1024),              // 10MB
-		CacheEventLogMaxBytes:         parseOptionalDisableSizeEnv("CACHE_EVENT_LOG_MAX_BYTES", 25*1024*1024), // 25MB
-		AdminToken:                    strings.TrimSpace(os.Getenv("ADMIN_TOKEN")),
+		LogMaxBytes:                      getEnvSize("LOG_MAX_BYTES", 10*1024*1024),              // 10MB
+		CacheEventLogMaxBytes:            parseOptionalDisableSizeEnv("CACHE_EVENT_LOG_MAX_BYTES", 25*1024*1024), // 25MB
+		AdminToken:                       strings.TrimSpace(os.Getenv("ADMIN_TOKEN")),
+		UpstreamTLSInsecureSkipVerify:    getEnvBool("UPSTREAM_TLS_INSECURE_SKIP_VERIFY", true),
+		UpstreamTLSInsecureSkipVerifySet: func() bool { v, ok := os.LookupEnv("UPSTREAM_TLS_INSECURE_SKIP_VERIFY"); return ok && strings.TrimSpace(v) != "" }(),
 	}
 
 	// Format port if missing colon
@@ -1381,6 +1407,9 @@ func LoadConfig() {
 	)
 	if cfg.GetAdminToken() != "" {
 		log.Printf("[Config] ADMIN_TOKEN: enabled")
+	}
+	if cfg.GetUpstreamTLSInsecureSkipVerify() {
+		log.Printf("[Config] WARNING: UPSTREAM_TLS_INSECURE_SKIP_VERIFY=true (upstream TLS certificate verification disabled; set false to enforce strict TLS)")
 	}
 	if w := detectHybridThresholdWarning(cfg); w != "" {
 		log.Printf("[Config] WARNING: %s", w)

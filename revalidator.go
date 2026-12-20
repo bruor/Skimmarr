@@ -412,7 +412,7 @@ func probeUpstream(ctx context.Context, targetURL string, playerHeader http.Head
 		return tryRangeProbe(ctx, targetURL, playerHeader, meta)
 	}
 
-	log.Printf("[Probe] Probing %s (Host: %s, Preferred Method: %s)", targetURL, originalHost, preferredMethod)
+	log.Printf("[Probe] Probing %s (Host: %s, Preferred Method: %s)", redactUpstreamURL(targetURL), originalHost, preferredMethod)
 
 	attemptStart := time.Now()
 	size, ctype, etag, lm, notModified, err := runMethod(preferredMethod)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
@@ -93,9 +94,188 @@ func shouldInvalidateSessionURLStatus(statusCode int) bool {
 		statusCode >= 500
 }
 
+var sensitiveUpstreamQueryParams = map[string]struct{}{
+	"username":      {},
+	"user":          {},
+	"password":      {},
+	"pass":          {},
+	"pwd":           {},
+	"token":         {},
+	"auth":          {},
+	"key":           {},
+	"api_key":       {},
+	"apikey":        {},
+	"secret":        {},
+	"sig":           {},
+	"signature":     {},
+	"access_token":  {},
+	"jwt":           {},
+	"hdnts":         {},
+	"hdnea":         {},
+	"session_token": {},
+}
+
+func isAllowedUpstreamURL(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	allowedHosts := GlobalConfig.GetAllowedHosts()
+	if len(allowedHosts) == 0 {
+		return true
+	}
+	for _, entry := range allowedHosts {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if strings.Contains(entry, ":") {
+			if strings.EqualFold(u.Host, entry) {
+				return true
+			}
+			continue
+		}
+		if strings.EqualFold(u.Host, entry) || strings.EqualFold(u.Hostname(), entry) {
+			return true
+		}
+	}
+	return false
+}
+
+func propagateRedirectCookies(req *http.Request, via []*http.Request) {
+	if req == nil || req.URL == nil || len(via) == 0 {
+		return
+	}
+	hasCookies := req.Response != nil && len(req.Response.Cookies()) > 0
+	if !hasCookies {
+		for i := 1; i < len(via); i++ {
+			if via[i] != nil && via[i].Response != nil && len(via[i].Response.Cookies()) > 0 {
+				hasCookies = true
+				break
+			}
+		}
+	}
+	if !hasCookies {
+		return
+	}
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		return
+	}
+	for i := 1; i < len(via); i++ {
+		prev, cur := via[i-1], via[i]
+		if prev != nil && prev.URL != nil && cur != nil && cur.Response != nil {
+			if cookies := cur.Response.Cookies(); len(cookies) > 0 {
+				jar.SetCookies(prev.URL, cookies)
+			}
+		}
+	}
+	last := via[len(via)-1]
+	if last != nil && last.URL != nil && req.Response != nil {
+		if cookies := req.Response.Cookies(); len(cookies) > 0 {
+			jar.SetCookies(last.URL, cookies)
+		}
+	}
+	existing := make(map[string]bool)
+	for _, c := range req.Cookies() {
+		existing[c.Name] = true
+	}
+	for _, c := range jar.Cookies(req.URL) {
+		if !existing[c.Name] {
+			req.AddCookie(c)
+			existing[c.Name] = true
+		}
+	}
+}
+
+func redactUpstreamURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return raw
+	}
+	changed := false
+	if u.User != nil {
+		u.User = url.User("REDACTED")
+		changed = true
+	}
+	if u.Path != "" {
+		segs := strings.Split(u.Path, "/")
+		pathChanged := false
+		for i := 0; i+3 < len(segs); i++ {
+			seg := strings.ToLower(segs[i])
+			if seg != "movie" && seg != "movies" && seg != "series" && seg != "live" && seg != "timeshift" {
+				continue
+			}
+			if i >= 2 && strings.EqualFold(segs[i-2], "proxy") && strings.EqualFold(segs[i-1], "vod") {
+				continue
+			}
+			if segs[i+1] != "" && segs[i+2] != "" && segs[i+3] != "" {
+				if segs[i+1] != "REDACTED" || segs[i+2] != "REDACTED" {
+					segs[i+1] = "REDACTED"
+					segs[i+2] = "REDACTED"
+					pathChanged = true
+				}
+			}
+		}
+		if pathChanged {
+			u.Path = strings.Join(segs, "/")
+			u.RawPath = ""
+			changed = true
+		}
+	}
+	if u.RawQuery != "" {
+		q := u.Query()
+		qChanged := false
+		for k, vals := range q {
+			if _, sensitive := sensitiveUpstreamQueryParams[strings.ToLower(k)]; sensitive {
+				for idx := range vals {
+					if vals[idx] != "REDACTED" {
+						vals[idx] = "REDACTED"
+						qChanged = true
+					}
+				}
+				q[k] = vals
+			}
+		}
+		if qChanged {
+			u.RawQuery = q.Encode()
+			changed = true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	return u.String()
+}
+
+func redactUpstreamURLs(urls []string) []string {
+	if len(urls) == 0 {
+		return nil
+	}
+	out := make([]string, len(urls))
+	for i, u := range urls {
+		out[i] = redactUpstreamURL(u)
+	}
+	return out
+}
+
 func upstreamCheckRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
 		return errors.New("stopped after 10 redirects")
+	}
+
+	if !isAllowedUpstreamURL(req.URL) {
+		host := ""
+		if req.URL != nil {
+			host = req.URL.Host
+		}
+		return fmt.Errorf("redirect blocked to unauthorized host: %s", host)
 	}
 
 	// Copy request headers from the last hop
@@ -117,6 +297,9 @@ func upstreamCheckRedirect(req *http.Request, via []*http.Request) error {
 		}
 	}
 
+	// Propagate cookies strictly within this single request's redirect chain.
+	propagateRedirectCookies(req, via)
+
 	if len(via) > 0 && req.Response != nil {
 		if ttl, ok := isCacheableDispatcharrSessionRedirect(via[0].URL, req.URL, req.Response); ok {
 			if obs, ok := req.Context().Value(sessionRedirectObserverKey{}).(func(string, time.Duration)); ok && obs != nil {
@@ -131,14 +314,9 @@ func upstreamCheckRedirect(req *http.Request, via []*http.Request) error {
 var UpstreamHTTPClient *http.Client
 
 func InitHTTPClient() {
-	// Initialize a Cookie Jar to automatically handle Set-Cookie headers in redirects
-	jar, err := cookiejar.New(nil)
-	if err != nil {
-		// Should never happen with nil options
-		jar = nil
-	}
-
-	// Create custom transport with sensible dial timeouts and TLS configs
+	// Create custom transport with sensible dial timeouts and TLS configs.
+	// Cookies are NOT stored in a shared process-wide jar; redirect cookies are
+	// propagated per-request inside upstreamCheckRedirect to prevent cross-user leakage.
 	transport := &http.Transport{
 		DialContext: (&netDialer{
 			Timeout:   10 * time.Second,
@@ -150,15 +328,15 @@ func InitHTTPClient() {
 		MaxIdleConnsPerHost:   100,
 		IdleConnTimeout:       90 * time.Second,
 		ReadBufferSize:        512 * 1024, // 512KB read buffer for high-bandwidth 1Gbps+ streams
-		// Disable TLS certificate verification if required (IPTV providers sometimes use self-signed certs)
+		// Disable TLS certificate verification if configured (default true for legacy IPTV compatibility)
 		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: true,
+			InsecureSkipVerify: GlobalConfig.GetUpstreamTLSInsecureSkipVerify(),
 		},
 	}
 
 	UpstreamHTTPClient = &http.Client{
-		Transport: transport,
-		Jar:       jar,
+		Transport:     transport,
+		Jar:           nil,
 		Timeout:       0, // Unlimited timeout for long-lived streams (handled by Transport timeouts)
 		CheckRedirect: upstreamCheckRedirect,
 	}

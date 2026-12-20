@@ -252,7 +252,7 @@ func (b *S3StorageBackend) chunkKey(key string, chunkIndex int) string {
 func (b *S3StorageBackend) metaToMap(meta FileMeta) map[string]string {
 	m := make(map[string]string)
 	if meta.URL != "" {
-		m["upstream-url"] = meta.URL
+		m["upstream-url"] = redactUpstreamURL(meta.URL)
 	}
 	if meta.TotalSize > 0 {
 		m["total-size"] = strconv.FormatInt(meta.TotalSize, 10)
