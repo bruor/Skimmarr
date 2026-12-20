@@ -12,7 +12,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -37,7 +36,7 @@ var (
 	coordinatorSleepMu sync.RWMutex
 	coordinatorSleepFn func(time.Duration)
 
-	probeNextReadableOffsetFn          = probeNextReadableOffset
+	probeNextReadableOffsetFn          func(ctx context.Context, targetURL string, stallOffset int64, totalSize int64, userAgent string) (int64, error)
 	probeNextReadableOffsetWithStateFn = defaultProbeNextReadableOffsetWithState
 
 	liveDeadZoneProbeHopTimeout       = 2 * time.Second
@@ -85,7 +84,7 @@ func defaultProbeNextReadableOffsetWithState(ctx context.Context, state *FileCac
 		state.Lock.Unlock()
 		isPrehydrating = state.IsBackgroundPrehydrating()
 	}
-	if reflect.ValueOf(probeNextReadableOffsetFn).Pointer() != reflect.ValueOf(probeNextReadableOffset).Pointer() {
+	if probeNextReadableOffsetFn != nil {
 		return probeNextReadableOffsetFn(ctx, targetURL, stallOffset, totalSize, userAgent)
 	}
 	opts := deadZoneProbeOptions{
@@ -154,22 +153,16 @@ func probeNextReadableOffsetWithOptions(ctx context.Context, targetURL string, s
 		}
 	}
 	if baseCheckRedirect != nil {
-		if reflect.ValueOf(baseCheckRedirect).Pointer() == reflect.ValueOf(upstreamCheckRedirect).Pointer() {
-			probeClient.CheckRedirect = upstreamCheckRedirect
-		} else {
-			probeClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-				if err := baseCheckRedirect(req, via); err != nil {
-					return err
-				}
-				if len(via) > 0 && req.Response != nil {
-					if ttl, ok := isCacheableDispatcharrSessionRedirect(via[0].URL, req.URL, req.Response); ok {
-						if obs, ok := req.Context().Value(sessionRedirectObserverKey{}).(func(string, time.Duration)); ok && obs != nil {
-							obs(req.URL.String(), ttl)
-						}
-					}
-				}
-				return nil
+		probeClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if err := baseCheckRedirect(req, via); err != nil {
+				return err
 			}
+			if len(via) > 0 && req.Response != nil {
+				if ttl, ok := isCacheableDispatcharrSessionRedirect(via[0].URL, req.URL, req.Response); ok {
+					notifySessionRedirectObserver(req.Context(), req.URL.String(), ttl)
+				}
+			}
+			return nil
 		}
 	} else {
 		probeClient.CheckRedirect = upstreamCheckRedirect

@@ -24,11 +24,43 @@ const (
 
 type sessionRedirectObserverKey struct{}
 
+type sessionRedirectObserver struct {
+	mu       sync.Mutex
+	lastURL  string
+	lastTTL  time.Duration
+	callback func(sessionURL string, ttl time.Duration)
+}
+
+func (o *sessionRedirectObserver) notify(sessionURL string, ttl time.Duration) {
+	if o == nil || o.callback == nil {
+		return
+	}
+	o.mu.Lock()
+	if o.lastURL == sessionURL && o.lastTTL == ttl {
+		o.mu.Unlock()
+		return
+	}
+	o.lastURL = sessionURL
+	o.lastTTL = ttl
+	cb := o.callback
+	o.mu.Unlock()
+	cb(sessionURL, ttl)
+}
+
 func withSessionRedirectObserver(ctx context.Context, fn func(sessionURL string, ttl time.Duration)) context.Context {
 	if ctx == nil || fn == nil {
 		return ctx
 	}
-	return context.WithValue(ctx, sessionRedirectObserverKey{}, fn)
+	return context.WithValue(ctx, sessionRedirectObserverKey{}, &sessionRedirectObserver{callback: fn})
+}
+
+func notifySessionRedirectObserver(ctx context.Context, sessionURL string, ttl time.Duration) {
+	if ctx == nil {
+		return
+	}
+	if obs, ok := ctx.Value(sessionRedirectObserverKey{}).(*sessionRedirectObserver); ok && obs != nil {
+		obs.notify(sessionURL, ttl)
+	}
 }
 
 func isCacheableDispatcharrSessionRedirect(origURL, nextURL *url.URL, resp *http.Response) (time.Duration, bool) {
@@ -304,9 +336,7 @@ func upstreamCheckRedirect(req *http.Request, via []*http.Request) error {
 
 	if len(via) > 0 && req.Response != nil {
 		if ttl, ok := isCacheableDispatcharrSessionRedirect(via[0].URL, req.URL, req.Response); ok {
-			if obs, ok := req.Context().Value(sessionRedirectObserverKey{}).(func(string, time.Duration)); ok && obs != nil {
-				obs(req.URL.String(), ttl)
-			}
+			notifySessionRedirectObserver(req.Context(), req.URL.String(), ttl)
 		}
 	}
 

@@ -22,6 +22,7 @@ func buildMp4Box(boxType string, size int64, bodySize int) []byte {
 }
 
 func TestIsMp4FastStart(t *testing.T) {
+	t.Parallel()
 	// 1. Optimized MP4 (moov before mdat)
 	ftyp := buildMp4Box("ftyp", 16, 8)
 	moov := buildMp4Box("moov", 8, 0)
@@ -149,6 +150,7 @@ func makeEbmlElement(id uint32, payload []byte) []byte {
 }
 
 func TestGetMkvCuesOffset(t *testing.T) {
+	t.Parallel()
 	// EBML Header
 	ebmlHeader := makeEbmlElement(ID_EBML, []byte{0x42, 0x86, 0x81, 0x01})
 
@@ -185,6 +187,7 @@ func TestGetMkvCuesOffset(t *testing.T) {
 }
 
 func TestGetMkvCuesOffsetPrefetchCase(t *testing.T) {
+	t.Parallel()
 	ebmlHeader := makeEbmlElement(ID_EBML, []byte{0x42, 0x86, 0x81, 0x01})
 	seekID := makeEbmlElement(ID_SEEKID, []byte{0x1C, 0x53, 0xBB, 0x6B})
 	seekPosVal := []byte{0x03, 0x20} // 800
@@ -217,6 +220,7 @@ func makeLargeMp4Box(boxType string, largeSize uint64) []byte {
 }
 
 func TestIsMp4FastStart_MalformedOverflow(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		data []byte

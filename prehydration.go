@@ -73,6 +73,7 @@ type PrehydrationManager struct {
 	stopCh                            chan struct{}
 	notifyCh                          chan struct{}
 	pollCh                            chan struct{}
+	bgWg                              sync.WaitGroup
 }
 
 var GlobalPrehydrationManager *PrehydrationManager
@@ -87,8 +88,15 @@ func InitPrehydrationManager() {
 			notifyCh:            make(chan struct{}, 10),
 			pollCh:              make(chan struct{}, 1),
 		}
-		go GlobalPrehydrationManager.pollLoop()
-		go GlobalPrehydrationManager.schedulerLoop()
+		GlobalPrehydrationManager.bgWg.Add(2)
+		go func() {
+			defer GlobalPrehydrationManager.bgWg.Done()
+			GlobalPrehydrationManager.pollLoop()
+		}()
+		go func() {
+			defer GlobalPrehydrationManager.bgWg.Done()
+			GlobalPrehydrationManager.schedulerLoop()
+		}()
 	})
 }
 
@@ -113,6 +121,7 @@ func (pm *PrehydrationManager) Stop() {
 		close(pm.stopCh)
 	}
 	pm.mu.Unlock()
+	pm.bgWg.Wait()
 }
 
 func (pm *PrehydrationManager) SnapshotQueue() []PrehydrationTask {

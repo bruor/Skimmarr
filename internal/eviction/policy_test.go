@@ -6,6 +6,7 @@ import (
 )
 
 func TestRankCandidatesZonesAndLRUTieBreaking(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1_700_000_000, 0).UTC()
 	cands := []EvictionCandidate{
 		{

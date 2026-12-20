@@ -6,6 +6,7 @@ import (
 )
 
 func TestRangeSetBasicMerging(t *testing.T) {
+	t.Parallel()
 	rs := NewRangeSet()
 
 	// 1. Add single range [0, 100)
@@ -49,6 +50,7 @@ func TestRangeSetBasicMerging(t *testing.T) {
 }
 
 func TestRangeSetOutOrderWrites(t *testing.T) {
+	t.Parallel()
 	rs := NewRangeSet()
 
 	// Add tail first: [800, 1000)
@@ -93,6 +95,7 @@ func TestRangeSetOutOrderWrites(t *testing.T) {
 }
 
 func TestRangeSetHasAvailableAndAvailableFrom(t *testing.T) {
+	t.Parallel()
 	rs := NewRangeSet()
 	rs.Add(100, 500)
 
@@ -124,6 +127,7 @@ func TestRangeSetHasAvailableAndAvailableFrom(t *testing.T) {
 }
 
 func TestRangeSetConcurrentAccess(t *testing.T) {
+	t.Parallel()
 	rs := NewRangeSet()
 	var wg sync.WaitGroup
 
@@ -162,6 +166,7 @@ func TestRangeSetConcurrentAccess(t *testing.T) {
 }
 
 func TestRangeSetAddAndCount(t *testing.T) {
+	t.Parallel()
 	rs := NewRangeSet()
 
 	// 1. Initial fresh write: [0, 100) -> +100
