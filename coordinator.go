@@ -18,6 +18,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"skimmarr/internal/gaptracker"
 )
 
 const (
@@ -1551,11 +1553,11 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			if act.isHealing {
 				if state.Gaps != nil {
 					if state.IsBackgroundPrehydrating() {
-						b, found := state.Gaps.MarkAttemptFailedWithBackoff(act.offset, time.Now(), prehydrateGapRetryBaseInterval, prehydrateGapRetryMaxInterval)
-						state.SetPrehydrateHealCooldown(prehydrateHealFailCooldown)
+						b, found := state.Gaps.MarkAttemptFailedWithBackoff(act.offset, time.Now(), gaptracker.PrehydrateRetryBaseInterval, gaptracker.PrehydrateRetryMaxInterval)
+						state.SetPrehydrateHealCooldown(gaptracker.PrehydrateHealFailCooldown)
 						if found {
 							log.Printf("[Coord] Prehydrate healing worker %d stalled at %d for %s; backing off %s (file cooldown %s)",
-								act.worker.id, act.offset, act.duration.Round(time.Millisecond), b, prehydrateHealFailCooldown)
+								act.worker.id, act.offset, act.duration.Round(time.Millisecond), b, gaptracker.PrehydrateHealFailCooldown)
 						}
 					} else {
 						b, found := state.Gaps.MarkAttemptFailed(act.offset, time.Now())
@@ -1962,12 +1964,12 @@ func runDownloadWorker(
 		closeConnection()
 		if state.IsBackgroundPrehydrating() {
 			if state.Gaps != nil {
-				if b, found := state.Gaps.MarkAttemptFailedWithBackoff(currentOffset, time.Now(), prehydrateGapRetryBaseInterval, prehydrateGapRetryMaxInterval); found {
+				if b, found := state.Gaps.MarkAttemptFailedWithBackoff(currentOffset, time.Now(), gaptracker.PrehydrateRetryBaseInterval, gaptracker.PrehydrateRetryMaxInterval); found {
 					log.Printf("[Worker-%d] Prehydrate gap heal attempt at %d failed (%s); scheduled cooldown %s (file cooldown %s)",
-						w.id, currentOffset, reason, b, prehydrateHealFailCooldown)
+						w.id, currentOffset, reason, b, gaptracker.PrehydrateHealFailCooldown)
 				}
 			}
-			state.SetPrehydrateHealCooldown(prehydrateHealFailCooldown)
+			state.SetPrehydrateHealCooldown(gaptracker.PrehydrateHealFailCooldown)
 			atomic.StoreInt32(&w.isHealingGap, 0)
 			log.Printf("[Worker-%d] Releasing background prehydrate healing worker after failure.", w.id)
 			return true

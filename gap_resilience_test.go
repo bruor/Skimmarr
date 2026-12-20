@@ -14,12 +14,14 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"skimmarr/internal/gaptracker"
 )
 
 func TestGapTrackerLifecycleAndInvariants(t *testing.T) {
-	oldBase := gapRetryBaseInterval
-	gapRetryBaseInterval = 15 * time.Second
-	defer func() { gapRetryBaseInterval = oldBase }()
+	oldBase := gaptracker.RetryBaseInterval
+	gaptracker.RetryBaseInterval = 15 * time.Second
+	defer func() { gaptracker.RetryBaseInterval = oldBase }()
 
 	gt := NewGapTracker()
 	now := time.Unix(1700000000, 0)
@@ -229,9 +231,9 @@ func TestProactiveBufferedStallQuarantinesAndHealsBeforeReader(t *testing.T) {
 		Sessions:    make(map[string]*ClientSession),
 	}
 
-	oldBase := gapRetryBaseInterval
-	gapRetryBaseInterval = 150 * time.Millisecond
-	defer func() { gapRetryBaseInterval = oldBase }()
+	oldBase := gaptracker.RetryBaseInterval
+	gaptracker.RetryBaseInterval = 150 * time.Millisecond
+	defer func() { gaptracker.RetryBaseInterval = oldBase }()
 
 	coordinatorSleepMu.Lock()
 	oldSleep := coordinatorSleepFn
@@ -409,9 +411,9 @@ func TestSingleWorkerRunwayOvertakeAndEOFBackfill(t *testing.T) {
 		Sessions:    make(map[string]*ClientSession),
 	}
 
-	oldBase := gapRetryBaseInterval
-	gapRetryBaseInterval = 120 * time.Millisecond
-	defer func() { gapRetryBaseInterval = oldBase }()
+	oldBase := gaptracker.RetryBaseInterval
+	gaptracker.RetryBaseInterval = 120 * time.Millisecond
+	defer func() { gaptracker.RetryBaseInterval = oldBase }()
 
 	coordinatorSleepMu.Lock()
 	oldSleep := coordinatorSleepFn
@@ -547,9 +549,9 @@ func TestMultiWorkerScoutAndParallelHealer(t *testing.T) {
 		Sessions:    make(map[string]*ClientSession),
 	}
 
-	oldBase := gapRetryBaseInterval
-	gapRetryBaseInterval = 150 * time.Millisecond
-	defer func() { gapRetryBaseInterval = oldBase }()
+	oldBase := gaptracker.RetryBaseInterval
+	gaptracker.RetryBaseInterval = 150 * time.Millisecond
+	defer func() { gaptracker.RetryBaseInterval = oldBase }()
 
 	coordinatorSleepMu.Lock()
 	oldSleep := coordinatorSleepFn
@@ -1235,35 +1237,35 @@ func TestPrehydrateGapHealingBackoffCooldownAndLivePromotion(t *testing.T) {
 	}
 	InitHTTPClient()
 
-	oldLiveBase := gapRetryBaseInterval
-	oldPreBase := prehydrateGapRetryBaseInterval
-	oldPreMax := prehydrateGapRetryMaxInterval
-	oldFailCD := prehydrateHealFailCooldown
-	gapRetryBaseInterval = 15 * time.Second
-	prehydrateGapRetryBaseInterval = 45 * time.Second
-	prehydrateGapRetryMaxInterval = 5 * time.Minute
-	prehydrateHealFailCooldown = 30 * time.Second
+	oldLiveBase := gaptracker.RetryBaseInterval
+	oldPreBase := gaptracker.PrehydrateRetryBaseInterval
+	oldPreMax := gaptracker.PrehydrateRetryMaxInterval
+	oldFailCD := gaptracker.PrehydrateHealFailCooldown
+	gaptracker.RetryBaseInterval = 15 * time.Second
+	gaptracker.PrehydrateRetryBaseInterval = 45 * time.Second
+	gaptracker.PrehydrateRetryMaxInterval = 5 * time.Minute
+	gaptracker.PrehydrateHealFailCooldown = 30 * time.Second
 	defer func() {
-		gapRetryBaseInterval = oldLiveBase
-		prehydrateGapRetryBaseInterval = oldPreBase
-		prehydrateGapRetryMaxInterval = oldPreMax
-		prehydrateHealFailCooldown = oldFailCD
+		gaptracker.RetryBaseInterval = oldLiveBase
+		gaptracker.PrehydrateRetryBaseInterval = oldPreBase
+		gaptracker.PrehydrateRetryMaxInterval = oldPreMax
+		gaptracker.PrehydrateHealFailCooldown = oldFailCD
 	}()
 
 	// 1. Backoff progression: 45s -> 90s -> 180s -> 300s (capped at 5m)
-	if got := gapRetryBackoffWithLimits(1, prehydrateGapRetryBaseInterval, prehydrateGapRetryMaxInterval); got != 45*time.Second {
+	if got := gapRetryBackoffWithLimits(1, gaptracker.PrehydrateRetryBaseInterval, gaptracker.PrehydrateRetryMaxInterval); got != 45*time.Second {
 		t.Fatalf("Expected attempt 1 = 45s, got %s", got)
 	}
-	if got := gapRetryBackoffWithLimits(2, prehydrateGapRetryBaseInterval, prehydrateGapRetryMaxInterval); got != 90*time.Second {
+	if got := gapRetryBackoffWithLimits(2, gaptracker.PrehydrateRetryBaseInterval, gaptracker.PrehydrateRetryMaxInterval); got != 90*time.Second {
 		t.Fatalf("Expected attempt 2 = 90s, got %s", got)
 	}
-	if got := gapRetryBackoffWithLimits(3, prehydrateGapRetryBaseInterval, prehydrateGapRetryMaxInterval); got != 180*time.Second {
+	if got := gapRetryBackoffWithLimits(3, gaptracker.PrehydrateRetryBaseInterval, gaptracker.PrehydrateRetryMaxInterval); got != 180*time.Second {
 		t.Fatalf("Expected attempt 3 = 180s, got %s", got)
 	}
-	if got := gapRetryBackoffWithLimits(4, prehydrateGapRetryBaseInterval, prehydrateGapRetryMaxInterval); got != 5*time.Minute {
+	if got := gapRetryBackoffWithLimits(4, gaptracker.PrehydrateRetryBaseInterval, gaptracker.PrehydrateRetryMaxInterval); got != 5*time.Minute {
 		t.Fatalf("Expected attempt 4 = 5m, got %s", got)
 	}
-	if got := gapRetryBackoffWithLimits(5, prehydrateGapRetryBaseInterval, prehydrateGapRetryMaxInterval); got != 5*time.Minute {
+	if got := gapRetryBackoffWithLimits(5, gaptracker.PrehydrateRetryBaseInterval, gaptracker.PrehydrateRetryMaxInterval); got != 5*time.Minute {
 		t.Fatalf("Expected attempt 5 capped at 5m, got %s", got)
 	}
 
@@ -1348,8 +1350,8 @@ func TestPrehydrateGapHealingBackoffCooldownAndLivePromotion(t *testing.T) {
 		t.Fatalf("Expected PromoteToLivePlayback to clear prehydrate heal cooldown")
 	}
 	tg1Promoted, _ := state.Gaps.Contains(1024 * 1024)
-	if rem := time.Until(tg1Promoted.RetryAfter); rem > gapRetryBaseInterval+time.Second {
-		t.Fatalf("Expected PromoteToLivePlayback to clamp RetryAfter <= %s, got %s", gapRetryBaseInterval, rem)
+	if rem := time.Until(tg1Promoted.RetryAfter); rem > gaptracker.RetryBaseInterval+time.Second {
+		t.Fatalf("Expected PromoteToLivePlayback to clamp RetryAfter <= %s, got %s", gaptracker.RetryBaseInterval, rem)
 	}
 
 	// 5. Background prehydrate healing worker uses prehydrateStallTimeout (3x = 360ms), NOT baseStallTimeout (120ms)

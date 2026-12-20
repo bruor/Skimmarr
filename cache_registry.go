@@ -14,6 +14,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"skimmarr/internal/gaptracker"
 )
 
 type FileMeta struct {
@@ -836,7 +838,7 @@ func (s *FileCacheState) UsesScratchManager() bool {
 
 // MaxDeadZoneSkip is the absolute maximum byte span the reader is allowed to zero-fill (16MB).
 // Any unreadable or missing span larger than 16MB is treated as an error, never synthesized as zeroes.
-const MaxDeadZoneSkip = 16 * 1024 * 1024
+const MaxDeadZoneSkip = gaptracker.MaxDeadZoneSkip
 
 // CheckStalledGap checks if offset falls within any recorded dead (zero-fillable) zone [gapStart, gapEnd).
 // Returns the gapEnd offset if true, or 0 if not dead/zero-fillable or if the gap exceeds MaxDeadZoneSkip.
@@ -879,7 +881,7 @@ func (s *FileCacheState) RecordQuarantinedGap(start, end int64) (created bool) {
 		return false
 	}
 	if s.IsBackgroundPrehydrating() {
-		created, _ = gt.RecordWithBackoff(start, end, GapQuarantined, time.Now(), prehydrateGapRetryBaseInterval, prehydrateGapRetryMaxInterval)
+		created, _ = gt.RecordWithBackoff(start, end, GapQuarantined, time.Now(), gaptracker.PrehydrateRetryBaseInterval, gaptracker.PrehydrateRetryMaxInterval)
 		return created
 	}
 	created, _ = gt.Record(start, end, GapQuarantined, time.Now())
@@ -1107,7 +1109,7 @@ func (s *FileCacheState) PromoteToLivePlayback(materialize bool) bool {
 	s.Lock.Unlock()
 
 	if wasPrehydrating && gt != nil {
-		gt.ClampRetryAfter(time.Now().Add(gapRetryBaseInterval))
+		gt.ClampRetryAfter(time.Now().Add(gaptracker.RetryBaseInterval))
 		safeSignal(notifyCh)
 	}
 
