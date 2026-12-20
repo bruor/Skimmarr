@@ -1288,11 +1288,12 @@ type CacheRegistry struct {
 	MaxObservedSpeed int64
 	Evicting         bool
 	pendingEvict     bool
-	lastProbeTime    int64
-	cfg              *Config
-	stopCh           chan struct{}
-	stopOnce         sync.Once
-	wg               sync.WaitGroup
+	lastProbeTime        int64
+	deferredCacheDirScan atomic.Bool
+	cfg                  *Config
+	stopCh               chan struct{}
+	stopOnce             sync.Once
+	wg                   sync.WaitGroup
 }
 
 // Stop terminates background monitor goroutines owned by this CacheRegistry instance.
@@ -1354,20 +1355,15 @@ func (r *CacheRegistry) IsProbeActive() bool {
 }
 
 func InitRegistry() {
-	// Capture config reference on caller goroutine so background monitor never races on GlobalConfig replacement in tests.
-	cfg := GlobalConfig
-	if cfg != nil {
-		InitStorageTopology(cfg)
-	}
-	if GlobalStorage == nil {
-		_ = InitStorage()
-	}
+	initRegistryWithHealthMonitor(GlobalConfig, nil)
+}
 
+func initRegistryWithHealthMonitor(cfg *Config, customHM *StorageHealthMonitor) {
 	if GlobalRegistry != nil {
 		GlobalRegistry.Stop()
 	}
 
-	if h := getGlobalStorageHealth(); h != nil {
+	if h := getGlobalStorageHealth(); h != nil && h != customHM {
 		h.Stop()
 		setGlobalStorageHealth(nil)
 	}
@@ -1389,6 +1385,26 @@ func InitRegistry() {
 		GlobalS3Index = nil
 	}
 
+	if GlobalStorage == nil {
+		_ = InitStorage()
+	}
+
+	// Start StorageHealthMonitor and run a bounded bootstrap probe BEFORE
+	// InitStorageTopology and LoadExistingCache so a hung/offline NAS cannot stall boot.
+	if cfg != nil {
+		hm := customHM
+		if hm == nil {
+			hm = NewStorageHealthMonitor(cfg, GlobalStorage)
+		}
+		setGlobalStorageHealth(hm)
+		_ = hm.ProbeNASBootstrap(context.Background())
+		hm.Start()
+	}
+
+	if cfg != nil {
+		InitStorageTopology(cfg)
+	}
+
 	GlobalRegistry = &CacheRegistry{
 		Files:        make(map[string]*FileCacheState),
 		Connections:  make(map[string]*ClientConnection),
@@ -1406,12 +1422,15 @@ func InitRegistry() {
 		if tmpSpace, err := GetDiskFreeSpace(cfg.GetTmpDir()); err == nil {
 			atomic.StoreUint64(&GlobalTmpDiskFreeBytes, tmpSpace)
 		}
-		diskDir := cfg.GetTmpDir()
 		if cfg.UsesCacheDir() {
-			diskDir = cfg.GetCacheDir()
+			if IsNASHealthy() {
+				space, _ := GetDiskFreeSpace(cfg.GetCacheDir())
+				atomic.StoreUint64(&GlobalDiskFreeBytes, space)
+			}
+		} else {
+			space, _ := GetDiskFreeSpace(cfg.GetTmpDir())
+			atomic.StoreUint64(&GlobalDiskFreeBytes, space)
 		}
-		space, _ := GetDiskFreeSpace(diskDir)
-		atomic.StoreUint64(&GlobalDiskFreeBytes, space)
 	}
 
 	GlobalRegistry.wg.Add(2)
@@ -1440,7 +1459,7 @@ func InitRegistry() {
 				candidateSrcs = append(candidateSrcs, filepath.Join(stateDir, "s3_index.json"))
 			}
 			normLegacy := strings.ToLower(strings.TrimSpace(legacyCacheDir))
-			if normLegacy != "" && normLegacy != "none" && normLegacy != "off" && normLegacy != "disabled" {
+			if normLegacy != "" && normLegacy != "none" && normLegacy != "off" && normLegacy != "disabled" && IsNASHealthy() {
 				candidateSrcs = append(candidateSrcs, filepath.Join(legacyCacheDir, "s3_index.json"))
 			}
 			for _, srcPath := range candidateSrcs {
@@ -1466,12 +1485,6 @@ func InitRegistry() {
 		if tb, ok := GlobalStorage.(*TieredStorageBackend); ok {
 			setGlobalHybridDemoter(NewHybridDemoter(tb, idx, GlobalRegistry, cfg))
 		}
-	}
-
-	if cfg != nil {
-		hm := NewStorageHealthMonitor(cfg, GlobalStorage)
-		setGlobalStorageHealth(hm)
-		hm.Start()
 	}
 }
 
@@ -2896,20 +2909,86 @@ func (r *CacheRegistry) GetActiveSessions() []ClientSession {
 	return list
 }
 
+func (r *CacheRegistry) scanCacheDirLocked(cacheDir string) int64 {
+	if cacheDir == "" {
+		return 0
+	}
+	_ = os.MkdirAll(cacheDir, 0755)
+	var totalSize int64
+	_ = filepath.WalkDir(cacheDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if !d.IsDir() {
+			base := filepath.Base(path)
+			if base == "s3_index.json" || base == "cache_index.json" {
+				return nil
+			}
+			if strings.Contains(base, ".json.tmp.") {
+				_ = os.Remove(path)
+				return nil
+			}
+			ext := filepath.Ext(path)
+			if ext == ".staging" || ext == ".part" {
+				_ = os.Remove(path)
+				return nil
+			}
+			if ext == ".json" {
+				// Check if the corresponding media file exists
+				mediaPath := strings.TrimSuffix(path, ".json")
+				if _, err := os.Stat(mediaPath); os.IsNotExist(err) {
+					_ = os.Remove(path)
+				}
+			} else {
+				info, err := d.Info()
+				if err == nil {
+					totalSize += info.Size()
+				}
+			}
+		}
+		return nil
+	})
+	return totalSize
+}
+
+// ScanCacheDirOnRecovery runs the deferred CACHE_DIR scan and cleanup after the NAS circuit closes.
+func (r *CacheRegistry) ScanCacheDirOnRecovery() {
+	if r == nil {
+		return
+	}
+	cfg := r.cfg
+	if cfg == nil {
+		cfg = GlobalConfig
+	}
+	if cfg == nil || !cfg.UsesCacheDir() || !IsNASHealthy() {
+		return
+	}
+	r.Lock.Lock()
+	totalSize := r.scanCacheDirLocked(cfg.GetCacheDir())
+	atomic.StoreInt64(&r.TotalCacheSize, totalSize)
+	r.Lock.Unlock()
+	log.Printf("[Registry] Deferred CACHE_DIR scan complete after NAS recovery. Cache Size: %.2f GB",
+		float64(totalSize)/(1024*1024*1024))
+}
+
 // LoadExistingCache runs once at startup to calculate initial cache size
 // and delete any dangling scratch/staging files from previous runs.
 func (r *CacheRegistry) LoadExistingCache() {
 	r.Lock.Lock()
 	defer r.Lock.Unlock()
 
-	usesCacheDir := GlobalConfig == nil || GlobalConfig.UsesCacheDir()
+	cfg := r.cfg
+	if cfg == nil {
+		cfg = GlobalConfig
+	}
+	usesCacheDir := cfg == nil || cfg.UsesCacheDir()
 	cacheDir := ""
 	tmpDir := ""
 	stateDir := ""
-	if GlobalConfig != nil {
-		cacheDir = GlobalConfig.GetCacheDir()
-		tmpDir = GlobalConfig.GetTmpDir()
-		stateDir = GlobalConfig.GetStateDir()
+	if cfg != nil {
+		cacheDir = cfg.GetCacheDir()
+		tmpDir = cfg.GetTmpDir()
+		stateDir = cfg.GetStateDir()
 	}
 
 	if tmpDir != "" {
@@ -2918,47 +2997,18 @@ func (r *CacheRegistry) LoadExistingCache() {
 	if stateDir != "" {
 		_ = os.MkdirAll(stateDir, 0755)
 	}
-	if usesCacheDir && cacheDir != "" {
-		_ = os.MkdirAll(cacheDir, 0755)
-	}
 
 	var totalSize int64
 
-	// 1. Scan completed cache files and clean up orphaned metadata/staging files (only when CACHE_DIR is enabled)
+	// 1. Scan completed cache files and clean up orphaned metadata/staging files (only when CACHE_DIR is enabled & healthy)
 	if usesCacheDir && cacheDir != "" {
-		_ = filepath.WalkDir(cacheDir, func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return nil
-			}
-			if !d.IsDir() {
-				base := filepath.Base(path)
-				if base == "s3_index.json" || base == "cache_index.json" {
-					return nil
-				}
-				if strings.Contains(base, ".json.tmp.") {
-					_ = os.Remove(path)
-					return nil
-				}
-				ext := filepath.Ext(path)
-				if ext == ".staging" || ext == ".part" {
-					_ = os.Remove(path)
-					return nil
-				}
-				if ext == ".json" {
-					// Check if the corresponding media file exists
-					mediaPath := strings.TrimSuffix(path, ".json")
-					if _, err := os.Stat(mediaPath); os.IsNotExist(err) {
-						_ = os.Remove(path)
-					}
-				} else {
-					info, err := d.Info()
-					if err == nil {
-						totalSize += info.Size()
-					}
-				}
-			}
-			return nil
-		})
+		if IsNASHealthy() {
+			totalSize = r.scanCacheDirLocked(cacheDir)
+			r.deferredCacheDirScan.Store(false)
+		} else {
+			r.deferredCacheDirScan.Store(true)
+			log.Printf("[Registry] Skipping CACHE_DIR scan at startup because NAS circuit breaker is open; deferring scan until recovery")
+		}
 	}
 
 	// 2. Clean up temporary directory on boot, preserving subdirectories such as STATE_DIR (e.g. TMP_DIR/state).
@@ -3428,7 +3478,7 @@ func (r *CacheRegistry) GetTotalCacheSize() int64 {
 }
 
 func (r *CacheRegistry) PreEvict(incomingSizeBytes int64) {
-	if GlobalConfig != nil && !GlobalConfig.UsesCacheDir() {
+	if (GlobalConfig != nil && !GlobalConfig.UsesCacheDir()) || !IsNASHealthy() {
 		return
 	}
 	r.Lock.Lock()
@@ -3485,11 +3535,15 @@ func (r *CacheRegistry) PreEvict(incomingSizeBytes int64) {
 
 	// Calculate how much space we need to free based on disk space limit
 	var diskBytesToFree int64
-	freeSpace, spaceErr := GetDiskFreeSpace(cacheDir)
-	if spaceErr == nil && minDiskFree > 0 {
-		requiredFree := uint64(totalPending) + uint64(minDiskFree)
-		if freeSpace < requiredFree {
-			diskBytesToFree = int64(requiredFree - freeSpace)
+	var freeSpace uint64
+	if minDiskFree > 0 {
+		var spaceErr error
+		freeSpace, spaceErr = GetDiskFreeSpace(cacheDir)
+		if spaceErr == nil {
+			requiredFree := uint64(totalPending) + uint64(minDiskFree)
+			if freeSpace < requiredFree {
+				diskBytesToFree = int64(requiredFree - freeSpace)
+			}
 		}
 	}
 
@@ -3510,26 +3564,16 @@ func (r *CacheRegistry) PreEvict(incomingSizeBytes int64) {
 		return
 	}
 
-	// Fast pre-flight check outside GlobalRegistry.Lock: count total size of available inactive files
-	entries, err := os.ReadDir(cacheDir)
-	if err != nil {
-		r.Lock.Lock()
-		r.pendingEvict = false
-		r.Evicting = false
-		r.Lock.Unlock()
-		return
-	}
-
+	// Fast in-memory pre-flight estimate via CacheIndex (avoids synchronous os.ReadDir on playback hot path)
 	var availableFreeable int64
-	for _, entry := range entries {
-		if entry.IsDir() || isAuxiliaryCacheFile(entry.Name()) {
-			continue
-		}
-		if !activeKeys[entry.Name()] {
-			if info, err := entry.Info(); err == nil {
-				availableFreeable += info.Size()
+	if idx := getGlobalCacheIndex(); idx != nil {
+		for _, e := range idx.SnapshotEntries() {
+			if (e.Tier == IndexTierDisk || e.Tier == IndexTierBoth) && !activeKeys[e.Key] && e.Size > 0 {
+				availableFreeable += e.Size
 			}
 		}
+	} else {
+		availableFreeable = currentSize
 	}
 
 	if availableFreeable < bytesToFree {

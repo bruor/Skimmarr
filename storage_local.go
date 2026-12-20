@@ -19,9 +19,10 @@ type LocalStorageBackend struct {
 	mu       sync.RWMutex
 }
 
-// NewLocalStorageBackend initializes a local filesystem storage backend
+// NewLocalStorageBackend initializes a local filesystem storage backend.
+// cacheDir is created lazily on write (or by StorageHealthMonitor bootstrap probe)
+// so construction never blocks on an unreachable/D-state NAS mount.
 func NewLocalStorageBackend(cacheDir, tmpDir string) *LocalStorageBackend {
-	_ = os.MkdirAll(cacheDir, 0755)
 	_ = os.MkdirAll(tmpDir, 0755)
 	return &LocalStorageBackend{
 		cacheDir: cacheDir,
@@ -54,9 +55,10 @@ func (b *LocalStorageBackend) Stat(ctx context.Context, key string) (*FileMeta, 
 
 func (b *LocalStorageBackend) StatWithTier(ctx context.Context, key string) (*FileMeta, StorageTier, bool, error) {
 	b.mu.RLock()
-	defer b.mu.RUnlock()
+	cacheDir := b.cacheDir
+	b.mu.RUnlock()
 
-	filePath := filepath.Join(b.cacheDir, key)
+	filePath := filepath.Join(cacheDir, key)
 	info, err := os.Stat(filePath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -213,10 +215,14 @@ func (b *LocalStorageBackend) Recompose(ctx context.Context, key string, totalPa
 }
 
 func (b *LocalStorageBackend) CommitLocalFile(ctx context.Context, key string, localPartPath string, meta FileMeta) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.mu.RLock()
+	cacheDir := b.cacheDir
+	b.mu.RUnlock()
 
-	targetPath := filepath.Join(b.cacheDir, key)
+	if cacheDir != "" {
+		_ = os.MkdirAll(cacheDir, 0755)
+	}
+	targetPath := filepath.Join(cacheDir, key)
 	if err := moveFileCrossFS(localPartPath, targetPath); err != nil {
 		return err
 	}
@@ -231,32 +237,37 @@ func (b *LocalStorageBackend) CommitLocalFile(ctx context.Context, key string, l
 	meta.LastValidated = time.Now().Unix()
 	metaBytes, err := json.Marshal(meta)
 	if err == nil {
-		_ = os.WriteFile(targetPath+".json", metaBytes, 0644)
+		_ = writeMetaFileAtomic(targetPath+".json", metaBytes)
 	}
 
 	return nil
 }
 
 func (b *LocalStorageBackend) Delete(ctx context.Context, key string) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.mu.RLock()
+	cacheDir := b.cacheDir
+	b.mu.RUnlock()
 
-	filePath := filepath.Join(b.cacheDir, key)
+	filePath := filepath.Join(cacheDir, key)
 	_ = os.Remove(filePath)
 	_ = os.Remove(filePath + ".json")
 	return nil
 }
 
 func (b *LocalStorageBackend) UpdateMetadata(ctx context.Context, key string, meta FileMeta) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.mu.RLock()
+	cacheDir := b.cacheDir
+	b.mu.RUnlock()
 
-	targetPath := filepath.Join(b.cacheDir, key)
+	if cacheDir != "" {
+		_ = os.MkdirAll(cacheDir, 0755)
+	}
+	targetPath := filepath.Join(cacheDir, key)
 	metaBytes, err := json.Marshal(meta)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(targetPath+".json", metaBytes, 0644)
+	return writeMetaFileAtomic(targetPath+".json", metaBytes)
 }
 
 func (b *LocalStorageBackend) List(ctx context.Context) ([]StorageObjectInfo, error) {

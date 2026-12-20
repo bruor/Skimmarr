@@ -384,6 +384,9 @@ func TestPhase3UnifiedCacheIndexReconcileAndIdleEvictionBothTiers(t *testing.T) 
 
 	writeLocal := func(key string, size int) {
 		p := localBackend.FilePath(key)
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			t.Fatalf("mkdir %s: %v", filepath.Dir(p), err)
+		}
 		if err := os.WriteFile(p, bytes.Repeat([]byte("D"), size), 0644); err != nil {
 			t.Fatalf("write local %s: %v", key, err)
 		}
@@ -529,6 +532,9 @@ func TestPhase3WatermarkDemotionEagerBackupAndPreEvictDemoteFirst(t *testing.T) 
 
 	seedLocalFile := func(local *LocalStorageBackend, key string, size int, modTime time.Time) FileMeta {
 		p := local.FilePath(key)
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			t.Fatalf("mkdir %s: %v", filepath.Dir(p), err)
+		}
 		if err := os.WriteFile(p, bytes.Repeat([]byte("H"), size), 0644); err != nil {
 			t.Fatalf("seedLocalFile %s: %v", key, err)
 		}

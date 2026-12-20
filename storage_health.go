@@ -199,14 +199,8 @@ func NewStorageHealthMonitor(cfg *Config, storage StorageBackend) *StorageHealth
 		s3Monitored:      s3Monitored,
 		nasProbeTimeout:  3 * time.Second,
 		nasProbeInterval: 10 * time.Second,
-		nasProbeFn: func(dir string) error {
-			if _, err := os.Stat(dir); err != nil {
-				return err
-			}
-			_, err := GetDiskFreeSpace(dir)
-			return err
-		},
-		s3OpenCooldown:  30 * time.Second,
+		nasProbeFn:       nil,
+		s3OpenCooldown:   30 * time.Second,
 		s3ProbeTimeout:  5 * time.Second,
 		s3ProbeInterval: 10 * time.Second,
 		s3ProbeFn: func(probeCtx context.Context) error {
@@ -406,6 +400,16 @@ func (m *StorageHealthMonitor) RecordS3Success() {
 // ProbeNASOnce runs a bounded-timeout probe against CACHE_DIR in an isolated goroutine
 // so kernel D-state hangs never block the watchdog loop or request goroutines.
 func (m *StorageHealthMonitor) ProbeNASOnce(ctx context.Context) error {
+	return m.probeNAS(ctx, false)
+}
+
+// ProbeNASBootstrap runs a bounded-timeout startup probe against CACHE_DIR,
+// creating the directory if it does not yet exist on a healthy mount.
+func (m *StorageHealthMonitor) ProbeNASBootstrap(ctx context.Context) error {
+	return m.probeNAS(ctx, true)
+}
+
+func (m *StorageHealthMonitor) probeNAS(ctx context.Context, ensureDir bool) error {
 	if m == nil || !m.nasMonitored || m.cacheDir == "" {
 		return nil
 	}
@@ -439,6 +443,13 @@ func (m *StorageHealthMonitor) ProbeNASOnce(ctx context.Context) error {
 	}
 	if probeFn == nil {
 		probeFn = func(d string) error {
+			if ensureDir {
+				if _, err := os.Stat(d); os.IsNotExist(err) {
+					if mkErr := os.MkdirAll(d, 0755); mkErr != nil {
+						return mkErr
+					}
+				}
+			}
 			if _, err := os.Stat(d); err != nil {
 				return err
 			}
@@ -468,14 +479,16 @@ func (m *StorageHealthMonitor) ProbeNASOnce(ctx context.Context) error {
 		}
 		m.mu.Unlock()
 
-		if recovered {
-			log.Printf("[StorageHealth] NAS/disk watchdog probe recovered (%s)", dir)
-			m.notifyRecovery("nas")
-		} else if tripped {
-			if newlyOpened {
-				log.Printf("[StorageHealth] NAS/disk watchdog probe failed (%s): %v", dir, err)
+		if m.ctx.Err() == nil {
+			if recovered {
+				log.Printf("[StorageHealth] NAS/disk watchdog probe recovered (%s)", dir)
+				m.notifyRecovery("nas")
+			} else if tripped {
+				if newlyOpened {
+					log.Printf("[StorageHealth] NAS/disk watchdog probe failed (%s): %v", dir, err)
+				}
+				m.onOutageTripped()
 			}
-			m.onOutageTripped()
 		}
 		resultCh <- err
 	}()
@@ -561,6 +574,14 @@ func (m *StorageHealthMonitor) ProbeS3Once(ctx context.Context) error {
 }
 
 func (m *StorageHealthMonitor) notifyRecovery(tier string) {
+	if tier == "nas" {
+		if reg := GlobalRegistry; reg != nil && reg.deferredCacheDirScan.CompareAndSwap(true, false) {
+			if m.cfg != nil {
+				InitStorageTopology(m.cfg)
+			}
+			reg.ScanCacheDirOnRecovery()
+		}
+	}
 	if pm := GlobalPrehydrationManager; pm != nil {
 		pm.ClearTierContention(tier)
 		pm.NotifyStorageRecovered()

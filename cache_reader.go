@@ -152,12 +152,16 @@ func (r *CacheReader) getFile() (*os.File, error) {
 	return f, err
 }
 
+func finalCachePathExists(path string) bool {
+	return path != "" && IsNASHealthy() && FileExists(path)
+}
+
 func (r *CacheReader) getFileWithOrigin() (*os.File, bool, error) {
 	r.fileMu.Lock()
 	defer r.fileMu.Unlock()
 
 	tier := r.state.GetTargetTier()
-	canUseFinal := tier == TierDisk && r.state.Path != "" && FileExists(r.state.Path)
+	canUseFinal := tier == TierDisk && finalCachePathExists(r.state.Path)
 	if r.file != nil {
 		if r.fileFromPart && canUseFinal {
 			if f, err := os.Open(r.state.Path); err == nil {
@@ -189,7 +193,7 @@ func (r *CacheReader) getFileWithOrigin() (*os.File, bool, error) {
 		return r.file, true, nil
 	}
 
-	if tier == TierDisk && r.state.Path != "" {
+	if tier == TierDisk && r.state.Path != "" && IsNASHealthy() {
 		f, err = os.Open(r.state.Path)
 		if err == nil {
 			r.file = f
@@ -423,7 +427,7 @@ func (r *CacheReader) Close() error {
 	cm := r.state.ChunkManager
 	liveHoldActive := !r.state.LiveHoldUntil.IsZero() && time.Now().Before(r.state.LiveHoldUntil)
 	preserveGappedGrace := r.state.Gaps != nil && r.state.Gaps.HasAny() && HasHealthyPersistentTier(GlobalConfig, GlobalStorage) && GlobalConfig != nil && GlobalConfig.GetLiveSessionGrace() > 0 && GlobalPrehydrationManager != nil
-	alreadyCommitted := (cm != nil && cm.IsRecomposed()) || (tier == TierDisk && r.state.Path != "" && FileExists(r.state.Path))
+	alreadyCommitted := (cm != nil && cm.IsRecomposed()) || (tier == TierDisk && finalCachePathExists(r.state.Path))
 	pendingRecomposeExit := tier == TierS3 && remainingClients == 0 && isCompleted && !r.state.WriterActive && !r.state.IsCommitting && !alreadyCommitted && r.state.UpstreamStatus == "Pending Recompose" && !IsS3Healthy()
 	shouldFinalize := tier != TierTmp && remainingClients == 0 && isCompleted && !r.state.WriterActive && !r.state.IsCommitting && !alreadyCommitted && !pendingRecomposeExit && !isCancelled
 	shouldCleanUpTmp := tier == TierTmp && remainingClients == 0 && !isProbe && !r.state.IsCommitting
@@ -842,7 +846,7 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 	if lb != nil {
 		if memN, ok := lb.ReadAt(p[:toRead], off); ok && memN > 0 {
 			isS3Chunked := r.state.UsesScratchManager() && cm != nil
-			if memN < int(toRead) && !isS3Chunked && (r.state.IsDiskMaterialized() || FileExists(r.state.PartPath) || FileExists(r.state.Path)) {
+			if memN < int(toRead) && !isS3Chunked && (r.state.IsDiskMaterialized() || FileExists(r.state.PartPath) || (tier == TierDisk && finalCachePathExists(r.state.Path))) {
 				if f, fromPart, ferr := r.getFileWithOrigin(); ferr == nil {
 					if fromPart && r.state != nil {
 						r.state.partIOMu.RLock()
@@ -962,8 +966,8 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 	}
 
 	// 2b. Cross-FS NAS Staged Chunks: read committed chunks from CACHE_DIR/<key>.staging before reading finalPath
-	if tier == TierDisk && cm != nil {
-		alreadyFinal := r.state.Path != "" && FileExists(r.state.Path)
+	if tier == TierDisk && cm != nil && IsNASHealthy() {
+		alreadyFinal := finalCachePathExists(r.state.Path)
 		if !cm.IsRecomposed() && !alreadyFinal {
 			chunkSize := cm.ChunkSize()
 			if chunkSize > 0 {
@@ -982,7 +986,7 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 						if (rerr == nil || rerr == io.EOF || rerr == io.ErrUnexpectedEOF) && readN > 0 {
 							return readAttemptResult{n: readN, readSource: "disk"}
 						}
-						if !(r.state.Path != "" && FileExists(r.state.Path)) {
+						if !finalCachePathExists(r.state.Path) {
 							if r.ctx.Err() == nil {
 								RecordNASFailure(rerr)
 								cm.InvalidateUploadedChunk(chunkIdx)
@@ -993,7 +997,7 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 							}
 							return readAttemptResult{err: io.EOF}
 						}
-					} else if !(r.state.Path != "" && FileExists(r.state.Path)) {
+					} else if !finalCachePathExists(r.state.Path) {
 						// Never fall back to hole-punched PartPath when chunk is committed to NAS staging
 						if r.ctx.Err() == nil {
 							RecordNASFailure(cerr)

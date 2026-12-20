@@ -251,6 +251,7 @@ func InitStorageTopology(cfg *Config) *StorageTopology {
 	cacheDir := cfg.GetCacheDir()
 	stateDir := cfg.GetStateDir()
 	usesCacheDir := cfg.UsesCacheDir()
+	nasHealthy := IsNASHealthy()
 
 	if tmpDir != "" {
 		if err := os.MkdirAll(tmpDir, 0755); err != nil {
@@ -262,7 +263,7 @@ func InitStorageTopology(cfg *Config) *StorageTopology {
 			log.Printf("[Topology] WARNING: Failed to create STATE_DIR %s: %v", stateDir, err)
 		}
 	}
-	if usesCacheDir && cacheDir != "" {
+	if usesCacheDir && cacheDir != "" && nasHealthy {
 		if err := os.MkdirAll(cacheDir, 0755); err != nil {
 			log.Printf("[Topology] WARNING: Failed to create CACHE_DIR %s: %v", cacheDir, err)
 		}
@@ -286,15 +287,21 @@ func InitStorageTopology(cfg *Config) *StorageTopology {
 	}
 
 	if usesCacheDir && cacheDir != "" {
-		topo.CacheFSType = detectFSType(cacheDir)
-		tmpDev, tmpOK := getDeviceID(tmpDir)
-		cacheDev, cacheOK := getDeviceID(cacheDir)
-		if tmpOK && cacheOK {
-			topo.SameFilesystem = tmpDev == cacheDev
-			topo.CrossFSStaging = !topo.SameFilesystem
+		if nasHealthy {
+			topo.CacheFSType = detectFSType(cacheDir)
+			tmpDev, tmpOK := getDeviceID(tmpDir)
+			cacheDev, cacheOK := getDeviceID(cacheDir)
+			if tmpOK && cacheOK {
+				topo.SameFilesystem = tmpDev == cacheDev
+				topo.CrossFSStaging = !topo.SameFilesystem
+			} else {
+				topo.SameFilesystem = true
+				topo.CrossFSStaging = false
+			}
 		} else {
-			topo.SameFilesystem = true
-			topo.CrossFSStaging = false
+			topo.CacheFSType = "offline"
+			topo.SameFilesystem = false
+			topo.CrossFSStaging = true
 		}
 	}
 
