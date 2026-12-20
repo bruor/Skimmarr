@@ -1087,6 +1087,9 @@ func TestCacheReaderPostCommitPeriodicTransferSync(t *testing.T) {
 	InitRegistry()
 	GlobalStorage = NewLocalStorageBackend(cacheDir, tmpDir)
 	GlobalPrehydrationManager = nil
+	if curHealth := getGlobalStorageHealth(); curHealth != nil {
+		curHealth.Stop()
+	}
 	setGlobalStorageHealth(nil)
 
 	idx := NewCacheIndex(filepath.Join(stateDir, "s3_index.json"))

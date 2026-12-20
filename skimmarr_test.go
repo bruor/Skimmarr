@@ -5085,6 +5085,9 @@ func TestProbeThenMidFileSeekSpawnsWorkersAndTailProbe(t *testing.T) {
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
+		state.coordMu.Lock()
+		state.coordMu.Unlock()
+		WaitForPendingCommits()
 		ts.Close()
 		os.Remove(state.Path)
 		os.Remove(state.PartPath)

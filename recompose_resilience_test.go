@@ -255,6 +255,9 @@ func TestCommitCompletedFileFailedRecomposeKeepsActiveViewerPlaying(t *testing.T
 	GlobalStorage = backend
 	InitRegistry()
 
+	if curHealth := getGlobalStorageHealth(); curHealth != nil {
+		curHealth.Stop()
+	}
 	healthMon := NewStorageHealthMonitor(GlobalConfig, backend)
 	setGlobalStorageHealth(healthMon)
 	GlobalPrehydrationManager = nil

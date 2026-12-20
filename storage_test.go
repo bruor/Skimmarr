@@ -1078,6 +1078,19 @@ func TestS3PrehydrationSkipsAlreadyCachedInS3(t *testing.T) {
 	GlobalStorage = backend
 	defer func() { GlobalStorage = oldStorage }()
 
+	origReg := GlobalRegistry
+	origHealth := getGlobalStorageHealth()
+	t.Cleanup(func() {
+		if h := getGlobalStorageHealth(); h != nil && h != origHealth {
+			h.Stop()
+		}
+		setGlobalStorageHealth(origHealth)
+		if GlobalRegistry != nil && GlobalRegistry != origReg {
+			GlobalRegistry.Stop()
+		}
+		GlobalRegistry = origReg
+	})
+
 	InitRegistry()
 
 	var ep2Hits atomic.Int32
@@ -1201,6 +1214,19 @@ func TestS3SynchronousFinalizeAndReaderTransition(t *testing.T) {
 	oldStorage := GlobalStorage
 	GlobalStorage = delayed
 	defer func() { GlobalStorage = oldStorage }()
+
+	origReg := GlobalRegistry
+	origHealth := getGlobalStorageHealth()
+	t.Cleanup(func() {
+		if h := getGlobalStorageHealth(); h != nil && h != origHealth {
+			h.Stop()
+		}
+		setGlobalStorageHealth(origHealth)
+		if GlobalRegistry != nil && GlobalRegistry != origReg {
+			GlobalRegistry.Stop()
+		}
+		GlobalRegistry = origReg
+	})
 
 	InitRegistry()
 
