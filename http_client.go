@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -318,7 +320,7 @@ func InitHTTPClient() {
 	// Cookies are NOT stored in a shared process-wide jar; redirect cookies are
 	// propagated per-request inside upstreamCheckRedirect to prevent cross-user leakage.
 	transport := &http.Transport{
-		DialContext: (&netDialer{
+		DialContext: (&net.Dialer{
 			Timeout:   10 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
@@ -342,34 +344,28 @@ func InitHTTPClient() {
 	}
 }
 
-// Simple struct to implement DialContext
-type netDialer struct {
-	Timeout   time.Duration
-	KeepAlive time.Duration
-}
-
-func (d *netDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	var dialer net.Dialer
-	dialer.Timeout = d.Timeout
-	dialer.KeepAlive = d.KeepAlive
-	conn, err := dialer.DialContext(ctx, network, address)
-	if err != nil {
-		return nil, err
+// readWithIdleTimeout reads from r while enforcing a per-read idle timeout via
+// request-context cancellation instead of mutating deadlines on pooled net.Conn
+// sockets (which breaks HTTP/1.1 keep-alive idle connections).
+func readWithIdleTimeout(ctx context.Context, r io.Reader, buf []byte, timeout time.Duration, cancelReq context.CancelFunc) (int, error) {
+	if timeout <= 0 || cancelReq == nil {
+		return r.Read(buf)
 	}
-	return &timeoutConn{Conn: conn, readTimeout: GlobalConfig.GetUpstreamReadTimeout()}, nil
-}
-
-type timeoutConn struct {
-	net.Conn
-	readTimeout time.Duration
-}
-
-func (c *timeoutConn) Read(b []byte) (n int, err error) {
-	if c.readTimeout > 0 {
-		_ = c.SetReadDeadline(time.Now().Add(c.readTimeout))
-		defer func() { _ = c.SetReadDeadline(time.Time{}) }()
+	var done atomic.Bool
+	var timedOut atomic.Bool
+	timer := time.AfterFunc(timeout, func() {
+		if done.CompareAndSwap(false, true) {
+			timedOut.Store(true)
+			cancelReq()
+		}
+	})
+	n, err := r.Read(buf)
+	won := done.CompareAndSwap(false, true)
+	timer.Stop()
+	if !won && timedOut.Load() && err != nil && ctx.Err() == nil {
+		return n, context.DeadlineExceeded
 	}
-	return c.Conn.Read(b)
+	return n, err
 }
 
 type ProbeMethod string

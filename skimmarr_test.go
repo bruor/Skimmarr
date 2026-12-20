@@ -2624,15 +2624,20 @@ func TestClientSessionMapping(t *testing.T) {
 }
 
 func TestCoordinatorResuscitationOnClientStarvation(t *testing.T) {
+	GlobalConfig.Lock()
 	oldCacheDir := GlobalConfig.CacheDir
 	oldTmpDir := GlobalConfig.TmpDir
+	oldEvictYieldedParts := GlobalConfig.EvictYieldedParts
 	GlobalConfig.CacheDir = t.TempDir()
 	GlobalConfig.TmpDir = t.TempDir()
 	GlobalConfig.EvictYieldedParts = true
+	GlobalConfig.Unlock()
 	defer func() {
-		GlobalConfig.EvictYieldedParts = false
+		GlobalConfig.Lock()
+		GlobalConfig.EvictYieldedParts = oldEvictYieldedParts
 		GlobalConfig.CacheDir = oldCacheDir
 		GlobalConfig.TmpDir = oldTmpDir
+		GlobalConfig.Unlock()
 	}()
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2657,6 +2662,15 @@ func TestCoordinatorResuscitationOnClientStarvation(t *testing.T) {
 	GlobalRegistry.Lock.Lock()
 	GlobalRegistry.Files[key] = state
 	GlobalRegistry.Lock.Unlock()
+	defer func() {
+		CancelCoordinator(state)
+		state.coordMu.Lock()
+		state.coordMu.Unlock()
+		WaitForPendingCommits()
+		GlobalRegistry.Lock.Lock()
+		delete(GlobalRegistry.Files, key)
+		GlobalRegistry.Lock.Unlock()
+	}()
 
 	req := httptest.NewRequest("GET", "/stream", nil)
 	reader := NewCacheReader(context.Background(), state, req)
@@ -2819,15 +2833,20 @@ func TestEMASpeedSmoothingAndAverageSpeed(t *testing.T) {
 }
 
 func TestCancellationAndResuscitation(t *testing.T) {
+	GlobalConfig.Lock()
 	oldCacheDir := GlobalConfig.CacheDir
 	oldTmpDir := GlobalConfig.TmpDir
+	oldEvictYieldedParts := GlobalConfig.EvictYieldedParts
 	GlobalConfig.CacheDir = t.TempDir()
 	GlobalConfig.TmpDir = t.TempDir()
 	GlobalConfig.EvictYieldedParts = true
+	GlobalConfig.Unlock()
 	defer func() {
-		GlobalConfig.EvictYieldedParts = false
+		GlobalConfig.Lock()
+		GlobalConfig.EvictYieldedParts = oldEvictYieldedParts
 		GlobalConfig.CacheDir = oldCacheDir
 		GlobalConfig.TmpDir = oldTmpDir
+		GlobalConfig.Unlock()
 	}()
 
 	testBytes := make([]byte, 400)
@@ -2858,6 +2877,15 @@ func TestCancellationAndResuscitation(t *testing.T) {
 	GlobalRegistry.Lock.Lock()
 	GlobalRegistry.Files[key] = state
 	GlobalRegistry.Lock.Unlock()
+	defer func() {
+		CancelCoordinator(state)
+		state.coordMu.Lock()
+		state.coordMu.Unlock()
+		WaitForPendingCommits()
+		GlobalRegistry.Lock.Lock()
+		delete(GlobalRegistry.Files, key)
+		GlobalRegistry.Lock.Unlock()
+	}()
 
 	req := httptest.NewRequest("GET", "/stream", nil)
 	reader1 := NewCacheReader(context.Background(), state, req)

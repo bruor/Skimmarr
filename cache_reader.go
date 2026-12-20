@@ -8,7 +8,6 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -630,10 +629,6 @@ func (r *CacheReader) Close() error {
 				}
 			}
 		}
-	}
-
-	if remainingClients == 0 {
-		debug.FreeOSMemory()
 	}
 
 	if idx := getGlobalCacheIndex(); idx != nil && r.state != nil {

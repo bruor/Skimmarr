@@ -1543,20 +1543,10 @@ func TestPriorityUpgradeWhileSSEActiveNoSelfDeadlock(t *testing.T) {
 	GlobalRegistry.Lock.Unlock()
 
 	defer func() {
-		// Wait briefly if committing so finalizeAndCommitCache finishes before restoring globals
-		deadline := time.Now().Add(500 * time.Millisecond)
-		for time.Now().Before(deadline) {
-			fs.Lock.Lock()
-			status := fs.UpstreamStatus
-			fs.Lock.Unlock()
-			if status != "Committing" {
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
 		CancelCoordinator(fs)
 		fs.coordMu.Lock()
 		fs.coordMu.Unlock()
+		WaitForPendingCommits()
 		GlobalLogBroker.Unregister(sseCh)
 		for GlobalLogBroker.broadcasting.Load() != 0 {
 			time.Sleep(5 * time.Millisecond)

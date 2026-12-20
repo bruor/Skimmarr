@@ -13,8 +13,6 @@ import (
 	"net/http"
 	"os"
 	"reflect"
-	"runtime"
-	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -564,8 +562,6 @@ func CancelCoordinator(state *FileCacheState) {
 	if GlobalLogBroker != nil {
 		go GlobalLogBroker.BroadcastStateUpdate()
 	}
-	runtime.GC()
-	debug.FreeOSMemory()
 }
 
 type Worker struct {
@@ -1920,6 +1916,7 @@ func runDownloadWorker(
 	currentOffset := w.startOffset
 
 	var activeRespBody io.ReadCloser
+	var activeReqCancel context.CancelFunc
 	var skipPrefix int64
 	connID := ""
 	hadFailure := false
@@ -1934,6 +1931,10 @@ func runDownloadWorker(
 				state.RecordConnEnd(connID)
 				connID = ""
 			}
+		}
+		if activeReqCancel != nil {
+			activeReqCancel()
+			activeReqCancel = nil
 		}
 	}
 	defer closeConnection()
@@ -2162,8 +2163,10 @@ func runDownloadWorker(
 				})
 			}
 
+			reqCtx, reqCancel := context.WithCancel(reqCtx)
 			req, err := http.NewRequestWithContext(reqCtx, "GET", reqURL, nil)
 			if err != nil {
+				reqCancel()
 				if handleFailure(false, "[Worker-%d] Error creating request: %v", w.id, err) {
 					return
 				}
@@ -2191,6 +2194,7 @@ func runDownloadWorker(
 			log.Printf("[Worker-%d] Connecting upstream for offset %d (Range: %s)", w.id, currentOffset, rangeHeader)
 			resp, err := UpstreamHTTPClient.Do(req)
 			if err != nil {
+				reqCancel()
 				if usingSessionURL && ctx.Err() == nil {
 					state.ClearUpstreamSessionURL(reqURL)
 				}
@@ -2207,6 +2211,7 @@ func runDownloadWorker(
 				}
 				hadFailure = true
 				_ = resp.Body.Close()
+				reqCancel()
 				state.Lock.Lock()
 				isPrehydrating := state.IsPrehydrating
 				isMaterialized := state.DiskMaterialized
@@ -2280,6 +2285,7 @@ func runDownloadWorker(
 				state.WorkersLock.Unlock()
 				if otherWorkersActive {
 					_ = resp.Body.Close()
+					reqCancel()
 					log.Printf("[Worker-%d] Upstream ignored Range request at offset %d (HTTP 200) while another worker is active; aborting redundant worker cleanly.", w.id, currentOffset)
 					return
 				}
@@ -2292,6 +2298,7 @@ func runDownloadWorker(
 				log.Printf("[Worker-%d] Offset %d satisfied during connect handshake. Cleanly aborting connection.", w.id, currentOffset)
 				skipPrefix = 0
 				_ = resp.Body.Close()
+				reqCancel()
 				gapStart, gapEnd, isHeal, found := state.findNextUnclaimedGap(w.id, currentOffset)
 				if !found {
 					log.Printf("[Worker-%d] All remaining gaps completed or in-flight. Worker coalescing and exiting.", w.id)
@@ -2302,6 +2309,7 @@ func runDownloadWorker(
 			}
 
 			activeRespBody = resp.Body
+			activeReqCancel = reqCancel
 			atomic.StoreInt32(&w.state, workerStateDownloading)
 			state.SetUpstreamStatus("Downloading")
 
@@ -2344,7 +2352,7 @@ func runDownloadWorker(
 
 		// Read streaming chunk from upstream HTTP body
 		readStartTime := time.Now()
-		n, err := activeRespBody.Read(buf)
+		n, err := readWithIdleTimeout(ctx, activeRespBody, buf, GlobalConfig.GetUpstreamReadTimeout(), activeReqCancel)
 		if n > 0 {
 			chunk := buf[:n]
 			if skipPrefix > 0 {
@@ -3062,9 +3070,6 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 		} else {
 			log.Printf("%s Ephemeral TierTmp stream completed (%s); keeping temp file until active clients finish", logPrefix, state.Key)
 		}
-
-		runtime.GC()
-		debug.FreeOSMemory()
 		return
 	}
 
@@ -3122,8 +3127,6 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 				}
 				if hasClients {
 					log.Printf("%s Preserving S3 chunks and active reader access for %s while recompose awaits retry", logPrefix, state.Key)
-					runtime.GC()
-					debug.FreeOSMemory()
 					return
 				}
 				cm.Close()
@@ -3172,9 +3175,6 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 			}
 			GlobalRegistry.Lock.Unlock()
 		}
-
-		runtime.GC()
-		debug.FreeOSMemory()
 		return
 	}
 
@@ -3225,9 +3225,6 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 		if commitErr == nil {
 			recordLocalCommitToIndexAndDemoter(state, meta)
 		}
-
-		runtime.GC()
-		debug.FreeOSMemory()
 		return
 	}
 
@@ -3299,9 +3296,6 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 	if (renameOK || earlyPrehydrateRelease || FileExists(state.Path)) && GlobalPrehydrationManager != nil {
 		GlobalPrehydrationManager.OnHydrationCompleted(state)
 	}
-
-	runtime.GC()
-	debug.FreeOSMemory()
 }
 
 func recordLocalCommitToIndexAndDemoter(state *FileCacheState, meta FileMeta) {
