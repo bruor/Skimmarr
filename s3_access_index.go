@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"skimmarr/internal/eviction"
 )
 
 const (
@@ -69,15 +71,7 @@ type CacheIndexEntry struct {
 }
 
 // SeriesProgressEntry tracks series-level binge frontiers and trailing-cursor activity.
-type SeriesProgressEntry struct {
-	HighWaterSeason  int   `json:"hwm_season,omitempty"`
-	HighWaterEpisode int   `json:"hwm_episode,omitempty"`
-	TrailingSeason   int   `json:"trailing_season,omitempty"`
-	TrailingEpisode  int   `json:"trailing_episode,omitempty"`
-	TrailingAt       int64 `json:"trailing_at,omitempty"`
-	MultiUserAt      int64 `json:"multi_user_at,omitempty"`
-	LastWatchAt      int64 `json:"last_watch_at,omitempty"`
-}
+type SeriesProgressEntry = eviction.SeriesProgressState
 
 // GhostReentryEntry tracks repeated post-eviction re-admissions of a cache key.
 type GhostReentryEntry struct {
@@ -86,10 +80,7 @@ type GhostReentryEntry struct {
 }
 
 // ScoringContext supplies thread-safe snapshots of causal cross-item eviction signals.
-type ScoringContext struct {
-	SeriesProgress map[string]SeriesProgressEntry
-	GhostReentries map[string]int
-}
+type ScoringContext = eviction.ScoringContext
 
 // CacheLifecycleStats tracks persistent cache tier transitions and evictions.
 type CacheLifecycleStats struct {
@@ -154,40 +145,11 @@ func cloneGhostReentriesMap(src map[string]*GhostReentryEntry) map[string]*Ghost
 }
 
 func normalizeSeriesKey(seriesID, seriesName, title string) string {
-	if sid := strings.TrimSpace(seriesID); sid != "" {
-		return "sid:" + sid
-	}
-	if sname := strings.ToLower(strings.TrimSpace(seriesName)); sname != "" {
-		return "name:" + sname
-	}
-	t := strings.TrimSpace(title)
-	if idx := strings.Index(t, "·"); idx > 0 {
-		suffix := strings.TrimSpace(t[idx+len("·"):])
-		upper := strings.ToUpper(suffix)
-		if strings.HasPrefix(upper, "S") && strings.Contains(upper, "E") {
-			prefix := strings.ToLower(strings.TrimSpace(t[:idx]))
-			if prefix != "" {
-				return "name:" + prefix
-			}
-		}
-	}
-	return ""
+	return eviction.NormalizeSeriesKey(seriesID, seriesName, title)
 }
 
 func compareSeasonEpisode(s1, e1, s2, e2 int) int {
-	if s1 != s2 {
-		if s1 < s2 {
-			return -1
-		}
-		return 1
-	}
-	if e1 != e2 {
-		if e1 < e2 {
-			return -1
-		}
-		return 1
-	}
-	return 0
+	return eviction.CompareSeasonEpisode(s1, e1, s2, e2)
 }
 
 func pruneScoringContextLocked(lc *CacheLifecycleStats, nowUnix int64) bool {

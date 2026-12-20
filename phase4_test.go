@@ -159,16 +159,13 @@ func TestPhase4NonBlockingNASWatchdogDStateProtection(t *testing.T) {
 	}
 	defer releaseHang()
 
-	hm.mu.Lock()
-	hm.nasProbeTimeout = 80 * time.Millisecond
-	hm.nasProbeFn = func(dir string) error {
+	hm.SetNASProbeConfig(80*time.Millisecond, 0, func(dir string) error {
 		probeCalls.Add(1)
 		if hang.Load() {
 			<-hangCh
 		}
 		return nil
-	}
-	hm.mu.Unlock()
+	})
 
 	start := time.Now()
 	err := hm.ProbeNASOnce(context.Background())

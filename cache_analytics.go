@@ -316,12 +316,6 @@ type AnalyticsRuntimeInfo struct {
 	S3Weights            ScoringWeights `json:"s3_weights"`
 }
 
-var (
-	buildEvictionPreviewHook func(idx *CacheIndex, tierFilter string, limit int) *EvictionPreviewBlock
-	buildTieredQueuesHook    func(idx *CacheIndex, limit int) *TieredEvictionQueues
-	buildRuntimeInfoHook     func() *AnalyticsRuntimeInfo
-)
-
 // TopHitItem represents a high-value item currently in the cache index.
 type TopHitItem struct {
 	Key              string  `json:"key"`
@@ -2067,15 +2061,10 @@ func (ca *CacheAnalytics) BuildAnalyticsResponseWithLimit(idx *CacheIndex, tierF
 	resp.RecentRemisses = append([]AnalyticsRemissRecord(nil), ca.state.RecentRemisses...)
 	ca.mu.Unlock()
 
-	if buildEvictionPreviewHook != nil {
-		resp.EvictionPreview = buildEvictionPreviewHook(idx, tier, queueLimit)
-	}
-	if buildTieredQueuesHook != nil {
-		resp.EvictionQueues = buildTieredQueuesHook(idx, queueLimit)
-	}
-	if buildRuntimeInfoHook != nil {
-		resp.RuntimeConfig = buildRuntimeInfoHook()
-	}
+	nowUTC := time.Now().UTC()
+	resp.EvictionPreview = PreviewEvictionQueue(idx, tier, queueLimit, nowUTC)
+	resp.EvictionQueues = PreviewTieredQueues(idx, queueLimit, nowUTC)
+	resp.RuntimeConfig = buildAnalyticsRuntimeInfo()
 
 	resp.EventLog = ca.snapshotEventLog()
 	return resp

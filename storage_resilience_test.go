@@ -149,9 +149,7 @@ func TestPreEvictUsesCacheIndexAndSkipsUnhealthyNAS(t *testing.T) {
 			CacheMinDiskFreeBytes: 0,
 		}
 		hm := NewStorageHealthMonitor(GlobalConfig, nil)
-		hm.mu.Lock()
-		hm.nasOpen = true
-		hm.mu.Unlock()
+		hm.SetNASOpen(true, "test outage")
 		setGlobalStorageHealth(hm)
 
 		reg := &CacheRegistry{
@@ -324,9 +322,7 @@ func TestCacheReaderGuardsFinalPathChecksBehindIsNASHealthy(t *testing.T) {
 	}()
 
 	hm := NewStorageHealthMonitor(GlobalConfig, nil)
-	hm.mu.Lock()
-	hm.nasOpen = true
-	hm.mu.Unlock()
+	hm.SetNASOpen(true, "test outage")
 	setGlobalStorageHealth(hm)
 
 	if finalCachePathExists(finalPath) {
@@ -340,9 +336,7 @@ func TestCacheReaderGuardsFinalPathChecksBehindIsNASHealthy(t *testing.T) {
 		t.Fatalf("expected getFileWithOrigin to stay on PartPath while NAS is unhealthy")
 	}
 
-	hm.mu.Lock()
-	hm.nasOpen = false
-	hm.mu.Unlock()
+	hm.SetNASOpen(false, "")
 
 	if !finalCachePathExists(finalPath) {
 		t.Fatalf("expected finalCachePathExists to return true when NAS circuit breaker is closed")
@@ -405,16 +399,12 @@ func TestInitRegistryStartsHealthMonitorBeforeLoadExistingCacheWithoutHangingBoo
 		closeOnce.Do(func() { close(hangCh) })
 	}
 
-	hm.mu.Lock()
-	hm.nasProbeTimeout = 60 * time.Millisecond
-	hm.nasProbeInterval = 50 * time.Millisecond
-	hm.nasProbeFn = func(dir string) error {
+	hm.SetNASProbeConfig(60*time.Millisecond, 50*time.Millisecond, func(dir string) error {
 		if hang.Load() {
 			<-hangCh
 		}
 		return nil
-	}
-	hm.mu.Unlock()
+	})
 
 	GlobalPrehydrationManager = nil
 	GlobalConfig = cfg
