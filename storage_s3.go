@@ -1548,6 +1548,9 @@ func (b *S3StorageBackend) DeleteChunks(ctx context.Context, key string) error {
 		page, err := paginator.NextPage(pageCtx)
 		pageCancel()
 		if err != nil {
+			if ctx.Err() == nil {
+				return recordS3Outcome(err)
+			}
 			return err
 		}
 		for _, obj := range page.Contents {
@@ -1561,6 +1564,9 @@ func (b *S3StorageBackend) DeleteChunks(ctx context.Context, key string) error {
 	}
 	deleted, err := b.deleteKeyBatch(ctx, toDelete)
 	if err != nil {
+		if ctx.Err() == nil {
+			_ = recordS3Outcome(err)
+		}
 		log.Printf("[S3] DeleteChunks failed for %s (deleted %d/%d staged chunk(s)): %v", key, deleted, len(toDelete), err)
 		return err
 	}

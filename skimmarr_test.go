@@ -3856,12 +3856,36 @@ func TestDashboardSSEStateStream(t *testing.T) {
 	req := httptest.NewRequest("GET", "/dashboard/sse", nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	req = req.WithContext(ctx)
-	w := httptest.NewRecorder()
+	stateSent := make(chan struct{})
+	var stateOnce sync.Once
+	w := &sseNotifyRecorder{
+		ResponseRecorder: httptest.NewRecorder(),
+		onFlush: func(body string) {
+			if strings.Contains(body, "event: state") {
+				stateOnce.Do(func() { close(stateSent) })
+			}
+		},
+	}
 
-	go handleSSE(w, req)
-	time.Sleep(50 * time.Millisecond)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handleSSE(w, req)
+	}()
+
+	select {
+	case <-stateSent:
+	case <-time.After(2 * time.Second):
+		cancel()
+		<-done
+		t.Fatalf("Timed out waiting for initial SSE state event")
+	}
 	cancel()
-	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Timed out waiting for handleSSE to exit after cancel")
+	}
 
 	respBody := w.Body.String()
 	if !strings.Contains(respBody, "event: state") {
@@ -3869,6 +3893,18 @@ func TestDashboardSSEStateStream(t *testing.T) {
 	}
 	if strings.Contains(respBody, "event: range_update") {
 		t.Errorf("SSE stream should NOT contain deprecated 'event: range_update'")
+	}
+}
+
+type sseNotifyRecorder struct {
+	*httptest.ResponseRecorder
+	onFlush func(body string)
+}
+
+func (r *sseNotifyRecorder) Flush() {
+	r.ResponseRecorder.Flush()
+	if r.onFlush != nil {
+		r.onFlush(r.ResponseRecorder.Body.String())
 	}
 }
 
