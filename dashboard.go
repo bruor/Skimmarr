@@ -28,14 +28,19 @@ type LogBroker struct {
 	broadcasting     atomic.Int32
 	broadcastPending atomic.Int32
 
-	history      []string
-	maxHistory   int
-	logPath      string
-	maxFileBytes int64
-	fileCh       chan string
-	stopCh       chan struct{}
-	stopOnce     sync.Once
-	writerWg     sync.WaitGroup
+	history             []string
+	maxHistory          int
+	logPath             string
+	maxFileBytes        int64
+	fileCh              chan string
+	stopCh              chan struct{}
+	stopOnce            sync.Once
+	writerWg            sync.WaitGroup
+	listenerWake        chan struct{}
+	activityWake        chan struct{}
+	stateActiveInterval time.Duration
+	stateIdleInterval   time.Duration
+	statePayloadBuilder func() ([]byte, error) // nil defaults to buildStatePayload
 }
 
 var GlobalLogBroker *LogBroker
@@ -59,12 +64,16 @@ func NewLogBroker(stdout io.Writer, logPath string, maxBytes int64, maxHistory i
 	}
 
 	lb := &LogBroker{
-		listeners:    make(map[chan SSEEvent]bool),
-		stdout:       stdout,
-		maxHistory:   maxHistory,
-		logPath:      logPath,
-		maxFileBytes: rollBytes,
-		stopCh:       make(chan struct{}),
+		listeners:           make(map[chan SSEEvent]bool),
+		stdout:              stdout,
+		maxHistory:          maxHistory,
+		logPath:             logPath,
+		maxFileBytes:        rollBytes,
+		stopCh:              make(chan struct{}),
+		listenerWake:        make(chan struct{}, 1),
+		activityWake:        make(chan struct{}, 1),
+		stateActiveInterval: 250 * time.Millisecond,
+		stateIdleInterval:   3 * time.Second,
 	}
 
 	if lb.logPath != "" && lb.maxFileBytes > 0 {
@@ -73,6 +82,9 @@ func NewLogBroker(stdout io.Writer, logPath string, maxBytes int64, maxHistory i
 		lb.writerWg.Add(1)
 		go lb.fileWriterLoop()
 	}
+
+	lb.writerWg.Add(1)
+	go lb.stateBroadcasterLoop()
 
 	return lb
 }
@@ -297,14 +309,88 @@ func (lb *LogBroker) Write(p []byte) (n int, err error) {
 
 func (lb *LogBroker) Register(ch chan SSEEvent) {
 	lb.lock.Lock()
-	defer lb.lock.Unlock()
 	lb.listeners[ch] = true
+	shouldWake := len(lb.listeners) == 1 && lb.listenerWake != nil
+	lb.lock.Unlock()
+	if shouldWake {
+		select {
+		case lb.listenerWake <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (lb *LogBroker) Unregister(ch chan SSEEvent) {
 	lb.lock.Lock()
-	defer lb.lock.Unlock()
 	delete(lb.listeners, ch)
+	shouldStopTimer := len(lb.listeners) == 0 && lb.activityWake != nil
+	lb.lock.Unlock()
+	if shouldStopTimer {
+		select {
+		case lb.activityWake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (lb *LogBroker) stateBroadcasterLoop() {
+	defer lb.writerWg.Done()
+
+	for {
+		lb.lock.Lock()
+		hasListeners := len(lb.listeners) > 0
+		activeInterval := lb.stateActiveInterval
+		idleInterval := lb.stateIdleInterval
+		lb.lock.Unlock()
+
+		if !hasListeners {
+			select {
+			case <-lb.listenerWake:
+			case <-lb.stopCh:
+				return
+			}
+			continue
+		}
+
+		if activeInterval <= 0 {
+			activeInterval = 250 * time.Millisecond
+		}
+		if idleInterval <= 0 {
+			idleInterval = 3 * time.Second
+		}
+
+		interval := idleInterval
+		hasActivity := GlobalRegistry != nil && GlobalRegistry.HasActiveActivity()
+		if !hasActivity {
+			if d := getGlobalHybridDemoter(); d != nil && d.HasActiveTransfers() {
+				hasActivity = true
+			}
+		}
+		if hasActivity {
+			interval = activeInterval
+		}
+
+		timer := time.NewTimer(interval)
+		select {
+		case <-timer.C:
+			lb.broadcastStateUpdate(false)
+		case <-lb.activityWake:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		case <-lb.stopCh:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return
+		}
+	}
 }
 
 func handleSSE(w http.ResponseWriter, r *http.Request) {
@@ -333,11 +419,11 @@ func handleSSE(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Send initial state
-	sendStateUpdate(w, flusher)
-
-	timer := time.NewTimer(250 * time.Millisecond)
-	defer timer.Stop()
+	// Send initial state immediately for first paint; subsequent ticks arrive via
+	// the single shared LogBroker.stateBroadcasterLoop().
+	if err := sendStateUpdate(w, flusher); err != nil {
+		return
+	}
 
 	// Handle SSE Stream
 	for {
@@ -350,24 +436,6 @@ func handleSSE(w http.ResponseWriter, r *http.Request) {
 			}
 			flusher.Flush()
 
-		case <-timer.C:
-			// Periodically send full state update
-			err := sendStateUpdate(w, flusher)
-			if err != nil {
-				return
-			}
-			interval := 3 * time.Second
-			hasActivity := GlobalRegistry != nil && GlobalRegistry.HasActiveActivity()
-			if !hasActivity {
-				if d := getGlobalHybridDemoter(); d != nil && d.HasActiveTransfers() {
-					hasActivity = true
-				}
-			}
-			if hasActivity {
-				interval = 250 * time.Millisecond
-			}
-			timer.Reset(interval)
-
 		case <-r.Context().Done():
 			// Client disconnected
 			return
@@ -376,11 +444,36 @@ func handleSSE(w http.ResponseWriter, r *http.Request) {
 }
 
 func (lb *LogBroker) BroadcastStateUpdate() {
+	lb.broadcastStateUpdate(true)
+}
+
+func (lb *LogBroker) broadcastStateUpdate(wakeLoop bool) {
+	if lb == nil {
+		return
+	}
+	if lb.stopCh != nil {
+		select {
+		case <-lb.stopCh:
+			return
+		default:
+		}
+	}
+
 	lb.lock.Lock()
 	hasListeners := len(lb.listeners) > 0
+	builder := lb.statePayloadBuilder
 	lb.lock.Unlock()
 	if !hasListeners {
 		return
+	}
+	if wakeLoop && lb.activityWake != nil {
+		select {
+		case lb.activityWake <- struct{}{}:
+		default:
+		}
+	}
+	if builder == nil {
+		builder = buildStatePayload
 	}
 
 	lb.broadcastPending.Store(1)
@@ -390,7 +483,14 @@ func (lb *LogBroker) BroadcastStateUpdate() {
 	defer lb.broadcasting.Store(0)
 
 	for lb.broadcastPending.Swap(0) == 1 {
-		payload, err := buildStatePayload()
+		if lb.stopCh != nil {
+			select {
+			case <-lb.stopCh:
+				return
+			default:
+			}
+		}
+		payload, err := builder()
 		if err != nil {
 			return
 		}
@@ -401,6 +501,10 @@ func (lb *LogBroker) BroadcastStateUpdate() {
 		}
 
 		lb.lock.Lock()
+		if len(lb.listeners) == 0 {
+			lb.lock.Unlock()
+			return
+		}
 		for listener := range lb.listeners {
 			select {
 			case listener <- evt:
@@ -864,21 +968,20 @@ func collectDashboardSnapshot() dashboardSnapshot {
 			}
 		}
 
-		// Filter out connections that are both closed AND closed more than 30 seconds ago
-		filteredConns := make(map[string]*ConnectionInfo)
+		// Count active connections and those closed within the last 30s without mutating state.
 		activeCount := 0
 		closedInLast30sCount := 0
 		cutoff := time.Now().Add(-30 * time.Second)
-		for id, conn := range fileState.RecentConnections {
+		for _, conn := range fileState.RecentConnections {
+			if conn == nil {
+				continue
+			}
 			if conn.Closed.IsZero() {
-				filteredConns[id] = conn
 				activeCount++
 			} else if conn.Closed.After(cutoff) {
-				filteredConns[id] = conn
 				closedInLast30sCount++
 			}
 		}
-		fileState.RecentConnections = filteredConns
 
 		effectiveUA := fileState.UpstreamUserAgent
 		if effectiveUA == "" {

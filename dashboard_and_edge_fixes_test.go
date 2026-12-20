@@ -1,0 +1,283 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestLogBrokerSharedSSEBroadcasterBuildsOncePerTickForMultipleClients(t *testing.T) {
+	lb := NewLogBroker(io.Discard, "", 0, 16)
+	defer lb.Stop()
+
+	var buildCount atomic.Int64
+	lb.lock.Lock()
+	lb.stateActiveInterval = 25 * time.Millisecond
+	lb.stateIdleInterval = 25 * time.Millisecond
+	lb.statePayloadBuilder = func() ([]byte, error) {
+		buildCount.Add(1)
+		return []byte(`{"ok":true}`), nil
+	}
+	lb.lock.Unlock()
+
+	const numClients = 5
+	clients := make([]chan SSEEvent, numClients)
+	received := make([]int, numClients)
+	for i := range clients {
+		clients[i] = make(chan SSEEvent, 32)
+		lb.Register(clients[i])
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		minRecv := -1
+		for i, ch := range clients {
+			for {
+				select {
+				case evt := <-ch:
+					if evt.Type == "state" {
+						received[i]++
+					}
+				default:
+					goto nextClient
+				}
+			}
+		nextClient:
+			if minRecv == -1 || received[i] < minRecv {
+				minRecv = received[i]
+			}
+		}
+		if minRecv >= 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	minRecv := received[0]
+	maxRecv := received[0]
+	for _, c := range received[1:] {
+		if c < minRecv {
+			minRecv = c
+		}
+		if c > maxRecv {
+			maxRecv = c
+		}
+	}
+	if minRecv < 2 {
+		t.Fatalf("expected all %d SSE clients to receive >=2 state events, got %v", numClients, received)
+	}
+
+	builds := buildCount.Load()
+	if builds > int64(maxRecv+2) {
+		t.Fatalf("expected shared broadcaster to build once per tick (<=%d), got builds=%d received=%v", maxRecv+2, builds, received)
+	}
+	if builds >= int64(numClients*minRecv) {
+		t.Fatalf("expected builds (%d) << numClients*minRecv (%d)", builds, numClients*minRecv)
+	}
+
+	for _, ch := range clients {
+		lb.Unregister(ch)
+	}
+	// Let any in-flight broadcast drain, then verify the broadcaster stays parked with 0 listeners.
+	time.Sleep(15 * time.Millisecond)
+	afterUnreg := buildCount.Load()
+	time.Sleep(80 * time.Millisecond)
+	if got := buildCount.Load(); got != afterUnreg {
+		t.Fatalf("expected broadcaster to park with 0 listeners (builds=%d), grew to %d", afterUnreg, got)
+	}
+}
+
+func TestCollectDashboardSnapshotDoesNotMutateRecentConnections(t *testing.T) {
+	origReg := GlobalRegistry
+	origConfig := GlobalConfig
+	origBroker := GlobalLogBroker
+	origPM := GlobalPrehydrationManager
+	defer func() {
+		GlobalRegistry = origReg
+		GlobalConfig = origConfig
+		GlobalLogBroker = origBroker
+		GlobalPrehydrationManager = origPM
+	}()
+
+	GlobalConfig = &Config{StorageBackend: "disk"}
+	GlobalLogBroker = nil
+	GlobalPrehydrationManager = nil
+	reg := &CacheRegistry{
+		Files:       make(map[string]*FileCacheState),
+		Connections: make(map[string]*ClientConnection),
+		Sessions:    make(map[string]*ClientSession),
+	}
+	GlobalRegistry = reg
+
+	now := time.Now()
+	state := &FileCacheState{
+		Key:              "readonly_recent_conns.mkv",
+		URL:              "http://origin.example/readonly_recent_conns.mkv",
+		TotalSize:        1000,
+		RangeSet:         NewRangeSet(),
+		DiskRangeSet:     NewRangeSet(),
+		DiskMaterialized: true,
+		UpstreamStatus:   "Downloading",
+		RecentConnections: map[string]*ConnectionInfo{
+			"active": {ID: "active", Opened: now.Add(-10 * time.Second)},
+			"recent": {ID: "recent", Opened: now.Add(-20 * time.Second), Closed: now.Add(-5 * time.Second)},
+			"old":    {ID: "old", Opened: now.Add(-3 * time.Minute), Closed: now.Add(-2 * time.Minute)},
+		},
+	}
+	reg.Files[state.Key] = state
+
+	snap := collectDashboardSnapshot()
+	if len(state.RecentConnections) != 3 || state.RecentConnections["old"] == nil {
+		t.Fatalf("expected collectDashboardSnapshot not to mutate RecentConnections, got %+v", state.RecentConnections)
+	}
+	if len(snap.ActiveFiles) != 1 {
+		t.Fatalf("expected 1 active file in dashboard snapshot, got %d", len(snap.ActiveFiles))
+	}
+	if snap.ActiveFiles[0].ConnectionsLast30s != 2 {
+		t.Fatalf("expected ConnectionsLast30s=2 (1 active + 1 closed within 30s), got %d", snap.ActiveFiles[0].ConnectionsLast30s)
+	}
+	if snap.ActiveFiles[0].ActiveWorkers != 1 {
+		t.Fatalf("expected ActiveWorkers=1, got %d", snap.ActiveFiles[0].ActiveWorkers)
+	}
+
+	// Verify write-site pruning bounds RecentConnections when >32 old closed entries accumulate,
+	// while retaining active connections and the single most-recently-closed connection.
+	bounded := &FileCacheState{
+		Key:               "bounded_recent_conns.mkv",
+		RecentConnections: make(map[string]*ConnectionInfo),
+	}
+	bounded.RecentConnections["still-active"] = &ConnectionInfo{
+		ID:     "still-active",
+		Opened: now.Add(-10 * time.Minute),
+	}
+	for i := 0; i < 39; i++ {
+		id := fmt.Sprintf("old-%02d", i)
+		bounded.RecentConnections[id] = &ConnectionInfo{
+			ID:     id,
+			Opened: now.Add(-15 * time.Minute),
+			Closed: now.Add(-10*time.Minute + time.Duration(i)*time.Second),
+		}
+	}
+	bounded.RecentConnections["newest-closed"] = &ConnectionInfo{
+		ID:     "newest-closed",
+		Opened: now.Add(-7 * time.Minute),
+		Closed: now.Add(-5*time.Minute - time.Second),
+	}
+
+	bounded.RecordConnStart("trigger-active")
+	if len(bounded.RecentConnections) != 3 {
+		t.Fatalf("expected pruning to keep 2 active + 1 newest-closed (3 total), got %d", len(bounded.RecentConnections))
+	}
+	for _, keepID := range []string{"still-active", "trigger-active", "newest-closed"} {
+		if bounded.RecentConnections[keepID] == nil {
+			t.Fatalf("expected %q to be retained after pruning", keepID)
+		}
+	}
+
+	bounded.RecordConnEnd("trigger-active")
+	if bounded.RecentConnections["trigger-active"] == nil || bounded.RecentConnections["trigger-active"].Closed.IsZero() {
+		t.Fatalf("expected trigger-active to remain recorded as closed after RecordConnEnd")
+	}
+}
+
+func TestGetCacheKeyAndExtAvoidsAuxiliaryExtensions(t *testing.T) {
+	cases := []struct {
+		rawURL  string
+		wantExt string
+	}{
+		{"http://example.com/item.json", ".mkv"},
+		{"http://example.com/item.JSON?token=abc", ".mkv"},
+		{"http://example.com/item.part", ".mkv"},
+		{"http://example.com/item.PART#frag", ".mkv"},
+		{"http://example.com/item.staging", ".mkv"},
+		{"http://example.com/item.tmp?foo=bar", ".mkv"},
+		{"http://[::1/foo.part?a=1", ".mkv"},
+		{"http://[::1/foo.json#b", ".mkv"},
+		{"http://example.com/movie.mp4?sig=1", ".mp4"},
+		{"http://example.com/movie.mkv", ".mkv"},
+		{"http://example.com/stream.ts", ".ts"},
+		{"http://example.com/noext", ".mkv"},
+	}
+
+	for _, tc := range cases {
+		key, ext := getCacheKeyAndExt(tc.rawURL)
+		if key == "" {
+			t.Fatalf("getCacheKeyAndExt(%q) returned empty key", tc.rawURL)
+		}
+		if ext != tc.wantExt {
+			t.Errorf("getCacheKeyAndExt(%q) ext=%q, want %q", tc.rawURL, ext, tc.wantExt)
+		}
+		if isAuxiliaryCacheFile(key + ext) {
+			t.Errorf("getCacheKeyAndExt(%q) produced auxiliary filename %q", tc.rawURL, key+ext)
+		}
+	}
+}
+
+func TestFormatS3CopySourceAndRecomposeWithSpecialCharacters(t *testing.T) {
+	got := formatS3CopySource("my bucket", "chunks/movie #1 (2025) 100% + a?b/résumé.mkv")
+	want := "my%20bucket/chunks/movie%20%231%20%282025%29%20100%25%20+%20a%3Fb/r%C3%A9sum%C3%A9.mkv"
+	if got != want {
+		t.Fatalf("formatS3CopySource mismatch:\n got: %q\nwant: %q", got, want)
+	}
+	if !strings.Contains(got, "/chunks/") || strings.Contains(got, "%2F") {
+		t.Fatalf("expected slash path separators to be preserved, got %q", got)
+	}
+
+	mockS3 := NewMockS3Server("special-bucket")
+	defer mockS3.Close()
+
+	backend, err := NewS3StorageBackend(S3Config{
+		Endpoint:     mockS3.URL(),
+		Bucket:       "special-bucket",
+		Region:       "us-east-1",
+		AccessKey:    "test",
+		SecretKey:    "test",
+		UsePathStyle: true,
+		DisableSSL:   true,
+		ChunkSize:    64 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("NewS3StorageBackend failed: %v", err)
+	}
+
+	key := "movie #1 (2025) 100%.mkv"
+	part0 := bytes.Repeat([]byte("A"), 1024)
+	part1 := bytes.Repeat([]byte("B"), 512)
+	wantBytes := append(append([]byte(nil), part0...), part1...)
+
+	ctx := context.Background()
+	if err := backend.UploadChunk(ctx, key, 0, bytes.NewReader(part0), int64(len(part0))); err != nil {
+		t.Fatalf("UploadChunk 0 failed: %v", err)
+	}
+	if err := backend.UploadChunk(ctx, key, 1, bytes.NewReader(part1), int64(len(part1))); err != nil {
+		t.Fatalf("UploadChunk 1 failed: %v", err)
+	}
+
+	meta := FileMeta{
+		URL:       "http://origin.example/" + key,
+		TotalSize: int64(len(wantBytes)),
+		Completed: true,
+	}
+	if err := backend.Recompose(ctx, key, 2, meta); err != nil {
+		t.Fatalf("Recompose failed for key %q: %v", key, err)
+	}
+
+	rc, err := backend.Open(ctx, key)
+	if err != nil {
+		t.Fatalf("Open recomposed object failed: %v", err)
+	}
+	defer func() { _ = rc.Close() }()
+
+	gotBytes, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatalf("ReadAll recomposed object failed: %v", err)
+	}
+	if !bytes.Equal(gotBytes, wantBytes) {
+		t.Fatalf("recomposed object bytes mismatch: got %d bytes, want %d bytes", len(gotBytes), len(wantBytes))
+	}
+}

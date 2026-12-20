@@ -1352,19 +1352,23 @@ func (tr *trackingReader) Read(p []byte) (n int, err error) {
 	return n, err
 }
 
+func sanitizeCacheExt(ext string) string {
+	if idx := strings.IndexAny(ext, "?#"); idx != -1 {
+		ext = ext[:idx]
+	}
+	lower := strings.ToLower(ext)
+	if lower == "" || lower == "." || lower == ".json" || lower == ".part" || lower == ".staging" || lower == ".tmp" || isAuxiliaryCacheFile("x"+lower) {
+		return ".mkv"
+	}
+	return ext
+}
+
 func getCacheKeyAndExt(targetURL string) (string, string) {
 	parsed, err := url.Parse(targetURL)
 	if err != nil {
 		// Fallback if URL parsing fails
 		key := fmt.Sprintf("%x", md5.Sum([]byte(targetURL)))
-		ext := filepath.Ext(targetURL)
-		if ext == "" {
-			ext = ".mkv"
-		}
-		// Strip query parameters from extension if present in fallback path
-		if idx := strings.Index(ext, "?"); idx != -1 {
-			ext = ext[:idx]
-		}
+		ext := sanitizeCacheExt(filepath.Ext(targetURL))
 		return key, ext
 	}
 
@@ -1372,10 +1376,7 @@ func getCacheKeyAndExt(targetURL string) (string, string) {
 	cleanURL := parsed.Scheme + "://" + parsed.Host + parsed.Path
 	key := fmt.Sprintf("%x", md5.Sum([]byte(cleanURL)))
 
-	ext := filepath.Ext(parsed.Path)
-	if ext == "" {
-		ext = ".mkv"
-	}
+	ext := sanitizeCacheExt(filepath.Ext(parsed.Path))
 	return key, ext
 }
 

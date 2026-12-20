@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -969,6 +970,14 @@ func (b *S3StorageBackend) Recompose(ctx context.Context, key string, totalParts
 	return b.RecomposeWithProgress(ctx, key, totalParts, meta, commitProgressFromContext(ctx))
 }
 
+func formatS3CopySource(bucket, objectKey string) string {
+	parts := strings.Split(strings.TrimPrefix(objectKey, "/"), "/")
+	for i, seg := range parts {
+		parts[i] = url.PathEscape(seg)
+	}
+	return url.PathEscape(bucket) + "/" + strings.Join(parts, "/")
+}
+
 func (b *S3StorageBackend) RecomposeWithProgress(ctx context.Context, key string, totalParts int, meta FileMeta, onProgress CommitProgressFunc) error {
 	if totalParts <= 0 {
 		return errors.New("cannot recompose with 0 parts")
@@ -1060,7 +1069,7 @@ func (b *S3StorageBackend) recomposeWithProgressInner(ctx context.Context, key s
 				}
 
 				partNumber := int32(i + 1)
-				copySource := b.bucket + "/" + aws.ToString(chunkKeys[i].Key)
+				copySource := formatS3CopySource(b.bucket, aws.ToString(chunkKeys[i].Key))
 
 				var copyResp *s3.UploadPartCopyOutput
 				var partErr error

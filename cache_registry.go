@@ -1131,12 +1131,42 @@ func (s *FileCacheState) PromoteToLivePlayback(materialize bool) bool {
 	return true
 }
 
+func (s *FileCacheState) pruneRecentConnectionsLocked(now time.Time) {
+	if len(s.RecentConnections) <= 32 {
+		return
+	}
+	cutoff := now.Add(-5 * time.Minute)
+	var newestClosedID string
+	var newestClosedAt time.Time
+	for id, conn := range s.RecentConnections {
+		if conn == nil {
+			delete(s.RecentConnections, id)
+			continue
+		}
+		if !conn.Closed.IsZero() && conn.Closed.After(newestClosedAt) {
+			newestClosedAt = conn.Closed
+			newestClosedID = id
+		}
+	}
+	for id, conn := range s.RecentConnections {
+		if conn.Closed.IsZero() {
+			continue
+		}
+		if id == newestClosedID || conn.Closed.After(cutoff) {
+			continue
+		}
+		delete(s.RecentConnections, id)
+	}
+}
+
 func (s *FileCacheState) RecordConnStart(connID string) {
+	now := time.Now()
 	s.Lock.Lock()
 	if s.RecentConnections == nil {
 		s.RecentConnections = make(map[string]*ConnectionInfo)
 	}
-	s.RecentConnections[connID] = &ConnectionInfo{ID: connID, Opened: time.Now()}
+	s.RecentConnections[connID] = &ConnectionInfo{ID: connID, Opened: now}
+	s.pruneRecentConnectionsLocked(now)
 	s.Lock.Unlock()
 
 	if GlobalLogBroker != nil {
@@ -1148,11 +1178,13 @@ func (s *FileCacheState) RecordConnStart(connID string) {
 }
 
 func (s *FileCacheState) RecordConnEnd(connID string) {
+	now := time.Now()
 	s.Lock.Lock()
 	if s.RecentConnections != nil {
-		if conn, exists := s.RecentConnections[connID]; exists {
-			conn.Closed = time.Now()
+		if conn, exists := s.RecentConnections[connID]; exists && conn != nil {
+			conn.Closed = now
 		}
+		s.pruneRecentConnectionsLocked(now)
 	}
 	s.Lock.Unlock()
 
