@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -399,5 +401,43 @@ func TestStarvationDisplayGraceSuppressesHealthyLiveEdgeAndFlagsTrueStalls(t *te
 	snap = collectDashboardSnapshot()
 	if len(snap.ActiveFiles[0].StarvingQueue) != 1 || !snap.ActiveFiles[0].ClientPositions[0].IsStarving {
 		t.Fatalf("expected dashboard to report STARVING for zero StarvingSince legacy fixture, got %+v", snap.ActiveFiles[0])
+	}
+}
+
+func TestEmbeddedDashboardAssetsServed(t *testing.T) {
+	mux := newServerMux()
+
+	cases := []struct {
+		path        string
+		wantCode    int
+		wantTypeSub string
+		nonEmpty    bool
+	}{
+		{path: "/", wantCode: http.StatusOK, wantTypeSub: "text/html", nonEmpty: true},
+		{path: "/assets/dashboard.css", wantCode: http.StatusOK, wantTypeSub: "text/css", nonEmpty: true},
+		{path: "/assets/format.js", wantCode: http.StatusOK, wantTypeSub: "javascript", nonEmpty: true},
+		{path: "/assets/streams.js", wantCode: http.StatusOK, wantTypeSub: "javascript", nonEmpty: true},
+		{path: "/assets/modals.js", wantCode: http.StatusOK, wantTypeSub: "javascript", nonEmpty: true},
+		{path: "/assets/app.js", wantCode: http.StatusOK, wantTypeSub: "javascript", nonEmpty: true},
+		{path: "/assets/nonexistent.js", wantCode: http.StatusNotFound},
+		{path: "/unknown", wantCode: http.StatusNotFound},
+	}
+
+	for _, tc := range cases {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		mux.ServeHTTP(rec, req)
+		if rec.Code != tc.wantCode {
+			t.Fatalf("%s: expected status %d, got %d", tc.path, tc.wantCode, rec.Code)
+		}
+		if tc.wantTypeSub != "" {
+			ct := strings.ToLower(rec.Header().Get("Content-Type"))
+			if !strings.Contains(ct, tc.wantTypeSub) {
+				t.Fatalf("%s: expected Content-Type containing %q, got %q", tc.path, tc.wantTypeSub, ct)
+			}
+		}
+		if tc.nonEmpty && rec.Body.Len() == 0 {
+			t.Fatalf("%s: expected non-empty response body", tc.path)
+		}
 	}
 }

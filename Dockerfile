@@ -22,9 +22,6 @@ WORKDIR /app
 # Copy binary from builder
 COPY --from=builder /app/skimmarr .
 
-# Copy static assets (HTML dashboard)
-COPY --from=builder /app/web ./web
-
 # Expose default port
 EXPOSE 8080
 

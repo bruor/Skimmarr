@@ -150,6 +150,12 @@ func newServerMux() *http.ServeMux {
 
 	// Admin / Dashboard static route
 	mux.HandleFunc("/", handleDashboardUI)
+	assetServer := http.StripPrefix("/assets/", http.FileServer(http.FS(webAssetsFS())))
+	mux.HandleFunc("/assets/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache, must-revalidate")
+		w.Header().Set("ETag", fmt.Sprintf("\"%s\"", ServerInstanceID))
+		assetServer.ServeHTTP(w, r)
+	})
 	mux.HandleFunc("/dashboard/sse", handleSSE)
 	mux.HandleFunc("/api/version", handleAPIVersion)
 	mux.HandleFunc("/api/hydration/cancel", requireAdminAuth(handleCancelHydration))
@@ -1250,39 +1256,8 @@ func handleAPISessions(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-var (
-	dashboardHTMLCacheMu      sync.RWMutex
-	dashboardHTMLCacheBytes   []byte
-	dashboardHTMLCacheModTime time.Time
-	dashboardHTMLCacheSize    int64
-)
-
 func loadDashboardHTML() ([]byte, error) {
-	const path = "./web/index.html"
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-
-	dashboardHTMLCacheMu.RLock()
-	if dashboardHTMLCacheBytes != nil && info.ModTime().Equal(dashboardHTMLCacheModTime) && info.Size() == dashboardHTMLCacheSize {
-		cached := dashboardHTMLCacheBytes
-		dashboardHTMLCacheMu.RUnlock()
-		return cached, nil
-	}
-	dashboardHTMLCacheMu.RUnlock()
-
-	content, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-
-	dashboardHTMLCacheMu.Lock()
-	dashboardHTMLCacheBytes = content
-	dashboardHTMLCacheModTime = info.ModTime()
-	dashboardHTMLCacheSize = info.Size()
-	dashboardHTMLCacheMu.Unlock()
-	return content, nil
+	return embeddedWebFS.ReadFile("web/index.html")
 }
 
 func handleDashboardUI(w http.ResponseWriter, r *http.Request) {
