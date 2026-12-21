@@ -15,6 +15,8 @@ import (
 	"time"
 )
 
+const statelessProbeTransportHeadroom = 1500 * time.Millisecond
+
 type deadZoneProbeOptions struct {
 	State            *FileCacheState
 	Hops             []int64
@@ -81,6 +83,12 @@ func probeNextReadableOffsetWithOptions(ctx context.Context, targetURL string, s
 	if len(hops) == 0 {
 		hops = liveDeadZoneProbeHops
 	}
+	maxHop := hops[len(hops)-1]
+	for _, h := range hops {
+		if h > maxHop {
+			maxHop = h
+		}
+	}
 	hopTimeout := opts.HopTimeout
 	if hopTimeout <= 0 {
 		hopTimeout = liveDeadZoneProbeHopTimeout
@@ -89,7 +97,7 @@ func probeNextReadableOffsetWithOptions(ctx context.Context, targetURL string, s
 	var cachedBound int64
 	hasCachedBound := false
 	if rs != nil && totalSize > 0 {
-		if gs, ge, found := rs.FindNextGap(stallOffset, totalSize); found && gs == stallOffset && ge < totalSize && (ge-stallOffset) <= MaxDeadZoneSkip {
+		if gs, ge, found := rs.FindNextGap(stallOffset, totalSize); found && gs == stallOffset && ge < totalSize && (ge-stallOffset) <= maxHop {
 			cachedBound = ge
 			hasCachedBound = true
 		}
@@ -167,7 +175,11 @@ func probeNextReadableOffsetWithOptions(ctx context.Context, targetURL string, s
 			probeSessionURL = ""
 		}
 
-		hopCtx, hopCancel := context.WithTimeout(ctx, hopTimeout)
+		hopCtxTimeout := hopTimeout
+		if isStatelessState && isDispatcharrVODURL(targetURL) {
+			hopCtxTimeout += statelessProbeTransportHeadroom
+		}
+		hopCtx, hopCancel := context.WithTimeout(ctx, hopCtxTimeout)
 		defer hopCancel()
 		if !isStatelessState {
 			hopCtx = withSessionRedirectObserver(hopCtx, func(sessURL string, ttl time.Duration) {
@@ -240,6 +252,9 @@ func probeNextReadableOffsetWithOptions(ctx context.Context, targetURL string, s
 		}
 
 		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusGatewayTimeout {
+			rec.ProbeTimeouts++
+		}
 		if usingSessionURL && shouldInvalidateSessionURLStatus(resp.StatusCode) {
 			probeSessionURL = ""
 			if opts.State != nil {
@@ -298,16 +313,16 @@ func probeNextReadableOffsetWithOptions(ctx context.Context, targetURL string, s
 			log.Printf("[DeadZoneProbe] Exhausted probe window with %d timeout(s); cleared cached upstream session URL so next attempt gets a fresh session", rec.ProbeTimeouts)
 		}
 		rec.Found = false
-		rec.CoarseHopSize = 16*1024*1024 + 1
+		rec.CoarseHopSize = maxHop + 1
 		rec.Duration = time.Since(startTime)
 		getDeadZoneTelemetry().RecordProbe(rec)
-		return 0, rec, fmt.Errorf("no readable offset found within 16MB probe window")
+		return 0, rec, fmt.Errorf("no readable offset found within %dMB probe window", maxHop/(1024*1024))
 	}
 
 	refined := hi
 	if !opts.SkipRefinement && (hi-lo) > 512*1024 {
 		refineDeadline := time.Now().Add(4 * time.Second)
-		for iter := 0; iter < 3 && (hi-lo) > 256*1024 && time.Now().Before(refineDeadline); iter++ {
+		for iter := 0; iter < 4 && (hi-lo) > 256*1024 && time.Now().Before(refineDeadline); iter++ {
 			if ctx != nil && ctx.Err() != nil {
 				break
 			}

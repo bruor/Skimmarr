@@ -3,6 +3,7 @@ import sys
 import uuid
 import logging
 import re
+import socket
 import time
 import random
 import urllib.request
@@ -61,6 +62,11 @@ LOG_LEVEL_TIERS = {
 
 STATELESS_VOD_REDIS_PREFIX = "skimmarr:stateless_vod:"
 STATELESS_VOD_MARKER_TTL = 60
+STATELESS_VOD_WORKER_SESSION_PREFIX = "skimmarr_w_"
+STATELESS_VOD_WORKER_CONN_PREFIX = f"vod_persistent_connection:{STATELESS_VOD_WORKER_SESSION_PREFIX}"
+STATELESS_VOD_USER_ID = "skimmarr"
+STATELESS_VOD_WORKER_TTL = 60
+STATELESS_VOD_WORKER_REFRESH_INTERVAL = 5.0
 STATELESS_PROBE_MAX_BYTES = 64 * 1024
 _VOD_PROXY_STREAM_PATTERN_NAMES = frozenset(
     {
@@ -603,6 +609,17 @@ def get_provider_capacity(content_type: str = None, content_id: str = None) -> d
                 for k in _scan_redis_keys(redis_client, "vod_persistent_connection:*"):
                     if not _is_vod_connection_active(redis_client, k):
                         skipped_idle_vod += 1
+                        continue
+                    k_str = _decode_redis_str(k)
+                    is_skimmarr_worker = k_str.startswith(STATELESS_VOD_WORKER_CONN_PREFIX)
+                    if not is_skimmarr_worker and hasattr(redis_client, "hget"):
+                        try:
+                            if _decode_redis_str(redis_client.hget(k, "connection_type")) == "skimmarr_stateless":
+                                is_skimmarr_worker = True
+                        except Exception:
+                            pass
+                    if is_skimmarr_worker:
+                        vod_streams += 1
                         continue
                     vod_clients += 1
                     m3u_prof = None
@@ -1173,6 +1190,35 @@ def vod_metadata_view(request):
     return JsonResponse(get_vod_metadata(items), status=200)
 
 
+def _is_timeout_exception(exc, timeout_exc=TimeoutError) -> bool:
+    """Return True for direct or wrapped socket/urllib3 read-timeout exceptions."""
+    if exc is None:
+        return False
+    seen = set()
+    stack = [(exc, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if cur is None or id(cur) in seen or depth > 6:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, (timeout_exc, TimeoutError, socket.timeout)):
+            return True
+        if "timeout" in type(cur).__name__.lower():
+            return True
+        if "timed out" in str(cur).lower():
+            return True
+        cause = getattr(cur, "__cause__", None)
+        if isinstance(cause, BaseException):
+            stack.append((cause, depth + 1))
+        context = getattr(cur, "__context__", None)
+        if isinstance(context, BaseException):
+            stack.append((context, depth + 1))
+        for arg in getattr(cur, "args", ()) or ():
+            if isinstance(arg, BaseException):
+                stack.append((arg, depth + 1))
+    return False
+
+
 def _parse_skimmarr_read_timeout(request, mode: str) -> tuple:
     default_timeout = 2.0 if mode == "probe" else 10.0
     raw = _extract_req_header(
@@ -1463,14 +1509,72 @@ def _handle_stateless_vod_request(
     selected_pid = getattr(m3u_profile, "id", None)
     selected_pid_str = str(selected_pid) if selected_pid is not None else ""
 
-    marker_key = f"{STATELESS_VOD_REDIS_PREFIX}{uuid.uuid4().hex}"
+    raw_prof_name = _clean_meta_attr(m3u_profile, "name")
+    selected_profile_name = str(raw_prof_name).strip() if raw_prof_name is not None else ""
+    client_ip = _resolve_client_ip(request)
+    raw_client_ua = str(client_ua).strip() if client_ua else ""
+    if raw_client_ua and not raw_client_ua.lower().startswith("skimmarr"):
+        worker_ua = f"Skimmarr Worker ({raw_client_ua})"
+    else:
+        worker_ua = raw_client_ua or "Skimmarr Worker"
+
+    is_worker = mode == "worker"
+    marker_key = None
     marker_created = False
-    if redis_client is not None and hasattr(redis_client, "setex"):
-        try:
-            redis_client.setex(marker_key, STATELESS_VOD_MARKER_TTL, selected_pid_str or "1")
-            marker_created = True
-        except Exception:
-            marker_created = False
+    worker_session_id = None
+    worker_conn_key = None
+    worker_stop_keys = ()
+    worker_conn_created = False
+    if is_worker:
+        worker_session_id = f"{STATELESS_VOD_WORKER_SESSION_PREFIX}{uuid.uuid4().hex[:16]}"
+        worker_conn_key = f"vod_persistent_connection:{worker_session_id}"
+        worker_stop_keys = _get_vod_stop_keys(worker_session_id)
+        if redis_client is not None:
+            now_init = time.time()
+            worker_data = {
+                "session_id": worker_session_id,
+                "user_id": STATELESS_VOD_USER_ID,
+                "content_uuid": str(content_id),
+                "content_obj_type": str(content_type),
+                "client_id": worker_session_id,
+                "client_ip": str(client_ip or "Skimmarr"),
+                "client_user_agent": worker_ua,
+                "m3u_profile_id": selected_pid_str,
+                "m3u_profile_name": selected_profile_name,
+                "connection_type": "skimmarr_stateless",
+                "content_length": "",
+                "total_content_size": "0",
+                "bytes_sent": "0",
+                "position_seconds": "0",
+                "last_position_update": str(now_init),
+                "last_seek_byte": "0",
+                "last_seek_percentage": "0.00",
+                "last_seek_timestamp": "0.0",
+                "created_at": str(now_init),
+                "last_activity": str(now_init),
+                "active_streams": "1",
+            }
+            try:
+                _write_redis_hash(
+                    redis_client,
+                    worker_conn_key,
+                    worker_data,
+                    ttl=STATELESS_VOD_WORKER_TTL,
+                )
+                worker_conn_created = True
+                _trigger_vod_stats_update()
+            except Exception as exc:
+                logger.warning(
+                    f"[Skimmarr] Failed to register stateless VOD worker {worker_conn_key}: {exc}"
+                )
+    else:
+        marker_key = f"{STATELESS_VOD_REDIS_PREFIX}{uuid.uuid4().hex}"
+        if redis_client is not None and hasattr(redis_client, "setex"):
+            try:
+                redis_client.setex(marker_key, STATELESS_VOD_MARKER_TTL, selected_pid_str or "1")
+                marker_created = True
+            except Exception:
+                marker_created = False
 
     upstream_resp = None
     released = False
@@ -1495,6 +1599,15 @@ def _handle_stateless_vod_request(
         if marker_created and redis_client is not None and hasattr(redis_client, "delete"):
             try:
                 redis_client.delete(marker_key)
+            except Exception:
+                pass
+        if worker_conn_created and redis_client is not None:
+            try:
+                if hasattr(redis_client, "delete"):
+                    redis_client.delete(worker_conn_key)
+                    for sk in worker_stop_keys:
+                        redis_client.delete(sk)
+                _trigger_vod_stats_update()
             except Exception:
                 pass
 
@@ -1562,6 +1675,14 @@ def _handle_stateless_vod_request(
         return _error_response("Upstream read timeout", 504)
     except request_exc as exc:
         release_once()
+        if _is_timeout_exception(exc, timeout_exc):
+            _skimmarr_log(
+                "verbose",
+                logging.INFO,
+                f"Stateless VOD {mode} wrapped timeout on {content_type}/{content_id} profile={selected_pid_str or '?'} range={range_header or 'full'}",
+                configured_level=stream_log_level,
+            )
+            return _error_response("Upstream read timeout", 504)
         _skimmarr_log(
             "verbose",
             logging.INFO,
@@ -1598,7 +1719,9 @@ def _handle_stateless_vod_request(
                         break
         except timeout_exc:
             return _error_response("Upstream read timeout", 504)
-        except request_exc:
+        except request_exc as exc:
+            if _is_timeout_exception(exc, timeout_exc):
+                return _error_response("Upstream read timeout", 504)
             return _error_response("Upstream connection error", 502)
         finally:
             release_once()
@@ -1629,14 +1752,92 @@ def _handle_stateless_vod_request(
         _copy_stateless_headers(resp_headers, response, include_content_length=False)
         return response
 
+    start_byte, total_size = _parse_stream_byte_bounds(resp_headers, range_header or "")
+    if worker_conn_created and redis_client is not None and (total_size > 0 or start_byte > 0):
+        now_hdr = time.time()
+        init_pct = (
+            min(100.0, (start_byte / total_size) * 100.0)
+            if (total_size > 0 and start_byte > 0)
+            else 0.0
+        )
+        hdr_update = {
+            "total_content_size": str(total_size),
+            "last_seek_byte": str(start_byte),
+            "last_seek_percentage": f"{init_pct:.2f}",
+            "last_activity": str(now_hdr),
+        }
+        if total_size > 0:
+            hdr_update["content_length"] = str(total_size)
+        if total_size > 0 and start_byte > 0:
+            hdr_update["last_seek_timestamp"] = str(now_hdr)
+        try:
+            _write_redis_hash(
+                redis_client,
+                worker_conn_key,
+                hdr_update,
+                ttl=STATELESS_VOD_WORKER_TTL,
+            )
+        except Exception:
+            pass
+
     def stateless_stream_iterator():
         last_refresh = time.monotonic()
+        bytes_streamed = 0
         try:
+            if worker_conn_created and redis_client is not None and hasattr(redis_client, "exists"):
+                try:
+                    if any(redis_client.exists(sk) for sk in worker_stop_keys):
+                        _skimmarr_log(
+                            "minimal",
+                            logging.INFO,
+                            f"Terminating stateless VOD worker {worker_session_id} per stop key.",
+                            configured_level=stream_log_level,
+                        )
+                        return
+                except Exception:
+                    pass
             for chunk in upstream_resp.iter_content(chunk_size=65536):
                 if not chunk:
                     continue
-                if marker_created and redis_client is not None and hasattr(redis_client, "setex"):
-                    now_m = time.monotonic()
+                now_m = time.monotonic()
+                if worker_conn_created and redis_client is not None:
+                    if now_m - last_refresh >= STATELESS_VOD_WORKER_REFRESH_INTERVAL:
+                        last_refresh = now_m
+                        try:
+                            if hasattr(redis_client, "exists") and any(
+                                redis_client.exists(sk) for sk in worker_stop_keys
+                            ):
+                                _skimmarr_log(
+                                    "minimal",
+                                    logging.INFO,
+                                    f"Terminating stateless VOD worker {worker_session_id} per stop key.",
+                                    configured_level=stream_log_level,
+                                )
+                                break
+                            now_wall = time.time()
+                            current_bytes_sent = bytes_streamed + len(chunk)
+                            progress_update = {
+                                "last_activity": str(now_wall),
+                                "bytes_sent": str(current_bytes_sent),
+                                "last_position_update": str(now_wall),
+                            }
+                            if total_size > 0:
+                                current_byte = min(start_byte + current_bytes_sent, total_size)
+                                pct = min(100.0, (current_byte / total_size) * 100.0)
+                                progress_update["total_content_size"] = str(total_size)
+                                progress_update["last_seek_byte"] = str(current_byte)
+                                progress_update["last_seek_percentage"] = f"{pct:.2f}"
+                                progress_update["last_seek_timestamp"] = str(now_wall)
+                            _write_redis_hash(
+                                redis_client,
+                                worker_conn_key,
+                                progress_update,
+                                ttl=STATELESS_VOD_WORKER_TTL,
+                            )
+                            _trigger_vod_stats_update()
+                        except Exception:
+                            pass
+                elif marker_created and redis_client is not None and hasattr(redis_client, "setex"):
                     if now_m - last_refresh >= 15.0:
                         last_refresh = now_m
                         try:
@@ -1645,6 +1846,7 @@ def _handle_stateless_vod_request(
                             )
                         except Exception:
                             pass
+                bytes_streamed += len(chunk)
                 yield chunk
         except (timeout_exc, request_exc):
             # 0 internal retries: Skimmarr owns stall breakout, gap healing, and reconnects.
@@ -1684,7 +1886,7 @@ def _handle_stateless_vod_request(
 
 class Plugin:
     name = "Skimmarr"
-    version = "1.4.0"
+    version = "1.4.1"
     description = "Intercepts Xtream Codes (XC) VOD playback requests and proxies players through Skimmarr using canonical Dispatcharr playback URLs."
     author = "bruor"
     help_url = "https://github.com/bruor/Skimmarr"

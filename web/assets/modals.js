@@ -1503,6 +1503,9 @@
             if (activeModal.type !== 'diagnostics' && activeModal.type !== 'ratio') {
                 dialogBody._lastStaticKey = '';
             }
+            if (activeModal.type !== 'pipeline') {
+                dialogBody.dataset.modalShell = '';
+            }
 
             if (activeModal.type === 'capacity') {
                 setTextIfChanged(dialogEyebrow, 'Provider & Stream Capacity');
@@ -1714,120 +1717,263 @@
                 setTextIfChanged(dialogEyebrow, 'Background Pipeline · Live SSE');
                 setTextIfChanged(dialogTitle, 'Prehydrations, Tier Transfers & Probes');
 
-                let html = '';
+                if (dialogBody.dataset.modalShell !== 'pipeline') {
+                    dialogBody.dataset.modalShell = 'pipeline';
+                    dialogBody.innerHTML = `
+                        <div id="pipe-sec-pre">
+                            <div class="sec-lbl"><span data-pipe-lbl="pre">Active Prehydrations (0)</span><span>Background</span></div>
+                            <div data-pipe-list="pre"></div>
+                        </div>
+                        <div id="pipe-sec-queue">
+                            <div class="sec-lbl"><span data-pipe-lbl="queue">Queued Prehydrations (0)</span><span>Waiting for capacity</span></div>
+                            <div data-pipe-list="queue"></div>
+                        </div>
+                        <div id="pipe-sec-transfers">
+                            <div class="sec-lbl"><span data-pipe-lbl="transfers">Storage Tier Transfers &amp; Commits (0)</span><span>0 IPTV slots</span></div>
+                            <div data-pipe-list="transfers"></div>
+                        </div>
+                        <div id="pipe-sec-probes">
+                            <div class="sec-lbl"><span data-pipe-lbl="probes">In-Memory Probe Buffers (0)</span><span style="color:var(--amber)" data-pipe-lbl="probe-ram">0 B RAM</span></div>
+                            <div data-pipe-list="probes"></div>
+                        </div>
+                    `;
+                }
 
-                // 1. Active Prehydrations
-                html += `<div><div class="sec-lbl"><span>Active Prehydrations (${part.pipelinePrehydrations.length})</span><span>Background</span></div>`;
-                if (part.pipelinePrehydrations.length === 0) {
-                    html += `<div class="sub-box" style="color:var(--dim);font-size:0.74rem;">No active prehydrations running.</div></div>`;
-                } else {
-                    html += part.pipelinePrehydrations.map((f, idx) => {
-                        const ident = formatMediaIdentity(f);
-                        const st = formatHydrationStatus(f);
-                        const cid = `pipe-pre-canvas-${idx}`;
-                        const maxW = f.max_workers || 2;
-                        const canAdd = (f.can_add_worker !== undefined) ? Boolean(f.can_add_worker) : (f.active_writer && !f.is_yielding && (f.active_workers || 0) < maxW && (!f.starving_queue || f.starving_queue.length === 0));
-                        return `
-                            <div class="sub-box" style="margin-bottom:8px;">
-                                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-                                    <div style="display:flex;align-items:center;gap:6px;min-width:0;">
-                                        ${ident.badge ? `<span class="type-chip">${ident.badge}</span>` : ''}
-                                        <span style="font-weight:600;font-size:0.8rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtmlStr(ident.label)}</span>
-                                        <span style="font-family:var(--mono);font-size:0.66rem;color:var(--muted);">${formatBytes(f.total_size)}</span>
+                // 1. Active Prehydrations (keyed in-place reconciliation so buttons & animations stay intact)
+                setTextIfChanged(dialogBody.querySelector('[data-pipe-lbl="pre"]'), `Active Prehydrations (${part.pipelinePrehydrations.length})`);
+                const preList = dialogBody.querySelector('[data-pipe-list="pre"]');
+                if (preList) {
+                    if (part.pipelinePrehydrations.length === 0) {
+                        const emptyHtml = `<div class="sub-box" style="color:var(--dim);font-size:0.74rem;">No active prehydrations running.</div>`;
+                        if (preList._lastEmpty !== true) {
+                            preList._lastEmpty = true;
+                            preList.innerHTML = emptyHtml;
+                        }
+                    } else {
+                        if (preList._lastEmpty) {
+                            preList._lastEmpty = false;
+                            preList.innerHTML = '';
+                        }
+                        const existingPre = new Map();
+                        preList.querySelectorAll('[data-pipe-card-key]').forEach(el => {
+                            existingPre.set(el.dataset.pipeCardKey, el);
+                        });
+                        const desiredKeys = new Set();
+                        part.pipelinePrehydrations.forEach((f, idx) => {
+                            desiredKeys.add(f.key);
+                            let card = existingPre.get(f.key);
+                            if (!card) {
+                                card = document.createElement('div');
+                                card.className = 'sub-box';
+                                card.style.marginBottom = '8px';
+                                card.dataset.pipeCardKey = f.key;
+                                card.innerHTML = `
+                                    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                                        <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+                                            <span class="type-chip" data-pipe-role="badge" style="display:none;"></span>
+                                            <span style="font-weight:600;font-size:0.8rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" data-pipe-role="label"></span>
+                                            <span style="font-family:var(--mono);font-size:0.66rem;color:var(--muted);" data-pipe-role="size"></span>
+                                        </div>
+                                        <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
+                                            <span data-pipe-role="status"></span>
+                                            <span class="pill pill-cyan pill-spd" data-pipe-role="speed"></span>
+                                        </div>
                                     </div>
-                                    <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
-                                        ${renderStatusPillHtml(st)}
-                                        <span class="pill pill-cyan pill-spd">${formatBytes(f.download_speed || 0)}/s</span>
+                                    <div class="stream-canvas-wrap" style="height:10px;"><canvas class="stream-canvas pipe-canvas" data-pipe-kind="pre" data-pipe-key="${escapeHtmlStr(f.key)}" style="height:10px;"></canvas></div>
+                                    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                                        <span style="font-family:var(--mono);font-size:0.66rem;color:var(--muted);" data-pipe-role="meta"></span>
+                                        <div style="display:flex;gap:6px;">
+                                            <button type="button" class="btn-action" style="padding:3px 8px;font-size:0.66rem;" data-action="open-stream" data-key="${escapeHtmlStr(f.key)}">Inspect</button>
+                                            <button type="button" class="btn-action primary" style="padding:3px 8px;font-size:0.66rem;" data-pipe-role="add-worker" data-action="add-worker" data-key="${escapeHtmlStr(f.key)}">+ Worker</button>
+                                            <button type="button" class="btn-action danger" style="padding:3px 8px;font-size:0.66rem;" data-action="cancel-hydration" data-key="${escapeHtmlStr(f.key)}">Cancel</button>
+                                        </div>
                                     </div>
-                                </div>
-                                <div class="stream-canvas-wrap" style="height:10px;"><canvas class="stream-canvas pipe-canvas" data-pipe-kind="pre" data-pipe-key="${escapeHtmlStr(f.key)}" id="${cid}" style="height:10px;"></canvas></div>
-                                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-                                    <span style="font-family:var(--mono);font-size:0.66rem;color:var(--muted);">Target: ${(f.staging_target || f.target_tier || 'disk').toUpperCase()} · ${f.active_workers || 0}/${maxW} workers</span>
-                                    <div style="display:flex;gap:6px;">
-                                        <button type="button" class="btn-action" style="padding:3px 8px;font-size:0.66rem;" data-action="open-stream" data-key="${escapeHtmlStr(f.key)}">Inspect</button>
-                                        ${maxW > 1 ? `<button type="button" class="btn-action primary" style="padding:3px 8px;font-size:0.66rem;" ${canAdd ? '' : 'disabled'} title="${escapeHtmlStr(f.add_worker_block_reason || '')}" data-action="add-worker" data-key="${escapeHtmlStr(f.key)}">+ Worker</button>` : ''}
-                                        <button type="button" class="btn-action danger" style="padding:3px 8px;font-size:0.66rem;" data-action="cancel-hydration" data-key="${escapeHtmlStr(f.key)}">Cancel</button>
-                                    </div>
-                                </div>
-                            </div>
-                        `;
-                    }).join('') + `</div>`;
+                                `;
+                            }
+                            const ident = formatMediaIdentity(f);
+                            const st = formatHydrationStatus(f);
+                            const maxW = f.max_workers || 2;
+                            const canAdd = (f.can_add_worker !== undefined) ? Boolean(f.can_add_worker) : (f.active_writer && !f.is_yielding && (f.active_workers || 0) < maxW && (!f.starving_queue || f.starving_queue.length === 0));
+
+                            const badgeEl = card.querySelector('[data-pipe-role="badge"]');
+                            if (badgeEl) {
+                                const nextDisp = ident.badge ? '' : 'none';
+                                if (badgeEl.style.display !== nextDisp) badgeEl.style.display = nextDisp;
+                                setTextIfChanged(badgeEl, ident.badge || '');
+                            }
+                            setTextIfChanged(card.querySelector('[data-pipe-role="label"]'), ident.label);
+                            setTextIfChanged(card.querySelector('[data-pipe-role="size"]'), formatBytes(f.total_size));
+
+                            const statusEl = card.querySelector('[data-pipe-role="status"]');
+                            if (statusEl) {
+                                const statusKey = `${st.cls}|${st.label}`;
+                                if (statusEl._lastStatusKey !== statusKey) {
+                                    statusEl._lastStatusKey = statusKey;
+                                    statusEl.innerHTML = renderStatusPillHtml(st);
+                                }
+                            }
+                            setTextIfChanged(card.querySelector('[data-pipe-role="speed"]'), `${formatBytes(f.download_speed || 0)}/s`);
+                            setTextIfChanged(card.querySelector('[data-pipe-role="meta"]'), `Target: ${(f.staging_target || f.target_tier || 'disk').toUpperCase()} · ${f.active_workers || 0}/${maxW} workers`);
+
+                            const addBtn = card.querySelector('[data-pipe-role="add-worker"]');
+                            if (addBtn) {
+                                const nextBtnDisp = maxW > 1 ? '' : 'none';
+                                if (addBtn.style.display !== nextBtnDisp) addBtn.style.display = nextBtnDisp;
+                                const shouldDisable = !canAdd || pendingAddWorkerKeys.has(f.key);
+                                if (addBtn.disabled !== shouldDisable) addBtn.disabled = shouldDisable;
+                                const nextTitle = f.add_worker_block_reason || '';
+                                if (addBtn.title !== nextTitle) addBtn.title = nextTitle;
+                            }
+
+                            const refNode = preList.children[idx];
+                            if (refNode !== card) {
+                                preList.insertBefore(card, refNode || null);
+                            }
+                            const cv = card.querySelector('canvas.pipe-canvas');
+                            if (cv) {
+                                renderStreamBar(cv, { file: f, sessions: [], totalSize: f.total_size, trackHeight: 7, dotRadius: 4 });
+                            }
+                        });
+                        existingPre.forEach((el, k) => {
+                            if (!desiredKeys.has(k)) el.remove();
+                        });
+                    }
                 }
 
                 // 2. Queued Prehydrations
-                html += `<div><div class="sec-lbl"><span>Queued Prehydrations (${part.queuedPrehydrations.length})</span><span>Waiting for capacity</span></div>`;
-                if (part.queuedPrehydrations.length === 0) {
-                    html += `<div class="sub-box" style="color:var(--dim);font-size:0.74rem;">Prehydration queue is empty.</div></div>`;
-                } else {
-                    html += `<div class="kv-list">` + part.queuedPrehydrations.map((qt, i) => {
-                        const ident = formatMediaIdentity(qt);
-                        const retryNote = qt.not_before && qt.not_before > Math.floor(Date.now() / 1000)
-                            ? `Retry in ${formatDurationCompact(qt.not_before - Math.floor(Date.now() / 1000))}`
-                            : (i === 0 ? 'Next in queue' : `Queued #${i + 1}`);
-                        return `<div class="kv-row"><span style="display:flex;align-items:center;gap:6px;">${ident.badge ? `<span class="type-chip">${ident.badge}</span>` : ''}<b style="color:var(--text)">${escapeHtmlStr(ident.label)}</b></span><span style="font-size:0.68rem;color:var(--muted)">${retryNote}</span></div>`;
-                    }).join('') + `</div></div>`;
+                setTextIfChanged(dialogBody.querySelector('[data-pipe-lbl="queue"]'), `Queued Prehydrations (${part.queuedPrehydrations.length})`);
+                const queueList = dialogBody.querySelector('[data-pipe-list="queue"]');
+                if (queueList) {
+                    const queueHtml = part.queuedPrehydrations.length === 0
+                        ? `<div class="sub-box" style="color:var(--dim);font-size:0.74rem;">Prehydration queue is empty.</div>`
+                        : `<div class="kv-list">` + part.queuedPrehydrations.map((qt, i) => {
+                            const ident = formatMediaIdentity(qt);
+                            const retryNote = qt.not_before && qt.not_before > Math.floor(Date.now() / 1000)
+                                ? `Retry in ${formatDurationCompact(qt.not_before - Math.floor(Date.now() / 1000))}`
+                                : (i === 0 ? 'Next in queue' : `Queued #${i + 1}`);
+                            return `<div class="kv-row"><span style="display:flex;align-items:center;gap:6px;">${ident.badge ? `<span class="type-chip">${ident.badge}</span>` : ''}<b style="color:var(--text)">${escapeHtmlStr(ident.label)}</b></span><span style="font-size:0.68rem;color:var(--muted)">${retryNote}</span></div>`;
+                        }).join('') + `</div>`;
+                    if (queueList._lastHtml !== queueHtml) {
+                        queueList._lastHtml = queueHtml;
+                        queueList.innerHTML = queueHtml;
+                    }
                 }
 
-                // 3. Storage Tier Transfers
-                html += `<div><div class="sec-lbl"><span>Storage Tier Transfers &amp; Commits (${part.pipelineTransfers.length})</span><span>0 IPTV slots</span></div>`;
-                if (part.pipelineTransfers.length === 0) {
-                    html += `<div class="sub-box" style="color:var(--dim);font-size:0.74rem;">No background demotions, backups, or recomposes active.</div></div>`;
-                } else {
-                    html += part.pipelineTransfers.map((tr, idx) => {
-                        const ident = formatMediaIdentity(tr);
-                        const st = formatHydrationStatus(tr);
-                        const cp = tr.commit_progress || {};
-                        const kindChip = tr.transfer_kind === 'backup' ? 'EAGER BACKUP' : (tr.transfer_kind === 'demote' ? 'L1 → S3' : 'COMMIT');
-                        const partsStr = tr.total_chunks > 0 ? `${tr.staged_chunks || cp.completed || 0} / ${tr.total_chunks} parts` : `${cp.completed || 0} / ${cp.total || 1}`;
-                        return `
-                            <div class="sub-box" style="margin-bottom:8px;">
-                                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-                                    <div style="display:flex;align-items:center;gap:6px;min-width:0;">
-                                        <span class="type-chip">${kindChip}</span>
-                                        <span style="font-weight:600;font-size:0.8rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtmlStr(ident.label)}</span>
-                                        <span style="font-family:var(--mono);font-size:0.66rem;color:var(--muted);">${formatBytes(tr.total_size)}</span>
+                // 3. Storage Tier Transfers (keyed in-place reconciliation)
+                setTextIfChanged(dialogBody.querySelector('[data-pipe-lbl="transfers"]'), `Storage Tier Transfers & Commits (${part.pipelineTransfers.length})`);
+                const trList = dialogBody.querySelector('[data-pipe-list="transfers"]');
+                if (trList) {
+                    if (part.pipelineTransfers.length === 0) {
+                        const emptyHtml = `<div class="sub-box" style="color:var(--dim);font-size:0.74rem;">No background demotions, backups, or recomposes active.</div>`;
+                        if (trList._lastEmpty !== true) {
+                            trList._lastEmpty = true;
+                            trList.innerHTML = emptyHtml;
+                        }
+                    } else {
+                        if (trList._lastEmpty) {
+                            trList._lastEmpty = false;
+                            trList.innerHTML = '';
+                        }
+                        const existingTr = new Map();
+                        trList.querySelectorAll('[data-pipe-tr-key]').forEach(el => {
+                            existingTr.set(el.dataset.pipeTrKey, el);
+                        });
+                        const desiredTrKeys = new Set();
+                        part.pipelineTransfers.forEach((tr, idx) => {
+                            desiredTrKeys.add(tr.key);
+                            let card = existingTr.get(tr.key);
+                            if (!card) {
+                                card = document.createElement('div');
+                                card.className = 'sub-box';
+                                card.style.marginBottom = '8px';
+                                card.dataset.pipeTrKey = tr.key;
+                                card.innerHTML = `
+                                    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                                        <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+                                            <span class="type-chip" data-pipe-role="kind"></span>
+                                            <span style="font-weight:600;font-size:0.8rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" data-pipe-role="label"></span>
+                                            <span style="font-family:var(--mono);font-size:0.66rem;color:var(--muted);" data-pipe-role="size"></span>
+                                        </div>
+                                        <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
+                                            <span data-pipe-role="status"></span>
+                                            <span class="pill pill-s3 pill-spd-up" data-pipe-role="speed" style="display:none;"></span>
+                                        </div>
                                     </div>
-                                    <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
-                                        ${renderStatusPillHtml(st)}
-                                        ${tr.download_speed > 0 ? `<span class="pill pill-s3 pill-spd-up">↑${formatBytes(tr.download_speed)}/s</span>` : ''}
+                                    <div class="stream-canvas-wrap" style="height:10px;"><canvas class="stream-canvas pipe-canvas" data-pipe-kind="tr" data-pipe-key="${escapeHtmlStr(tr.key)}" style="height:10px;"></canvas></div>
+                                    <div style="display:flex;justify-content:space-between;font-family:var(--mono);font-size:0.66rem;color:var(--muted);">
+                                        <span data-pipe-role="parts"></span>
+                                        <span data-pipe-role="stage"></span>
                                     </div>
-                                </div>
-                                <div class="stream-canvas-wrap" style="height:10px;"><canvas class="stream-canvas pipe-canvas" data-pipe-kind="tr" data-pipe-key="${escapeHtmlStr(tr.key)}" id="pipe-tr-canvas-${idx}" style="height:10px;"></canvas></div>
-                                <div style="display:flex;justify-content:space-between;font-family:var(--mono);font-size:0.66rem;color:var(--muted);">
-                                    <span>${partsStr}</span>
-                                    <span>Stage: ${(cp.stage || 'uploading').toUpperCase()}</span>
-                                </div>
-                            </div>
-                        `;
-                    }).join('') + `</div>`;
+                                `;
+                            }
+                            const ident = formatMediaIdentity(tr);
+                            const st = formatHydrationStatus(tr);
+                            const cp = tr.commit_progress || {};
+                            const kindChip = tr.transfer_kind === 'backup' ? 'EAGER BACKUP' : (tr.transfer_kind === 'demote' ? 'L1 → S3' : 'COMMIT');
+                            const partsStr = tr.total_chunks > 0 ? `${tr.staged_chunks || cp.completed || 0} / ${tr.total_chunks} parts` : `${cp.completed || 0} / ${cp.total || 1}`;
+
+                            setTextIfChanged(card.querySelector('[data-pipe-role="kind"]'), kindChip);
+                            setTextIfChanged(card.querySelector('[data-pipe-role="label"]'), ident.label);
+                            setTextIfChanged(card.querySelector('[data-pipe-role="size"]'), formatBytes(tr.total_size));
+
+                            const statusEl = card.querySelector('[data-pipe-role="status"]');
+                            if (statusEl) {
+                                const statusKey = `${st.cls}|${st.label}`;
+                                if (statusEl._lastStatusKey !== statusKey) {
+                                    statusEl._lastStatusKey = statusKey;
+                                    statusEl.innerHTML = renderStatusPillHtml(st);
+                                }
+                            }
+                            const spdEl = card.querySelector('[data-pipe-role="speed"]');
+                            if (spdEl) {
+                                const showSpd = (tr.download_speed || 0) > 0;
+                                const nextDisp = showSpd ? '' : 'none';
+                                if (spdEl.style.display !== nextDisp) spdEl.style.display = nextDisp;
+                                if (showSpd) setTextIfChanged(spdEl, `↑${formatBytes(tr.download_speed)}/s`);
+                            }
+                            setTextIfChanged(card.querySelector('[data-pipe-role="parts"]'), partsStr);
+                            setTextIfChanged(card.querySelector('[data-pipe-role="stage"]'), `Stage: ${(cp.stage || 'uploading').toUpperCase()}`);
+
+                            const refNode = trList.children[idx];
+                            if (refNode !== card) {
+                                trList.insertBefore(card, refNode || null);
+                            }
+                            const cv = card.querySelector('canvas.pipe-canvas');
+                            if (cv) {
+                                renderStreamBar(cv, { file: tr, sessions: [], totalSize: tr.total_size, trackHeight: 7, dotRadius: 4 });
+                            }
+                        });
+                        existingTr.forEach((el, k) => {
+                            if (!desiredTrKeys.has(k)) el.remove();
+                        });
+                    }
                 }
 
                 // 4. Probe Buffers
                 const totalProbeRAM = part.probeBuffers.reduce((a, p) => a + (p.ram_bytes || 0), 0);
-                html += `<div><div class="sec-lbl"><span>In-Memory Probe Buffers (${part.probeBuffers.length})</span><span style="color:var(--amber)">${formatBytes(totalProbeRAM)} RAM</span></div>`;
-                if (part.probeBuffers.length === 0) {
-                    html += `<div class="sub-box" style="color:var(--dim);font-size:0.74rem;">No in-memory probe buffers held.</div></div>`;
-                } else {
-                    html += part.probeBuffers.map(p => {
-                        const ident = formatMediaIdentity(p);
-                        return `
-                            <div class="sub-box" style="margin-bottom:8px;gap:4px;">
-                                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-                                    <span style="display:flex;align-items:center;gap:6px;min-width:0;"><span class="type-chip">PROBE</span><b style="font-size:0.78rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtmlStr(ident.label)}</b></span>
-                                    <span class="pill pill-amber">Idle <span class="num-slot num-dur">${formatDurationCompact(p.idle_seconds)}</span> / 15m</span>
+                setTextIfChanged(dialogBody.querySelector('[data-pipe-lbl="probes"]'), `In-Memory Probe Buffers (${part.probeBuffers.length})`);
+                setTextIfChanged(dialogBody.querySelector('[data-pipe-lbl="probe-ram"]'), `${formatBytes(totalProbeRAM)} RAM`);
+                const probeList = dialogBody.querySelector('[data-pipe-list="probes"]');
+                if (probeList) {
+                    const probeHtml = part.probeBuffers.length === 0
+                        ? `<div class="sub-box" style="color:var(--dim);font-size:0.74rem;">No in-memory probe buffers held.</div>`
+                        : part.probeBuffers.map(p => {
+                            const ident = formatMediaIdentity(p);
+                            return `
+                                <div class="sub-box" style="margin-bottom:8px;gap:4px;">
+                                    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                                        <span style="display:flex;align-items:center;gap:6px;min-width:0;"><span class="type-chip">PROBE</span><b style="font-size:0.78rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtmlStr(ident.label)}</b></span>
+                                        <span class="pill pill-amber">Idle <span class="num-slot num-dur">${formatDurationCompact(p.idle_seconds)}</span> / 15m</span>
+                                    </div>
+                                    <div style="font-family:var(--mono);font-size:0.66rem;color:var(--muted);">RAM: ${formatBytes(p.ram_bytes || 0)} · Media Size: ${formatBytes(p.total_size || 0)}${p.next_urls && p.next_urls.length ? ` · +${p.next_urls.length} next` : ''}</div>
                                 </div>
-                                <div style="font-family:var(--mono);font-size:0.66rem;color:var(--muted);">RAM: ${formatBytes(p.ram_bytes || 0)} · Media Size: ${formatBytes(p.total_size || 0)}${p.next_urls && p.next_urls.length ? ` · +${p.next_urls.length} next` : ''}</div>
-                            </div>
-                        `;
-                    }).join('') + `</div>`;
+                            `;
+                        }).join('');
+                    if (probeList._lastHtml !== probeHtml) {
+                        probeList._lastHtml = probeHtml;
+                        probeList.innerHTML = probeHtml;
+                    }
                 }
-
-                dialogBody.innerHTML = html;
-                // Draw pipe canvases
-                dialogBody.querySelectorAll('canvas.pipe-canvas').forEach(cv => {
-                    const f = part.filesByKey[cv.dataset.pipeKey];
-                    if (f) renderStreamBar(cv, { file: f, sessions: [], totalSize: f.total_size, trackHeight: 7, dotRadius: 4 });
-                });
             } else if (activeModal.type === 'stream') {
                 const key = activeModal.key;
                 const file = part.filesByKey[key] || null;
@@ -2214,9 +2360,13 @@
             }
         }
 
+        const pendingAddWorkerKeys = new Set();
+
         // Actions
-        async function addHydrationWorker(key) {
-            const btn = document.getElementById('modal-add-worker-btn');
+        async function addHydrationWorker(key, triggerBtn = null) {
+            if (!key || pendingAddWorkerKeys.has(key)) return;
+            pendingAddWorkerKeys.add(key);
+            const btn = triggerBtn || document.getElementById('modal-add-worker-btn');
             if (btn) btn.disabled = true;
             try {
                 const response = await adminFetch(`/api/hydration/add-worker?key=${encodeURIComponent(key)}`, { method: 'POST' });
@@ -2225,12 +2375,17 @@
                     const midStr = (data && data.midpoint !== undefined) ? ` at ${formatBytes(data.midpoint)}` : '';
                     appendLog(`[Admin] Spawned additional worker for ${key}${midStr}`);
                 } else {
-                    if (btn && btn.isConnected) btn.disabled = false;
                     alert(`Cannot add worker: ${await response.text()}`);
                 }
             } catch (e) {
-                if (btn && btn.isConnected) btn.disabled = false;
                 alert(`Error adding worker: ${e.message}`);
+            } finally {
+                pendingAddWorkerKeys.delete(key);
+                if (btn && btn.isConnected) {
+                    const f = filesByKey[key];
+                    const canAdd = f && f.can_add_worker !== undefined ? Boolean(f.can_add_worker) : true;
+                    btn.disabled = !canAdd;
+                }
             }
         }
 

@@ -53,7 +53,7 @@
                     openModal('session', actionEl.dataset.key || '', actionEl.dataset.sessionId || '');
                 } else if (action === 'add-worker') {
                     e.stopPropagation();
-                    addHydrationWorker(actionEl.dataset.key || '');
+                    addHydrationWorker(actionEl.dataset.key || '', actionEl);
                 } else if (action === 'cancel-hydration') {
                     e.stopPropagation();
                     cancelHydration(actionEl.dataset.key || '');
@@ -64,7 +64,10 @@
                 isPointerDownInDialog = false;
                 modalRenderDeferred = false;
                 detailDialog.classList.remove('wide');
-                if (dialogBody) dialogBody._lastStaticKey = '';
+                if (dialogBody) {
+                    dialogBody._lastStaticKey = '';
+                    dialogBody.dataset.modalShell = '';
+                }
                 if (dialogFootActions) dialogFootActions._lastHtml = '';
             });
         }
@@ -73,10 +76,13 @@
             if (!isPointerDownInDialog) return;
             isPointerDownInDialog = false;
             if (modalRenderDeferred) {
-                modalRenderDeferred = false;
-                if (activeModal && detailDialog && detailDialog.open) {
-                    renderActiveModal(false);
-                }
+                setTimeout(() => {
+                    if (isPointerDownInDialog || !modalRenderDeferred) return;
+                    modalRenderDeferred = false;
+                    if (activeModal && detailDialog && detailDialog.open) {
+                        renderActiveModal(false);
+                    }
+                }, 0);
             }
         };
         window.addEventListener('pointerup', flushDeferredModalRender);

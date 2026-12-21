@@ -15,10 +15,25 @@ func TestGapTrackerLifecycleAndReconcile(t *testing.T) {
 	gt := NewGapTracker()
 	now := time.Unix(1_700_000_000, 0)
 
-	// Rejects > MaxDeadZoneSkip.
-	if created, _ := gt.Record(0, MaxDeadZoneSkip+1, GapQuarantined, now); created || gt.HasAny() {
-		t.Fatalf("expected gap > MaxDeadZoneSkip to be rejected")
+	// Rejects > MaxDeadZoneSkip for GapDeadZeroFill and > MaxQuarantineGapSpan for GapQuarantined.
+	if created, _ := gt.Record(0, MaxDeadZoneSkip+1, GapDeadZeroFill, now); created || gt.HasAny() {
+		t.Fatalf("expected dead gap > MaxDeadZoneSkip to be rejected")
 	}
+	if created, _ := gt.Record(0, MaxQuarantineGapSpan+1, GapQuarantined, now); created || gt.HasAny() {
+		t.Fatalf("expected quarantined gap > MaxQuarantineGapSpan to be rejected")
+	}
+	// Quarantined 32MB gap is accepted, but never promotable to dead zero-fill.
+	if created, _ := gt.Record(0, 32*1024*1024, GapQuarantined, now); !created {
+		t.Fatalf("expected 32MB quarantined gap to be accepted")
+	}
+	if end, ok := gt.PromoteToDead(1024); ok || end != 0 {
+		t.Fatalf("expected 32MB quarantined gap to refuse PromoteToDead, got (%d, %v)", end, ok)
+	}
+	if end, ok := gt.CheckZeroFill(1024); ok || end != 0 {
+		t.Fatalf("expected 32MB quarantined gap to refuse CheckZeroFill, got (%d, %v)", end, ok)
+	}
+	// Reset tracker for lifecycle checks.
+	gt = NewGapTracker()
 
 	// Record quarantined gap; never allows zero-fill.
 	created, promoted := gt.Record(100, 500, GapQuarantined, now)

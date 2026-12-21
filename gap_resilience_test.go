@@ -26,9 +26,12 @@ func TestGapTrackerLifecycleAndInvariants(t *testing.T) {
 	gt := NewGapTracker()
 	now := time.Unix(1700000000, 0)
 
-	// 1. Gaps > MaxDeadZoneSkip (16MB) must be rejected
-	if created, _ := gt.Record(0, MaxDeadZoneSkip+1, GapQuarantined, now); created || gt.HasAny() {
-		t.Fatalf("Expected gap > MaxDeadZoneSkip to be rejected")
+	// 1. Gaps > MaxDeadZoneSkip (16MB) rejected for zero-fill; > MaxQuarantineGapSpan (64MB) rejected for quarantine.
+	if created, _ := gt.Record(0, MaxDeadZoneSkip+1, GapDeadZeroFill, now); created || gt.HasAny() {
+		t.Fatalf("Expected dead gap > MaxDeadZoneSkip to be rejected")
+	}
+	if created, _ := gt.Record(0, MaxQuarantineGapSpan+1, GapQuarantined, now); created || gt.HasAny() {
+		t.Fatalf("Expected quarantined gap > MaxQuarantineGapSpan to be rejected")
 	}
 
 	// 2. Quarantined gap must NOT allow reader zero-fill
@@ -72,13 +75,17 @@ func TestGapTrackerLifecycleAndInvariants(t *testing.T) {
 		t.Fatalf("Expected GapDeadZeroFill to allow zero-fill, got end=%d ok=%v", end, ok)
 	}
 
-	// 6. Overlapping record past MaxDeadZoneSkip keeps intervals disjoint and <= 16MB
-	gt.Record(10*1024*1024, 20*1024*1024, GapQuarantined, now)
-	gt.Record(18*1024*1024, 30*1024*1024, GapQuarantined, now)
+	// 6. Overlapping quarantine records past MaxQuarantineGapSpan (64MB) stay disjoint and <= 64MB;
+	// 32MB quarantined gap must never promote to GapDeadZeroFill.
+	gt.Record(10*1024*1024, 50*1024*1024, GapQuarantined, now)
+	gt.Record(40*1024*1024, 90*1024*1024, GapQuarantined, now)
+	if end, ok := gt.PromoteToDead(12 * 1024 * 1024); ok || end != 0 {
+		t.Fatalf("Expected 40MB quarantined gap NOT to promote to dead zero-fill, got end=%d ok=%v", end, ok)
+	}
 	snap := gt.Snapshot(now)
 	for i := 0; i < len(snap); i++ {
-		if snap[i].End-snap[i].Start > MaxDeadZoneSkip {
-			t.Fatalf("Gap %d exceeded MaxDeadZoneSkip: %+v", i, snap[i])
+		if snap[i].End-snap[i].Start > MaxQuarantineGapSpan {
+			t.Fatalf("Gap %d exceeded MaxQuarantineGapSpan: %+v", i, snap[i])
 		}
 		if i > 0 && snap[i].Start < snap[i-1].End {
 			t.Fatalf("Gaps overlapped: %+v and %+v", snap[i-1], snap[i])
@@ -1141,7 +1148,7 @@ func TestPrehydrateDeadZoneProbeProfile(t *testing.T) {
 		liveDeadZoneProbeHopTimeout = oldLiveTimeout
 	}()
 
-	const totalSize = int64(20 * 1024 * 1024)
+	const totalSize = int64(80 * 1024 * 1024)
 	var mu sync.Mutex
 	var requestedStarts []int64
 	var failAll atomic.Bool
@@ -1183,7 +1190,7 @@ func TestPrehydrateDeadZoneProbeProfile(t *testing.T) {
 		t.Fatalf("Unexpected prehydrate probe sequence: %v", preStarts)
 	}
 
-	// Unreadable everywhere: prehydrate sends exactly 3 hops (1MB, 4MB, 16MB)
+	// Unreadable everywhere: prehydrate sends exactly 5 hops (1MB, 4MB, 16MB, 32MB, 64MB)
 	failAll.Store(true)
 	mu.Lock()
 	requestedStarts = nil
@@ -1193,8 +1200,8 @@ func TestPrehydrateDeadZoneProbeProfile(t *testing.T) {
 	missStarts := append([]int64{}, requestedStarts...)
 	requestedStarts = nil
 	mu.Unlock()
-	if len(missStarts) != 3 || missStarts[0] != 1*1024*1024 || missStarts[1] != 4*1024*1024 || missStarts[2] != 16*1024*1024 {
-		t.Fatalf("Expected prehydrate full-miss probe hops [1MB,4MB,16MB], got %v", missStarts)
+	if len(missStarts) != 5 || missStarts[0] != 1*1024*1024 || missStarts[1] != 4*1024*1024 || missStarts[2] != 16*1024*1024 || missStarts[3] != 32*1024*1024 || missStarts[4] != 64*1024*1024 {
+		t.Fatalf("Expected prehydrate full-miss probe hops [1MB,4MB,16MB,32MB,64MB], got %v", missStarts)
 	}
 
 	// Live playback (client attached): uses 256KB..4MB coarse hops + binary-search refinement

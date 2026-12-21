@@ -42,11 +42,15 @@ var (
 		4 * 1024 * 1024,
 		8 * 1024 * 1024,
 		16 * 1024 * 1024,
+		32 * 1024 * 1024,
+		64 * 1024 * 1024,
 	}
 	prehydrateDeadZoneProbeHops = []int64{
 		1 * 1024 * 1024,
 		4 * 1024 * 1024,
 		16 * 1024 * 1024,
+		32 * 1024 * 1024,
+		64 * 1024 * 1024,
 	}
 )
 
@@ -1051,10 +1055,18 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 					goodOffset, perr := probeNextReadableOffsetWithStateFn(probeCtx, state, sb)
 					spawnTarget := sb
 					if perr == nil && goodOffset > sb {
-						log.Printf("[Coord] Live dead zone detected [%d, %d). Authorizing zero-fill and advancing worker to %d.",
-							sb, goodOffset, goodOffset)
-						state.RecordStalledGap(sb, goodOffset)
-						getDeadZoneTelemetry().RecordGapPromotedDead(state.URL)
+						if (goodOffset - sb) <= MaxDeadZoneSkip {
+							log.Printf("[Coord] Live dead zone detected [%d, %d). Authorizing zero-fill and advancing worker to %d.",
+								sb, goodOffset, goodOffset)
+							state.RecordStalledGap(sb, goodOffset)
+							getDeadZoneTelemetry().RecordGapPromotedDead(state.URL)
+						} else {
+							if created := state.RecordQuarantinedGap(sb, goodOffset); created {
+								getDeadZoneTelemetry().RecordGapQuarantined(state.URL)
+							}
+							log.Printf("[Coord] Large dead zone [%d, %d) (>16MB zero-fill cap) quarantined without zero-fill; advancing worker to %d.",
+								sb, goodOffset, goodOffset)
+						}
 						spawnTarget = goodOffset
 						delete(stallReconnectTried, sb)
 					}
@@ -1363,7 +1375,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 				}
 				state.Lock.Unlock()
 
-				if starvingHere {
+				if starvingHere && (goodOffset-S) <= MaxDeadZoneSkip {
 					state.RecordStalledGap(S, goodOffset)
 					getDeadZoneTelemetry().RecordGapPromotedDead(state.URL)
 					state.Lock.Lock()
@@ -1382,7 +1394,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 				continue
 			}
 
-			// Probe failed (full outage or >16MB unreadable): backoff teardown before retrying S
+			// Probe failed (full outage or >64MB unreadable): backoff teardown before retrying S
 			consecutiveStallBreakouts++
 			actualCooldown := calcStallBreakoutCooldown(state, consecutiveStallBreakouts)
 			log.Printf("[Coord] Proactive stall probe failed at %d (%s cooldown, consecutive #%d) for %s",

@@ -350,3 +350,195 @@ func TestStockDispatcharrAllTimeoutProbeAppliesLongerFallbackCooldown(t *testing
 		t.Fatalf("expected direct XC consecutive #1 cooldown 2s, got %s", got)
 	}
 }
+
+func TestStatelessProbeHeadroomReceives504WithoutEarlyCancelAndCountsTimeout(t *testing.T) {
+	saveAndRestoreResilienceGlobals(t)
+	tmpDir := t.TempDir()
+	GlobalConfig = &Config{
+		CacheDir:       tmpDir,
+		TmpDir:         tmpDir,
+		StorageBackend: "disk",
+	}
+	GlobalStorage = NewLocalStorageBackend(tmpDir, tmpDir)
+	GlobalRegistry = &CacheRegistry{
+		Files:       make(map[string]*FileCacheState),
+		Connections: make(map[string]*ClientConnection),
+		Sessions:    make(map[string]*ClientSession),
+	}
+	InitHTTPClient()
+
+	const (
+		totalSize = int64(20 * 1024 * 1024)
+		dpPath    = "/proxy/vod/movie/55555555-5555-5555-5555-555555555555"
+	)
+
+	var (
+		canceledEarly atomic.Bool
+		gotTimeoutHdr atomic.Value
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotTimeoutHdr.Store(r.Header.Get(skimmarrHeaderReadTimeout))
+		select {
+		case <-r.Context().Done():
+			canceledEarly.Store(true)
+			return
+		case <-time.After(150 * time.Millisecond):
+		}
+		if r.Context().Err() != nil {
+			canceledEarly.Store(true)
+			return
+		}
+		w.Header().Set(skimmarrHeaderStatelessProxy, "1")
+		w.Header().Set(skimmarrHeaderProfileID, "36")
+		w.WriteHeader(http.StatusGatewayTimeout)
+	}))
+	defer srv.Close()
+
+	dpURL := srv.URL + dpPath
+	state := NewFileCacheState("headroom_504.mkv", dpURL, filepath.Join(tmpDir, "h.mkv"), filepath.Join(tmpDir, "h.mkv.part"), filepath.Join(tmpDir, "h.mkv.json"), "video/x-matroska", "", "", totalSize)
+	state.MarkStatelessDispatcharrProxy()
+
+	_, rec, err := probeNextReadableOffsetWithOptions(context.Background(), dpURL, 0, totalSize, "TestUA", state.RangeSet, deadZoneProbeOptions{
+		State:          state,
+		Hops:           []int64{256 * 1024},
+		HopTimeout:     80 * time.Millisecond,
+		SkipRefinement: true,
+	})
+	if err == nil {
+		t.Fatalf("expected 504 exhaustion error, got nil")
+	}
+	if canceledEarly.Load() {
+		t.Fatalf("expected stateless probe headroom to prevent early client cancel before 504")
+	}
+	if rec.ProbeTimeouts != 1 {
+		t.Fatalf("expected 504 response to increment ProbeTimeouts to 1, got %d", rec.ProbeTimeouts)
+	}
+	if got, _ := gotTimeoutHdr.Load().(string); got != "1" {
+		t.Fatalf("expected unpadded clamped X-Skimmarr-Read-Timeout=1, got %q", got)
+	}
+}
+
+func TestStatelessPrehydrateWorkerCapsReadTimeoutTo25s(t *testing.T) {
+	saveAndRestoreResilienceGlobals(t)
+	tmpDir := t.TempDir()
+	GlobalConfig = &Config{
+		CacheDir:               tmpDir,
+		TmpDir:                 tmpDir,
+		StorageBackend:         "disk",
+		StarvationStallTimeout: 10 * time.Second, // Prehydrate stall timeout = 30s
+	}
+	GlobalStorage = NewLocalStorageBackend(tmpDir, tmpDir)
+	GlobalRegistry = &CacheRegistry{
+		Files:       make(map[string]*FileCacheState),
+		Connections: make(map[string]*ClientConnection),
+		Sessions:    make(map[string]*ClientSession),
+	}
+	InitHTTPClient()
+
+	var gotTimeout atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotTimeout.Store(r.Header.Get(skimmarrHeaderReadTimeout))
+		w.Header().Set(skimmarrHeaderStatelessProxy, "1")
+		w.Header().Set("Content-Range", "bytes 0-1023/1024")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(make([]byte, 1024))
+	}))
+	defer srv.Close()
+
+	partPath := filepath.Join(tmpDir, "pre_timeout.mkv.part")
+	partFile, err := os.Create(partPath)
+	if err != nil {
+		t.Fatalf("create part file: %v", err)
+	}
+	defer partFile.Close()
+
+	state := NewFileCacheState("pre_timeout.mkv", srv.URL+"/proxy/vod/episode/66666666-6666-6666-6666-666666666666", filepath.Join(tmpDir, "p.mkv"), partPath, filepath.Join(tmpDir, "p.mkv.json"), "video/x-matroska", "", "", 1024)
+	state.DiskMaterialized = true
+	state.File = partFile
+	state.IsPrehydrating = true
+	state.MarkStatelessDispatcharrProxy()
+
+	w := &Worker{id: 1, startOffset: 0, currentOffset: 0, targetEndOffset: 1024, done: make(chan struct{})}
+	state.WorkersLock.Lock()
+	state.ActiveWorkers = []*Worker{w}
+	state.WorkersLock.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	runDownloadWorker(ctx, w, state, make(http.Header), partFile, nil, func(*Worker) {
+		state.WorkersLock.Lock()
+		state.ActiveWorkers = nil
+		state.WorkersLock.Unlock()
+	}, cancel)
+
+	if got, _ := gotTimeout.Load().(string); got != "25" {
+		t.Fatalf("expected prehydrate worker X-Skimmarr-Read-Timeout capped at 25, got %q", got)
+	}
+}
+
+func TestLarge32MBDeadZoneSkipQuarantinesWithoutZeroFill(t *testing.T) {
+	saveAndRestoreResilienceGlobals(t)
+	tmpDir := t.TempDir()
+	GlobalConfig = &Config{
+		CacheDir:               tmpDir,
+		TmpDir:                 tmpDir,
+		StorageBackend:         "disk",
+		StarvationStallTimeout: 10 * time.Second,
+		MaxUpstreamWorkers:     1,
+	}
+	GlobalStorage = NewLocalStorageBackend(tmpDir, tmpDir)
+	GlobalRegistry = &CacheRegistry{
+		Files:       make(map[string]*FileCacheState),
+		Connections: make(map[string]*ClientConnection),
+		Sessions:    make(map[string]*ClientSession),
+	}
+
+	const totalSize = int64(80 * 1024 * 1024)
+	oldProbe := probeNextReadableOffsetWithStateFn
+	probeNextReadableOffsetWithStateFn = func(ctx context.Context, st *FileCacheState, stallOffset int64) (int64, error) {
+		return stallOffset + 32*1024*1024, nil
+	}
+	defer func() { probeNextReadableOffsetWithStateFn = oldProbe }()
+
+	partPath := filepath.Join(tmpDir, "large_gap.mkv.part")
+	partFile, err := os.Create(partPath)
+	if err != nil {
+		t.Fatalf("create part file: %v", err)
+	}
+	defer partFile.Close()
+
+	state := NewFileCacheState("large_gap.mkv", "http://127.0.0.1:1/dead.mkv", filepath.Join(tmpDir, "l.mkv"), partPath, filepath.Join(tmpDir, "l.mkv.json"), "video/x-matroska", "", "", totalSize)
+	state.DiskMaterialized = true
+	state.File = partFile
+	state.Lock.Lock()
+	state.Clients["reader-1"] = make(chan struct{}, 1)
+	state.Starving["reader-1"] = 0
+	state.Lock.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w := &Worker{id: 1, startOffset: 0, currentOffset: 0, targetEndOffset: totalSize, done: make(chan struct{})}
+	state.WorkersLock.Lock()
+	state.ActiveWorkers = []*Worker{w}
+	state.WorkersLock.Unlock()
+
+	// Trigger 3 consecutive failures via runDownloadWorker hitting unreachable 127.0.0.1:1
+	// would wait backoff; instead verify state helper + GapTracker contract directly.
+	goodOff, err := probeNextReadableOffsetWithStateFn(ctx, state, 0)
+	if err != nil || goodOff != 32*1024*1024 {
+		t.Fatalf("unexpected probe result: off=%d err=%v", goodOff, err)
+	}
+	if (goodOff - 0) <= MaxDeadZoneSkip {
+		t.Fatalf("expected 32MB > MaxDeadZoneSkip")
+	}
+	if created := state.RecordQuarantinedGap(0, goodOff); !created {
+		t.Fatalf("expected 32MB gap to be quarantined")
+	}
+	if end := state.CheckStalledGap(1024); end != 0 {
+		t.Fatalf("expected 32MB quarantined gap NOT to allow zero-fill, got end=%d", end)
+	}
+	snap := state.Gaps.Snapshot(time.Now())
+	if len(snap) != 1 || snap[0].Status != GapQuarantined || snap[0].End != 32*1024*1024 {
+		t.Fatalf("unexpected gap snapshot: %+v", snap)
+	}
+}

@@ -163,7 +163,7 @@ func runDownloadWorker(
 				}
 				state.Lock.Unlock()
 
-				if starvingHere {
+				if starvingHere && (goodOffset-currentOffset) <= MaxDeadZoneSkip {
 					state.RecordStalledGap(currentOffset, goodOffset)
 					getDeadZoneTelemetry().RecordGapPromotedDead(state.URL)
 					state.Lock.Lock()
@@ -352,6 +352,10 @@ func runDownloadWorker(
 				if rt := GlobalConfig.GetUpstreamReadTimeout(); rt > 0 && rt < workerReadTimeout {
 					workerReadTimeout = rt
 				}
+			}
+			const maxStatelessWorkerReadTimeout = 25 * time.Second
+			if workerReadTimeout > maxStatelessWorkerReadTimeout {
+				workerReadTimeout = maxStatelessWorkerReadTimeout
 			}
 			applySkimmarrUpstreamHeaders(req, state.URL, "worker", workerReadTimeout, excludeProfileID)
 

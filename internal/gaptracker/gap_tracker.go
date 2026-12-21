@@ -12,6 +12,17 @@ import (
 // MaxDeadZoneSkip is the absolute maximum byte span the reader is allowed to zero-fill (16MB).
 const MaxDeadZoneSkip = 16 * 1024 * 1024
 
+// MaxQuarantineGapSpan is the absolute maximum byte span workers may quarantine and skip
+// ahead past during hydration (64MB). Quarantined spans > MaxDeadZoneSkip are never zero-filled.
+const MaxQuarantineGapSpan = 64 * 1024 * 1024
+
+func maxSpanForStatus(status GapStatus) int64 {
+	if status == GapDeadZeroFill {
+		return MaxDeadZoneSkip
+	}
+	return MaxQuarantineGapSpan
+}
+
 // GapStatus represents the lifecycle state of a known unreadable/stalled byte range.
 type GapStatus string
 
@@ -69,7 +80,7 @@ func RetryBackoffWithLimits(attempts int, base, maxBackoff time.Duration) time.D
 }
 
 // TrackedGap represents a disjoint [Start, End) byte range that stalled upstream.
-// Its span is strictly bounded by MaxDeadZoneSkip (16MB).
+// Its span is bounded by MaxDeadZoneSkip (16MB) for GapDeadZeroFill and MaxQuarantineGapSpan (64MB) for GapQuarantined.
 type TrackedGap struct {
 	Start         int64
 	End           int64
@@ -141,7 +152,7 @@ func (gt *GapTracker) sortAndUpdateFlagLocked() {
 }
 
 // Record inserts or updates [start, end) with the requested status, keeping tracked intervals
-// sorted, disjoint, and individually <= MaxDeadZoneSkip.
+// sorted, disjoint, and individually bounded (16MB for GapDeadZeroFill, 64MB for GapQuarantined).
 // Never downgrades GapDeadZeroFill back to GapQuarantined.
 func (gt *GapTracker) Record(start, end int64, status GapStatus, now time.Time) (created bool, promotedToDead bool) {
 	base := RetryBaseInterval
@@ -153,14 +164,14 @@ func (gt *GapTracker) Record(start, end int64, status GapStatus, now time.Time) 
 
 // RecordWithBackoff inserts or updates [start, end) using caller-supplied retry backoff bounds.
 func (gt *GapTracker) RecordWithBackoff(start, end int64, status GapStatus, now time.Time, base, maxBackoff time.Duration) (created bool, promotedToDead bool) {
-	if gt == nil || start < 0 || start >= end || (end-start) > MaxDeadZoneSkip {
+	if status == "" {
+		status = GapQuarantined
+	}
+	if gt == nil || start < 0 || start >= end || (end-start) > maxSpanForStatus(status) {
 		return false, false
 	}
 	if now.IsZero() {
 		now = time.Now()
-	}
-	if status == "" {
-		status = GapQuarantined
 	}
 
 	gt.mu.Lock()
@@ -220,7 +231,15 @@ func (gt *GapTracker) RecordWithBackoff(start, end int64, status GapStatus, now 
 		}
 	}
 
-	if (unionEnd - unionStart) <= MaxDeadZoneSkip {
+	mergedStatus := status
+	for _, g := range touching {
+		if g.Status == GapDeadZeroFill {
+			mergedStatus = GapDeadZeroFill
+			break
+		}
+	}
+
+	if (unionEnd - unionStart) <= maxSpanForStatus(mergedStatus) {
 		merged := &TrackedGap{
 			Start:         unionStart,
 			End:           unionEnd,
@@ -256,8 +275,8 @@ func (gt *GapTracker) RecordWithBackoff(start, end int64, status GapStatus, now 
 		return !hasStrictOverlap, promotedToDead
 	}
 
-	// Combined span exceeds MaxDeadZoneSkip: keep existing gaps disjoint and insert only
-	// uncovered residual portions of [start, end).
+	// Combined span exceeds max allowed span for merged status: keep existing gaps disjoint
+	// and insert only uncovered residual portions of [start, end).
 	type seg struct{ s, e int64 }
 	var residuals []seg
 	cur := start
@@ -282,7 +301,7 @@ func (gt *GapTracker) RecordWithBackoff(start, end int64, status GapStatus, now 
 	}
 
 	for _, r := range residuals {
-		if r.e > r.s && (r.e-r.s) <= MaxDeadZoneSkip {
+		if r.e > r.s && (r.e-r.s) <= maxSpanForStatus(status) {
 			created = true
 			gt.gaps = append(gt.gaps, &TrackedGap{
 				Start:         r.s,

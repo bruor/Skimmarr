@@ -1116,7 +1116,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
         self.assertEqual(manifest.get("manifest_version"), 2)
         self.assertEqual(manifest.get("name"), "Skimmarr")
         self.assertEqual(manifest.get("name"), self.plugin.name)
-        self.assertEqual(manifest.get("version"), "1.4.0")
+        self.assertEqual(manifest.get("version"), "1.4.1")
         self.assertEqual(manifest.get("version"), self.plugin.version)
         self.assertEqual(manifest.get("help_url"), self.plugin.help_url)
         caps = set(manifest.get("capabilities", []))
@@ -2129,6 +2129,24 @@ class TestSkimmarrPlugin(unittest.TestCase):
         redis_store = {}
         mock_redis = MagicMock()
         mock_redis.setex.side_effect = lambda k, ttl, v: redis_store.__setitem__(k, v)
+
+        def _hset(k, mapping=None):
+            d = redis_store.setdefault(k, {})
+            if not isinstance(d, dict):
+                d = {}
+                redis_store[k] = d
+            for mk, mv in (mapping or {}).items():
+                d[str(mk)] = str(mv)
+
+        mock_redis.hset.side_effect = _hset
+        mock_redis.hget.side_effect = lambda k, field: (
+            redis_store[k].get(field) if isinstance(redis_store.get(k), dict) else None
+        )
+        mock_redis.hgetall.side_effect = lambda k: (
+            dict(redis_store[k]) if isinstance(redis_store.get(k), dict) else {}
+        )
+        mock_redis.expire.side_effect = lambda k, ttl: k in redis_store
+        mock_redis.exists.side_effect = lambda k: 1 if k in redis_store else 0
         mock_redis.delete.side_effect = lambda k: redis_store.pop(k, None)
         mock_redis.scan_iter.side_effect = lambda match=None, count=None: iter(
             [k for k in list(redis_store) if match is None or k.startswith(match.rstrip("*"))]
@@ -2225,8 +2243,45 @@ class TestSkimmarrPlugin(unittest.TestCase):
         mock_pool.release_profile_slot.assert_called_once_with(36, _mock_redis)
         self.assertEqual(redis_store, {})
 
+        # Verify urllib3 ReadTimeoutError wrapped inside requests ConnectionError during
+        # iter_content() returns 504 (not 502) and still releases the slot & marker.
+        class _FakeConnErr(_FakeReqExc):
+            pass
+
+        class _FakeReadTimeoutError(Exception):
+            pass
+
+        mock_pool.reserve_profile_slot.reset_mock()
+        mock_pool.release_profile_slot.reset_mock()
+        wrapped_resp = MagicMock()
+        wrapped_resp.status_code = 206
+        wrapped_resp.headers = {
+            "Content-Type": "video/x-matroska",
+            "Content-Range": "bytes 0-3/10000",
+            "Content-Length": "4",
+        }
+        wrapped_resp.iter_content.side_effect = _FakeConnErr(
+            _FakeReadTimeoutError("HTTPConnectionPool(host='p', port=80): Read timed out.")
+        )
+        fake_session.get.side_effect = None
+        fake_session.get.return_value = wrapped_resp
+        with patch.dict(sys.modules, {
+            "apps.m3u.connection_pool": mock_pool,
+            "core.utils": mock_core_utils,
+        }), patch.object(self.plugin_mod, "_get_http_session", return_value=fake_session), patch.object(
+            self.plugin_mod.requests, "exceptions", fake_excs, create=True
+        ):
+            w_resp = vod_views.stream_vod(req, "movie", "11111111-1111-1111-1111-111111111111")
+        self.assertEqual(w_resp.status_code, 504)
+        self.assertEqual(w_resp["X-Skimmarr-Stateless-Proxy"], "1")
+        self.assertEqual(w_resp["X-Skimmarr-Profile-Id"], "36")
+        wrapped_resp.close.assert_called_once()
+        mock_pool.release_profile_slot.assert_called_once_with(36, _mock_redis)
+        self.assertEqual(redis_store, {})
+
     def test_stateless_vod_worker_streaming_close_and_capacity_marker(self):
-        p39 = MagicMock(id=39, name="user3", max_streams=5, is_active=True)
+        p39 = MagicMock(id=39, max_streams=5, is_active=True)
+        p39.name = "user3"
         vod_views, mock_pool, mock_core_utils, mock_redis, redis_store = self._make_stateless_env([p39])
 
         upstream_resp = MagicMock()
@@ -2257,42 +2312,206 @@ class TestSkimmarrPlugin(unittest.TestCase):
             "core.utils": mock_core_utils,
         }), patch.object(self.plugin_mod, "_get_http_session", return_value=fake_session), patch.object(
             self.plugin_mod, "close_old_connections"
-        ) as mock_close_db:
+        ) as mock_close_db, patch.object(
+            self.plugin_mod, "_trigger_vod_stats_update"
+        ) as mock_trigger_stats:
             resp = vod_views.stream_vod(req, "movie", "11111111-1111-1111-1111-111111111111")
             self.assertEqual(resp["X-Accel-Buffering"], "no")
             self.assertEqual(resp["X-Skimmarr-Stateless-Proxy"], "1")
             self.assertEqual(resp["X-Skimmarr-Profile-Id"], "39")
             self.assertEqual(fake_session.get.call_args.kwargs["timeout"], (10.0, 10.0))
             self.assertEqual(mock_close_db.call_count, 1)
+            self.assertEqual(mock_trigger_stats.call_count, 1)
 
-            # While active, marker exists in Redis and counts toward vod_streams in get_provider_capacity
+            # While active, worker registers a Dispatcharr vod_persistent_connection:skimmarr_w_* hash
             self.assertEqual(len(redis_store), 1)
+            worker_key = next(iter(redis_store))
+            self.assertTrue(worker_key.startswith("vod_persistent_connection:skimmarr_w_"))
+            worker_session_id = worker_key.replace("vod_persistent_connection:", "", 1)
+            self.assertNotIn(":", worker_session_id)
+            worker_data = redis_store[worker_key]
+            self.assertEqual(worker_data["user_id"], "skimmarr")
+            with self.assertRaises(ValueError):
+                int(worker_data["user_id"])
+            self.assertEqual(worker_data["m3u_profile_id"], "39")
+            self.assertEqual(worker_data["m3u_profile_name"], "user3")
+            self.assertEqual(worker_data["content_obj_type"], "movie")
+            self.assertEqual(worker_data["content_uuid"], "11111111-1111-1111-1111-111111111111")
+            self.assertEqual(worker_data["connection_type"], "skimmarr_stateless")
+            self.assertEqual(worker_data["active_streams"], "1")
+            self.assertTrue(worker_data["client_user_agent"].startswith("Skimmarr Worker"))
+            self.assertEqual(worker_data["total_content_size"], "10")
+
             mock_m3u_mod = types.ModuleType("apps.m3u.models")
             mock_m3u_mod.M3UAccount = MagicMock()
             mock_m3u_mod.M3UAccount.objects.filter.return_value.prefetch_related.return_value = []
             mock_m3u_mod.M3UAccountProfile = MagicMock()
             with patch.dict(sys.modules, {"apps.m3u.models": mock_m3u_mod}):
                 cap = self.plugin_mod.get_provider_capacity()
-            self.assertEqual(cap["vod_streams"], 1)
+                self.assertEqual(cap["vod_streams"], 1)
+                self.assertEqual(cap["vod_clients"], 0)
 
-            # Consume iterator and call close() twice; release_profile_slot must fire exactly once.
+                # Adding a viewer connection and a probe marker verifies no double-counting
+                redis_store["vod_persistent_connection:vod_viewer1"] = {
+                    "active_streams": "1",
+                    "user_id": "42",
+                }
+                redis_store["skimmarr:stateless_vod:probe1"] = "39"
+                cap2 = self.plugin_mod.get_provider_capacity()
+                self.assertEqual(cap2["vod_clients"], 1)
+                self.assertEqual(cap2["vod_streams"], 2)
+                redis_store.pop("vod_persistent_connection:vod_viewer1", None)
+                redis_store.pop("skimmarr:stateless_vod:probe1", None)
+
+            # Consume iterator and call close() twice; release_profile_slot and stats update fire once each.
             chunks = list(resp.streaming_content)
             self.assertEqual(b"".join(chunks), b"1234567890")
             resp.close()
             resp.close()
+            self.assertEqual(mock_trigger_stats.call_count, 2)
 
         mock_pool.release_profile_slot.assert_called_once_with(39, mock_redis)
         self.assertEqual(redis_store, {})
 
-        # Verify response.close() without iterating still releases the slot.
+        # Verify response.close() without iterating still releases the slot and cleans up Redis.
         mock_pool.reserve_profile_slot.reset_mock()
         mock_pool.release_profile_slot.reset_mock()
         with patch.dict(sys.modules, {
             "apps.m3u.connection_pool": mock_pool,
             "core.utils": mock_core_utils,
-        }), patch.object(self.plugin_mod, "_get_http_session", return_value=fake_session):
+        }), patch.object(self.plugin_mod, "_get_http_session", return_value=fake_session), patch.object(
+            self.plugin_mod, "_trigger_vod_stats_update"
+        ) as mock_trigger_stats2:
             resp2 = vod_views.stream_vod(req, "movie", "11111111-1111-1111-1111-111111111111")
             resp2.close()
+            self.assertEqual(mock_trigger_stats2.call_count, 2)
+        mock_pool.release_profile_slot.assert_called_once_with(39, mock_redis)
+        self.assertEqual(redis_store, {})
+
+    def test_stateless_vod_worker_stop_key_and_probe_isolation(self):
+        p39 = MagicMock(id=39, max_streams=5, is_active=True)
+        p39.name = "user3"
+        vod_views, mock_pool, mock_core_utils, mock_redis, redis_store = self._make_stateless_env([p39])
+
+        # 1. Probe mode keeps only skimmarr:stateless_vod:* markers (never vod_persistent_connection:*)
+        seen_keys_during_probe = []
+        probe_resp = MagicMock()
+        probe_resp.status_code = 206
+        probe_resp.headers = {
+            "Content-Type": "video/x-matroska",
+            "Content-Range": "bytes 0-3/10000",
+            "Content-Length": "4",
+        }
+
+        def _probe_iter(chunk_size=16384):
+            seen_keys_during_probe.extend(list(redis_store.keys()))
+            yield b"abcd"
+
+        probe_resp.iter_content.side_effect = _probe_iter
+        fake_session = MagicMock()
+        fake_session.get.return_value = probe_resp
+
+        probe_req = MagicMock()
+        probe_req.path = "/proxy/vod/movie/11111111-1111-1111-1111-111111111111"
+        probe_req.method = "GET"
+        probe_req.headers = {
+            "X-Skimmarr-Upstream-Mode": "probe",
+            "Range": "bytes=0-3",
+        }
+        probe_req.META = {}
+        probe_req.GET = {}
+        probe_req.user = None
+
+        with patch.dict(sys.modules, {
+            "apps.m3u.connection_pool": mock_pool,
+            "core.utils": mock_core_utils,
+        }), patch.object(self.plugin_mod, "_get_http_session", return_value=fake_session), patch.object(
+            self.plugin_mod, "_trigger_vod_stats_update"
+        ) as mock_trigger_probe:
+            resp = vod_views.stream_vod(probe_req, "movie", "11111111-1111-1111-1111-111111111111")
+        self.assertEqual(resp.status_code, 206)
+        self.assertEqual(len(seen_keys_during_probe), 1)
+        self.assertTrue(seen_keys_during_probe[0].startswith("skimmarr:stateless_vod:"))
+        self.assertFalse(any(k.startswith("vod_persistent_connection:") for k in seen_keys_during_probe))
+        mock_trigger_probe.assert_not_called()
+        self.assertEqual(redis_store, {})
+
+        # 2. Stop key set before first chunk terminates worker immediately and cleans up
+        mock_pool.release_profile_slot.reset_mock()
+        worker_resp_pre = MagicMock()
+        worker_resp_pre.status_code = 206
+        worker_resp_pre.headers = {
+            "Content-Type": "video/x-matroska",
+            "Content-Range": "bytes 0-9/10",
+            "Content-Length": "10",
+        }
+        worker_resp_pre.iter_content.return_value = [b"12345", b"67890"]
+        fake_session.get.return_value = worker_resp_pre
+
+        worker_req = MagicMock()
+        worker_req.path = "/proxy/vod/movie/11111111-1111-1111-1111-111111111111"
+        worker_req.method = "GET"
+        worker_req.headers = {
+            "X-Skimmarr-Upstream-Mode": "worker",
+            "Range": "bytes=0-9",
+        }
+        worker_req.META = {}
+        worker_req.GET = {}
+        worker_req.user = None
+
+        with patch.dict(sys.modules, {
+            "apps.m3u.connection_pool": mock_pool,
+            "core.utils": mock_core_utils,
+        }), patch.object(self.plugin_mod, "_get_http_session", return_value=fake_session), patch.object(
+            self.plugin_mod, "_trigger_vod_stats_update"
+        ):
+            resp_pre = vod_views.stream_vod(worker_req, "movie", "11111111-1111-1111-1111-111111111111")
+            w_key = next(iter(redis_store))
+            w_sid = w_key.replace("vod_persistent_connection:", "", 1)
+            stop_key = f"vod_proxy:client:{w_sid}:stop"
+            redis_store[stop_key] = "true"
+            self.assertEqual(list(resp_pre.streaming_content), [])
+            resp_pre.close()
+
+        worker_resp_pre.close.assert_called_once()
+        mock_pool.release_profile_slot.assert_called_once_with(39, mock_redis)
+        self.assertEqual(redis_store, {})
+
+        # 3. Stop key set mid-stream terminates worker on the periodic refresh and cleans up
+        mock_pool.release_profile_slot.reset_mock()
+        worker_resp_mid = MagicMock()
+        worker_resp_mid.status_code = 206
+        worker_resp_mid.headers = {
+            "Content-Type": "video/x-matroska",
+            "Content-Range": "bytes 0-14/15",
+            "Content-Length": "15",
+        }
+        mid_stop_key_holder = []
+
+        def _mid_iter(chunk_size=65536):
+            yield b"12345"
+            redis_store[mid_stop_key_holder[0]] = "true"
+            yield b"67890"
+            yield b"abcde"
+
+        worker_resp_mid.iter_content.side_effect = _mid_iter
+        fake_session.get.return_value = worker_resp_mid
+
+        with patch.dict(sys.modules, {
+            "apps.m3u.connection_pool": mock_pool,
+            "core.utils": mock_core_utils,
+        }), patch.object(self.plugin_mod, "_get_http_session", return_value=fake_session), patch.object(
+            self.plugin_mod, "_trigger_vod_stats_update"
+        ), patch.object(self.plugin_mod, "STATELESS_VOD_WORKER_REFRESH_INTERVAL", 0.0):
+            resp_mid = vod_views.stream_vod(worker_req, "movie", "11111111-1111-1111-1111-111111111111")
+            w_key = next(iter(redis_store))
+            w_sid = w_key.replace("vod_persistent_connection:", "", 1)
+            mid_stop_key_holder.append(f"vod_proxy:client:{w_sid}:stop")
+            chunks = list(resp_mid.streaming_content)
+            resp_mid.close()
+
+        self.assertEqual(chunks, [b"12345"])
+        worker_resp_mid.close.assert_called_once()
         mock_pool.release_profile_slot.assert_called_once_with(39, mock_redis)
         self.assertEqual(redis_store, {})
 

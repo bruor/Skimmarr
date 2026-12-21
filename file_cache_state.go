@@ -850,6 +850,9 @@ func (s *FileCacheState) UsesScratchManager() bool {
 // Any unreadable or missing span larger than 16MB is treated as an error, never synthesized as zeroes.
 const MaxDeadZoneSkip = gaptracker.MaxDeadZoneSkip
 
+// MaxQuarantineGapSpan is the maximum byte span workers may quarantine and skip ahead past (64MB).
+const MaxQuarantineGapSpan = gaptracker.MaxQuarantineGapSpan
+
 // CheckStalledGap checks if offset falls within any recorded dead (zero-fillable) zone [gapStart, gapEnd).
 // Returns the gapEnd offset if true, or 0 if not dead/zero-fillable or if the gap exceeds MaxDeadZoneSkip.
 func (s *FileCacheState) CheckStalledGap(offset int64) int64 {
