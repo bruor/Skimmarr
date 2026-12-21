@@ -652,19 +652,9 @@ func stopTestCoordinator(t *testing.T, state *FileCacheState) {
 		return
 	}
 	CancelCoordinator(state)
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		state.Lock.Lock()
-		writerActive := state.WriterActive
-		state.Lock.Unlock()
-		state.WorkersLock.Lock()
-		activeWorkers := len(state.ActiveWorkers)
-		state.WorkersLock.Unlock()
-		if !writerActive && activeWorkers == 0 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	state.coordMu.Lock()
+	state.coordMu.Unlock()
+	WaitForPendingCommits()
 }
 
 func TestTailPrefetchGatingUnifiedWorkerAndHTTP200Handling(t *testing.T) {
