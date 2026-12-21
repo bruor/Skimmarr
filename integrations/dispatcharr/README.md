@@ -54,6 +54,8 @@ sequenceDiagram
 4. Toggle **Skimmarr** to **Enabled**.
 
 > [!NOTE]
+> Installs, enables, updates, disables, and removals propagate across Dispatcharr workers automatically without restarting Dispatcharr (within Dispatcharr's 10s revision poll, or immediately on the first request after disable/removal). Dispatcharr's UI shows a generic "A restart of Dispatcharr may be required" message for all plugins; Skimmarr does not require a restart.
+>
 > If upgrading from an older pre-rename plugin installation, record your settings, disable and delete the previous plugin entry in the Dispatcharr Web UI before enabling **Skimmarr**, and ensure your Skimmarr container points `DISPATCHARR_URL` at Dispatcharr so Skimmarr polls `/plugins/skimmarr/provider-capacity`.
 
 ---

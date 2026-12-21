@@ -6,6 +6,7 @@ import re
 import socket
 import time
 import random
+import weakref
 import urllib.request
 import urllib.error
 from urllib.parse import quote
@@ -41,8 +42,19 @@ _http_session = _create_http_session()
 def _get_http_session():
     return _http_session
 
-# Module-level pointer to the active plugin instance
-ACTIVE_PLUGIN = None
+# Weak reference to the active plugin instance so PluginManager._registry holds
+# the sole strong reference and sibling-worker unloads trigger weakref.finalize.
+_ACTIVE_PLUGIN_REF = None
+
+
+def _get_active_plugin():
+    return _ACTIVE_PLUGIN_REF() if _ACTIVE_PLUGIN_REF is not None else None
+
+
+def __getattr__(name: str):
+    if name == "ACTIVE_PLUGIN":
+        return _get_active_plugin()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # Default settings fallback
 DEFAULT_SETTINGS = {
@@ -76,6 +88,16 @@ _VOD_PROXY_STREAM_PATTERN_NAMES = frozenset(
         "vod_stream_with_session_and_profile",
     }
 )
+_INJECTED_ROUTE_NAMES = frozenset(
+    {
+        "skimmarr_provider_capacity",
+        "skimmarr_vod_metadata",
+    }
+)
+_INJECTED_ROUTE_PATTERNS = (
+    "plugins/skimmarr/provider-capacity",
+    "plugins/skimmarr/vod-metadata",
+)
 _STATELESS_PASSTHROUGH_HEADERS = (
     "Content-Type",
     "Content-Range",
@@ -87,9 +109,10 @@ _STATELESS_PASSTHROUGH_HEADERS = (
 
 
 def _active_log_level() -> str:
-    if ACTIVE_PLUGIN is not None:
+    active = _get_active_plugin()
+    if active is not None:
         try:
-            raw = ACTIVE_PLUGIN.get_setting("log_level", "standard")
+            raw = active.get_setting("log_level", "standard")
             lvl = str(raw or "standard").strip().lower()
             if lvl in LOG_LEVEL_TIERS:
                 return lvl
@@ -330,6 +353,153 @@ def _scan_redis_keys(redis_client, pattern: str) -> list:
     if hasattr(redis_client, "keys"):
         return list(redis_client.keys(pattern) or [])
     return []
+
+
+def _is_timeshift_pool_busy(redis_client, sess_id: str) -> bool:
+    """Return True when a timeshift pool entry has an active stream hold (v0.35+) or legacy busy='1'."""
+    if not redis_client or not sess_id:
+        return False
+    pool_key = f"timeshift:pool:{sess_id}"
+    try:
+        if hasattr(redis_client, "hkeys"):
+            raw_fields = redis_client.hkeys(pool_key)
+            if raw_fields is not None and not type(raw_fields).__name__.startswith("MagicMock"):
+                fields = [_decode_redis_str(f) for f in raw_fields]
+                if any(f.startswith("hold:") for f in fields):
+                    return True
+                if fields and "busy" not in fields:
+                    return False
+        if hasattr(redis_client, "hget"):
+            return _decode_redis_str(redis_client.hget(pool_key, "busy")) == "1"
+    except Exception:
+        return False
+    return False
+
+
+def _resolve_upstream_defaults(core_utils_mod) -> tuple:
+    """Resolve Dispatcharr v0.35+ default Accept and User-Agent headers with safe fallbacks."""
+    accept_val = "*/*"
+    default_ua = "Dispatcharr"
+    if core_utils_mod is not None:
+        raw_accept = getattr(core_utils_mod, "ACCEPT_MEDIA", None)
+        if isinstance(raw_accept, str) and raw_accept.strip():
+            accept_val = raw_accept.strip()
+        ua_fn = getattr(core_utils_mod, "dispatcharr_user_agent", None)
+        if callable(ua_fn):
+            try:
+                raw_ua = ua_fn()
+                if isinstance(raw_ua, str) and raw_ua.strip():
+                    default_ua = raw_ua.strip()
+            except Exception:
+                pass
+    return accept_val, default_ua
+
+
+def _unhook_instance(cleanup_state: dict, ctx_logger=None, reason: str = "manual") -> None:
+    """
+    Idempotently remove only this plugin instance's monkey-patches and routes.
+
+    Accepts only `cleanup_state` (no strong reference to `Plugin`) so it can be
+    used identically by `Plugin.stop()` and `weakref.finalize()` on sibling workers.
+    Never queries the database.
+    """
+    global _ACTIVE_PLUGIN_REF
+    if not cleanup_state or cleanup_state.get("stopped"):
+        return
+    cleanup_state["stopped"] = True
+
+    url_caches_dirty = False
+    my_wrapper = cleanup_state.get("patched_stream_vod")
+    vod_views = Plugin._import_module("apps.proxy.vod_proxy.views")
+    if vod_views is not None and my_wrapper is not None and hasattr(vod_views, "_skimmarr_orig_stream_vod"):
+        orig_stream_vod = vod_views._skimmarr_orig_stream_vod
+        if getattr(vod_views, "stream_vod", None) is my_wrapper:
+            vod_views.stream_vod = orig_stream_vod
+            delattr(vod_views, "_skimmarr_orig_stream_vod")
+            _skimmarr_log(
+                "minimal",
+                logging.INFO,
+                "Restored original stream_vod function.",
+                context_logger=ctx_logger,
+                configured_level="minimal",
+            )
+        vod_urls_mod = Plugin._import_module("apps.proxy.vod_proxy.urls")
+        if vod_urls_mod is not None:
+            if getattr(vod_urls_mod, "stream_vod", None) is my_wrapper:
+                vod_urls_mod.stream_vod = orig_stream_vod
+                url_caches_dirty = True
+            for pattern in getattr(vod_urls_mod, "urlpatterns", []) or []:
+                if (
+                    getattr(pattern, "name", None) in _VOD_PROXY_STREAM_PATTERN_NAMES
+                    and getattr(pattern, "callback", None) is my_wrapper
+                ):
+                    pattern.callback = orig_stream_vod
+                    if hasattr(pattern, "__dict__"):
+                        pattern.__dict__.pop("lookup_str", None)
+                    url_caches_dirty = True
+
+    my_views = cleanup_state.get("injected_views") or set()
+    if my_views:
+        try:
+            urls_mod = Plugin._import_module("dispatcharr.urls")
+            if urls_mod is not None and hasattr(urls_mod, "urlpatterns"):
+                before_len = len(urls_mod.urlpatterns)
+                remaining = [
+                    p for p in urls_mod.urlpatterns
+                    if getattr(p, "callback", None) not in my_views
+                ]
+                if len(remaining) != before_len:
+                    urls_mod.urlpatterns[:] = remaining
+                    url_caches_dirty = True
+                    _skimmarr_log(
+                        "minimal",
+                        logging.INFO,
+                        "Removed Skimmarr plugin routes from dispatcharr.urls.",
+                        context_logger=ctx_logger,
+                        configured_level="minimal",
+                    )
+        except Exception:
+            pass
+
+    if url_caches_dirty:
+        _clear_url_caches()
+
+    cleanup_state["patched_stream_vod"] = None
+    cleanup_state["injected_views"] = set()
+
+    my_ref = cleanup_state.get("plugin_ref")
+    if _ACTIVE_PLUGIN_REF is not None and (
+        _ACTIVE_PLUGIN_REF() is None or _ACTIVE_PLUGIN_REF is my_ref
+    ):
+        _ACTIVE_PLUGIN_REF = None
+
+    http_session = cleanup_state.get("http_session")
+    if _get_active_plugin() is None and http_session is not None and hasattr(http_session, "close"):
+        try:
+            http_session.close()
+        except Exception:
+            pass
+
+    _skimmarr_log(
+        "minimal",
+        logging.INFO,
+        f"Plugin stopped (reason={reason or 'manual'}).",
+        context_logger=ctx_logger,
+        configured_level="minimal",
+    )
+
+
+def _make_guarded_route_view(base_view, plugin_ref, cleanup_state):
+    """Wrap an injected route view without holding a strong reference to `Plugin`."""
+    @wraps(base_view)
+    def guarded_view(request, *args, **kwargs):
+        plugin = plugin_ref()
+        if plugin is None or cleanup_state.get("stopped") or not plugin.is_dispatcharr_enabled():
+            _unhook_instance(cleanup_state, reason="auto_unhook")
+            return HttpResponse("Not Found", status=404)
+        return base_view(request, *args, **kwargs)
+
+    return guarded_view
 
 
 def _is_vod_connection_active(redis_client, key) -> bool:
@@ -592,13 +762,12 @@ def get_provider_capacity(content_type: str = None, content_id: str = None) -> d
                             seen_timeshift_channels.add(chan_prefix)
 
                 upstream_timeshift_channels = set()
-                if hasattr(redis_client, "hget"):
+                if hasattr(redis_client, "hkeys") or hasattr(redis_client, "hget"):
                     for chan in seen_timeshift_channels:
                         try:
                             stats_chan = chan[len("timeshift:channel:"):]
                             sess_id = stats_chan.split("_", 1)[1] if "_" in stats_chan else stats_chan
-                            busy_val = _decode_redis_str(redis_client.hget(f"timeshift:pool:{sess_id}", "busy"))
-                            if busy_val == "1":
+                            if _is_timeshift_pool_busy(redis_client, sess_id):
                                 upstream_timeshift_channels.add(chan)
                         except Exception:
                             pass
@@ -819,6 +988,9 @@ def get_provider_capacity(content_type: str = None, content_id: str = None) -> d
 
 def provider_capacity_view(request):
     """Django view returning real-time provider capacity metrics."""
+    active = _get_active_plugin()
+    if active is not None and not active.is_dispatcharr_enabled():
+        return HttpResponse("Not Found", status=404)
     content_type = None
     content_id = None
     if hasattr(request, "GET"):
@@ -1183,6 +1355,9 @@ def get_vod_metadata(items: list) -> dict:
 
 def vod_metadata_view(request):
     """Django view resolving batch VOD titles by movie/episode UUID."""
+    active = _get_active_plugin()
+    if active is not None and not active.is_dispatcharr_enabled():
+        return HttpResponse("Not Found", status=404)
     raw_items = ""
     if hasattr(request, "GET") and hasattr(request.GET, "get"):
         raw_items = request.GET.get("items", "") or ""
@@ -1621,9 +1796,10 @@ def _handle_stateless_vod_request(
         except Exception:
             m3u_ua = None
 
+    accept_header, default_ua = _resolve_upstream_defaults(core_utils)
     upstream_headers = {
-        "Accept": "*/*",
-        "User-Agent": m3u_ua or (str(client_ua).strip() if client_ua else "") or "Dispatcharr",
+        "Accept": accept_header,
+        "User-Agent": m3u_ua or (str(client_ua).strip() if client_ua else "") or default_ua,
     }
     if range_header:
         upstream_headers["Range"] = str(range_header)
@@ -1886,7 +2062,7 @@ def _handle_stateless_vod_request(
 
 class Plugin:
     name = "Skimmarr"
-    version = "1.4.1"
+    version = "1.4.2"
     description = "Intercepts Xtream Codes (XC) VOD playback requests and proxies players through Skimmarr using canonical Dispatcharr playback URLs."
     author = "bruor"
     help_url = "https://github.com/bruor/Skimmarr"
@@ -1971,10 +2147,22 @@ class Plugin:
     ]
 
     def __init__(self):
-        global ACTIVE_PLUGIN
-        ACTIVE_PLUGIN = self
+        global _ACTIVE_PLUGIN_REF
+        plugin_ref = weakref.ref(self)
+        _ACTIVE_PLUGIN_REF = plugin_ref
         self._cached_settings = {}
+        self._cleanup_state = {
+            "stopped": False,
+            "patched_stream_vod": None,
+            "injected_views": set(),
+            "plugin_ref": plugin_ref,
+            "http_session": _http_session,
+        }
         self._inject_hooks()
+        self._finalizer = weakref.finalize(
+            self, _unhook_instance, self._cleanup_state, None, "gc_unload"
+        )
+        self._finalizer.atexit = False
         logger.info("[Skimmarr] Plugin initialized and registered as active instance.")
 
     @staticmethod
@@ -2031,9 +2219,16 @@ class Plugin:
 
     def _inject_hooks(self):
         """
-        Dynamically wraps `stream_vod` for XC VOD interception.
+        Dynamically wraps `stream_vod` for XC VOD interception and installs
+        Skimmarr's HTTP endpoints in `dispatcharr.urls`.
         """
+        plugin_ref = weakref.ref(self)
+        cleanup_state = self._cleanup_state
+        cleanup_state["stopped"] = False
+        cleanup_state["plugin_ref"] = plugin_ref
+
         vod_views = self._get_vod_views_module()
+        url_caches_dirty = False
         if vod_views is not None:
             # Store the original unwrapped stream_vod function once
             if not hasattr(vod_views, "_skimmarr_orig_stream_vod"):
@@ -2043,8 +2238,19 @@ class Plugin:
 
             @wraps(orig_stream_vod)
             def patched_stream_vod(request, content_type, content_id, *args, **kwargs):
-                # Check if active plugin instance is enabled
-                if not ACTIVE_PLUGIN or not ACTIVE_PLUGIN.is_enabled():
+                plugin = plugin_ref()
+                if plugin is None or cleanup_state.get("stopped") or not plugin.is_dispatcharr_enabled():
+                    _unhook_instance(cleanup_state, reason="auto_unhook")
+                    _skimmarr_log(
+                        "verbose",
+                        logging.INFO,
+                        f"Passthrough to Dispatcharr default stream_vod for {content_type}/{content_id} (reason=plugin disabled or removed)",
+                        configured_level="minimal",
+                    )
+                    return orig_stream_vod(request, content_type, content_id, *args, **kwargs)
+
+                # Check if in-plugin interceptor toggle is enabled
+                if not plugin.is_enabled():
                     _skimmarr_log(
                         "verbose",
                         logging.INFO,
@@ -2150,7 +2356,7 @@ class Plugin:
                             f"Skipped episode prehydration for episode/{content_id} (method=HEAD probe)",
                         )
                     else:
-                        raw_prehydrate = ACTIVE_PLUGIN.get_setting("prehydrate_count", 1)
+                        raw_prehydrate = plugin.get_setting("prehydrate_count", 1)
                         if raw_prehydrate is None or str(raw_prehydrate).strip() == "":
                             prehydrate_cnt = 1
                         else:
@@ -2165,7 +2371,7 @@ class Plugin:
                                 f"Skipped episode prehydration for episode/{content_id} (prehydrate_count={prehydrate_cnt})",
                             )
                         else:
-                            next_urls = ACTIVE_PLUGIN.get_next_episode_urls(str(content_id), count=prehydrate_cnt)
+                            next_urls = plugin.get_next_episode_urls(str(content_id), count=prehydrate_cnt)
                             if next_urls:
                                 next_ids = ", ".join(u.rsplit("/", 1)[-1] for u in next_urls)
                                 _skimmarr_log(
@@ -2212,7 +2418,7 @@ class Plugin:
                         else 0
                     )
                     if stream_limit > 0:
-                        proxy_utils = ACTIVE_PLUGIN._get_proxy_utils_module()
+                        proxy_utils = plugin._get_proxy_utils_module()
                         check_limits_func = (
                             getattr(proxy_utils, "check_user_stream_limits", None)
                             if proxy_utils
@@ -2274,7 +2480,7 @@ class Plugin:
                     if client_ip:
                         forward_headers["X-Forwarded-For"] = client_ip
 
-                    upstream_url = ACTIVE_PLUGIN.build_skimmarr_stream_url(
+                    upstream_url = plugin.build_skimmarr_stream_url(
                         content_type, str(content_id), username=username, next_urls=next_urls
                     )
                     range_desc = forward_headers.get("Range", "full")
@@ -2487,10 +2693,10 @@ class Plugin:
                     return orig_stream_vod(request, content_type, content_id, *args, **kwargs)
 
             patched_stream_vod._is_skimmarr_patched = True
+            cleanup_state["patched_stream_vod"] = patched_stream_vod
             vod_views.stream_vod = patched_stream_vod
             logger.info("[Skimmarr] stream_vod successfully wrapped for XC VOD interception.")
 
-            url_caches_dirty = False
             vod_urls_mod = self._get_vod_urls_module()
             if vod_urls_mod is not None:
                 bound_fn = getattr(vod_urls_mod, "stream_vod", None)
@@ -2504,36 +2710,39 @@ class Plugin:
                         and (cb is orig_stream_vod or getattr(cb, "_is_skimmarr_patched", False) is True)
                     ):
                         pattern.callback = patched_stream_vod
+                        if hasattr(pattern, "__dict__"):
+                            pattern.__dict__.pop("lookup_str", None)
                         url_caches_dirty = True
                 if url_caches_dirty:
                     logger.info("[Skimmarr] vod_proxy.urls stream_vod callbacks updated for stateless upstream path.")
-        else:
-            url_caches_dirty = False
 
-        # Dynamically inject/replace /plugins/skimmarr/* routes in dispatcharr.urls
-        # so hot reloads across sibling workers (without stop()) refresh view callbacks.
+        # Atomically replace /plugins/skimmarr/* routes in dispatcharr.urls
+        # so hot reloads across sibling workers (without stop()) refresh view callbacks
+        # without a transient gap where routes disappear.
         try:
             urls_mod = self._import_module("dispatcharr.urls")
             if urls_mod is not None and hasattr(urls_mod, "urlpatterns"):
+                cap_view = _make_guarded_route_view(provider_capacity_view, plugin_ref, cleanup_state)
+                meta_view = _make_guarded_route_view(vod_metadata_view, plugin_ref, cleanup_state)
+                cleanup_state["injected_views"] = {cap_view, meta_view}
                 injected_routes = [
-                    ("skimmarr_provider_capacity", "plugins/skimmarr/provider-capacity", provider_capacity_view),
-                    ("skimmarr_vod_metadata", "plugins/skimmarr/vod-metadata", vod_metadata_view),
+                    ("skimmarr_vod_metadata", "plugins/skimmarr/vod-metadata", meta_view),
+                    ("skimmarr_provider_capacity", "plugins/skimmarr/provider-capacity", cap_view),
                 ]
-                route_names = {r[0] for r in injected_routes}
-                route_patterns = tuple(r[1] for r in injected_routes)
-                urls_mod.urlpatterns[:] = [
+                remaining = [
                     p for p in urls_mod.urlpatterns
-                    if getattr(p, "name", None) not in route_names
+                    if getattr(p, "name", None) not in _INJECTED_ROUTE_NAMES
                     and not (
                         hasattr(p, "pattern")
-                        and any(pat in str(p.pattern) for pat in route_patterns)
+                        and any(pat in str(p.pattern) for pat in _INJECTED_ROUTE_PATTERNS)
                     )
                 ]
-                for route_name, route_pattern, route_view in injected_routes:
-                    urls_mod.urlpatterns.insert(
-                        0,
-                        path(route_pattern, route_view, name=route_name),
-                    )
+                new_patterns = [
+                    path(route_pattern, route_view, name=route_name)
+                    for route_name, route_pattern, route_view in injected_routes
+                ]
+                urls_mod.urlpatterns[:] = new_patterns + remaining
+                for _, route_pattern, _ in injected_routes:
                     logger.info(f"[Skimmarr] Successfully installed /{route_pattern} in dispatcharr.urls.")
                 url_caches_dirty = True
         except Exception as e:
@@ -2547,76 +2756,12 @@ class Plugin:
         Called by Dispatcharr's PluginManager when the plugin is disabled, reloaded, or deleted.
         Restores original functions and clears the active plugin reference.
         """
-        global ACTIVE_PLUGIN
+        finalizer = getattr(self, "_finalizer", None)
+        if finalizer is not None:
+            finalizer.detach()
         ctx_logger = context.get("logger") if isinstance(context, dict) else None
-        url_caches_dirty = False
-        vod_views = self._get_vod_views_module()
-        if vod_views is not None and hasattr(vod_views, "_skimmarr_orig_stream_vod"):
-            orig_stream_vod = vod_views._skimmarr_orig_stream_vod
-            if getattr(vod_views.stream_vod, "_is_skimmarr_patched", False) is True:
-                vod_views.stream_vod = orig_stream_vod
-                delattr(vod_views, "_skimmarr_orig_stream_vod")
-                _skimmarr_log(
-                    "minimal",
-                    logging.INFO,
-                    "Restored original stream_vod function.",
-                    context_logger=ctx_logger,
-                    configured_level="minimal",
-                )
-            vod_urls_mod = self._get_vod_urls_module()
-            if vod_urls_mod is not None:
-                if getattr(getattr(vod_urls_mod, "stream_vod", None), "_is_skimmarr_patched", False) is True:
-                    vod_urls_mod.stream_vod = orig_stream_vod
-                    url_caches_dirty = True
-                for pattern in getattr(vod_urls_mod, "urlpatterns", []) or []:
-                    if (
-                        getattr(pattern, "name", None) in _VOD_PROXY_STREAM_PATTERN_NAMES
-                        and getattr(getattr(pattern, "callback", None), "_is_skimmarr_patched", False) is True
-                    ):
-                        pattern.callback = orig_stream_vod
-                        url_caches_dirty = True
-
-        # Clean up injected plugin routes in place so cached URLResolver lists see the removal
-        try:
-            urls_mod = self._import_module("dispatcharr.urls")
-            if urls_mod is not None and hasattr(urls_mod, "urlpatterns"):
-                before_len = len(urls_mod.urlpatterns)
-                urls_mod.urlpatterns[:] = [
-                    p for p in urls_mod.urlpatterns
-                    if getattr(p, "name", None) not in ("skimmarr_provider_capacity", "skimmarr_vod_metadata")
-                    and not (
-                        hasattr(p, "pattern")
-                        and (
-                            "plugins/skimmarr/provider-capacity" in str(p.pattern)
-                            or "plugins/skimmarr/vod-metadata" in str(p.pattern)
-                        )
-                    )
-                ]
-                if len(urls_mod.urlpatterns) != before_len:
-                    url_caches_dirty = True
-                _skimmarr_log(
-                    "minimal",
-                    logging.INFO,
-                    "Removed Skimmarr plugin routes from dispatcharr.urls.",
-                    context_logger=ctx_logger,
-                    configured_level="minimal",
-                )
-        except Exception:
-            pass
-
-        if url_caches_dirty:
-            _clear_url_caches()
-
         reason = context.get("reason") if isinstance(context, dict) else None
-        _skimmarr_log(
-            "minimal",
-            logging.INFO,
-            f"Plugin stopped (reason={reason or 'manual'}).",
-            context_logger=ctx_logger,
-            configured_level="minimal",
-        )
-        if ACTIVE_PLUGIN is self:
-            ACTIVE_PLUGIN = None
+        _unhook_instance(self._cleanup_state, ctx_logger=ctx_logger, reason=reason or "manual")
 
     def get_setting(self, key: str, default=None):
         """
@@ -2643,16 +2788,25 @@ class Plugin:
 
         return DEFAULT_SETTINGS.get(key, default)
 
+    def is_dispatcharr_enabled(self) -> bool:
+        """
+        Returns True if the plugin row exists and is enabled in Dispatcharr's PluginConfig.
+        Fails closed when PluginConfig is queryable and deleted/disabled; returns True
+        when PluginConfig cannot be imported (e.g. standalone unit tests).
+        """
+        config, db_checked = self._get_plugin_config_with_status()
+        if db_checked:
+            return bool(config is not None and config.enabled)
+        if config is not None:
+            return bool(config.enabled)
+        return True
+
     def is_enabled(self) -> bool:
         """
         Returns True if the plugin is active both in Dispatcharr's DB model and in plugin settings.
         Fails closed when PluginConfig is queryable and the row has been deleted or disabled.
         """
-        config, db_checked = self._get_plugin_config_with_status()
-        if db_checked:
-            if config is None or not config.enabled:
-                return False
-        elif config is not None and not config.enabled:
+        if not self.is_dispatcharr_enabled():
             return False
 
         val = self.get_setting("enabled", True)
@@ -2788,6 +2942,17 @@ class Plugin:
                     and all(getattr(getattr(p, "callback", None), "_is_skimmarr_patched", False) for p in patterns)
                 )
 
+            routes_installed = False
+            urls_mod = self._import_module("dispatcharr.urls")
+            my_views = self._cleanup_state.get("injected_views") or set()
+            if urls_mod is not None and hasattr(urls_mod, "urlpatterns") and my_views:
+                installed_callbacks = {
+                    getattr(p, "callback", None)
+                    for p in urls_mod.urlpatterns
+                    if getattr(p, "name", None) in _INJECTED_ROUTE_NAMES
+                }
+                routes_installed = my_views.issubset(installed_callbacks)
+
             sample_url = self.build_skimmarr_stream_url(
                 "movie", "00000000-0000-0000-0000-000000000000"
             )
@@ -2796,22 +2961,26 @@ class Plugin:
             _skimmarr_log(
                 "standard",
                 logging.INFO,
-                f"Action 'status_check': enabled={enabled}, vod_hooked={is_vod_hooked}, "
-                f"vod_proxy_urls_hooked={vod_proxy_urls_hooked}, mode=proxy, log_level={log_level}",
+                f"Action 'status_check': version={self.version}, enabled={enabled}, vod_hooked={is_vod_hooked}, "
+                f"vod_proxy_urls_hooked={vod_proxy_urls_hooked}, routes_installed={routes_installed}, "
+                f"mode=proxy, log_level={log_level}",
                 context_logger=ctx_logger,
             )
             return {
                 "status": "ok",
+                "version": self.version,
                 "is_hooked": is_vod_hooked,
                 "hook_installed": is_vod_hooked,
                 "vod_proxy_urls_hooked": vod_proxy_urls_hooked,
+                "routes_installed": routes_installed,
                 "mode": "proxy",
                 "log_level": log_level,
                 "is_enabled": enabled,
                 "sample_url": sample_url,
                 "message": (
-                    f"Skimmarr is {'active and hooked' if (enabled and is_vod_hooked) else 'DISABLED or unhooked'} "
+                    f"Skimmarr v{self.version} is {'active and hooked' if (enabled and is_vod_hooked) else 'DISABLED or unhooked'} "
                     f"in proxy mode (stateless_vod_proxy={'on' if vod_proxy_urls_hooked else 'off'}, "
+                    f"routes={'on' if routes_installed else 'off'}, "
                     f"log_level={log_level}). Sample stream URL: {sample_url}"
                 ),
             }
