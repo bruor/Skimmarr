@@ -1507,39 +1507,9 @@ func handleAddWorker(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fileState.Lock.Lock()
-	writerActive := fileState.WriterActive
-	isCommitting := fileState.IsCommitting
-	isYielding := fileState.IsYielding
-	isProbe := fileState.IsProbe
-	hasStarving := hasUncoveredStarvingLocked(fileState)
-	isComplete := fileState.RangeSet != nil && fileState.RangeSet.IsComplete(fileState.TotalSize)
-	fileState.Lock.Unlock()
-
-	if !writerActive || isCommitting || isYielding || isProbe || isComplete {
-		http.Error(w, "Hydration is not in an active downloadable state", http.StatusConflict)
-		return
-	}
-	if hasStarving {
-		http.Error(w, "Cannot manually add worker while a player skip event is active", http.StatusConflict)
-		return
-	}
-
-	fileState.WorkersLock.Lock()
-	activeWorkers := len(fileState.ActiveWorkers)
-	fileState.WorkersLock.Unlock()
-	if activeWorkers >= maxWorkers {
-		http.Error(w, fmt.Sprintf("Maximum upstream workers already active (%d/%d)", activeWorkers, maxWorkers), http.StatusConflict)
-		return
-	}
-	if !CanAcquireUpstreamSlot(SlotPriorityBoost, fileState.URL) {
-		http.Error(w, "No spare upstream provider slot available for an additional worker", http.StatusConflict)
-		return
-	}
-
-	mid, _, _, ok := findLargestGapMidpoint(fileState)
-	if !ok {
-		http.Error(w, "No remaining gap large enough for an additional worker", http.StatusConflict)
+	canAdd, reason, mid := evaluateAddWorkerEligibility(fileState)
+	if !canAdd {
+		http.Error(w, reason, http.StatusConflict)
 		return
 	}
 

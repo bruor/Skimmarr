@@ -234,6 +234,30 @@ func runDownloadWorker(
 
 	buf := make([]byte, 128*1024)
 
+	waitForScratchBudget := func(resumeState int32) bool {
+		if cm == nil {
+			return true
+		}
+		isHeal := atomic.LoadInt32(&w.isHealingGap) == 1
+		if cm.HasScratchBudgetForOffset(currentOffset, isHeal) {
+			return true
+		}
+		atomic.StoreInt32(&w.state, workerStateBudgetWait)
+		berr := cm.WaitScratchBudgetForOffset(ctx, currentOffset, isHeal)
+		if berr != nil {
+			closeConnection()
+			if errors.Is(berr, errScratchDeadZoneSaturated) {
+				go abandonAndPassBaton(GlobalPrehydrationManager, state, "Scratch budget saturated by unhealable dead-zone chunks")
+			}
+			return false
+		}
+		nowNano := time.Now().UnixNano()
+		atomic.StoreInt64(&w.lastByteTimeNano, nowNano)
+		atomic.StoreInt64(&w.lastPayloadByteNano, nowNano)
+		atomic.StoreInt32(&w.state, resumeState)
+		return true
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -261,6 +285,9 @@ func runDownloadWorker(
 		}
 
 		if activeRespBody == nil {
+			if !waitForScratchBudget(workerStateConnecting) {
+				return
+			}
 			otherWorkersActive := false
 			state.WorkersLock.Lock()
 			for _, other := range state.ActiveWorkers {
@@ -464,11 +491,8 @@ func runDownloadWorker(
 		}
 
 		// Wait if scratch disk budget is exceeded or disk free space is low (TCP socket backpressure)
-		if cm != nil {
-			if berr := cm.WaitScratchBudget(ctx); berr != nil {
-				closeConnection()
-				return
-			}
+		if !waitForScratchBudget(workerStateDownloading) {
+			return
 		}
 
 		// Read streaming chunk from upstream HTTP body
@@ -818,6 +842,66 @@ func (s *FileCacheState) findNextUnclaimedGap(workerID int, fromOffset int64) (s
 						return gs, ge, false, true
 					}
 				}
+			}
+		}
+	}
+
+	// Level 2.5: Under high scratch pressure (>= 75%), finish nearly-complete non-gapped partial
+	// chunks so they upload and free a full chunk before opening fresh chunks.
+	if cm := s.GetChunkManager(); cm != nil && !cm.IsRingBufferMode() && cm.isMultipart && cm.chunkSize > 0 {
+		maxInFlight := cm.GetMaxInFlightBytes()
+		if maxInFlight > 0 && cm.GetInFlightBytes() >= (maxInFlight*3)/4 {
+			cm.mu.RLock()
+			uploaded := make([]bool, cm.totalParts)
+			for i := 0; i < cm.totalParts; i++ {
+				uploaded[i] = cm.uploaded[i]
+			}
+			cm.mu.RUnlock()
+			sequential := cm.target != nil && cm.target.IsSequential()
+			var bestS, bestE, bestMissing int64
+			bestFound := false
+			for i := 0; i < cm.totalParts; i++ {
+				if uploaded[i] {
+					continue
+				}
+				cStart, cEnd := cm.chunkBounds(i)
+				if cEnd <= floor {
+					if sequential {
+						break
+					}
+					continue
+				}
+				if cStart < floor {
+					cStart = floor
+				}
+				cLen := cEnd - cStart
+				if cLen <= 0 {
+					if sequential {
+						break
+					}
+					continue
+				}
+				existing := s.RangeSet.CoveredBytesIn(cStart, cEnd)
+				if existing > 0 && existing < cLen {
+					if hasGap, _ := gt.InspectRange(cStart, cEnd, deadZoneBudgetExhaustAttempts); !hasGap {
+						if gs, ge, ok := s.RangeSet.FindNextGap(cStart, cEnd); ok {
+							if claimed, freeS, freeE := isClaimed(gs, ge); !claimed && freeE > freeS {
+								missing := cLen - existing
+								if !bestFound || missing < bestMissing {
+									bestFound = true
+									bestMissing = missing
+									bestS, bestE = freeS, freeE
+								}
+							}
+						}
+					}
+				}
+				if sequential {
+					break
+				}
+			}
+			if bestFound {
+				return bestS, bestE, false, true
 			}
 		}
 	}

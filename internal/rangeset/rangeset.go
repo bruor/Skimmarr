@@ -324,3 +324,37 @@ func (rs *RangeSet) Clear() {
 	defer rs.mu.Unlock()
 	rs.ranges = make([]ByteRange, 0)
 }
+
+// CoveredBytesIn returns the total number of covered bytes intersecting [start, end).
+func (rs *RangeSet) CoveredBytesIn(start, end int64) int64 {
+	if rs == nil || start >= end {
+		return 0
+	}
+	if start < 0 {
+		start = 0
+	}
+	rs.mu.RLock()
+	defer rs.mu.RUnlock()
+
+	var total int64
+	for _, r := range rs.ranges {
+		if r.End <= start {
+			continue
+		}
+		if r.Start >= end {
+			break
+		}
+		ovStart := r.Start
+		if start > ovStart {
+			ovStart = start
+		}
+		ovEnd := r.End
+		if end < ovEnd {
+			ovEnd = end
+		}
+		if ovEnd > ovStart {
+			total += ovEnd - ovStart
+		}
+	}
+	return total
+}

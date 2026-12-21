@@ -226,3 +226,46 @@ func TestRangeSetAddAndCount(t *testing.T) {
 		t.Fatalf("Expected 0 new bytes for inverted range")
 	}
 }
+
+func TestRangeSetCoveredBytesIn(t *testing.T) {
+	t.Parallel()
+	var nilRS *RangeSet
+	if got := nilRS.CoveredBytesIn(0, 100); got != 0 {
+		t.Fatalf("nil RangeSet expected 0, got %d", got)
+	}
+
+	rs := NewRangeSet()
+	if got := rs.CoveredBytesIn(0, 100); got != 0 {
+		t.Fatalf("empty RangeSet expected 0, got %d", got)
+	}
+
+	rs.Add(10, 30)
+	rs.Add(50, 90)
+	rs.Add(120, 200)
+
+	cases := []struct {
+		name       string
+		start, end int64
+		want       int64
+	}{
+		{"invalid_inverted", 50, 20, 0},
+		{"invalid_empty", 50, 50, 0},
+		{"negative_start_clamped", -20, 20, 10},
+		{"before_all", 0, 10, 0},
+		{"exact_first", 10, 30, 20},
+		{"partial_overlap_left", 0, 15, 5},
+		{"partial_overlap_right", 25, 45, 5},
+		{"between_intervals", 30, 50, 0},
+		{"multi_interval", 20, 140, 70}, // [20,30)=10 + [50,90)=40 + [120,140)=20
+		{"full_inside", 60, 70, 10},
+		{"full_cover_all", 0, 250, 140}, // 20 + 40 + 80
+		{"after_all", 200, 300, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := rs.CoveredBytesIn(tc.start, tc.end); got != tc.want {
+				t.Fatalf("CoveredBytesIn(%d, %d) = %d, want %d", tc.start, tc.end, got, tc.want)
+			}
+		})
+	}
+}

@@ -558,6 +558,8 @@ type dashboardFile struct {
 	ActiveClients        int                  `json:"active_clients"`
 	ActiveWorkers        int                  `json:"active_workers"`
 	MaxWorkers           int                  `json:"max_workers"`
+	CanAddWorker         bool                 `json:"can_add_worker"`
+	AddWorkerBlockReason string               `json:"add_worker_block_reason,omitempty"`
 	StarvingQueue        []int64              `json:"starving_queue"`
 	StarvingList         map[string]int64     `json:"starving_clients"`
 	DownloadSpeed        int64                `json:"download_speed"`
@@ -1060,7 +1062,11 @@ func collectDashboardSnapshot() dashboardSnapshot {
 		seenActiveKeys[k] = true
 		fileHint := fileState.MetaHint
 		fileTitle, fileMediaType := resolveMetadataForDashboard(k, fileState.URL, &fileHint, &missingMetaURLs)
-		activeFiles = append(activeFiles, dashboardFile{
+		reportedWorkers := len(workerInfos)
+		if reportedWorkers == 0 {
+			reportedWorkers = activeCount
+		}
+		entry := dashboardFile{
 			Key:                  k,
 			URL:                  redactUpstreamURL(fileState.URL),
 			Title:                fileTitle,
@@ -1070,7 +1076,7 @@ func collectDashboardSnapshot() dashboardSnapshot {
 			DownloadedBytes:      downloaded,
 			ActiveWriter:         fileState.WriterActive,
 			ActiveClients:        len(fileState.Clients),
-			ActiveWorkers:        activeCount,
+			ActiveWorkers:        reportedWorkers,
 			MaxWorkers:           GlobalConfig.GetMaxUpstreamWorkers(),
 			StarvingQueue:        starveQueue,
 			StarvingList:         starvingCopy,
@@ -1100,8 +1106,12 @@ func collectDashboardSnapshot() dashboardSnapshot {
 			LiveHoldRemainingSec: liveHoldRemainingSec,
 			Workers:              workerInfos,
 			Gaps:                 gaps,
-		})
+		}
 		fileState.Lock.Unlock()
+		if !isCompleted {
+			entry.CanAddWorker, entry.AddWorkerBlockReason, _ = evaluateAddWorkerEligibility(fileState)
+		}
+		activeFiles = append(activeFiles, entry)
 	}
 
 	if demoter := getGlobalHybridDemoter(); demoter != nil {

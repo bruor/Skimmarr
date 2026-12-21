@@ -40,13 +40,15 @@ func releaseAccountedCacheBytes(state *FileCacheState) {
 	}
 }
 
+const asyncChunkCleanupTimeout = 3 * time.Minute
+
 func triggerAsyncTargetCleanup(cm *ScratchChunkManager, storage StorageBackend, key string, logPrefix string) {
 	if key == "" {
 		return
 	}
 	if cm != nil {
 		go func() {
-			delCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			delCtx, cancel := context.WithTimeout(context.Background(), asyncChunkCleanupTimeout)
 			defer cancel()
 			if err := cm.Cleanup(delCtx); err != nil && !errors.Is(err, ErrStorageCircuitOpen) {
 				log.Printf("%s Async target cleanup (%s) failed for %s: %v", logPrefix, cm.TargetName(), key, err)
@@ -63,7 +65,7 @@ func triggerAsyncChunkCleanup(storage StorageBackend, key string, logPrefix stri
 		return
 	}
 	go func() {
-		delCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		delCtx, cancel := context.WithTimeout(context.Background(), asyncChunkCleanupTimeout)
 		defer cancel()
 		if err := cleaner.DeleteChunks(delCtx, key); err != nil {
 			log.Printf("%s Async DeleteChunks failed for %s: %v", logPrefix, key, err)

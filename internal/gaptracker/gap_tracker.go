@@ -384,6 +384,29 @@ func (gt *GapTracker) NextGapIntersecting(start, end int64) (TrackedGap, bool) {
 	return TrackedGap{}, false
 }
 
+// InspectRange reports whether any tracked gap intersects [start, end) and whether
+// any intersecting gap is permanently dead or has reached exhaustAttempts retries.
+func (gt *GapTracker) InspectRange(start, end int64, exhaustAttempts int) (hasGap bool, hasExhausted bool) {
+	if gt == nil || start >= end || !gt.hasAny.Load() {
+		return false, false
+	}
+	gt.mu.Lock()
+	defer gt.mu.Unlock()
+	for _, g := range gt.gaps {
+		if g.End <= start {
+			continue
+		}
+		if g.Start >= end {
+			break
+		}
+		hasGap = true
+		if g.Status == GapDeadZeroFill || (exhaustAttempts > 0 && g.Attempts >= exhaustAttempts) {
+			return true, true
+		}
+	}
+	return hasGap, false
+}
+
 // IsCoolingDown checks whether offset lies within a tracked gap whose RetryAfter is in the future.
 func (gt *GapTracker) IsCoolingDown(offset int64, now time.Time) (skipEnd int64, cooling bool) {
 	if gt == nil || !gt.hasAny.Load() {

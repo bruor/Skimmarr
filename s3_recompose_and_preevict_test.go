@@ -1149,3 +1149,94 @@ func TestS3DeleteChunksLogsCountAndDetectsPartialErrors(t *testing.T) {
 		t.Fatalf("expected post-recompose chunk cleanup warning log, got:\n%s", logBuf.String())
 	}
 }
+
+func TestS3DeleteChunksBatches100AndRetriesTransientError(t *testing.T) {
+	const bucket = "chunk-batch-retry-bucket"
+	mockS3 := NewMockS3Server(bucket)
+	defer mockS3.Close()
+
+	const chunkSize = int64(4 * 1024)
+	backend, err := NewS3StorageBackend(S3Config{
+		Endpoint:     mockS3.URL(),
+		Bucket:       bucket,
+		Region:       "us-east-1",
+		AccessKey:    "test-access",
+		SecretKey:    "test-secret",
+		UsePathStyle: true,
+		DisableSSL:   true,
+		ChunkSize:    chunkSize,
+	})
+	if err != nil {
+		t.Fatalf("NewS3StorageBackend error: %v", err)
+	}
+
+	oldHealth := getGlobalStorageHealth()
+	setGlobalStorageHealth(nil)
+	defer setGlobalStorageHealth(oldHealth)
+
+	ctx := context.Background()
+	const totalChunks = 205
+	payload := bytes.Repeat([]byte("B"), int(chunkSize))
+	for i := 0; i < totalChunks; i++ {
+		if err := backend.UploadChunk(ctx, "batched.mkv", i, bytes.NewReader(payload), chunkSize); err != nil {
+			t.Fatalf("UploadChunk %d: %v", i, err)
+		}
+	}
+
+	var mu sync.Mutex
+	var batchSizes []int
+	failedOnce := false
+	mockS3.SetRawHook(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method != http.MethodPost || !r.URL.Query().Has("delete") {
+			return false
+		}
+		var req struct {
+			Objects []struct {
+				Key string `xml:"Key"`
+			} `xml:"Object"`
+		}
+		if err := xml.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad xml", http.StatusBadRequest)
+			return true
+		}
+		mu.Lock()
+		batchSizes = append(batchSizes, len(req.Objects))
+		shouldFail := !failedOnce
+		if shouldFail {
+			failedOnce = true
+		}
+		mu.Unlock()
+		if shouldFail {
+			http.Error(w, "transient internal error", http.StatusInternalServerError)
+			return true
+		}
+		mockS3.mu.Lock()
+		for _, obj := range req.Objects {
+			fullKey := bucket + "/" + obj.Key
+			delete(mockS3.objects, fullKey)
+			delete(mockS3.metadata, fullKey)
+			delete(mockS3.modTimes, fullKey)
+		}
+		mockS3.mu.Unlock()
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"></DeleteResult>`))
+		return true
+	})
+
+	if err := backend.DeleteChunks(ctx, "batched.mkv"); err != nil {
+		t.Fatalf("expected DeleteChunks to succeed after retrying transient 500 once, got: %v", err)
+	}
+
+	mu.Lock()
+	gotSizes := append([]int(nil), batchSizes...)
+	mu.Unlock()
+	if len(gotSizes) != 4 || gotSizes[0] != 100 || gotSizes[1] != 100 || gotSizes[2] != 100 || gotSizes[3] != 5 {
+		t.Fatalf("expected DeleteObjects batches [100 100 100 5] (first 100 retried once), got %v", gotSizes)
+	}
+	for i := 0; i < totalChunks; i++ {
+		if mockS3.HasObject(bucket, fmt.Sprintf("chunks/batched.mkv/chunk_%05d.bin", i)) {
+			t.Fatalf("expected chunk %d to be deleted", i)
+		}
+	}
+}

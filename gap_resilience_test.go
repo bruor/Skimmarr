@@ -1428,3 +1428,96 @@ func TestPrehydrateGapHealingBackoffCooldownAndLivePromotion(t *testing.T) {
 		t.Fatalf("Sanity check: canonical URL preserved")
 	}
 }
+
+func TestCoordinatorSkipsStaleStarvingOffsetBeforePreemption(t *testing.T) {
+	saveAndRestoreResilienceGlobals(t)
+	tmpDir := t.TempDir()
+
+	GlobalConfig = &Config{
+		StorageBackend:          "disk",
+		CacheDir:                filepath.Join(tmpDir, "cache"),
+		TmpDir:                  filepath.Join(tmpDir, "tmp"),
+		StateDir:                filepath.Join(tmpDir, "state"),
+		TmpFileMaxBytes:         16 * 1024 * 1024,
+		CacheMaxBytes:           64 * 1024 * 1024,
+		CacheMaxItemPct:         90,
+		MaxUpstreamWorkers:      1,
+		SchedulerMinTime:        0,
+		ClientHydrationWait:     100 * time.Millisecond,
+		StarvationStallTimeout:  10 * time.Second,
+		WritebackBufferSize:     64 * 1024,
+		CacheRevalidateInterval: 1 * time.Hour,
+	}
+	_ = os.MkdirAll(GlobalConfig.CacheDir, 0755)
+	_ = os.MkdirAll(GlobalConfig.TmpDir, 0755)
+	InitHTTPClient()
+	GlobalStorage = NewLocalStorageBackend(GlobalConfig.CacheDir, GlobalConfig.TmpDir)
+	InitRegistry()
+	GlobalPrehydrationManager = nil
+	GlobalLogBroker = nil
+
+	const totalSize = int64(2 * 1024 * 1024)
+	payload := make([]byte, totalSize)
+	w1Canceled := make(chan struct{})
+	var w1CanceledOnce sync.Once
+	w1Connected := make(chan struct{})
+	var w1ConnOnce sync.Once
+	var reqCount atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := reqCount.Add(1)
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", 1024*1024, totalSize-1, totalSize))
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", 1024*1024))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(payload[:4096])
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		if n == 1 {
+			w1ConnOnce.Do(func() { close(w1Connected) })
+			<-r.Context().Done()
+			w1CanceledOnce.Do(func() { close(w1Canceled) })
+			return
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	key := "stale_sb_preempt.mkv"
+	state := NewFileCacheState(key, srv.URL+"/movie.mkv", filepath.Join(GlobalConfig.CacheDir, key), filepath.Join(GlobalConfig.TmpDir, key+".part"), filepath.Join(GlobalConfig.CacheDir, key+".json"), "video/x-matroska", "", "", totalSize)
+	state.RangeSet.Add(0, 512*1024)
+	state.RangeSet.Add(1024*1024, 1024*1024+4096)
+	state.DiskMaterialized = true
+	GlobalRegistry.Lock.Lock()
+	GlobalRegistry.Files[key] = state
+	GlobalRegistry.Lock.Unlock()
+
+	StartCoordinator(state, nil)
+	defer stopTestCoordinator(t, state)
+
+	select {
+	case <-w1Connected:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Worker 1 to connect")
+	}
+
+	// Simulate a starving offset that gets satisfied in RangeSet immediately before the coordinator evaluates preemption.
+	sb := int64(256 * 1024) // already inside [0, 512KB)
+	state.Lock.Lock()
+	state.Starving["stale-client"] = sb
+	state.Lock.Unlock()
+	select {
+	case state.NotifyChan <- struct{}{}:
+	default:
+	}
+
+	select {
+	case <-w1Canceled:
+		t.Fatal("expected already-covered starving offset NOT to preempt active Worker 1")
+	case <-time.After(250 * time.Millisecond):
+	}
+	if got := reqCount.Load(); got != 1 {
+		t.Fatalf("expected only 1 upstream request (no preemption), got %d", got)
+	}
+}

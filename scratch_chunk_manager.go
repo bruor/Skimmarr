@@ -417,10 +417,150 @@ func (m *ScratchChunkManager) IsMultipart() bool {
 	return m.isMultipart
 }
 
+var errScratchDeadZoneSaturated = errors.New("scratch budget saturated by unhealable dead-zone chunks")
+
+const deadZoneBudgetExhaustAttempts = 3
+
 // WaitScratchBudget pauses the caller if in-flight un-uploaded bytes exceed budget or disk free space is low.
 // In ring-buffer mode (or when sequential NAS staging is blocked on an out-of-order seek), it punches the
 // oldest safe chunk behind readers before waiting.
 func (m *ScratchChunkManager) WaitScratchBudget(ctx context.Context) error {
+	return m.WaitScratchBudgetForOffset(ctx, -1, false)
+}
+
+func (m *ScratchChunkManager) isDiskFreeOK() bool {
+	if m == nil {
+		return true
+	}
+	minFree := m.minFreeDiskBytes
+	if minFree == m.defaultMinFreeDiskBytes && GlobalConfig != nil {
+		minFree = EffectiveTmpMinDiskFreeBytes(GlobalConfig, GetStorageTopology())
+	}
+	diskPath := ""
+	if m.state != nil {
+		diskPath = m.state.PartPath
+	}
+	if dir := filepath.Dir(diskPath); dir != "" && dir != "." {
+		diskPath = dir
+	}
+	if diskPath != "" && minFree > 0 {
+		diskFree, err := GetDiskFreeSpace(diskPath)
+		return err != nil || diskFree >= uint64(minFree)
+	}
+	return true
+}
+
+func (m *ScratchChunkManager) canBypassSoftBudget(offset int64, isHealing bool, inFlight int64) bool {
+	if m == nil || offset < 0 || m.IsRingBufferMode() || m.target == nil || !m.isMultipart || m.chunkSize <= 0 || m.state == nil || m.state.RangeSet == nil {
+		return false
+	}
+	softCap := m.maxInFlightBytes + 2*m.chunkSize
+	if inFlight >= softCap {
+		return false
+	}
+	chunkIdx := int(offset / m.chunkSize)
+	if chunkIdx < 0 || chunkIdx >= m.totalParts {
+		return false
+	}
+	m.mu.RLock()
+	alreadyUploaded := m.uploaded[chunkIdx]
+	seqBlocked := false
+	if m.target.IsSequential() {
+		for j := 0; j < chunkIdx; j++ {
+			if !m.uploaded[j] {
+				seqBlocked = true
+				break
+			}
+		}
+	}
+	m.mu.RUnlock()
+	if alreadyUploaded || seqBlocked {
+		return false
+	}
+	cStart, cEnd := m.chunkBounds(chunkIdx)
+	chunkLen := cEnd - cStart
+	if chunkLen <= 0 {
+		return false
+	}
+	existing := m.state.RangeSet.CoveredBytesIn(cStart, cEnd)
+	if existing <= 0 || existing >= chunkLen {
+		return false
+	}
+	if isHealing {
+		return true
+	}
+	if existing >= chunkLen/2 {
+		hasGap, _ := m.state.Gaps.InspectRange(cStart, cEnd, deadZoneBudgetExhaustAttempts)
+		return !hasGap
+	}
+	return false
+}
+
+func (m *ScratchChunkManager) isSaturatedByUnhealableGaps() bool {
+	if m == nil || m.IsRingBufferMode() || m.target == nil || !m.isMultipart || m.chunkSize <= 0 || m.uploadsPaused.Load() || m.state == nil || m.state.RangeSet == nil || m.state.Gaps == nil || !m.state.Gaps.HasAny() {
+		return false
+	}
+	if atomic.LoadInt32(&m.activeUploads) > 0 {
+		return false
+	}
+	m.mu.RLock()
+	for _, inProg := range m.uploading {
+		if inProg {
+			m.mu.RUnlock()
+			return false
+		}
+	}
+	uploaded := make([]bool, m.totalParts)
+	for i := 0; i < m.totalParts; i++ {
+		uploaded[i] = m.uploaded[i]
+	}
+	m.mu.RUnlock()
+
+	var pinnedByExhausted int64
+	for i := 0; i < m.totalParts; i++ {
+		if uploaded[i] {
+			continue
+		}
+		cStart, cEnd := m.chunkBounds(i)
+		cLen := cEnd - cStart
+		if cLen <= 0 {
+			continue
+		}
+		covered := m.state.RangeSet.CoveredBytesIn(cStart, cEnd)
+		if covered <= 0 {
+			continue
+		}
+		if covered >= cLen {
+			m.CheckAndTriggerUploads()
+			return false
+		}
+		_, hasExhausted := m.state.Gaps.InspectRange(cStart, cEnd, deadZoneBudgetExhaustAttempts)
+		if hasExhausted {
+			pinnedByExhausted += covered
+		}
+	}
+	return pinnedByExhausted > 0 && (m.maxInFlightBytes-pinnedByExhausted) < m.chunkSize
+}
+
+// HasScratchBudgetForOffset performs a non-blocking check of whether a worker at offset
+// may proceed immediately without waiting in WaitScratchBudgetForOffset.
+func (m *ScratchChunkManager) HasScratchBudgetForOffset(offset int64, isHealing bool) bool {
+	if m == nil {
+		return true
+	}
+	m.budgetMu.Lock()
+	inFlight := m.inFlightBytes
+	m.budgetMu.Unlock()
+	if !m.isDiskFreeOK() {
+		return false
+	}
+	return inFlight < m.maxInFlightBytes || m.canBypassSoftBudget(offset, isHealing, inFlight)
+}
+
+// WaitScratchBudgetForOffset pauses the caller when scratch budget or disk free space is exhausted,
+// while allowing healers and >=50%-complete non-gapped chunks to bypass the soft cap (still honoring
+// minFreeDiskBytes) so partial chunks can finish, upload, and reclaim scratch.
+func (m *ScratchChunkManager) WaitScratchBudgetForOffset(ctx context.Context, offset int64, isHealing bool) error {
 	if m == nil {
 		return nil
 	}
@@ -441,23 +581,8 @@ func (m *ScratchChunkManager) WaitScratchBudget(ctx context.Context) error {
 		inFlight := m.inFlightBytes
 		m.budgetMu.Unlock()
 
-		minFree := m.minFreeDiskBytes
-		if minFree == m.defaultMinFreeDiskBytes && GlobalConfig != nil {
-			minFree = EffectiveTmpMinDiskFreeBytes(GlobalConfig, GetStorageTopology())
-		}
-		diskPath := ""
-		if m.state != nil {
-			diskPath = m.state.PartPath
-		}
-		if dir := filepath.Dir(diskPath); dir != "" && dir != "." {
-			diskPath = dir
-		}
-		diskOK := true
-		if diskPath != "" && minFree > 0 {
-			diskFree, err := GetDiskFreeSpace(diskPath)
-			diskOK = err != nil || diskFree >= uint64(minFree)
-		}
-		budgetOK := inFlight < m.maxInFlightBytes
+		diskOK := m.isDiskFreeOK()
+		budgetOK := inFlight < m.maxInFlightBytes || m.canBypassSoftBudget(offset, isHealing, inFlight)
 
 		if budgetOK && diskOK {
 			return nil
@@ -465,6 +590,30 @@ func (m *ScratchChunkManager) WaitScratchBudget(ctx context.Context) error {
 
 		if blockedSince.IsZero() {
 			blockedSince = time.Now()
+		}
+
+		if diskOK && !budgetOK && !m.IsRingBufferMode() && m.target != nil && m.state != nil {
+			if m.isSaturatedByUnhealableGaps() {
+				if m.state.HasActiveClients() {
+					log.Printf("[ScratchChunkManager] Scratch budget for %s saturated by unhealable dead-zone chunks; degrading active stream to TMP_DIR ring buffer", m.key)
+					m.enterRingBufferMode(errScratchDeadZoneSaturated)
+					continue
+				}
+				if m.state.IsBackgroundPrehydrating() {
+					log.Printf("[ScratchChunkManager] Background prehydration %s scratch budget saturated by unhealable dead-zone chunks; aborting uncommittable prehydration", m.key)
+					return errScratchDeadZoneSaturated
+				}
+				// Live grace hold with 0 active clients: wait quietly until a client reconnects or grace expires.
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-m.ctx.Done():
+					return m.ctx.Err()
+				case <-m.budgetChan:
+				case <-time.After(100 * time.Millisecond):
+				}
+				continue
+			}
 		}
 
 		if !m.IsRingBufferMode() && m.target != nil && m.state != nil {
@@ -841,7 +990,7 @@ func (m *ScratchChunkManager) uploadWorker(chunkIndex int) {
 		target := m.target
 		key := m.key
 		go func() {
-			delCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			delCtx, cancel := context.WithTimeout(context.Background(), asyncChunkCleanupTimeout)
 			defer cancel()
 			if err := target.Cleanup(delCtx, key); err != nil {
 				log.Printf("[ScratchChunkManager] Async Cleanup (%s) failed for %s: %v", targetName, key, err)
@@ -985,7 +1134,7 @@ func (m *ScratchChunkManager) enterRingBufferMode(err error) {
 		skipCleanup := (targetName == "s3" && !IsS3Healthy()) || (targetName == "nas" && !IsNASHealthy())
 		if !skipCleanup {
 			go func() {
-				delCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				delCtx, cancel := context.WithTimeout(context.Background(), asyncChunkCleanupTimeout)
 				defer cancel()
 				if cerr := target.Cleanup(delCtx, key); cerr != nil && !errors.Is(cerr, ErrStorageCircuitOpen) {
 					log.Printf("[ScratchChunkManager] Async Cleanup (%s) after ring degradation failed for %s: %v", targetName, key, cerr)
@@ -1069,6 +1218,8 @@ func (m *ScratchChunkManager) tryPunchBackRingBuffer() bool {
 		end   int64
 	}
 	var p1, p2, p3 *punchCand
+	isRing := m.IsRingBufferMode()
+	seen := make(map[int]bool)
 
 	for _, r := range rs.Clone() {
 		if r.End <= r.Start {
@@ -1077,15 +1228,29 @@ func (m *ScratchChunkManager) tryPunchBackRingBuffer() bool {
 		startIdx := int(r.Start / m.chunkSize)
 		endIdx := int((r.End - 1) / m.chunkSize)
 		for idx := startIdx; idx <= endIdx; idx++ {
-			if protectedChunks[idx] || uploadedSnap[idx] || uploadingSnap[idx] {
+			if seen[idx] || protectedChunks[idx] || uploadedSnap[idx] || uploadingSnap[idx] {
 				continue
 			}
+			seen[idx] = true
 			cStart, cEnd := m.chunkBounds(idx)
-			if cStart < r.Start || cEnd > r.End || cEnd <= cStart {
+			if cEnd <= cStart {
 				continue
 			}
-			if isDiskMat && diskRS != nil && !diskRS.HasAvailable(cStart, cEnd-cStart) {
-				continue
+			if isRing {
+				rsCovered := rs.CoveredBytesIn(cStart, cEnd)
+				if rsCovered <= 0 {
+					continue
+				}
+				if isDiskMat && diskRS != nil && diskRS.CoveredBytesIn(cStart, cEnd) < rsCovered {
+					continue
+				}
+			} else {
+				if cStart < r.Start || cEnd > r.End {
+					continue
+				}
+				if isDiskMat && diskRS != nil && !diskRS.HasAvailable(cStart, cEnd-cStart) {
+					continue
+				}
 			}
 
 			if cEnd <= minOff-lookback {
@@ -1096,7 +1261,7 @@ func (m *ScratchChunkManager) tryPunchBackRingBuffer() bool {
 				if p2 == nil || cStart < p2.start {
 					p2 = &punchCand{start: cStart, end: cEnd}
 				}
-			} else if m.IsRingBufferMode() && cStart >= maxOff+m.chunkSize {
+			} else if isRing && cStart >= maxOff+m.chunkSize {
 				if p3 == nil || cStart > p3.start {
 					p3 = &punchCand{start: cStart, end: cEnd}
 				}
@@ -1159,10 +1324,11 @@ func (m *ScratchChunkManager) tryPunchBackRingBuffer() bool {
 
 	m.ringPunchedCount.Add(1)
 	freedLen := chosen.end - chosen.start
-	m.ringPunchedBytes.Add(freedLen)
 	if removed > 0 {
+		m.ringPunchedBytes.Add(removed)
 		m.SubInFlightBytes(removed)
 	} else {
+		m.ringPunchedBytes.Add(freedLen)
 		m.SubInFlightBytes(freedLen)
 	}
 	return true

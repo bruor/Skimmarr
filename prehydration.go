@@ -814,34 +814,49 @@ func (pm *PrehydrationManager) checkZeroProgressSuspension() {
 
 		log.Printf("[Prehydration] Prehydration %s made ZERO net-new byte progress for %s (>= %s). Abandoning stalled download and purging incomplete cache.",
 			fs.Key, stallDuration.Round(time.Second), timeout)
-
-		var nextURL string
-		var remainingNextURLs []string
-		var nextMeta VODMetadata
-		var remainingNextMeta []VODMetadata
-		if len(fs.NextURLs) > 0 {
-			nextURL = fs.NextURLs[0]
-			if len(fs.NextURLs) > 1 {
-				remainingNextURLs = append([]string{}, fs.NextURLs[1:]...)
-			}
-			fs.NextURLs = nil
-		}
-		if len(fs.NextMetaHints) > 0 {
-			nextMeta = fs.NextMetaHints[0]
-			if len(fs.NextMetaHints) > 1 {
-				remainingNextMeta = append([]VODMetadata{}, fs.NextMetaHints[1:]...)
-			}
-			fs.NextMetaHints = nil
-		}
 		fs.Lock.Unlock()
 
-		pm.AbandonStalledState(fs, fmt.Sprintf("%s zero progress inactivity abandonment", timeout))
+		abandonAndPassBaton(pm, fs, fmt.Sprintf("%s zero progress inactivity abandonment", timeout))
+	}
+}
 
-		if nextURL != "" {
-			log.Printf("[Prehydration] Passing baton from abandoned episode %s to next episode: %s (remaining chain: %d)",
-				fs.Key, nextURL, len(remainingNextURLs))
-			pm.EnqueueWithMeta(nextURL, remainingNextURLs, nextMeta, remainingNextMeta)
+func abandonAndPassBaton(pm *PrehydrationManager, state *FileCacheState, reason string) {
+	if state == nil {
+		return
+	}
+
+	var nextURL string
+	var remainingNextURLs []string
+	var nextMeta VODMetadata
+	var remainingNextMeta []VODMetadata
+
+	state.Lock.Lock()
+	if state.IsPrehydrating && len(state.Clients) == 0 && (state.LiveHoldUntil.IsZero() || !time.Now().Before(state.LiveHoldUntil)) &&
+		!state.IsCommitting && !state.RangeSet.IsComplete(state.TotalSize) {
+		if len(state.NextURLs) > 0 {
+			nextURL = state.NextURLs[0]
+			if len(state.NextURLs) > 1 {
+				remainingNextURLs = append([]string{}, state.NextURLs[1:]...)
+			}
+			state.NextURLs = nil
 		}
+		if len(state.NextMetaHints) > 0 {
+			nextMeta = state.NextMetaHints[0]
+			if len(state.NextMetaHints) > 1 {
+				remainingNextMeta = append([]VODMetadata{}, state.NextMetaHints[1:]...)
+			}
+			state.NextMetaHints = nil
+		}
+	}
+	key := state.Key
+	state.Lock.Unlock()
+
+	pm.AbandonStalledState(state, reason)
+
+	if pm != nil && nextURL != "" {
+		log.Printf("[Prehydration] Passing baton from abandoned episode %s to next episode: %s (remaining chain: %d)",
+			key, nextURL, len(remainingNextURLs))
+		pm.EnqueueWithMeta(nextURL, remainingNextURLs, nextMeta, remainingNextMeta)
 	}
 }
 

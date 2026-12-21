@@ -441,3 +441,79 @@ func TestEmbeddedDashboardAssetsServed(t *testing.T) {
 		}
 	}
 }
+
+func TestDashboardAddWorkerParityAndWorkerCount(t *testing.T) {
+	oldReg := GlobalRegistry
+	oldCfg := GlobalConfig
+	oldPM := GlobalPrehydrationManager
+	defer func() {
+		GlobalRegistry = oldReg
+		GlobalConfig = oldCfg
+		GlobalPrehydrationManager = oldPM
+	}()
+
+	GlobalConfig = &Config{
+		MaxUpstreamWorkers: 2,
+		StorageBackend:     "disk",
+	}
+	GlobalPrehydrationManager = nil
+	reg := &CacheRegistry{
+		Files:       make(map[string]*FileCacheState),
+		Connections: make(map[string]*ClientConnection),
+		Sessions:    make(map[string]*ClientSession),
+	}
+	GlobalRegistry = reg
+
+	key := "add_worker_parity.mkv"
+	totalSize := int64(10 * 1024 * 1024)
+	state := NewFileCacheState(key, "http://origin.example/video.mkv", "", "", "", "video/x-matroska", "", "", totalSize)
+	state.RangeSet.Add(0, 1*1024*1024)
+	state.DiskMaterialized = true
+	state.WriterActive = true
+	state.UpstreamStatus = "Downloading"
+	// Worker goroutine is still connecting/paused (no RecentConnections entry yet).
+	w1 := &Worker{id: 1, currentOffset: 1 * 1024 * 1024, state: workerStateBudgetWait, done: make(chan struct{})}
+	state.ActiveWorkers = []*Worker{w1}
+	// Live-edge starving right at Worker 1's cursor (NOT a skip!).
+	state.Starving["live-edge"] = 1*1024*1024 + 64*1024
+	state.StarvingSince["live-edge"] = time.Now()
+	reg.Files[key] = state
+
+	snap := collectDashboardSnapshot()
+	if len(snap.ActiveFiles) != 1 {
+		t.Fatalf("expected 1 active file, got %d", len(snap.ActiveFiles))
+	}
+	f := snap.ActiveFiles[0]
+	if f.ActiveWorkers != 1 {
+		t.Fatalf("expected ActiveWorkers=1 from live worker goroutine even with 0 RecentConnections, got %d", f.ActiveWorkers)
+	}
+	if len(f.Workers) != 1 || f.Workers[0].Status != "paused" {
+		t.Fatalf("expected worker status 'paused', got %+v", f.Workers)
+	}
+	if !f.CanAddWorker || f.AddWorkerBlockReason != "" {
+		t.Fatalf("expected CanAddWorker=true during live-edge wait, got canAdd=%v reason=%q", f.CanAddWorker, f.AddWorkerBlockReason)
+	}
+
+	// Genuine distant skip (8MB away from Worker 1) must disable CanAddWorker with exact block reason.
+	state.Lock.Lock()
+	state.Starving["skip-client"] = 9 * 1024 * 1024
+	state.Lock.Unlock()
+	snap = collectDashboardSnapshot()
+	f = snap.ActiveFiles[0]
+	if f.CanAddWorker || f.AddWorkerBlockReason != "Cannot manually add worker while a player skip event is active" {
+		t.Fatalf("expected CanAddWorker=false with skip reason, got canAdd=%v reason=%q", f.CanAddWorker, f.AddWorkerBlockReason)
+	}
+
+	// Once skip clears and max workers (2/2) are active, CanAddWorker must be false with worker-limit reason.
+	state.Lock.Lock()
+	delete(state.Starving, "skip-client")
+	state.Lock.Unlock()
+	state.WorkersLock.Lock()
+	state.ActiveWorkers = append(state.ActiveWorkers, &Worker{id: 2, currentOffset: 5 * 1024 * 1024, state: workerStateConnecting, done: make(chan struct{})})
+	state.WorkersLock.Unlock()
+	snap = collectDashboardSnapshot()
+	f = snap.ActiveFiles[0]
+	if f.ActiveWorkers != 2 || f.CanAddWorker || !strings.Contains(f.AddWorkerBlockReason, "Maximum upstream workers already active (2/2)") {
+		t.Fatalf("expected 2/2 workers to block CanAddWorker, got active=%d canAdd=%v reason=%q", f.ActiveWorkers, f.CanAddWorker, f.AddWorkerBlockReason)
+	}
+}

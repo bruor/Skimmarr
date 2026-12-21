@@ -68,3 +68,48 @@ func TestGapTrackerLifecycleAndReconcile(t *testing.T) {
 		t.Fatalf("unexpected healed event metadata: %+v", healed[0])
 	}
 }
+
+func TestGapTrackerInspectRange(t *testing.T) {
+	gt := NewGapTracker()
+	now := time.Unix(1_700_000_000, 0)
+
+	if hasGap, hasExhausted := gt.InspectRange(0, 1000, 3); hasGap || hasExhausted {
+		t.Fatalf("empty tracker expected (false, false), got (%v, %v)", hasGap, hasExhausted)
+	}
+	if hasGap, hasExhausted := (*GapTracker)(nil).InspectRange(0, 1000, 3); hasGap || hasExhausted {
+		t.Fatalf("nil tracker expected (false, false), got (%v, %v)", hasGap, hasExhausted)
+	}
+
+	gt.Record(100, 200, GapQuarantined, now)
+	gt.Record(500, 600, GapDeadZeroFill, now)
+	gt.Record(900, 1000, GapQuarantined, now)
+	gt.MarkAttemptFailed(900, now)
+	gt.MarkAttemptFailed(900, now) // Attempts is now 3
+
+	cases := []struct {
+		name          string
+		start, end    int64
+		exhaust       int
+		wantGap       bool
+		wantExhausted bool
+	}{
+		{"invalid_range", 200, 100, 3, false, false},
+		{"before_all", 0, 100, 3, false, false},
+		{"between_gaps", 200, 500, 3, false, false},
+		{"quarantined_below_threshold", 150, 250, 3, true, false},
+		{"quarantined_equal_threshold", 100, 200, 1, true, true},
+		{"dead_gap", 550, 700, 99, true, true},
+		{"attempts_exhausted", 850, 950, 3, true, true},
+		{"spanning_quarantined_and_dead", 100, 600, 3, true, true},
+		{"after_all", 1000, 1200, 3, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotGap, gotExhausted := gt.InspectRange(tc.start, tc.end, tc.exhaust)
+			if gotGap != tc.wantGap || gotExhausted != tc.wantExhausted {
+				t.Fatalf("InspectRange(%d,%d,%d) = (%v,%v), want (%v,%v)",
+					tc.start, tc.end, tc.exhaust, gotGap, gotExhausted, tc.wantGap, tc.wantExhausted)
+			}
+		})
+	}
+}

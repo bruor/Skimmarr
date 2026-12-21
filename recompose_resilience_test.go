@@ -1384,3 +1384,496 @@ func TestHealthyPacingDoesNotFlapPrehydrationWhileLowReadAheadPausesPrehydration
 		t.Fatalf("Expected prehydration ResumeUploads to push chunk 0 after unpausing")
 	}
 }
+
+type noopChunkTarget struct {
+	name      string
+	chunkSize int64
+	seq       bool
+	cleanedUp atomic.Bool
+}
+
+func (t *noopChunkTarget) Name() string       { return t.name }
+func (t *noopChunkTarget) IsSequential() bool { return t.seq }
+func (t *noopChunkTarget) Concurrency() int   { return 1 }
+func (t *noopChunkTarget) SupportsMultipart(totalSize, configuredChunkSize int64) (int64, bool) {
+	return t.chunkSize, true
+}
+func (t *noopChunkTarget) PushChunk(ctx context.Context, key string, chunkIndex int, chunkStart int64, r io.Reader, size int64) error {
+	return nil
+}
+func (t *noopChunkTarget) Commit(ctx context.Context, key string, isMultipart bool, totalParts int, localPartPath string, meta FileMeta, onProgress CommitProgressFunc) error {
+	return nil
+}
+func (t *noopChunkTarget) ReadCommittedChunk(ctx context.Context, key string, chunkIndex int, chunkStart, offsetInChunk, length int64) (io.ReadCloser, error) {
+	return nil, errors.New("not implemented")
+}
+func (t *noopChunkTarget) Cleanup(ctx context.Context, key string) error {
+	t.cleanedUp.Store(true)
+	return nil
+}
+
+func TestManualAddWorkerLiveEdgeAllowedAndNoSilentDrop(t *testing.T) {
+	saveAndRestoreResilienceGlobals(t)
+
+	const totalSize = int64(4 * 1024 * 1024)
+	payload := make([]byte, totalSize)
+	_, _ = rand.Read(payload)
+
+	var mu sync.Mutex
+	var requestedStarts []int64
+	gateWorker1 := make(chan struct{})
+	var gateOnce sync.Once
+	w1Ready := make(chan struct{})
+	var w1ReadyOnce sync.Once
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rng := r.Header.Get("Range")
+		start := int64(0)
+		end := totalSize - 1
+		if rng != "" {
+			parts := strings.SplitN(strings.TrimPrefix(rng, "bytes="), "-", 2)
+			start, _ = strconv.ParseInt(parts[0], 10, 64)
+			if parts[1] != "" {
+				if parsedEnd, err := strconv.ParseInt(parts[1], 10, 64); err == nil && parsedEnd < end {
+					end = parsedEnd
+				}
+			}
+		}
+		mu.Lock()
+		requestedStarts = append(requestedStarts, start)
+		mu.Unlock()
+
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, totalSize))
+		w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
+		w.WriteHeader(http.StatusPartialContent)
+
+		if start == 0 {
+			_, _ = w.Write(payload[:128*1024])
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			w1ReadyOnce.Do(func() { close(w1Ready) })
+			select {
+			case <-gateWorker1:
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = w.Write(payload[128*1024 : end+1])
+			return
+		}
+		_, _ = w.Write(payload[start : end+1])
+	}))
+	defer origin.Close()
+
+	tempDir := t.TempDir()
+	GlobalConfig = &Config{
+		CacheDir:                filepath.Join(tempDir, "cache"),
+		TmpDir:                  filepath.Join(tempDir, "tmp"),
+		StateDir:                filepath.Join(tempDir, "state"),
+		TmpFileMaxBytes:         16 * 1024 * 1024,
+		CacheMaxBytes:           32 * 1024 * 1024,
+		CacheMaxItemPct:         90,
+		MaxUpstreamWorkers:      2,
+		SchedulerMinTime:        100 * time.Millisecond,
+		ClientHydrationWait:     500 * time.Millisecond,
+		StarvationStallTimeout:  10 * time.Second,
+		WritebackBufferSize:     64 * 1024,
+		CacheRevalidateInterval: 1 * time.Hour,
+		StorageBackend:          "disk",
+	}
+	_ = os.MkdirAll(GlobalConfig.CacheDir, 0755)
+	_ = os.MkdirAll(GlobalConfig.TmpDir, 0755)
+	InitHTTPClient()
+	GlobalStorage = NewLocalStorageBackend(GlobalConfig.CacheDir, GlobalConfig.TmpDir)
+	InitRegistry()
+	GlobalPrehydrationManager = nil
+	GlobalLogBroker = nil
+
+	key := "manual_add_live_edge.mkv"
+	partPath := filepath.Join(GlobalConfig.TmpDir, key+".part")
+	finalPath := filepath.Join(GlobalConfig.CacheDir, key)
+	state := NewFileCacheState(key, origin.URL+"/video.mkv", finalPath, partPath, finalPath+".json", "video/x-matroska", "", "", totalSize)
+	state.DiskMaterialized = true
+	GlobalRegistry.Lock.Lock()
+	GlobalRegistry.Files[key] = state
+	GlobalRegistry.Lock.Unlock()
+
+	defer func() {
+		gateOnce.Do(func() { close(gateWorker1) })
+		CancelCoordinator(state)
+		state.coordMu.Lock()
+		state.coordMu.Unlock()
+		WaitForPendingCommits()
+		if GlobalRegistry != nil {
+			GlobalRegistry.Stop()
+		}
+		if curHealth := getGlobalStorageHealth(); curHealth != nil {
+			curHealth.Stop()
+		}
+	}()
+
+	StartCoordinator(state, nil)
+	select {
+	case <-w1Ready:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Worker 1 initial data")
+	}
+	if !waitForPhase1Condition(2*time.Second, func() bool {
+		return state.RangeSet.TotalBytes() >= 128*1024
+	}) {
+		t.Fatal("timed out waiting for RangeSet to advance to 128KB")
+	}
+
+	// Live-edge starving right at Worker 1's leading edge (128KB + 64KB <= 512KB window).
+	state.Lock.Lock()
+	state.Starving["live-edge"] = 192 * 1024
+	state.StarvingSince["live-edge"] = time.Now()
+	state.Lock.Unlock()
+
+	// Genuine distant skip must still be rejected with 409 Conflict.
+	state.Lock.Lock()
+	state.Starving["distant-skip"] = 3 * 1024 * 1024
+	state.Lock.Unlock()
+	rrSkip := httptest.NewRecorder()
+	handleAddWorker(rrSkip, httptest.NewRequest(http.MethodPost, "/api/hydration/add-worker?key="+key, nil))
+	if rrSkip.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for distant uncovered skip, got %d (%s)", rrSkip.Code, rrSkip.Body.String())
+	}
+	state.Lock.Lock()
+	delete(state.Starving, "distant-skip")
+	state.Lock.Unlock()
+
+	// Live-edge wait alone MUST allow manual +Worker (200 OK) AND spawn Worker 2 without silent drop.
+	rrAdd := httptest.NewRecorder()
+	handleAddWorker(rrAdd, httptest.NewRequest(http.MethodPost, "/api/hydration/add-worker?key="+key, nil))
+	if rrAdd.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK from handleAddWorker during live-edge wait, got %d (%s)", rrAdd.Code, rrAdd.Body.String())
+	}
+
+	if !waitForPhase1Condition(3*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, s := range requestedStarts {
+			if s > 512*1024 {
+				return true
+			}
+		}
+		return false
+	}) {
+		mu.Lock()
+		got := append([]int64(nil), requestedStarts...)
+		mu.Unlock()
+		t.Fatalf("expected manual Worker 2 to spawn at gap midpoint without silent drop, got starts=%v", got)
+	}
+}
+
+func TestScratchBudgetSoftBypassAndDeadZoneSaturation(t *testing.T) {
+	saveAndRestoreResilienceGlobals(t)
+	setGlobalStorageHealth(nil)
+
+	const chunkSize = int64(64 * 1024)
+	tempDir := t.TempDir()
+	GlobalConfig = &Config{
+		StorageBackend:            "s3",
+		TmpDir:                    filepath.Join(tempDir, "tmp"),
+		StateDir:                  filepath.Join(tempDir, "state"),
+		TmpFileMaxBytes:           128 * 1024, // 2 chunks
+		TmpMinDiskFreeBytes:       1,
+		EnableEpisodePrehydration: true,
+		S3Config:                  S3Config{Bucket: "budget-test", ChunkSize: chunkSize, UploadConcurrency: 1},
+	}
+	_ = os.MkdirAll(GlobalConfig.TmpDir, 0755)
+	_ = os.MkdirAll(GlobalConfig.StateDir, 0755)
+	GlobalStorage = nil
+	GlobalCacheIndex = nil
+	GlobalS3Index = nil
+	InitRegistry()
+	t.Cleanup(func() {
+		if GlobalRegistry != nil {
+			GlobalRegistry.Stop()
+		}
+	})
+	if curHealth := getGlobalStorageHealth(); curHealth != nil {
+		curHealth.Stop()
+	}
+	setGlobalStorageHealth(nil)
+
+	// Part A: Soft-cap bypass for healers and >=50%-complete non-gapped chunks; blocks empty chunk; respects minFreeDiskBytes.
+	stA := NewFileCacheState("bypass.mkv", "http://origin/bypass.mkv", "", filepath.Join(GlobalConfig.TmpDir, "bypass.mkv.part"), "", "video/mp4", "", "", 5*chunkSize)
+	targetA := &noopChunkTarget{name: "s3", chunkSize: chunkSize}
+	cmA := NewScratchChunkManagerWithTarget(stA, targetA, chunkSize)
+	defer cmA.Close()
+	cmA.maxInFlightBytes = 128 * 1024
+	cmA.minFreeDiskBytes = 0
+	stA.Lock.Lock()
+	stA.ChunkManager = cmA
+	stA.Lock.Unlock()
+
+	// Chunk 0: 75% complete, no gap (eligible for >=50% soft bypass)
+	stA.RangeSet.Add(0, 48*1024)
+	// Chunk 1: 25% complete with a gap (eligible ONLY when isHealing=true)
+	stA.RangeSet.Add(chunkSize, chunkSize+16*1024)
+	stA.RecordQuarantinedGap(chunkSize+16*1024, chunkSize+32*1024)
+	// Chunk 2: empty (must stay blocked at maxInFlightBytes)
+	cmA.AddInFlightBytes(128 * 1024)
+
+	if !cmA.HasScratchBudgetForOffset(48*1024, false) {
+		t.Fatalf("expected >=50%% complete non-gapped chunk to bypass soft maxInFlightBytes")
+	}
+	if cmA.HasScratchBudgetForOffset(chunkSize+16*1024, false) {
+		t.Fatalf("expected <50%% gapped chunk NOT to bypass soft cap when isHealing=false")
+	}
+	if !cmA.HasScratchBudgetForOffset(chunkSize+16*1024, true) {
+		t.Fatalf("expected gap-healing worker to bypass soft cap for partial chunk")
+	}
+	if cmA.HasScratchBudgetForOffset(2*chunkSize, false) {
+		t.Fatalf("expected empty chunk to remain blocked at maxInFlightBytes")
+	}
+
+	// Hard overshoot ceiling (+2*chunkSize) blocks even bypasses.
+	cmA.AddInFlightBytes(2 * chunkSize)
+	if cmA.HasScratchBudgetForOffset(48*1024, true) {
+		t.Fatalf("expected soft cap overshoot ceiling (+2*chunkSize) to block bypass")
+	}
+	cmA.SubInFlightBytes(2 * chunkSize)
+
+	// Hard minFreeDiskBytes floor must never be bypassed.
+	cmA.minFreeDiskBytes = 1 << 60
+	if cmA.HasScratchBudgetForOffset(48*1024, true) {
+		t.Fatalf("expected impossible minFreeDiskBytes floor to block even bypasses")
+	}
+
+	// Part B1: Dead-zone saturation with live client -> immediate ring-buffer degradation + punches partial chunk behind reader.
+	livePart := filepath.Join(GlobalConfig.TmpDir, "dz_live.mkv.part")
+	if err := os.WriteFile(livePart, make([]byte, 4*chunkSize), 0644); err != nil {
+		t.Fatalf("WriteFile dz_live: %v", err)
+	}
+	stLive := NewFileCacheState("dz_live.mkv", "http://origin/dz_live.mkv", "", livePart, "", "video/mp4", "", "", 4*chunkSize)
+	stLive.Lock.Lock()
+	stLive.TargetTier = TierS3
+	stLive.DiskMaterialized = true
+	stLive.Clients["c1"] = make(chan struct{}, 1)
+	stLive.ClientOffsets["c1"] = 2 * chunkSize // reader is past chunks 0 and 1
+	stLive.Lock.Unlock()
+	// Chunks 0 and 1 each hold 48KB with a dead gap inside -> pinned = 96KB, remaining = 32KB < 64KB chunkSize!
+	stLive.RangeSet.Add(0, 48*1024)
+	stLive.DiskRangeSet.Add(0, 48*1024)
+	stLive.RecordStalledGap(48*1024, chunkSize)
+	stLive.RangeSet.Add(chunkSize, chunkSize+48*1024)
+	stLive.DiskRangeSet.Add(chunkSize, chunkSize+48*1024)
+	stLive.RecordStalledGap(chunkSize+48*1024, 2*chunkSize)
+
+	targetLive := &noopChunkTarget{name: "s3", chunkSize: chunkSize}
+	cmLive := NewScratchChunkManagerWithTarget(stLive, targetLive, chunkSize)
+	defer cmLive.Close()
+	cmLive.maxInFlightBytes = 128 * 1024
+	cmLive.minFreeDiskBytes = 0
+	cmLive.AddInFlightBytes(128 * 1024)
+	stLive.Lock.Lock()
+	stLive.ChunkManager = cmLive
+	stLive.Lock.Unlock()
+
+	ctxLive, cancelLive := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelLive()
+	if err := cmLive.WaitScratchBudgetForOffset(ctxLive, 2*chunkSize, false); err != nil {
+		t.Fatalf("expected live dead-zone saturation to degrade to ring buffer and unblock, got: %v", err)
+	}
+	if !cmLive.IsRingBufferMode() || stLive.GetTargetTier() != TierTmp {
+		t.Fatalf("expected ring-buffer mode and TierTmp, got ring=%v tier=%s", cmLive.IsRingBufferMode(), stLive.GetTargetTier())
+	}
+	if cmLive.RingPunchedCount() == 0 {
+		t.Fatalf("expected partial dead-zone chunk behind reader to be punched in ring-buffer mode")
+	}
+
+	// Part B2: Dead-zone saturation on background prehydration -> abandons cleanly & passes NextURLs baton.
+	GlobalPrehydrationManager = &PrehydrationManager{
+		activePrehydrations: make(map[string]bool),
+		tierContentionUntil: make(map[string]time.Time),
+		stopCh:              make(chan struct{}),
+		notifyCh:            make(chan struct{}, 10),
+		pollCh:              make(chan struct{}, 1),
+	}
+	nextEpURL := "http://origin/ep2.mkv"
+	prePart := filepath.Join(GlobalConfig.TmpDir, "dz_pre.mkv.part")
+	if err := os.WriteFile(prePart, make([]byte, 4*chunkSize), 0644); err != nil {
+		t.Fatalf("WriteFile dz_pre: %v", err)
+	}
+	stPre := NewFileCacheState("dz_pre.mkv", "http://origin/ep1.mkv", "", prePart, "", "video/mp4", "", "", 4*chunkSize)
+	stPre.Lock.Lock()
+	stPre.TargetTier = TierS3
+	stPre.DiskMaterialized = true
+	stPre.IsPrehydrating = true
+	stPre.WriterActive = true
+	stPre.NextURLs = []string{nextEpURL}
+	stPre.Lock.Unlock()
+	stPre.RangeSet.Add(0, 48*1024)
+	stPre.RecordStalledGap(48*1024, chunkSize)
+	stPre.RangeSet.Add(chunkSize, chunkSize+48*1024)
+	stPre.RecordStalledGap(chunkSize+48*1024, 2*chunkSize)
+
+	targetPre := &noopChunkTarget{name: "s3", chunkSize: chunkSize}
+	cmPre := NewScratchChunkManagerWithTarget(stPre, targetPre, chunkSize)
+	defer cmPre.Close()
+	cmPre.maxInFlightBytes = 128 * 1024
+	cmPre.minFreeDiskBytes = 0
+	cmPre.AddInFlightBytes(128 * 1024)
+	stPre.Lock.Lock()
+	stPre.ChunkManager = cmPre
+	stPre.Lock.Unlock()
+	GlobalRegistry.Lock.Lock()
+	GlobalRegistry.Files[stPre.Key] = stPre
+	GlobalRegistry.Lock.Unlock()
+
+	errSat := cmPre.WaitScratchBudgetForOffset(context.Background(), 2*chunkSize, false)
+	if !errors.Is(errSat, errScratchDeadZoneSaturated) {
+		t.Fatalf("expected errScratchDeadZoneSaturated for background prehydration, got: %v", errSat)
+	}
+	abandonAndPassBaton(GlobalPrehydrationManager, stPre, "test dead-zone saturation")
+	stPre.Lock.Lock()
+	gotStatus := stPre.UpstreamStatus
+	stPre.Lock.Unlock()
+	if gotStatus != "Abandoned" {
+		t.Fatalf("expected UpstreamStatus=Abandoned, got %q", gotStatus)
+	}
+	qSnap := GlobalPrehydrationManager.SnapshotQueue()
+	if len(qSnap) != 1 || qSnap[0].TargetURL != nextEpURL {
+		t.Fatalf("expected NextURLs baton %q enqueued, got %+v", nextEpURL, qSnap)
+	}
+}
+
+func TestBudgetWaitWorkerExemptFromStallAndPreConnectGate(t *testing.T) {
+	saveAndRestoreResilienceGlobals(t)
+	setGlobalStorageHealth(nil)
+
+	const chunkSize = int64(64 * 1024)
+	const totalSize = 4 * chunkSize
+	tempDir := t.TempDir()
+	GlobalConfig = &Config{
+		StorageBackend:          "s3",
+		TmpDir:                  filepath.Join(tempDir, "tmp"),
+		StateDir:                filepath.Join(tempDir, "state"),
+		TmpFileMaxBytes:         128 * 1024,
+		TmpMinDiskFreeBytes:     0,
+		MaxUpstreamWorkers:      1,
+		StarvationStallTimeout:  80 * time.Millisecond,
+		StallTeardownCooldown:   20 * time.Millisecond,
+		WritebackBufferSize:     64 * 1024,
+		CacheRevalidateInterval: 1 * time.Hour,
+		S3Config:                S3Config{Bucket: "pause-test", ChunkSize: chunkSize, UploadConcurrency: 1},
+	}
+	_ = os.MkdirAll(GlobalConfig.TmpDir, 0755)
+	_ = os.MkdirAll(GlobalConfig.StateDir, 0755)
+	GlobalStorage = nil
+	GlobalCacheIndex = nil
+	GlobalS3Index = nil
+	InitHTTPClient()
+	InitRegistry()
+	if curHealth := getGlobalStorageHealth(); curHealth != nil {
+		curHealth.Stop()
+	}
+	setGlobalStorageHealth(nil)
+	t.Cleanup(func() {
+		WaitForPendingCommits()
+		if GlobalRegistry != nil {
+			GlobalRegistry.Stop()
+		}
+		if curHealth := getGlobalStorageHealth(); curHealth != nil {
+			curHealth.Stop()
+		}
+		setGlobalStorageHealth(nil)
+	})
+	GlobalPrehydrationManager = nil
+	GlobalLogBroker = nil
+
+	var originHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		originHits.Add(1)
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", totalSize-1, totalSize))
+		w.Header().Set("Content-Length", strconv.FormatInt(totalSize, 10))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(make([]byte, totalSize))
+	}))
+	defer srv.Close()
+
+	key := "budget_pause.mkv"
+	partPath := filepath.Join(GlobalConfig.TmpDir, key+".part")
+	if err := os.WriteFile(partPath, make([]byte, totalSize), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	state := NewFileCacheState(key, srv.URL+"/ep.mkv", "", partPath, "", "video/mp4", "", "", totalSize)
+	target := &noopChunkTarget{name: "s3", chunkSize: chunkSize}
+	cm := NewScratchChunkManagerWithTarget(state, target, chunkSize)
+	defer cm.Close()
+	cm.maxInFlightBytes = 128 * 1024
+	cm.minFreeDiskBytes = 0
+	// Full budget with zero partial chunks -> worker MUST pause BEFORE dialing upstream.
+	cm.AddInFlightBytes(128 * 1024)
+	state.Lock.Lock()
+	state.TargetTier = TierS3
+	state.DiskMaterialized = true
+	state.IsPrehydrating = true
+	state.ChunkManager = cm
+	state.Lock.Unlock()
+	GlobalRegistry.Lock.Lock()
+	GlobalRegistry.Files[key] = state
+	GlobalRegistry.Lock.Unlock()
+
+	oldProbe := probeNextReadableOffsetWithStateFn
+	var probeCalls atomic.Int32
+	probeNextReadableOffsetWithStateFn = func(ctx context.Context, st *FileCacheState, stallOffset int64) (int64, error) {
+		probeCalls.Add(1)
+		return 0, errors.New("probe should not run while budget-paused")
+	}
+	defer func() { probeNextReadableOffsetWithStateFn = oldProbe }()
+
+	StartCoordinator(state, nil)
+	defer func() {
+		CancelCoordinator(state)
+		state.coordMu.Lock()
+		state.coordMu.Unlock()
+		WaitForPendingCommits()
+	}()
+
+	if !waitForPhase1Condition(2*time.Second, func() bool {
+		state.WorkersLock.Lock()
+		defer state.WorkersLock.Unlock()
+		return len(state.ActiveWorkers) == 1 && state.ActiveWorkers[0].StatusString(80*time.Millisecond) == "paused"
+	}) {
+		t.Fatal("timed out waiting for worker to enter paused budget-wait state")
+	}
+
+	// Wait across multiple stallTimeout intervals: worker must NOT be killed, probed, or dial upstream.
+	time.Sleep(450 * time.Millisecond)
+	state.WorkersLock.Lock()
+	wCount := len(state.ActiveWorkers)
+	var wStall time.Duration
+	var wStatus string
+	var wID int
+	if wCount > 0 {
+		wID = state.ActiveWorkers[0].id
+		wStall = state.ActiveWorkers[0].stallDuration()
+		wStatus = state.ActiveWorkers[0].StatusString(80 * time.Millisecond)
+	}
+	state.WorkersLock.Unlock()
+
+	if wCount != 1 || wID != 1 || wStatus != "paused" || wStall != 0 {
+		t.Fatalf("expected same Worker #1 paused with stallDuration=0, got count=%d id=%d status=%q stall=%s", wCount, wID, wStatus, wStall)
+	}
+	if originHits.Load() != 0 {
+		t.Fatalf("expected pre-connect budget gate to prevent dialing upstream while paused, got %d hits", originHits.Load())
+	}
+	if probeCalls.Load() != 0 || (state.Gaps != nil && state.Gaps.HasAny()) {
+		t.Fatalf("expected no dead-zone probes or fake gaps while budget-paused (probes=%d)", probeCalls.Load())
+	}
+
+	// Release budget -> worker immediately dials upstream and finishes downloading.
+	cm.SubInFlightBytes(128 * 1024)
+	if !waitForPhase1Condition(3*time.Second, func() bool {
+		return originHits.Load() > 0 && state.RangeSet.IsComplete(totalSize)
+	}) {
+		t.Fatalf("expected worker to resume and complete download once budget freed (hits=%d, downloaded=%d/%d)",
+			originHits.Load(), state.RangeSet.TotalBytes(), totalSize)
+	}
+}

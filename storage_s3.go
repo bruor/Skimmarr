@@ -33,6 +33,7 @@ const (
 	defaultS3DataTimeout           = 5 * time.Minute
 	defaultS3ReadIdleTimeout       = 15 * time.Second
 	defaultS3IdleConnTimeout       = 60 * time.Second
+	s3DeleteBatchSize              = 100
 )
 
 // S3StorageBackend implements StorageBackend using any S3-compatible service
@@ -1140,8 +1141,7 @@ func (b *S3StorageBackend) recomposeWithProgressInner(ctx context.Context, key s
 		return overallCtx.Err()
 	}
 
-	const maxDeleteBatch = 1000
-	deleteBatches := (len(chunkKeys) + maxDeleteBatch - 1) / maxDeleteBatch
+	deleteBatches := (len(chunkKeys) + s3DeleteBatchSize - 1) / s3DeleteBatchSize
 	finalizeTotal := 1 + deleteBatches
 	report("finalizing", 0, finalizeTotal)
 
@@ -1165,13 +1165,13 @@ func (b *S3StorageBackend) recomposeWithProgressInner(ctx context.Context, key s
 	finalizeStep := 1
 	report("finalizing", finalizeStep, finalizeTotal)
 
-	// 4. Clean up temporary chunk objects (batched to stay within S3's 1000-key limit)
+	// 4. Clean up temporary chunk objects (batched at s3DeleteBatchSize for S3 compatibility)
 	cleaned := 0
 	cleanupFailed := 0
 	var cleanupAPIErr error
 	var cleanupKeyErr *types.Error
-	for start := 0; start < len(chunkKeys); start += maxDeleteBatch {
-		end := start + maxDeleteBatch
+	for start := 0; start < len(chunkKeys); start += s3DeleteBatchSize {
+		end := start + s3DeleteBatchSize
 		if end > len(chunkKeys) {
 			end = len(chunkKeys)
 		}
@@ -1499,16 +1499,40 @@ func (b *S3StorageBackend) deleteKeyBatchSingle(ctx context.Context, batch []typ
 }
 
 func (b *S3StorageBackend) deleteKeyBatch(ctx context.Context, keys []types.ObjectIdentifier) (int, error) {
-	const maxDeleteBatch = 1000
 	var totalDeleted, totalFailed int
 	var firstAPIErr error
 	var firstKeyErr *types.Error
-	for start := 0; start < len(keys); start += maxDeleteBatch {
-		end := start + maxDeleteBatch
+	for start := 0; start < len(keys); start += s3DeleteBatchSize {
+		if ctx != nil && ctx.Err() != nil {
+			if firstAPIErr == nil {
+				firstAPIErr = ctx.Err()
+			}
+			break
+		}
+		end := start + s3DeleteBatchSize
 		if end > len(keys) {
 			end = len(keys)
 		}
-		deleted, failed, keyErr, apiErr := b.deleteKeyBatchSingle(ctx, keys[start:end])
+		batch := keys[start:end]
+		deleted, failed, keyErr, apiErr := b.deleteKeyBatchSingle(ctx, batch)
+		if apiErr != nil && (ctx == nil || ctx.Err() == nil) {
+			timer := time.NewTimer(250 * time.Millisecond)
+			if ctx != nil {
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					if apiErr == nil {
+						apiErr = ctx.Err()
+					}
+				}
+			} else {
+				<-timer.C
+			}
+			if ctx == nil || ctx.Err() == nil {
+				deleted, failed, keyErr, apiErr = b.deleteKeyBatchSingle(ctx, batch)
+			}
+		}
 		totalDeleted += deleted
 		totalFailed += failed
 		if apiErr != nil && firstAPIErr == nil {

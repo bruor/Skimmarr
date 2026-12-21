@@ -1726,7 +1726,7 @@
                         const st = formatHydrationStatus(f);
                         const cid = `pipe-pre-canvas-${idx}`;
                         const maxW = f.max_workers || 2;
-                        const canAdd = f.active_writer && !f.is_yielding && (f.active_workers || 0) < maxW && (!f.starving_queue || f.starving_queue.length === 0);
+                        const canAdd = (f.can_add_worker !== undefined) ? Boolean(f.can_add_worker) : (f.active_writer && !f.is_yielding && (f.active_workers || 0) < maxW && (!f.starving_queue || f.starving_queue.length === 0));
                         return `
                             <div class="sub-box" style="margin-bottom:8px;">
                                 <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
@@ -1745,7 +1745,7 @@
                                     <span style="font-family:var(--mono);font-size:0.66rem;color:var(--muted);">Target: ${(f.staging_target || f.target_tier || 'disk').toUpperCase()} · ${f.active_workers || 0}/${maxW} workers</span>
                                     <div style="display:flex;gap:6px;">
                                         <button type="button" class="btn-action" style="padding:3px 8px;font-size:0.66rem;" data-action="open-stream" data-key="${escapeHtmlStr(f.key)}">Inspect</button>
-                                        ${maxW > 1 ? `<button type="button" class="btn-action primary" style="padding:3px 8px;font-size:0.66rem;" ${canAdd ? '' : 'disabled'} data-action="add-worker" data-key="${escapeHtmlStr(f.key)}">+ Worker</button>` : ''}
+                                        ${maxW > 1 ? `<button type="button" class="btn-action primary" style="padding:3px 8px;font-size:0.66rem;" ${canAdd ? '' : 'disabled'} title="${escapeHtmlStr(f.add_worker_block_reason || '')}" data-action="add-worker" data-key="${escapeHtmlStr(f.key)}">+ Worker</button>` : ''}
                                         <button type="button" class="btn-action danger" style="padding:3px 8px;font-size:0.66rem;" data-action="cancel-hydration" data-key="${escapeHtmlStr(f.key)}">Cancel</button>
                                     </div>
                                 </div>
@@ -1966,7 +1966,7 @@
                             <div class="wk-table">
                                 ${file.workers.map(w => {
                                     const stUpper = (w.status || 'connecting').toUpperCase();
-                                    const wCls = w.status === 'stalled' ? 'pill-red' : ((w.status === 'connecting' || w.status === 'retrying') ? 'pill-amber' : 'pill-green');
+                                    const wCls = w.status === 'stalled' ? 'pill-red' : (w.status === 'paused' ? 'pill-cyan' : ((w.status === 'connecting' || w.status === 'retrying') ? 'pill-amber' : 'pill-green'));
                                     const endStr = w.target_end_offset > 0 ? formatBytes(w.target_end_offset) : 'EOF';
                                     return `<div class="wk-row"><span style="font-weight:700;color:${workerColor(w.status)}">#${w.id}</span><span class="pill ${wCls}" style="justify-content:center;">${stUpper}</span><span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">@ <span class="num-slot num-bytes">${formatBytes(w.current_offset)}</span> → ${endStr}</span><span style="text-align:right;color:var(--cyan);">${w.speed > 0 ? `${formatBytes(w.speed)}/s` : '0 B/s'}</span></div>`;
                                 }).join('')}
@@ -2070,11 +2070,11 @@
                     const hasStarve = file.starving_queue && file.starving_queue.length > 0;
                     const rawSt = file.upstream_status || '';
                     const nonDL = isTransfer || !file.active_writer || file.is_yielding || rawSt === 'Committing' || rawSt === 'Completed' || rawSt === 'Error' || rawSt === 'Pending Recompose' || (totalSize > 0 && downloaded >= totalSize);
-                    const canAdd = maxW > 1 && !nonDL && !hasStarve && activeW < maxW;
+                    const canAdd = !nonDL && ((file.can_add_worker !== undefined) ? Boolean(file.can_add_worker) : (maxW > 1 && !hasStarve && activeW < maxW));
 
                     let btnsHtml = '';
                     if (!isTransfer && maxW > 1) {
-                        btnsHtml += `<button type="button" class="btn-action primary" id="modal-add-worker-btn" ${canAdd ? '' : 'disabled'} data-action="add-worker" data-key="${escapeHtmlStr(key)}">+ Add Worker</button>`;
+                        btnsHtml += `<button type="button" class="btn-action primary" id="modal-add-worker-btn" ${canAdd ? '' : 'disabled'} title="${escapeHtmlStr(file.add_worker_block_reason || '')}" data-action="add-worker" data-key="${escapeHtmlStr(key)}">+ Add Worker</button>`;
                     }
                     if (!isTransfer) {
                         btnsHtml += `<button type="button" class="btn-action danger" data-action="cancel-hydration" data-key="${escapeHtmlStr(key)}">Cancel Hydration</button>`;

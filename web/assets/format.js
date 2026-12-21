@@ -342,12 +342,14 @@
 
         function workerColor(status) {
             if (status === 'stalled') return '#f87171';
+            if (status === 'paused') return '#38bdf8';
             if (status === 'connecting' || status === 'retrying') return '#f59e0b';
             return '#6ee7b7';
         }
 
         function workerColorTransparent(status) {
             if (status === 'stalled') return 'rgba(248, 113, 113, 0)';
+            if (status === 'paused') return 'rgba(56, 189, 248, 0)';
             if (status === 'connecting' || status === 'retrying') return 'rgba(245, 158, 11, 0)';
             return 'rgba(110, 231, 183, 0)';
         }

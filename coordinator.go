@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -17,6 +18,7 @@ const (
 	workerStateConnecting  int32 = 0
 	workerStateDownloading int32 = 1
 	workerStateRetrying    int32 = 2
+	workerStateBudgetWait  int32 = 3
 
 	defaultPostGapRunwayBytes int64 = 64 * 1024 * 1024
 	readerSafetyRunwayBytes   int64 = 64 * 1024 * 1024
@@ -279,6 +281,9 @@ func (w *Worker) stallDuration() time.Duration {
 	if w == nil {
 		return 0
 	}
+	if atomic.LoadInt32(&w.state) == workerStateBudgetWait {
+		return 0
+	}
 	lastPayloadNano := atomic.LoadInt64(&w.lastPayloadByteNano)
 	if lastPayloadNano > 0 {
 		return time.Since(time.Unix(0, lastPayloadNano))
@@ -293,12 +298,14 @@ func (w *Worker) stallDuration() time.Duration {
 	return 0
 }
 
-// StatusString returns the worker's live state: connecting, downloading, retrying, or stalled.
+// StatusString returns the worker's live state: connecting, downloading, retrying, paused, or stalled.
 func (w *Worker) StatusString(stallTimeout time.Duration) string {
 	if w == nil {
 		return "connecting"
 	}
 	switch atomic.LoadInt32(&w.state) {
+	case workerStateBudgetWait:
+		return "paused"
 	case workerStateRetrying:
 		return "retrying"
 	case workerStateDownloading:
@@ -828,6 +835,9 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 
 		if len(starvingOffsets) > 0 {
 			for _, sb := range starvingOffsets {
+				if state.RangeSet.Contains(sb) {
+					continue
+				}
 				if state.Gaps != nil {
 					if tg, inGap := state.Gaps.Contains(sb); inGap {
 						if tg.Status == GapDeadZeroFill {
@@ -856,6 +866,10 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 				}
 
 				state.WorkersLock.Lock()
+				if state.RangeSet.Contains(sb) {
+					state.WorkersLock.Unlock()
+					continue
+				}
 
 				// 1. Classify workers covering sb into healthy vs. stalled
 				var healthyWorkers []*Worker
@@ -892,7 +906,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 							if wSpeed > 0 {
 								hydrationWait := GlobalConfig.GetClientHydrationWait()
 								bytesRemaining := sb - wCurrent
-								eta := time.Duration(float64(bytesRemaining)/float64(wSpeed)) * time.Second
+								eta := time.Duration((float64(bytesRemaining) / float64(wSpeed)) * float64(time.Second))
 								if eta < hydrationWait {
 									covers = true
 								}
@@ -1051,6 +1065,10 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 				}
 
 				// Case 3: No worker covers sb (player seek or uncovered gap)
+				if state.RangeSet.Contains(sb) {
+					state.WorkersLock.Unlock()
+					continue
+				}
 				activeCount = len(state.ActiveWorkers)
 				maxWorkers := GlobalConfig.GetMaxUpstreamWorkers()
 				if activeCount < maxWorkers {
@@ -1456,7 +1474,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			default:
 			}
 		}
-		if manualRequested && len(starvingOffsets) == 0 && !state.RangeSet.IsComplete(state.TotalSize) {
+		if manualRequested && !hasActivePlayerSkip(state) && !state.RangeSet.IsComplete(state.TotalSize) {
 			maxWorkers := GlobalConfig.GetMaxUpstreamWorkers()
 			if maxWorkers > 1 {
 				state.WorkersLock.Lock()
@@ -1474,16 +1492,116 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 	}
 }
 
-func hasUncoveredStarvingLocked(state *FileCacheState) bool {
+func liveEdgeProximityWindow(totalSize int64) int64 {
+	const defaultWindow int64 = 512 * 1024
+	if totalSize > 0 && totalSize/4 < defaultWindow {
+		if w := totalSize / 4; w > 0 {
+			return w
+		}
+		return 1
+	}
+	return defaultWindow
+}
+
+// hasActivePlayerSkip reports whether any uncovered, non-dead starving offset lacks an active
+// worker at its leading edge (distinguishing genuine distant seeks from live-edge waits).
+// Must be called WITHOUT holding state.WorkersLock or state.Lock.
+func hasActivePlayerSkip(state *FileCacheState) bool {
 	if state == nil || state.RangeSet == nil {
 		return false
 	}
+
+	state.WorkersLock.Lock()
+	workerCursors := make([]int64, 0, len(state.ActiveWorkers))
+	for _, w := range state.ActiveWorkers {
+		if w != nil {
+			workerCursors = append(workerCursors, atomic.LoadInt64(&w.currentOffset))
+		}
+	}
+	state.WorkersLock.Unlock()
+
+	state.Lock.Lock()
+	totalSize := state.TotalSize
+	gt := state.Gaps
+	var uncovered []int64
 	for _, sb := range state.Starving {
-		if !state.RangeSet.Contains(sb) {
+		if state.RangeSet.Contains(sb) {
+			continue
+		}
+		if gt != nil {
+			if tg, inGap := gt.Contains(sb); inGap && tg.Status == GapDeadZeroFill {
+				continue
+			}
+		}
+		uncovered = append(uncovered, sb)
+	}
+	state.Lock.Unlock()
+
+	if len(uncovered) == 0 {
+		return false
+	}
+
+	window := liveEdgeProximityWindow(totalSize)
+	for _, sb := range uncovered {
+		covered := false
+		for _, wCur := range workerCursors {
+			if wCur <= sb && sb-wCur <= window {
+				covered = true
+				break
+			}
+		}
+		if !covered {
 			return true
 		}
 	}
 	return false
+}
+
+// evaluateAddWorkerEligibility checks whether a manual +Worker request is allowed and
+// returns a user-facing block reason plus the target midpoint when allowed.
+// Must be called WITHOUT holding state.WorkersLock or state.Lock.
+func evaluateAddWorkerEligibility(state *FileCacheState) (canAdd bool, reason string, midpoint int64) {
+	maxWorkers := 2
+	if GlobalConfig != nil {
+		maxWorkers = GlobalConfig.GetMaxUpstreamWorkers()
+	}
+	if maxWorkers <= 1 {
+		return false, "MAX_UPSTREAM_WORKERS must be > 1 to add an additional worker", 0
+	}
+	if state == nil {
+		return false, "Hydration not active", 0
+	}
+
+	state.WorkersLock.Lock()
+	activeWorkers := len(state.ActiveWorkers)
+	state.WorkersLock.Unlock()
+
+	state.Lock.Lock()
+	writerActive := state.WriterActive
+	isCommitting := state.IsCommitting
+	isYielding := state.IsYielding
+	isProbe := state.IsProbe
+	isComplete := state.RangeSet != nil && state.RangeSet.IsComplete(state.TotalSize)
+	fileURL := state.URL
+	state.Lock.Unlock()
+
+	if !writerActive || isCommitting || isYielding || isProbe || isComplete {
+		return false, "Hydration is not in an active downloadable state", 0
+	}
+	if hasActivePlayerSkip(state) {
+		return false, "Cannot manually add worker while a player skip event is active", 0
+	}
+	if activeWorkers >= maxWorkers {
+		return false, fmt.Sprintf("Maximum upstream workers already active (%d/%d)", activeWorkers, maxWorkers), 0
+	}
+	if !CanAcquireUpstreamSlot(SlotPriorityBoost, fileURL) {
+		return false, "No spare upstream provider slot available for an additional worker", 0
+	}
+	mid, _, _, ok := findLargestGapMidpoint(state)
+	if !ok {
+		return false, "No remaining gap large enough for an additional worker", 0
+	}
+	return true, "", mid
 }
 
 // findLargestGapMidpoint returns the midpoint of the largest un-downloaded gap starting at
