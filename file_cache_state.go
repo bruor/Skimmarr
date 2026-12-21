@@ -162,6 +162,7 @@ type FileCacheState struct {
 	coordGen                    uint64
 	upstreamSessionURL          string
 	upstreamSessionURLExpiry    time.Time
+	statelessDispatcharrProxy   atomic.Bool
 	prehydrateHealCooldownUntil time.Time
 	// partIOMu coordinates PartPath disk I/O with range state/hole-punching.
 	// Lock ordering: MUST always be acquired outermost with no other locks held
@@ -943,6 +944,18 @@ func (s *FileCacheState) ClearUpstreamSessionURL(expectedURL string) {
 		s.upstreamSessionURLExpiry = time.Time{}
 	}
 	s.Lock.Unlock()
+}
+
+func (s *FileCacheState) MarkStatelessDispatcharrProxy() {
+	if s == nil {
+		return
+	}
+	s.statelessDispatcharrProxy.Store(true)
+	s.ClearUpstreamSessionURL("")
+}
+
+func (s *FileCacheState) IsStatelessDispatcharrProxy() bool {
+	return s != nil && s.statelessDispatcharrProxy.Load()
 }
 
 func (s *FileCacheState) IsBackgroundPrehydrating() bool {

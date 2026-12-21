@@ -254,9 +254,11 @@ type Worker struct {
 	connBytesWritten    int64 // bytes read on this connection, guarded atomically
 	lastByteTimeNano    int64 // Unix nano timestamp of last byte received from upstream, guarded atomically
 	lastPayloadByteNano int64 // Unix nano timestamp of last net-new payload byte written, guarded atomically
-	hadPayloadOnConn    int32 // 1 once current connection wrote >= 1 payload byte, guarded atomically
-	isHealingGap        int32 // 1 when worker is specifically attempting to heal a tracked gap, guarded atomically
-	state               int32 // workerState* guarded atomically
+	hadPayloadOnConn        int32 // 1 once current connection wrote >= 1 payload byte, guarded atomically
+	isHealingGap            int32 // 1 when worker is specifically attempting to heal a tracked gap, guarded atomically
+	state                   int32 // workerState* guarded atomically
+	upstreamProfileID       int64 // Dispatcharr M3U profile ID serving this worker (0=unknown), guarded atomically
+	initialExcludeProfileID int64 // Profile ID to exclude on initial connect after a stall rotation
 }
 
 type workerSpawnOpts struct {
@@ -264,6 +266,36 @@ type workerSpawnOpts struct {
 	targetEndOverride    int64
 	allowPrehydrateMulti bool
 	isHealingGap         bool
+	excludeProfileID     int64
+}
+
+func calcStallBreakoutCooldown(state *FileCacheState, consecutive int) time.Duration {
+	stallCooldown := 2 * time.Second
+	if GlobalConfig != nil {
+		stallCooldown = GlobalConfig.GetStallTeardownCooldown()
+	}
+	multiplier := consecutive
+	if multiplier < 1 {
+		multiplier = 1
+	}
+	if multiplier > 4 {
+		multiplier = 4
+	}
+	if state != nil && isDispatcharrVODURL(state.URL) && !state.IsStatelessDispatcharrProxy() {
+		if stallCooldown < 15*time.Second {
+			stallCooldown = 15 * time.Second
+		}
+		actualCooldown := stallCooldown * time.Duration(multiplier)
+		if actualCooldown > 30*time.Second {
+			actualCooldown = 30 * time.Second
+		}
+		return actualCooldown
+	}
+	actualCooldown := stallCooldown * time.Duration(multiplier)
+	if actualCooldown > 15*time.Second {
+		actualCooldown = 15 * time.Second
+	}
+	return actualCooldown
 }
 
 func (w *Worker) signalDone() {
@@ -529,16 +561,17 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 		workerIdGen++
 		wCtx, wCancel := context.WithCancel(parentCtx)
 		w := &Worker{
-			id:                  workerIdGen,
-			startOffset:         startOffset,
-			cancel:              wCancel,
-			done:                make(chan struct{}),
-			currentOffset:       startOffset,
-			targetEndOffset:     state.TotalSize,
-			spawnTimeNano:       nowNano,
-			lastByteTimeNano:    nowNano,
-			lastPayloadByteNano: nowNano,
-			state:               workerStateConnecting,
+			id:                      workerIdGen,
+			startOffset:             startOffset,
+			cancel:                  wCancel,
+			done:                    make(chan struct{}),
+			currentOffset:           startOffset,
+			targetEndOffset:         state.TotalSize,
+			spawnTimeNano:           nowNano,
+			lastByteTimeNano:        nowNano,
+			lastPayloadByteNano:     nowNano,
+			state:                   workerStateConnecting,
+			initialExcludeProfileID: opts.excludeProfileID,
 		}
 		if opts.isHealingGap {
 			atomic.StoreInt32(&w.isHealingGap, 1)
@@ -809,7 +842,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			}
 		}
 
-		spawnPostGapWorker := func(goodOffset int64) {
+		spawnPostGapWorker := func(goodOffset int64, excludeProfileID int64) {
 			state.Lock.Lock()
 			active := state.WriterActive
 			isYielding := state.IsYielding
@@ -823,12 +856,16 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			state.WorkersLock.Unlock()
 			useMultiScout := maxWorkers >= 2 && curActive < maxWorkers && CanAcquireUpstreamSlot(SlotPriorityBoost, state.URL)
 			if useMultiScout {
-				spawnWorkerWithOpts(workerSpawnOpts{startOffset: goodOffset})
+				spawnWorkerWithOpts(workerSpawnOpts{
+					startOffset:      goodOffset,
+					excludeProfileID: excludeProfileID,
+				})
 			} else {
 				runwayEnd := calcPostGapRunwayEnd(state, goodOffset)
 				spawnWorkerWithOpts(workerSpawnOpts{
 					startOffset:       goodOffset,
 					targetEndOverride: runwayEnd,
+					excludeProfileID:  excludeProfileID,
 				})
 			}
 		}
@@ -945,6 +982,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 					primaryStalled := stalledWorkers[0]
 					stallDuration := primaryStalled.stallDuration()
 					wasHealing := atomic.LoadInt32(&primaryStalled.isHealingGap) == 1
+					stalledPID := atomic.LoadInt64(&primaryStalled.upstreamProfileID)
 
 					for _, sw := range stalledWorkers {
 						sw.cancel()
@@ -998,7 +1036,10 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 						if !active || isYielding || parentCtx.Err() != nil {
 							continue
 						}
-						spawnWorker(sb)
+						spawnWorkerWithOpts(workerSpawnOpts{
+							startOffset:      sb,
+							excludeProfileID: stalledPID,
+						})
 						continue
 					}
 
@@ -1006,7 +1047,8 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 					log.Printf("[Coord] Worker %d stalled again at starving offset %d for %s (>= %s threshold). Probing forward for dead-zone bypass...",
 						primaryStalled.id, sb, stallDuration.Round(time.Millisecond), baseStallTimeout)
 
-					goodOffset, perr := probeNextReadableOffsetWithStateFn(parentCtx, state, sb)
+					probeCtx := withExcludeProfileID(parentCtx, stalledPID)
+					goodOffset, perr := probeNextReadableOffsetWithStateFn(probeCtx, state, sb)
 					spawnTarget := sb
 					if perr == nil && goodOffset > sb {
 						log.Printf("[Coord] Live dead zone detected [%d, %d). Authorizing zero-fill and advancing worker to %d.",
@@ -1029,19 +1071,8 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 					state.Lock.Unlock()
 
 					if spawnTarget == sb {
-						stallCooldown := 2 * time.Second
-						if GlobalConfig != nil {
-							stallCooldown = GlobalConfig.GetStallTeardownCooldown()
-						}
 						consecutiveStallBreakouts++
-						multiplier := consecutiveStallBreakouts
-						if multiplier > 4 {
-							multiplier = 4
-						}
-						actualCooldown := stallCooldown * time.Duration(multiplier)
-						if actualCooldown > 15*time.Second {
-							actualCooldown = 15 * time.Second
-						}
+						actualCooldown := calcStallBreakoutCooldown(state, consecutiveStallBreakouts)
 						log.Printf("[Coord] Starvation breakout teardown cooldown (%s, consecutive #%d) for %s before fresh upstream reconnect",
 							actualCooldown, consecutiveStallBreakouts, state.Key)
 
@@ -1055,12 +1086,15 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 						if !active || isYielding || parentCtx.Err() != nil {
 							continue
 						}
-						spawnWorker(sb)
+						spawnWorkerWithOpts(workerSpawnOpts{
+							startOffset:      sb,
+							excludeProfileID: stalledPID,
+						})
 						continue
 					}
 
 					consecutiveStallBreakouts = 0
-					spawnPostGapWorker(spawnTarget)
+					spawnPostGapWorker(spawnTarget, stalledPID)
 					continue
 				}
 
@@ -1264,6 +1298,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			if state.RangeSet.Contains(S) {
 				continue
 			}
+			stalledPID := atomic.LoadInt64(&act.worker.upstreamProfileID)
 
 			if _, alreadyTried := stallReconnectTried[S]; !alreadyTried {
 				stallReconnectTried[S] = time.Now()
@@ -1295,7 +1330,10 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 				isYielding := state.IsYielding
 				state.Lock.Unlock()
 				if active && !isYielding && parentCtx.Err() == nil {
-					spawnWorker(S)
+					spawnWorkerWithOpts(workerSpawnOpts{
+						startOffset:      S,
+						excludeProfileID: stalledPID,
+					})
 				}
 				continue
 			}
@@ -1309,7 +1347,8 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 				}
 				return
 			}
-			goodOffset, perr := probeNextReadableOffsetWithStateFn(parentCtx, state, S)
+			probeCtx := withExcludeProfileID(parentCtx, stalledPID)
+			goodOffset, perr := probeNextReadableOffsetWithStateFn(probeCtx, state, S)
 			if perr == nil && goodOffset > S {
 				delete(stallReconnectTried, S)
 				consecutiveStallBreakouts = 0
@@ -1339,24 +1378,13 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 					log.Printf("[Coord] Quarantined gap [%d, %d); jumping worker ahead to %d for post-gap runway.", S, goodOffset, goodOffset)
 				}
 
-				spawnPostGapWorker(goodOffset)
+				spawnPostGapWorker(goodOffset, stalledPID)
 				continue
 			}
 
 			// Probe failed (full outage or >16MB unreadable): backoff teardown before retrying S
-			stallCooldown := 2 * time.Second
-			if GlobalConfig != nil {
-				stallCooldown = GlobalConfig.GetStallTeardownCooldown()
-			}
 			consecutiveStallBreakouts++
-			multiplier := consecutiveStallBreakouts
-			if multiplier > 4 {
-				multiplier = 4
-			}
-			actualCooldown := stallCooldown * time.Duration(multiplier)
-			if actualCooldown > 15*time.Second {
-				actualCooldown = 15 * time.Second
-			}
+			actualCooldown := calcStallBreakoutCooldown(state, consecutiveStallBreakouts)
 			log.Printf("[Coord] Proactive stall probe failed at %d (%s cooldown, consecutive #%d) for %s",
 				S, actualCooldown, consecutiveStallBreakouts, state.Key)
 			if !sleepCoordinator(parentCtx, actualCooldown) {
@@ -1367,7 +1395,10 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			isYielding := state.IsYielding
 			state.Lock.Unlock()
 			if active && !isYielding && parentCtx.Err() == nil {
-				spawnWorker(S)
+				spawnWorkerWithOpts(workerSpawnOpts{
+					startOffset:      S,
+					excludeProfileID: stalledPID,
+				})
 			}
 		}
 

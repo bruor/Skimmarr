@@ -16,10 +16,11 @@ import (
 )
 
 type deadZoneProbeOptions struct {
-	State          *FileCacheState
-	Hops           []int64
-	HopTimeout     time.Duration
-	SkipRefinement bool
+	State            *FileCacheState
+	Hops             []int64
+	HopTimeout       time.Duration
+	SkipRefinement   bool
+	ExcludeProfileID int64
 }
 
 func defaultProbeNextReadableOffsetWithState(ctx context.Context, state *FileCacheState, stallOffset int64) (int64, error) {
@@ -40,10 +41,11 @@ func defaultProbeNextReadableOffsetWithState(ctx context.Context, state *FileCac
 		return probeNextReadableOffsetFn(ctx, targetURL, stallOffset, totalSize, userAgent)
 	}
 	opts := deadZoneProbeOptions{
-		State:          state,
-		Hops:           liveDeadZoneProbeHops,
-		HopTimeout:     liveDeadZoneProbeHopTimeout,
-		SkipRefinement: false,
+		State:            state,
+		Hops:             liveDeadZoneProbeHops,
+		HopTimeout:       liveDeadZoneProbeHopTimeout,
+		SkipRefinement:   false,
+		ExcludeProfileID: excludeProfileIDFromContext(ctx),
 	}
 	if isPrehydrating {
 		opts.Hops = prehydrateDeadZoneProbeHops
@@ -121,7 +123,7 @@ func probeNextReadableOffsetWithOptions(ctx context.Context, targetURL string, s
 	}
 
 	var probeSessionURL string
-	if opts.State != nil {
+	if opts.State != nil && !opts.State.IsStatelessDispatcharrProxy() {
 		probeSessionURL = opts.State.GetUpstreamSessionURL()
 	}
 
@@ -146,28 +148,38 @@ func probeNextReadableOffsetWithOptions(ctx context.Context, targetURL string, s
 
 		reqURL := targetURL
 		usingSessionURL := false
-		if opts.State != nil {
-			if sessURL := opts.State.GetUpstreamSessionURL(); sessURL != "" {
-				reqURL = sessURL
-				probeSessionURL = sessURL
-				usingSessionURL = true
+		isStatelessState := opts.State != nil && opts.State.IsStatelessDispatcharrProxy()
+		if !isStatelessState {
+			if opts.State != nil {
+				if sessURL := opts.State.GetUpstreamSessionURL(); sessURL != "" {
+					reqURL = sessURL
+					probeSessionURL = sessURL
+					usingSessionURL = true
+				} else if probeSessionURL != "" {
+					reqURL = probeSessionURL
+					usingSessionURL = true
+				}
 			} else if probeSessionURL != "" {
 				reqURL = probeSessionURL
 				usingSessionURL = true
 			}
-		} else if probeSessionURL != "" {
-			reqURL = probeSessionURL
-			usingSessionURL = true
+		} else {
+			probeSessionURL = ""
 		}
 
 		hopCtx, hopCancel := context.WithTimeout(ctx, hopTimeout)
 		defer hopCancel()
-		hopCtx = withSessionRedirectObserver(hopCtx, func(sessURL string, ttl time.Duration) {
-			probeSessionURL = sessURL
-			if opts.State != nil {
-				opts.State.SetUpstreamSessionURL(sessURL, ttl)
-			}
-		})
+		if !isStatelessState {
+			hopCtx = withSessionRedirectObserver(hopCtx, func(sessURL string, ttl time.Duration) {
+				if opts.State != nil && opts.State.IsStatelessDispatcharrProxy() {
+					return
+				}
+				probeSessionURL = sessURL
+				if opts.State != nil {
+					opts.State.SetUpstreamSessionURL(sessURL, ttl)
+				}
+			})
+		}
 
 		req, err := http.NewRequestWithContext(hopCtx, "GET", reqURL, nil)
 		if err != nil {
@@ -175,6 +187,7 @@ func probeNextReadableOffsetWithOptions(ctx context.Context, targetURL string, s
 		}
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", probeStart, probeEnd))
 		CopySafeHeaders(srcHeader, req.Header)
+		applySkimmarrUpstreamHeaders(req, targetURL, "probe", hopTimeout, opts.ExcludeProfileID)
 
 		rec.ProbeRequests++
 		resp, err := probeClient.Do(req)
@@ -194,6 +207,12 @@ func probeNextReadableOffsetWithOptions(ctx context.Context, targetURL string, s
 			}
 			log.Printf("[DeadZoneProbe] Probe at offset %d failed: %v", probeStart, err)
 			return false, false
+		}
+
+		if isStateless, _ := parseResponseStatelessHeaders(resp); isStateless && opts.State != nil {
+			opts.State.MarkStatelessDispatcharrProxy()
+			probeSessionURL = ""
+			usingSessionURL = false
 		}
 
 		if resp.StatusCode == http.StatusPartialContent {
@@ -274,6 +293,10 @@ func probeNextReadableOffsetWithOptions(ctx context.Context, targetURL string, s
 	}
 
 	if hi < 0 {
+		if rec.ProbeTimeouts > 0 && opts.State != nil {
+			opts.State.ClearUpstreamSessionURL(probeSessionURL)
+			log.Printf("[DeadZoneProbe] Exhausted probe window with %d timeout(s); cleared cached upstream session URL so next attempt gets a fresh session", rec.ProbeTimeouts)
+		}
 		rec.Found = false
 		rec.CoarseHopSize = 16*1024*1024 + 1
 		rec.Duration = time.Since(startTime)

@@ -1116,7 +1116,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
         self.assertEqual(manifest.get("manifest_version"), 2)
         self.assertEqual(manifest.get("name"), "Skimmarr")
         self.assertEqual(manifest.get("name"), self.plugin.name)
-        self.assertEqual(manifest.get("version"), "1.3.3")
+        self.assertEqual(manifest.get("version"), "1.4.0")
         self.assertEqual(manifest.get("version"), self.plugin.version)
         self.assertEqual(manifest.get("help_url"), self.plugin.help_url)
         caps = set(manifest.get("capabilities", []))
@@ -2049,16 +2049,375 @@ class TestSkimmarrPlugin(unittest.TestCase):
         with open(pool_path, "r", encoding="utf-8") as f:
             pool_tree = ast.parse(f.read(), filename=pool_path)
         constants = {}
+        pool_funcs = set()
         for node in pool_tree.body:
             if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
                 for tgt in node.targets:
                     if isinstance(tgt, ast.Name):
                         constants[tgt.id] = node.value.value
+            elif isinstance(node, ast.FunctionDef):
+                pool_funcs.add(node.name)
         self.assertEqual(constants.get("PROFILE_CONNECTIONS_KEY"), "profile_connections:{profile_id}")
         self.assertEqual(
             constants.get("SERVER_GROUP_CONNECTIONS_KEY"),
             "server_group_connections:{group_id}:{fingerprint}",
         )
+        self.assertIn("reserve_profile_slot", pool_funcs)
+        self.assertIn("release_profile_slot", pool_funcs)
+
+        view_funcs = {
+            node.name for node in views_tree.body if isinstance(node, ast.FunctionDef)
+        }
+        for required_fn in (
+            "_get_content_and_relation",
+            "_order_candidates",
+            "_get_m3u_profile",
+            "_build_vod_stream_url",
+            "_user_from_vod_request",
+            "_vod_playback_allowed",
+            "_parse_preferred_vod_params",
+        ):
+            self.assertIn(required_fn, view_funcs)
+
+        vod_urls_path = os.path.join(dispatcharr_dir, "apps", "proxy", "vod_proxy", "urls.py")
+        with open(vod_urls_path, "r", encoding="utf-8") as f:
+            vod_urls_src = f.read()
+        for pattern_name in self.plugin_mod._VOD_PROXY_STREAM_PATTERN_NAMES:
+            self.assertIn(f"name='{pattern_name}'", vod_urls_src)
+
+    def _make_stateless_env(self, profiles, *, reserve_side_effect=None, network_allowed=True):
+        mock_vod_views = sys.modules["apps.proxy.vod_proxy.views"]
+        mock_vod_views.network_access_allowed = MagicMock(return_value=network_allowed)
+        mock_vod_views._user_from_vod_request = lambda req, user=None: user
+        mock_vod_views._vod_playback_allowed = MagicMock(return_value=True)
+        mock_vod_views._parse_preferred_vod_params = MagicMock(return_value=(None, None))
+
+        account = MagicMock(id=34, name="Infinity")
+        account.get_user_agent_string.return_value = "VLC/3.0.21"
+        account.profiles.filter.return_value = profiles
+
+        cand = MagicMock(m3u_account=account)
+        content_obj = MagicMock(name="Movie")
+        mock_vod_views._get_content_and_relation = MagicMock(return_value=(content_obj, cand, [cand]))
+        mock_vod_views._order_candidates = MagicMock(return_value=[cand])
+
+        def _fake_get_profile(acc, profile_id=None, session_id=None, restrict_to_profile_ids=None):
+            for p in profiles:
+                if profile_id is not None and p.id != profile_id:
+                    continue
+                if restrict_to_profile_ids is not None and p.id not in restrict_to_profile_ids:
+                    continue
+                return (p, 0)
+            return None
+
+        mock_vod_views._get_m3u_profile = MagicMock(side_effect=_fake_get_profile)
+        mock_vod_views._build_vod_stream_url = MagicMock(
+            side_effect=lambda c, p, ct: f"http://provider.example/movie/secretuser/secretpass/{p.id}.mkv"
+        )
+
+        mock_profile_cls = MagicMock()
+        mock_profile_cls.objects.filter.return_value.values_list.return_value = [p.id for p in profiles]
+        mock_vod_views.M3UAccountProfile = mock_profile_cls
+
+        mock_conn_pool = types.ModuleType("apps.m3u.connection_pool")
+        if reserve_side_effect is not None:
+            mock_conn_pool.reserve_profile_slot = MagicMock(side_effect=reserve_side_effect)
+        else:
+            mock_conn_pool.reserve_profile_slot = MagicMock(return_value=(True, 1, None))
+        mock_conn_pool.release_profile_slot = MagicMock(return_value=True)
+
+        redis_store = {}
+        mock_redis = MagicMock()
+        mock_redis.setex.side_effect = lambda k, ttl, v: redis_store.__setitem__(k, v)
+        mock_redis.delete.side_effect = lambda k: redis_store.pop(k, None)
+        mock_redis.scan_iter.side_effect = lambda match=None, count=None: iter(
+            [k for k in list(redis_store) if match is None or k.startswith(match.rstrip("*"))]
+        )
+        mock_core_utils = types.ModuleType("core.utils")
+        mock_core_utils.RedisClient = MagicMock()
+        mock_core_utils.RedisClient.get_client.return_value = mock_redis
+
+        return mock_vod_views, mock_conn_pool, mock_core_utils, mock_redis, redis_store
+
+    def test_proxy_vod_without_skimmarr_header_passes_through(self):
+        vod_views = sys.modules["apps.proxy.vod_proxy.views"]
+        req = MagicMock()
+        req.path = "/proxy/vod/movie/11111111-1111-1111-1111-111111111111"
+        req.method = "GET"
+        req.headers = {"User-Agent": "VLC/3.0"}
+        req.META = {}
+        req.GET = {}
+        req.user = None
+
+        res = vod_views.stream_vod(req, "movie", "11111111-1111-1111-1111-111111111111")
+        self.assertEqual(res, "ORIGINAL_STREAM_CALLED")
+        self.orig_stream_vod_mock.assert_called_once()
+
+    def test_stateless_vod_probe_mode_and_timeout_release_slot(self):
+        p36 = MagicMock(id=36, name="user2", max_streams=5, is_active=True)
+        vod_views, mock_pool, mock_core_utils, _mock_redis, redis_store = self._make_stateless_env([p36])
+
+        class _FakeTimeout(Exception):
+            pass
+
+        class _FakeReqExc(Exception):
+            pass
+
+        fake_excs = types.SimpleNamespace(Timeout=_FakeTimeout, RequestException=_FakeReqExc)
+
+        upstream_resp = MagicMock()
+        upstream_resp.status_code = 206
+        upstream_resp.headers = {
+            "Content-Type": "video/x-matroska",
+            "Content-Range": "bytes 0-3/10000",
+            "Content-Length": "4",
+        }
+        upstream_resp.iter_content.return_value = [b"abcd"]
+
+        fake_session = MagicMock()
+        fake_session.get.return_value = upstream_resp
+
+        req = MagicMock()
+        req.path = "/proxy/vod/movie/11111111-1111-1111-1111-111111111111"
+        req.method = "GET"
+        req.headers = {
+            "X-Skimmarr-Upstream-Mode": "probe",
+            "X-Skimmarr-Read-Timeout": "2",
+            "Range": "bytes=0-3",
+        }
+        req.META = {}
+        req.GET = {}
+        req.user = None
+
+        with patch.dict(sys.modules, {
+            "apps.m3u.connection_pool": mock_pool,
+            "core.utils": mock_core_utils,
+        }), patch.object(self.plugin_mod, "_get_http_session", return_value=fake_session), patch.object(
+            self.plugin_mod.requests, "exceptions", fake_excs, create=True
+        ), patch.object(self.plugin_mod, "close_old_connections") as mock_close_db:
+            resp = vod_views.stream_vod(req, "movie", "11111111-1111-1111-1111-111111111111")
+
+        self.assertEqual(resp.status_code, 206)
+        self.assertEqual(resp.content, b"abcd")
+        self.assertEqual(resp["X-Skimmarr-Stateless-Proxy"], "1")
+        self.assertEqual(resp["X-Skimmarr-Profile-Id"], "36")
+        self.assertEqual(fake_session.get.call_args.kwargs["timeout"], (2.0, 2.0))
+        mock_close_db.assert_called_once()
+        mock_pool.reserve_profile_slot.assert_called_once()
+        mock_pool.release_profile_slot.assert_called_once_with(36, _mock_redis)
+        upstream_resp.close.assert_called_once()
+        self.assertEqual(redis_store, {})
+
+        # Verify timeout returns 504 and still releases slot & marker immediately
+        mock_pool.reserve_profile_slot.reset_mock()
+        mock_pool.release_profile_slot.reset_mock()
+        fake_session.get.side_effect = _FakeTimeout("read timed out")
+        with patch.dict(sys.modules, {
+            "apps.m3u.connection_pool": mock_pool,
+            "core.utils": mock_core_utils,
+        }), patch.object(self.plugin_mod, "_get_http_session", return_value=fake_session), patch.object(
+            self.plugin_mod.requests, "exceptions", fake_excs, create=True
+        ):
+            t_resp = vod_views.stream_vod(req, "movie", "11111111-1111-1111-1111-111111111111")
+        self.assertEqual(t_resp.status_code, 504)
+        self.assertEqual(t_resp["X-Skimmarr-Stateless-Proxy"], "1")
+        self.assertEqual(t_resp["X-Skimmarr-Profile-Id"], "36")
+        mock_pool.release_profile_slot.assert_called_once_with(36, _mock_redis)
+        self.assertEqual(redis_store, {})
+
+    def test_stateless_vod_worker_streaming_close_and_capacity_marker(self):
+        p39 = MagicMock(id=39, name="user3", max_streams=5, is_active=True)
+        vod_views, mock_pool, mock_core_utils, mock_redis, redis_store = self._make_stateless_env([p39])
+
+        upstream_resp = MagicMock()
+        upstream_resp.status_code = 206
+        upstream_resp.headers = {
+            "Content-Type": "video/x-matroska",
+            "Content-Range": "bytes 0-9/10",
+            "Content-Length": "10",
+        }
+        upstream_resp.iter_content.return_value = [b"12345", b"67890"]
+        fake_session = MagicMock()
+        fake_session.get.return_value = upstream_resp
+
+        req = MagicMock()
+        req.path = "/proxy/vod/movie/11111111-1111-1111-1111-111111111111"
+        req.method = "GET"
+        req.headers = {
+            "X-Skimmarr-Upstream-Mode": "worker",
+            "X-Skimmarr-Read-Timeout": "10",
+            "Range": "bytes=0-9",
+        }
+        req.META = {}
+        req.GET = {}
+        req.user = None
+
+        with patch.dict(sys.modules, {
+            "apps.m3u.connection_pool": mock_pool,
+            "core.utils": mock_core_utils,
+        }), patch.object(self.plugin_mod, "_get_http_session", return_value=fake_session), patch.object(
+            self.plugin_mod, "close_old_connections"
+        ) as mock_close_db:
+            resp = vod_views.stream_vod(req, "movie", "11111111-1111-1111-1111-111111111111")
+            self.assertEqual(resp["X-Accel-Buffering"], "no")
+            self.assertEqual(resp["X-Skimmarr-Stateless-Proxy"], "1")
+            self.assertEqual(resp["X-Skimmarr-Profile-Id"], "39")
+            self.assertEqual(fake_session.get.call_args.kwargs["timeout"], (10.0, 10.0))
+            self.assertEqual(mock_close_db.call_count, 1)
+
+            # While active, marker exists in Redis and counts toward vod_streams in get_provider_capacity
+            self.assertEqual(len(redis_store), 1)
+            mock_m3u_mod = types.ModuleType("apps.m3u.models")
+            mock_m3u_mod.M3UAccount = MagicMock()
+            mock_m3u_mod.M3UAccount.objects.filter.return_value.prefetch_related.return_value = []
+            mock_m3u_mod.M3UAccountProfile = MagicMock()
+            with patch.dict(sys.modules, {"apps.m3u.models": mock_m3u_mod}):
+                cap = self.plugin_mod.get_provider_capacity()
+            self.assertEqual(cap["vod_streams"], 1)
+
+            # Consume iterator and call close() twice; release_profile_slot must fire exactly once.
+            chunks = list(resp.streaming_content)
+            self.assertEqual(b"".join(chunks), b"1234567890")
+            resp.close()
+            resp.close()
+
+        mock_pool.release_profile_slot.assert_called_once_with(39, mock_redis)
+        self.assertEqual(redis_store, {})
+
+        # Verify response.close() without iterating still releases the slot.
+        mock_pool.reserve_profile_slot.reset_mock()
+        mock_pool.release_profile_slot.reset_mock()
+        with patch.dict(sys.modules, {
+            "apps.m3u.connection_pool": mock_pool,
+            "core.utils": mock_core_utils,
+        }), patch.object(self.plugin_mod, "_get_http_session", return_value=fake_session):
+            resp2 = vod_views.stream_vod(req, "movie", "11111111-1111-1111-1111-111111111111")
+            resp2.close()
+        mock_pool.release_profile_slot.assert_called_once_with(39, mock_redis)
+        self.assertEqual(redis_store, {})
+
+    def test_stateless_vod_exclude_profile_fallback_and_reserve_race(self):
+        p36 = MagicMock(id=36, name="user2", max_streams=5, is_active=True)
+        p39 = MagicMock(id=39, name="user3", max_streams=5, is_active=True)
+        # First call selects p39 (excluding p36); reserve fails once on p39 -> retry falls back to p36!
+        calls = []
+
+        def _reserve(prof, _redis):
+            calls.append(prof.id)
+            if prof.id == 39:
+                return (False, 5, "profile_full")
+            return (True, 1, None)
+
+        vod_views, mock_pool, mock_core_utils, mock_redis, _store = self._make_stateless_env(
+            [p36, p39], reserve_side_effect=_reserve
+        )
+        upstream_resp = MagicMock()
+        upstream_resp.status_code = 206
+        upstream_resp.headers = {"Content-Length": "4"}
+        upstream_resp.iter_content.return_value = [b"test"]
+        fake_session = MagicMock()
+        fake_session.get.return_value = upstream_resp
+
+        req = MagicMock()
+        req.path = "/proxy/vod/movie/11111111-1111-1111-1111-111111111111"
+        req.method = "GET"
+        req.headers = {
+            "X-Skimmarr-Upstream-Mode": "probe",
+            "X-Skimmarr-Exclude-Profiles": "36",
+            "Range": "bytes=0-3",
+        }
+        req.META = {}
+        req.GET = {}
+        req.user = None
+
+        with patch.dict(sys.modules, {
+            "apps.m3u.connection_pool": mock_pool,
+            "core.utils": mock_core_utils,
+        }), patch.object(self.plugin_mod, "_get_http_session", return_value=fake_session):
+            resp = vod_views.stream_vod(req, "movie", "11111111-1111-1111-1111-111111111111")
+
+        self.assertEqual(resp.status_code, 206)
+        self.assertEqual(resp["X-Skimmarr-Profile-Id"], "36")
+        self.assertEqual(calls, [39, 36])
+        # Verify first call passed restrict_to_profile_ids={39} and session_id=None (Trimarr-aware)
+        first_call = vod_views._get_m3u_profile.call_args_list[0]
+        self.assertIsNone(first_call.kwargs["session_id"])
+        self.assertEqual(first_call.kwargs["restrict_to_profile_ids"], {39})
+        mock_pool.release_profile_slot.assert_called_once_with(36, mock_redis)
+
+    def test_stateless_vod_network_gate_and_deleted_config_fail_closed(self):
+        p36 = MagicMock(id=36, name="user2", max_streams=5, is_active=True)
+        vod_views, mock_pool, mock_core_utils, _mock_redis, _store = self._make_stateless_env(
+            [p36], network_allowed=False
+        )
+        req = MagicMock()
+        req.path = "/proxy/vod/movie/11111111-1111-1111-1111-111111111111"
+        req.method = "GET"
+        req.headers = {"X-Skimmarr-Upstream-Mode": "probe"}
+        req.META = {}
+        req.GET = {}
+        req.user = None
+
+        with patch.dict(sys.modules, {
+            "apps.m3u.connection_pool": mock_pool,
+            "core.utils": mock_core_utils,
+        }):
+            resp = vod_views.stream_vod(req, "movie", "11111111-1111-1111-1111-111111111111")
+        self.assertEqual(resp.status_code, 403)
+
+        # Deleted PluginConfig fails closed to orig_stream_vod
+        mock_models = types.ModuleType("apps.plugins.models")
+        mock_plugin_config_cls = MagicMock()
+        mock_plugin_config_cls.objects.filter.return_value.first.return_value = None
+        mock_models.PluginConfig = mock_plugin_config_cls
+        with patch.dict(sys.modules, {"apps.plugins.models": mock_models}):
+            res = vod_views.stream_vod(req, "movie", "11111111-1111-1111-1111-111111111111")
+        self.assertEqual(res, "ORIGINAL_STREAM_CALLED")
+
+    def test_hot_reload_replaces_vod_proxy_urls_and_dispatcharr_routes(self):
+        vod_views = sys.modules["apps.proxy.vod_proxy.views"]
+        mock_vod_urls = types.ModuleType("apps.proxy.vod_proxy.urls")
+        mock_vod_urls.stream_vod = self.orig_stream_vod_mock
+        p1 = types.SimpleNamespace(name="vod_stream", callback=self.orig_stream_vod_mock)
+        p2 = types.SimpleNamespace(name="vod_stream_with_session", callback=self.orig_stream_vod_mock)
+        p_stats = types.SimpleNamespace(name="vod_stats", callback=MagicMock())
+        mock_vod_urls.urlpatterns = [p1, p2, p_stats]
+
+        mock_urls_mod = types.ModuleType("dispatcharr.urls")
+        stale_cb = MagicMock()
+        mock_urls_mod.urlpatterns = [
+            types.SimpleNamespace(name="skimmarr_provider_capacity", pattern="plugins/skimmarr/provider-capacity", callback=stale_cb),
+        ]
+        mock_django_urls = types.ModuleType("django.urls")
+        mock_clear_caches = MagicMock()
+        mock_django_urls.clear_url_caches = mock_clear_caches
+
+        with patch.dict(sys.modules, {
+            "apps.proxy.vod_proxy.urls": mock_vod_urls,
+            "dispatcharr.urls": mock_urls_mod,
+            "django.urls": mock_django_urls,
+        }):
+            self.plugin._inject_hooks()
+            self.assertIs(mock_vod_urls.stream_vod, vod_views.stream_vod)
+            self.assertIs(p1.callback, vod_views.stream_vod)
+            self.assertIs(p2.callback, vod_views.stream_vod)
+            self.assertIsNot(p_stats.callback, vod_views.stream_vod)
+            self.assertEqual(len(mock_urls_mod.urlpatterns), 2)
+            # Old stale callback replaced cleanly with current provider_capacity_view
+            self.assertTrue(all(p.callback is not stale_cb for p in mock_urls_mod.urlpatterns))
+            # Calling _inject_hooks again without stop() keeps exactly 2 routes (no duplicates)
+            self.plugin._inject_hooks()
+            self.assertEqual(len(mock_urls_mod.urlpatterns), 2)
+
+            res = self.plugin.run("status_check")
+            self.assertTrue(res["vod_proxy_urls_hooked"])
+
+            # stop() restores vod_proxy.urls callbacks and removes injected routes
+            self.plugin.stop()
+            self.assertIs(mock_vod_urls.stream_vod, self.orig_stream_vod_mock)
+            self.assertIs(p1.callback, self.orig_stream_vod_mock)
+            self.assertIs(p2.callback, self.orig_stream_vod_mock)
+            self.assertEqual(mock_urls_mod.urlpatterns, [])
 
 
 if __name__ == "__main__":

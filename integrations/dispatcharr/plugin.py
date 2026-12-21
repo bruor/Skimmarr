@@ -59,6 +59,26 @@ LOG_LEVEL_TIERS = {
     "verbose": 2,
 }
 
+STATELESS_VOD_REDIS_PREFIX = "skimmarr:stateless_vod:"
+STATELESS_VOD_MARKER_TTL = 60
+STATELESS_PROBE_MAX_BYTES = 64 * 1024
+_VOD_PROXY_STREAM_PATTERN_NAMES = frozenset(
+    {
+        "vod_stream",
+        "vod_stream_with_profile",
+        "vod_stream_with_session",
+        "vod_stream_with_session_and_profile",
+    }
+)
+_STATELESS_PASSTHROUGH_HEADERS = (
+    "Content-Type",
+    "Content-Range",
+    "Content-Length",
+    "Accept-Ranges",
+    "ETag",
+    "Last-Modified",
+)
+
 
 def _active_log_level() -> str:
     if ACTIVE_PLUGIN is not None:
@@ -593,6 +613,9 @@ def get_provider_capacity(content_type: str = None, content_id: str = None) -> d
                             pass
                     if _decode_redis_str(m3u_prof):
                         vod_streams += 1
+
+                for _ in _scan_redis_keys(redis_client, f"{STATELESS_VOD_REDIS_PREFIX}*"):
+                    vod_streams += 1
             except Exception as le:
                 logger.debug(f"[Skimmarr] Error scanning live/VOD clients: {le}")
 
@@ -1150,9 +1173,518 @@ def vod_metadata_view(request):
     return JsonResponse(get_vod_metadata(items), status=200)
 
 
+def _parse_skimmarr_read_timeout(request, mode: str) -> tuple:
+    default_timeout = 2.0 if mode == "probe" else 10.0
+    raw = _extract_req_header(
+        request, "X-Skimmarr-Read-Timeout", "HTTP_X_SKIMMARR_READ_TIMEOUT"
+    )
+    read_timeout = default_timeout
+    if raw:
+        try:
+            read_timeout = float(str(raw).strip())
+        except (TypeError, ValueError):
+            read_timeout = default_timeout
+    if read_timeout < 1.0:
+        read_timeout = 1.0
+    elif read_timeout > 30.0:
+        read_timeout = 30.0
+    return (min(read_timeout, 10.0), read_timeout)
+
+
+def _parse_exclude_profile_ids(request) -> set:
+    raw = _extract_req_header(
+        request, "X-Skimmarr-Exclude-Profiles", "HTTP_X_SKIMMARR_EXCLUDE_PROFILES"
+    )
+    if not raw:
+        return set()
+    excluded = set()
+    for part in str(raw).split(","):
+        part = part.strip()
+        if part.isdigit():
+            pid = int(part)
+            if pid > 0:
+                excluded.add(pid)
+    return excluded
+
+
+def _parse_range_length(range_header: str):
+    if not range_header:
+        return None
+    s = str(range_header).strip()
+    if not s.lower().startswith("bytes="):
+        return None
+    spec = s[6:].strip()
+    if "," in spec or "-" not in spec:
+        return None
+    start_s, end_s = spec.split("-", 1)
+    start_s, end_s = start_s.strip(), end_s.strip()
+    if not start_s.isdigit() or not end_s.isdigit():
+        return None
+    start_b, end_b = int(start_s), int(end_s)
+    if end_b < start_b:
+        return None
+    return end_b - start_b + 1
+
+
+def _get_active_profile_ids_for_account(vod_views, m3u_account) -> set:
+    profile_cls = getattr(vod_views, "M3UAccountProfile", None)
+    if profile_cls is not None and hasattr(profile_cls, "objects"):
+        try:
+            rows = profile_cls.objects.filter(
+                m3u_account=m3u_account, is_active=True
+            ).values_list("id", flat=True)
+            ids = {int(pid) for pid in rows if str(pid).isdigit() and int(pid) > 0}
+            if ids:
+                return ids
+        except Exception:
+            pass
+    try:
+        profs = getattr(m3u_account, "profiles", None)
+        if profs is not None and hasattr(profs, "filter"):
+            return {
+                int(p.id)
+                for p in profs.filter(is_active=True)
+                if getattr(p, "id", None) is not None and str(p.id).isdigit() and int(p.id) > 0
+            }
+    except Exception:
+        pass
+    return set()
+
+
+def _select_stateless_vod_candidate(
+    vod_views,
+    content_type,
+    content_id,
+    preferred_m3u_account_id=None,
+    preferred_stream_id=None,
+    profile_id=None,
+    soft_exclude_profile_ids=None,
+    hard_exclude_profile_ids=None,
+):
+    get_content = getattr(vod_views, "_get_content_and_relation", None)
+    order_cands = getattr(vod_views, "_order_candidates", None)
+    get_profile = getattr(vod_views, "_get_m3u_profile", None)
+    build_url = getattr(vod_views, "_build_vod_stream_url", None)
+    if not all(callable(fn) for fn in (get_content, order_cands, get_profile, build_url)):
+        return None
+
+    content_obj, relation, candidates = get_content(
+        content_type, content_id, preferred_m3u_account_id, preferred_stream_id
+    )
+    if not content_obj or not relation:
+        return None
+
+    ordered = list(order_cands(candidates, relation))
+    soft_excludes = set(soft_exclude_profile_ids or ())
+    hard_excludes = set(hard_exclude_profile_ids or ())
+
+    def _try_candidate(cand, restrict_ids, req_profile_id):
+        cand_account = cand.m3u_account
+        profile_result = get_profile(
+            cand_account,
+            req_profile_id,
+            session_id=None,
+            restrict_to_profile_ids=restrict_ids,
+        )
+        if not profile_result or not profile_result[0]:
+            return None
+        m3u_profile = profile_result[0]
+        if getattr(m3u_profile, "id", None) in hard_excludes:
+            return None
+        final_stream_url = build_url(cand, m3u_profile, content_type)
+        if not final_stream_url or not str(final_stream_url).startswith(("http://", "https://")):
+            return None
+        return {
+            "content_obj": content_obj,
+            "m3u_account": cand_account,
+            "m3u_profile": m3u_profile,
+            "final_stream_url": final_stream_url,
+        }
+
+    combined_excludes = soft_excludes | hard_excludes
+    fallback_candidates = []
+    for cand in ordered:
+        cand_account = cand.m3u_account
+        if profile_id is None and combined_excludes:
+            active_ids = _get_active_profile_ids_for_account(vod_views, cand_account)
+            if active_ids:
+                allowed_ids = active_ids - combined_excludes
+                if allowed_ids:
+                    res = _try_candidate(cand, allowed_ids, None)
+                    if res is not None:
+                        return res
+                if soft_excludes:
+                    fallback_allowed = active_ids - hard_excludes
+                    if fallback_allowed:
+                        fallback_candidates.append((cand, fallback_allowed))
+                continue
+        res = _try_candidate(cand, None, profile_id)
+        if res is not None:
+            return res
+
+    # If all non-excluded profiles are full, fall back to soft-excluded profiles
+    # (never retrying profiles that already failed atomic reservation).
+    for cand, fallback_allowed in fallback_candidates:
+        res = _try_candidate(cand, fallback_allowed, None)
+        if res is not None:
+            return res
+
+    return None
+
+
+def _copy_stateless_headers(resp_headers, target_resp, *, include_content_length: bool = True) -> None:
+    headers = _STATELESS_PASSTHROUGH_HEADERS if include_content_length else tuple(
+        h for h in _STATELESS_PASSTHROUGH_HEADERS if h != "Content-Length"
+    )
+    for hdr in headers:
+        val = _get_header_ci(resp_headers, hdr)
+        if val:
+            target_resp[hdr] = val
+
+
+def _handle_stateless_vod_request(
+    request,
+    vod_views,
+    content_type,
+    content_id,
+    profile_id=None,
+    user=None,
+    check_network=True,
+):
+    req_method = (getattr(request, "method", "GET") or "GET").upper()
+    if req_method != "GET":
+        return None
+
+    mode = str(
+        _extract_req_header(
+            request, "X-Skimmarr-Upstream-Mode", "HTTP_X_SKIMMARR_UPSTREAM_MODE"
+        )
+        or ""
+    ).strip().lower()
+    if mode not in ("worker", "probe"):
+        return None
+
+    # Require Dispatcharr's core selection helpers; return None to fall back to orig_stream_vod.
+    if not all(
+        callable(getattr(vod_views, name, None))
+        for name in (
+            "_get_content_and_relation",
+            "_order_candidates",
+            "_get_m3u_profile",
+            "_build_vod_stream_url",
+        )
+    ):
+        return None
+
+    network_allowed_fn = getattr(vod_views, "network_access_allowed", None)
+    if check_network and callable(network_allowed_fn) and not network_allowed_fn(request, "STREAMS"):
+        return JsonResponse({"error": "Forbidden"}, status=403)
+
+    user_resolver = getattr(vod_views, "_user_from_vod_request", None)
+    if callable(user_resolver):
+        user = user_resolver(request, user)
+    playback_allowed_fn = getattr(vod_views, "_vod_playback_allowed", None)
+    if callable(playback_allowed_fn) and not playback_allowed_fn(content_type, user):
+        return JsonResponse({"error": "Forbidden"}, status=403)
+
+    stream_log_level = _active_log_level()
+    connect_timeout, read_timeout = _parse_skimmarr_read_timeout(request, mode)
+    soft_excludes = _parse_exclude_profile_ids(request)
+
+    preferred_m3u_account_id = None
+    preferred_stream_id = None
+    parse_pref_fn = getattr(vod_views, "_parse_preferred_vod_params", None)
+    if callable(parse_pref_fn):
+        preferred_m3u_account_id, preferred_stream_id = parse_pref_fn(request)
+    elif hasattr(request, "GET") and hasattr(request.GET, "get"):
+        raw_acc = request.GET.get("m3u_account_id")
+        raw_stream = request.GET.get("stream_id")
+        if raw_acc and str(raw_acc).isdigit():
+            preferred_m3u_account_id = int(raw_acc)
+        if raw_stream and str(raw_stream).isdigit():
+            preferred_stream_id = int(raw_stream)
+
+    range_header = _extract_req_header(request, "Range", "HTTP_RANGE")
+    if_none_match = _extract_req_header(request, "If-None-Match", "HTTP_IF_NONE_MATCH")
+    if_modified_since = _extract_req_header(request, "If-Modified-Since", "HTTP_IF_MODIFIED_SINCE")
+    client_ua = _extract_req_header(request, "User-Agent", "HTTP_USER_AGENT")
+
+    conn_pool_mod = Plugin._import_module("apps.m3u.connection_pool")
+    reserve_slot = getattr(conn_pool_mod, "reserve_profile_slot", None) if conn_pool_mod else None
+    release_slot = getattr(conn_pool_mod, "release_profile_slot", None) if conn_pool_mod else None
+
+    redis_client = None
+    core_utils = Plugin._import_module("core.utils")
+    redis_cls = getattr(core_utils, "RedisClient", None) if core_utils else None
+    if redis_cls is not None and hasattr(redis_cls, "get_client"):
+        try:
+            redis_client = redis_cls.get_client()
+        except Exception:
+            redis_client = None
+
+    hard_excludes = set()
+    selected = None
+    slot_reserved = False
+    for _ in range(3):
+        candidate = _select_stateless_vod_candidate(
+            vod_views,
+            content_type,
+            content_id,
+            preferred_m3u_account_id=preferred_m3u_account_id,
+            preferred_stream_id=preferred_stream_id,
+            profile_id=profile_id,
+            soft_exclude_profile_ids=soft_excludes,
+            hard_exclude_profile_ids=hard_excludes,
+        )
+        if not candidate:
+            break
+        m3u_profile = candidate["m3u_profile"]
+        if redis_client is not None and callable(reserve_slot):
+            reserved, _, _reason = reserve_slot(m3u_profile, redis_client)
+            if not reserved:
+                pid = getattr(m3u_profile, "id", None)
+                if pid is not None:
+                    hard_excludes.add(int(pid))
+                continue
+            slot_reserved = True
+        selected = candidate
+        break
+
+    if not selected:
+        close_old_connections()
+        resp = HttpResponse("No available stream", status=503)
+        resp["X-Skimmarr-Stateless-Proxy"] = "1"
+        resp["Cache-Control"] = "no-cache"
+        return resp
+
+    m3u_account = selected["m3u_account"]
+    m3u_profile = selected["m3u_profile"]
+    final_stream_url = selected["final_stream_url"]
+    selected_pid = getattr(m3u_profile, "id", None)
+    selected_pid_str = str(selected_pid) if selected_pid is not None else ""
+
+    marker_key = f"{STATELESS_VOD_REDIS_PREFIX}{uuid.uuid4().hex}"
+    marker_created = False
+    if redis_client is not None and hasattr(redis_client, "setex"):
+        try:
+            redis_client.setex(marker_key, STATELESS_VOD_MARKER_TTL, selected_pid_str or "1")
+            marker_created = True
+        except Exception:
+            marker_created = False
+
+    upstream_resp = None
+    released = False
+
+    def release_once():
+        nonlocal released
+        if released:
+            return
+        released = True
+        if upstream_resp is not None:
+            try:
+                upstream_resp.close()
+            except Exception:
+                pass
+        if slot_reserved and selected_pid is not None and redis_client is not None and callable(release_slot):
+            try:
+                release_slot(selected_pid, redis_client)
+            except Exception as exc:
+                logger.warning(
+                    f"[Skimmarr] Failed to release stateless VOD slot for profile {selected_pid}: {exc}"
+                )
+        if marker_created and redis_client is not None and hasattr(redis_client, "delete"):
+            try:
+                redis_client.delete(marker_key)
+            except Exception:
+                pass
+
+    m3u_ua = None
+    get_ua_fn = getattr(m3u_account, "get_user_agent_string", None)
+    if callable(get_ua_fn):
+        try:
+            raw_ua = get_ua_fn()
+            if isinstance(raw_ua, str) and raw_ua.strip():
+                m3u_ua = raw_ua.strip()
+        except Exception:
+            m3u_ua = None
+
+    upstream_headers = {
+        "Accept": "*/*",
+        "User-Agent": m3u_ua or (str(client_ua).strip() if client_ua else "") or "Dispatcharr",
+    }
+    if range_header:
+        upstream_headers["Range"] = str(range_header)
+    if if_none_match:
+        upstream_headers["If-None-Match"] = str(if_none_match)
+    if if_modified_since:
+        upstream_headers["If-Modified-Since"] = str(if_modified_since)
+
+    # Release ORM checkout before dialing upstream.
+    close_old_connections()
+
+    req_excs = getattr(requests, "exceptions", None)
+    timeout_exc = getattr(req_excs, "Timeout", TimeoutError)
+    request_exc = getattr(req_excs, "RequestException", OSError)
+
+    def _error_response(msg: str, status: int):
+        r = HttpResponse(msg, status=status)
+        r["X-Skimmarr-Stateless-Proxy"] = "1"
+        if selected_pid_str:
+            r["X-Skimmarr-Profile-Id"] = selected_pid_str
+        r["Cache-Control"] = "no-cache"
+        return r
+
+    _skimmarr_log(
+        "verbose",
+        logging.INFO,
+        f"Stateless VOD {mode} {content_type}/{content_id} profile={selected_pid_str or '?'} "
+        f"range={range_header or 'full'} timeout=({connect_timeout:.1f}s,{read_timeout:.1f}s) "
+        f"excluded={sorted(soft_excludes)}",
+        configured_level=stream_log_level,
+    )
+
+    try:
+        upstream_resp = _get_http_session().get(
+            final_stream_url,
+            headers=upstream_headers,
+            stream=True,
+            timeout=(connect_timeout, read_timeout),
+            allow_redirects=True,
+        )
+    except timeout_exc:
+        release_once()
+        _skimmarr_log(
+            "verbose",
+            logging.INFO,
+            f"Stateless VOD {mode} timeout on {content_type}/{content_id} profile={selected_pid_str or '?'} range={range_header or 'full'}",
+            configured_level=stream_log_level,
+        )
+        return _error_response("Upstream read timeout", 504)
+    except request_exc as exc:
+        release_once()
+        _skimmarr_log(
+            "verbose",
+            logging.INFO,
+            f"Stateless VOD {mode} upstream error on {content_type}/{content_id} profile={selected_pid_str or '?'}: {type(exc).__name__}",
+            configured_level=stream_log_level,
+        )
+        return _error_response("Upstream connection error", 502)
+
+    resp_status = getattr(upstream_resp, "status_code", 200)
+    resp_headers = getattr(upstream_resp, "headers", {}) or {}
+    req_range_len = _parse_range_length(range_header)
+    raw_cl = _get_header_ci(resp_headers, "Content-Length")
+    resp_cl = int(raw_cl) if raw_cl and raw_cl.isdigit() else None
+
+    is_bounded_probe = mode == "probe" and (
+        resp_status not in (200, 206)
+        or (resp_cl is not None and resp_cl <= STATELESS_PROBE_MAX_BYTES)
+        or (
+            resp_status == 206
+            and req_range_len is not None
+            and req_range_len <= STATELESS_PROBE_MAX_BYTES
+        )
+    )
+    if is_bounded_probe:
+        buf = bytearray()
+        try:
+            if resp_status in (200, 206):
+                for chunk in upstream_resp.iter_content(chunk_size=16384):
+                    if not chunk:
+                        continue
+                    buf.extend(chunk)
+                    if len(buf) >= STATELESS_PROBE_MAX_BYTES:
+                        del buf[STATELESS_PROBE_MAX_BYTES:]
+                        break
+        except timeout_exc:
+            return _error_response("Upstream read timeout", 504)
+        except request_exc:
+            return _error_response("Upstream connection error", 502)
+        finally:
+            release_once()
+
+        response = HttpResponse(bytes(buf), status=resp_status)
+        response.status_code = resp_status
+        response["X-Skimmarr-Stateless-Proxy"] = "1"
+        if selected_pid_str:
+            response["X-Skimmarr-Profile-Id"] = selected_pid_str
+        response["Cache-Control"] = "no-cache"
+        _copy_stateless_headers(
+            resp_headers,
+            response,
+            include_content_length=False,
+        )
+        if resp_status in (200, 206):
+            response["Content-Length"] = str(len(buf))
+        return response
+
+    if resp_status not in (200, 206):
+        release_once()
+        response = HttpResponse(b"", status=resp_status)
+        response.status_code = resp_status
+        response["X-Skimmarr-Stateless-Proxy"] = "1"
+        if selected_pid_str:
+            response["X-Skimmarr-Profile-Id"] = selected_pid_str
+        response["Cache-Control"] = "no-cache"
+        _copy_stateless_headers(resp_headers, response, include_content_length=False)
+        return response
+
+    def stateless_stream_iterator():
+        last_refresh = time.monotonic()
+        try:
+            for chunk in upstream_resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                if marker_created and redis_client is not None and hasattr(redis_client, "setex"):
+                    now_m = time.monotonic()
+                    if now_m - last_refresh >= 15.0:
+                        last_refresh = now_m
+                        try:
+                            redis_client.setex(
+                                marker_key, STATELESS_VOD_MARKER_TTL, selected_pid_str or "1"
+                            )
+                        except Exception:
+                            pass
+                yield chunk
+        except (timeout_exc, request_exc):
+            # 0 internal retries: Skimmarr owns stall breakout, gap healing, and reconnects.
+            _skimmarr_log(
+                "verbose",
+                logging.INFO,
+                f"Stateless VOD {mode} stream ended on upstream error ({content_type}/{content_id}, profile={selected_pid_str or '?'})",
+                configured_level=stream_log_level,
+            )
+            return
+        finally:
+            release_once()
+            try:
+                close_old_connections()
+            except Exception:
+                pass
+
+    response = StreamingHttpResponse(stateless_stream_iterator(), status=resp_status)
+    response.status_code = resp_status
+    response["X-Accel-Buffering"] = "no"
+    response["X-Skimmarr-Stateless-Proxy"] = "1"
+    if selected_pid_str:
+        response["X-Skimmarr-Profile-Id"] = selected_pid_str
+    response["Cache-Control"] = "no-cache"
+    _copy_stateless_headers(resp_headers, response, include_content_length=True)
+
+    orig_close = getattr(response, "close", None)
+
+    def _wrapped_close():
+        release_once()
+        if callable(orig_close):
+            return orig_close()
+
+    response.close = _wrapped_close
+    return response
+
+
 class Plugin:
     name = "Skimmarr"
-    version = "1.3.3"
+    version = "1.4.0"
     description = "Intercepts Xtream Codes (XC) VOD playback requests and proxies players through Skimmarr using canonical Dispatcharr playback URLs."
     author = "bruor"
     help_url = "https://github.com/bruor/Skimmarr"
@@ -1256,6 +1788,10 @@ class Plugin:
         return cls._import_module("apps.proxy.vod_proxy.views")
 
     @classmethod
+    def _get_vod_urls_module(cls):
+        return cls._import_module("apps.proxy.vod_proxy.urls")
+
+    @classmethod
     def _get_proxy_utils_module(cls):
         return cls._import_module("apps.proxy.utils")
 
@@ -1318,11 +1854,46 @@ class Plugin:
                 req_path = getattr(request, "path", "") or ""
                 is_xc_route = req_path.startswith("/movie/") or req_path.startswith("/series/")
 
-                # Do not intercept internal Dispatcharr routes (/proxy/vod/...) or non-XC requests
+                # Do not intercept internal Dispatcharr routes (/proxy/vod/...) for XC player redirection,
+                # except opt-in stateless upstream fetches from Skimmarr workers/probes.
                 if not is_xc_route:
+                    if "/proxy/vod/" in req_path:
+                        upstream_mode = str(
+                            _extract_req_header(
+                                request,
+                                "X-Skimmarr-Upstream-Mode",
+                                "HTTP_X_SKIMMARR_UPSTREAM_MODE",
+                            )
+                            or ""
+                        ).strip().lower()
+                        if upstream_mode in ("worker", "probe"):
+                            stateless_profile_id = kwargs.get("profile_id")
+                            if stateless_profile_id is None and len(args) >= 2:
+                                stateless_profile_id = args[1]
+                            stateless_user = kwargs.get("user")
+                            if stateless_user is None and len(args) >= 3:
+                                stateless_user = args[2]
+                            check_network = kwargs.get("check_network", True)
+                            try:
+                                stateless_resp = _handle_stateless_vod_request(
+                                    request,
+                                    vod_views,
+                                    content_type,
+                                    content_id,
+                                    profile_id=stateless_profile_id,
+                                    user=stateless_user,
+                                    check_network=check_network,
+                                )
+                            except Exception as exc:
+                                logger.warning(
+                                    f"[Skimmarr] Stateless VOD handler failed before commit ({exc}); falling back to Dispatcharr stream_vod."
+                                )
+                                stateless_resp = None
+                            if stateless_resp is not None:
+                                return stateless_resp
                     route_reason = (
                         "internal /proxy/vod/ route (loop avoidance)"
-                        if req_path.startswith("/proxy/vod/")
+                        if "/proxy/vod/" in req_path
                         else "non-XC route"
                     )
                     _skimmarr_log(
@@ -1717,7 +2288,28 @@ class Plugin:
             vod_views.stream_vod = patched_stream_vod
             logger.info("[Skimmarr] stream_vod successfully wrapped for XC VOD interception.")
 
-        # Dynamically inject /plugins/skimmarr/* routes into dispatcharr.urls
+            url_caches_dirty = False
+            vod_urls_mod = self._get_vod_urls_module()
+            if vod_urls_mod is not None:
+                bound_fn = getattr(vod_urls_mod, "stream_vod", None)
+                if bound_fn is orig_stream_vod or getattr(bound_fn, "_is_skimmarr_patched", False) is True:
+                    vod_urls_mod.stream_vod = patched_stream_vod
+                    url_caches_dirty = True
+                for pattern in getattr(vod_urls_mod, "urlpatterns", []) or []:
+                    cb = getattr(pattern, "callback", None)
+                    if (
+                        getattr(pattern, "name", None) in _VOD_PROXY_STREAM_PATTERN_NAMES
+                        and (cb is orig_stream_vod or getattr(cb, "_is_skimmarr_patched", False) is True)
+                    ):
+                        pattern.callback = patched_stream_vod
+                        url_caches_dirty = True
+                if url_caches_dirty:
+                    logger.info("[Skimmarr] vod_proxy.urls stream_vod callbacks updated for stateless upstream path.")
+        else:
+            url_caches_dirty = False
+
+        # Dynamically inject/replace /plugins/skimmarr/* routes in dispatcharr.urls
+        # so hot reloads across sibling workers (without stop()) refresh view callbacks.
         try:
             urls_mod = self._import_module("dispatcharr.urls")
             if urls_mod is not None and hasattr(urls_mod, "urlpatterns"):
@@ -1725,24 +2317,28 @@ class Plugin:
                     ("skimmarr_provider_capacity", "plugins/skimmarr/provider-capacity", provider_capacity_view),
                     ("skimmarr_vod_metadata", "plugins/skimmarr/vod-metadata", vod_metadata_view),
                 ]
-                inserted_any = False
-                for route_name, route_pattern, route_view in injected_routes:
-                    already_installed = any(
-                        getattr(p, "name", None) == route_name
-                        or (hasattr(p, "pattern") and route_pattern in str(p.pattern))
-                        for p in urls_mod.urlpatterns
+                route_names = {r[0] for r in injected_routes}
+                route_patterns = tuple(r[1] for r in injected_routes)
+                urls_mod.urlpatterns[:] = [
+                    p for p in urls_mod.urlpatterns
+                    if getattr(p, "name", None) not in route_names
+                    and not (
+                        hasattr(p, "pattern")
+                        and any(pat in str(p.pattern) for pat in route_patterns)
                     )
-                    if not already_installed:
-                        urls_mod.urlpatterns.insert(
-                            0,
-                            path(route_pattern, route_view, name=route_name),
-                        )
-                        inserted_any = True
-                        logger.info(f"[Skimmarr] Successfully inserted /{route_pattern} into dispatcharr.urls.")
-                if inserted_any:
-                    _clear_url_caches()
+                ]
+                for route_name, route_pattern, route_view in injected_routes:
+                    urls_mod.urlpatterns.insert(
+                        0,
+                        path(route_pattern, route_view, name=route_name),
+                    )
+                    logger.info(f"[Skimmarr] Successfully installed /{route_pattern} in dispatcharr.urls.")
+                url_caches_dirty = True
         except Exception as e:
             logger.warning(f"[Skimmarr] Could not inject plugin routes into dispatcharr.urls: {e}")
+
+        if url_caches_dirty:
+            _clear_url_caches()
 
     def stop(self, context=None):
         """
@@ -1751,10 +2347,12 @@ class Plugin:
         """
         global ACTIVE_PLUGIN
         ctx_logger = context.get("logger") if isinstance(context, dict) else None
+        url_caches_dirty = False
         vod_views = self._get_vod_views_module()
         if vod_views is not None and hasattr(vod_views, "_skimmarr_orig_stream_vod"):
+            orig_stream_vod = vod_views._skimmarr_orig_stream_vod
             if getattr(vod_views.stream_vod, "_is_skimmarr_patched", False) is True:
-                vod_views.stream_vod = vod_views._skimmarr_orig_stream_vod
+                vod_views.stream_vod = orig_stream_vod
                 delattr(vod_views, "_skimmarr_orig_stream_vod")
                 _skimmarr_log(
                     "minimal",
@@ -1763,6 +2361,18 @@ class Plugin:
                     context_logger=ctx_logger,
                     configured_level="minimal",
                 )
+            vod_urls_mod = self._get_vod_urls_module()
+            if vod_urls_mod is not None:
+                if getattr(getattr(vod_urls_mod, "stream_vod", None), "_is_skimmarr_patched", False) is True:
+                    vod_urls_mod.stream_vod = orig_stream_vod
+                    url_caches_dirty = True
+                for pattern in getattr(vod_urls_mod, "urlpatterns", []) or []:
+                    if (
+                        getattr(pattern, "name", None) in _VOD_PROXY_STREAM_PATTERN_NAMES
+                        and getattr(getattr(pattern, "callback", None), "_is_skimmarr_patched", False) is True
+                    ):
+                        pattern.callback = orig_stream_vod
+                        url_caches_dirty = True
 
         # Clean up injected plugin routes in place so cached URLResolver lists see the removal
         try:
@@ -1781,7 +2391,7 @@ class Plugin:
                     )
                 ]
                 if len(urls_mod.urlpatterns) != before_len:
-                    _clear_url_caches()
+                    url_caches_dirty = True
                 _skimmarr_log(
                     "minimal",
                     logging.INFO,
@@ -1791,6 +2401,9 @@ class Plugin:
                 )
         except Exception:
             pass
+
+        if url_caches_dirty:
+            _clear_url_caches()
 
         reason = context.get("reason") if isinstance(context, dict) else None
         _skimmarr_log(
@@ -1960,6 +2573,18 @@ class Plugin:
                 and hasattr(vod_views, "_skimmarr_orig_stream_vod")
                 and getattr(vod_views.stream_vod, "_is_skimmarr_patched", False)
             )
+            vod_urls_mod = self._get_vod_urls_module()
+            vod_proxy_urls_hooked = False
+            if vod_urls_mod is not None:
+                patterns = [
+                    p for p in (getattr(vod_urls_mod, "urlpatterns", []) or [])
+                    if getattr(p, "name", None) in _VOD_PROXY_STREAM_PATTERN_NAMES
+                ]
+                vod_proxy_urls_hooked = bool(
+                    getattr(getattr(vod_urls_mod, "stream_vod", None), "_is_skimmarr_patched", False)
+                    and patterns
+                    and all(getattr(getattr(p, "callback", None), "_is_skimmarr_patched", False) for p in patterns)
+                )
 
             sample_url = self.build_skimmarr_stream_url(
                 "movie", "00000000-0000-0000-0000-000000000000"
@@ -1970,20 +2595,22 @@ class Plugin:
                 "standard",
                 logging.INFO,
                 f"Action 'status_check': enabled={enabled}, vod_hooked={is_vod_hooked}, "
-                f"mode=proxy, log_level={log_level}",
+                f"vod_proxy_urls_hooked={vod_proxy_urls_hooked}, mode=proxy, log_level={log_level}",
                 context_logger=ctx_logger,
             )
             return {
                 "status": "ok",
                 "is_hooked": is_vod_hooked,
                 "hook_installed": is_vod_hooked,
+                "vod_proxy_urls_hooked": vod_proxy_urls_hooked,
                 "mode": "proxy",
                 "log_level": log_level,
                 "is_enabled": enabled,
                 "sample_url": sample_url,
                 "message": (
                     f"Skimmarr is {'active and hooked' if (enabled and is_vod_hooked) else 'DISABLED or unhooked'} "
-                    f"in proxy mode (log_level={log_level}). Sample stream URL: {sample_url}"
+                    f"in proxy mode (stateless_vod_proxy={'on' if vod_proxy_urls_hooked else 'off'}, "
+                    f"log_level={log_level}). Sample stream URL: {sample_url}"
                 ),
             }
 

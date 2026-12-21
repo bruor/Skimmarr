@@ -20,7 +20,83 @@ import (
 const (
 	upstreamSessionURLDefaultTTL = 1 * time.Hour
 	upstreamSessionURLMaxTTL     = 1 * time.Hour
+
+	skimmarrHeaderUpstreamMode    = "X-Skimmarr-Upstream-Mode"
+	skimmarrHeaderReadTimeout     = "X-Skimmarr-Read-Timeout"
+	skimmarrHeaderExcludeProfiles = "X-Skimmarr-Exclude-Profiles"
+	skimmarrHeaderStatelessProxy  = "X-Skimmarr-Stateless-Proxy"
+	skimmarrHeaderProfileID       = "X-Skimmarr-Profile-Id"
 )
+
+type excludeProfileIDCtxKey struct{}
+
+func withExcludeProfileID(ctx context.Context, profileID int64) context.Context {
+	if ctx == nil || profileID <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, excludeProfileIDCtxKey{}, profileID)
+}
+
+func excludeProfileIDFromContext(ctx context.Context) int64 {
+	if ctx == nil {
+		return 0
+	}
+	if pid, ok := ctx.Value(excludeProfileIDCtxKey{}).(int64); ok && pid > 0 {
+		return pid
+	}
+	return 0
+}
+
+func isDispatcharrVODURL(rawURL string) bool {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return false
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if (scheme != "http" && scheme != "https") || u.Host == "" {
+		return false
+	}
+	return strings.Contains(u.Path, "/proxy/vod/")
+}
+
+func applySkimmarrUpstreamHeaders(req *http.Request, rawURL string, mode string, readTimeout time.Duration, excludeProfileID int64) {
+	if req == nil || !isDispatcharrVODURL(rawURL) {
+		return
+	}
+	if mode != "" {
+		req.Header.Set(skimmarrHeaderUpstreamMode, mode)
+	}
+	if readTimeout > 0 {
+		sec := readTimeout.Seconds()
+		if sec < 1 {
+			sec = 1
+		} else if sec > 30 {
+			sec = 30
+		}
+		sec = float64(int(sec*10+0.5)) / 10
+		req.Header.Set(skimmarrHeaderReadTimeout, strconv.FormatFloat(sec, 'f', -1, 64))
+	}
+	if excludeProfileID > 0 {
+		req.Header.Set(skimmarrHeaderExcludeProfiles, strconv.FormatInt(excludeProfileID, 10))
+	}
+}
+
+func parseResponseStatelessHeaders(resp *http.Response) (isStateless bool, profileID int64) {
+	if resp == nil {
+		return false, 0
+	}
+	isStateless = strings.TrimSpace(resp.Header.Get(skimmarrHeaderStatelessProxy)) == "1"
+	if raw := strings.TrimSpace(resp.Header.Get(skimmarrHeaderProfileID)); raw != "" {
+		if pid, err := strconv.ParseInt(raw, 10, 64); err == nil && pid > 0 {
+			profileID = pid
+		}
+	}
+	return isStateless, profileID
+}
 
 type sessionRedirectObserverKey struct{}
 

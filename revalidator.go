@@ -456,6 +456,22 @@ func probeUpstream(ctx context.Context, targetURL string, playerHeader http.Head
 	return 0, "", "", "", false, fmt.Errorf("all probe methods failed; last error: %w", ferr)
 }
 
+func probeTimeoutFromContext(ctx context.Context) time.Duration {
+	if ctx != nil {
+		if deadline, ok := ctx.Deadline(); ok {
+			rem := time.Until(deadline)
+			if rem < 2*time.Second {
+				return 2 * time.Second
+			}
+			if rem > 30*time.Second {
+				return 30 * time.Second
+			}
+			return rem
+		}
+	}
+	return 10 * time.Second
+}
+
 func tryRangeProbe(ctx context.Context, targetURL string, playerHeader http.Header, meta *FileMeta) (int64, string, string, string, bool, error) {
 	probeCtx, cancelProbe := context.WithCancel(ctx)
 	defer cancelProbe()
@@ -467,6 +483,7 @@ func tryRangeProbe(ctx context.Context, targetURL string, playerHeader http.Head
 
 	req.Header.Set("Range", "bytes=0-0")
 	CopySafeHeaders(playerHeader, req.Header)
+	applySkimmarrUpstreamHeaders(req, targetURL, "probe", probeTimeoutFromContext(probeCtx), 0)
 
 	// Set conditional headers if metadata is present
 	if meta != nil {
@@ -524,6 +541,7 @@ func tryStandardProbe(ctx context.Context, targetURL string, playerHeader http.H
 	}
 
 	CopySafeHeaders(playerHeader, req.Header)
+	applySkimmarrUpstreamHeaders(req, targetURL, "probe", probeTimeoutFromContext(probeCtx), 0)
 
 	// Set conditional headers if metadata is present
 	if meta != nil {

@@ -35,6 +35,7 @@ func runDownloadWorker(
 	consecutiveFailures := 0
 	backoff := 2 * time.Second
 	currentOffset := w.startOffset
+	excludeProfileID := w.initialExcludeProfileID
 
 	var activeRespBody io.ReadCloser
 	var activeReqCancel context.CancelFunc
@@ -131,6 +132,9 @@ func runDownloadWorker(
 			return finishHealingAttemptFailure("upstream error")
 		}
 
+		if lastPID := atomic.LoadInt64(&w.upstreamProfileID); lastPID > 0 {
+			excludeProfileID = lastPID
+		}
 		consecutiveFailures++
 
 		// Dead-Zone Skip: After 3 consecutive failures at the exact same offset without payload bytes,
@@ -144,7 +148,8 @@ func runDownloadWorker(
 			}
 			log.Printf("[Worker-%d] Worker reached %d consecutive failures at offset %d. Probing forward for dead zone...",
 				w.id, consecutiveFailures, currentOffset)
-			goodOffset, err := probeNextReadableOffsetWithStateFn(ctx, state, currentOffset)
+			probeCtx := withExcludeProfileID(ctx, excludeProfileID)
+			goodOffset, err := probeNextReadableOffsetWithStateFn(probeCtx, state, currentOffset)
 			if err == nil && goodOffset > currentOffset {
 				log.Printf("[Worker-%d] Dead zone bypassed [%d, %d). Leapfrogging worker to %d.",
 					w.id, currentOffset, goodOffset, goodOffset)
@@ -301,12 +306,15 @@ func runDownloadWorker(
 			reqURL := state.URL
 			usingSessionURL := false
 			reqCtx := ctx
-			if !otherWorkersActive {
+			if !otherWorkersActive && !state.IsStatelessDispatcharrProxy() {
 				if sessURL := state.GetUpstreamSessionURL(); sessURL != "" {
 					reqURL = sessURL
 					usingSessionURL = true
 				}
 				reqCtx = withSessionRedirectObserver(ctx, func(sessURL string, ttl time.Duration) {
+					if state.IsStatelessDispatcharrProxy() {
+						return
+					}
 					state.SetUpstreamSessionURL(sessURL, ttl)
 				})
 			}
@@ -335,6 +343,17 @@ func runDownloadWorker(
 				state.UpstreamUserAgent = ua
 				state.Lock.Unlock()
 			}
+			workerReadTimeout := 10 * time.Second
+			if GlobalConfig != nil {
+				workerReadTimeout = GlobalConfig.GetUpstreamStallTimeout()
+				if state.IsBackgroundPrehydrating() {
+					workerReadTimeout = GlobalConfig.GetPrehydrateStallTimeout()
+				}
+				if rt := GlobalConfig.GetUpstreamReadTimeout(); rt > 0 && rt < workerReadTimeout {
+					workerReadTimeout = rt
+				}
+			}
+			applySkimmarrUpstreamHeaders(req, state.URL, "worker", workerReadTimeout, excludeProfileID)
 
 			atomic.StoreInt32(&w.state, workerStateConnecting)
 			state.SetUpstreamStatus("Connecting")
@@ -353,9 +372,21 @@ func runDownloadWorker(
 				continue
 			}
 
+			isStateless, respProfileID := parseResponseStatelessHeaders(resp)
+			if isStateless {
+				state.MarkStatelessDispatcharrProxy()
+				usingSessionURL = false
+			}
+			if respProfileID > 0 {
+				atomic.StoreInt64(&w.upstreamProfileID, respProfileID)
+			}
+
 			if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 				if usingSessionURL && shouldInvalidateSessionURLStatus(resp.StatusCode) {
 					state.ClearUpstreamSessionURL(reqURL)
+				}
+				if respProfileID > 0 {
+					excludeProfileID = respProfileID
 				}
 				hadFailure = true
 				_ = resp.Body.Close()
@@ -569,6 +600,7 @@ func runDownloadWorker(
 				if atomic.CompareAndSwapInt32(&w.hadPayloadOnConn, 0, 1) {
 					consecutiveFailures = 0
 					backoff = 2 * time.Second
+					excludeProfileID = 0
 				}
 
 				// Add to RangeSet, reconcile tracked gaps, and wake waiting readers immediately!
