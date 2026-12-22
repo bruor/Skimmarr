@@ -990,7 +990,8 @@ func handleAPICacheAnalytics(w http.ResponseWriter, r *http.Request) {
 	}
 	ca := getCacheAnalytics()
 	idx := getGlobalCacheIndex()
-	resp := ca.BuildAnalyticsResponseWithLimit(idx, tier, queueLimit)
+	loc := resolveAnalyticsLocation(q.Get("tz"))
+	resp := ca.BuildAnalyticsResponseWithOptions(idx, tier, queueLimit, loc)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
 }

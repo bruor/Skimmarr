@@ -63,9 +63,15 @@ type RollupTotals struct {
 	Abandons               int64 `json:"abandons"`
 }
 
-// DailyRollup records one UTC day's lifecycle rollup.
+// DailyRollup records one day's lifecycle rollup (legacy UTC persistence or viewer-TZ aggregation).
 type DailyRollup struct {
 	Date string `json:"date"`
+	RollupTotals
+}
+
+// HourlyRollup records one UTC hour's lifecycle rollup (keyed as "2006-01-02T15").
+type HourlyRollup struct {
+	Hour string `json:"hour"`
 	RollupTotals
 }
 
@@ -200,6 +206,7 @@ type cacheAnalyticsPersistedState struct {
 	TrackingSince      time.Time                   `json:"tracking_since"`
 	Lifetime           RollupTotals                `json:"lifetime"`
 	DailyRollups       map[string]*DailyRollup     `json:"daily_rollups"`
+	HourlyRollups      map[string]*HourlyRollup    `json:"hourly_rollups,omitempty"`
 	EvictionOutcomes   EvictionOutcomeSummary      `json:"eviction_outcomes"`
 	PrehydrationROI    PrehydrationROISummary      `json:"prehydration_roi"`
 	AgeBuckets         map[string]CountBytesBucket `json:"age_buckets"`
@@ -408,6 +415,7 @@ type EventLogSnapshot struct {
 type CacheAnalyticsResponse struct {
 	SchemaVersion int                    `json:"schema_version"`
 	GeneratedAt   string                 `json:"generated_at"`
+	Timezone      string                 `json:"timezone,omitempty"`
 	Tier          string                 `json:"tier"`
 	TrackingSince string                 `json:"tracking_since"`
 	LivingRatio   WindowStatsSnapshot    `json:"living_ratio"`
@@ -564,6 +572,7 @@ func newFreshAnalyticsState(now time.Time) cacheAnalyticsPersistedState {
 		SchemaVersion:      cacheAnalyticsSchemaVersion,
 		TrackingSince:      now.UTC(),
 		DailyRollups:       make(map[string]*DailyRollup),
+		HourlyRollups:      make(map[string]*HourlyRollup),
 		AgeBuckets:         make(map[string]CountBytesBucket),
 		EvictedByTier:      make(map[string]CountBytesBucket),
 		EvictedByReason:    make(map[string]CountBytesBucket),
@@ -599,6 +608,9 @@ func (ca *CacheAnalytics) ensureMapsLocked(now time.Time) {
 	}
 	if ca.state.DailyRollups == nil {
 		ca.state.DailyRollups = make(map[string]*DailyRollup)
+	}
+	if ca.state.HourlyRollups == nil {
+		ca.state.HourlyRollups = make(map[string]*HourlyRollup)
 	}
 	if ca.state.AgeBuckets == nil {
 		ca.state.AgeBuckets = make(map[string]CountBytesBucket)
@@ -804,25 +816,106 @@ func (ca *CacheAnalytics) RecordTransferDelta(downloaded, servedDisk, servedS3 i
 	}
 }
 
-func (ca *CacheAnalytics) ensureDayLocked(now time.Time) *DailyRollup {
+func (ca *CacheAnalytics) ensureHourLocked(now time.Time) *HourlyRollup {
 	ca.ensureMapsLocked(now)
-	dayKey := now.UTC().Format("2006-01-02")
-	d, ok := ca.state.DailyRollups[dayKey]
-	if !ok || d == nil {
-		d = &DailyRollup{Date: dayKey}
-		ca.state.DailyRollups[dayKey] = d
+	hourKey := now.UTC().Format("2006-01-02T15")
+	h, ok := ca.state.HourlyRollups[hourKey]
+	if !ok || h == nil {
+		h = &HourlyRollup{Hour: hourKey}
+		ca.state.HourlyRollups[hourKey] = h
 		ca.pruneRollupsLocked(now)
 	}
-	return d
+	return h
 }
 
 func (ca *CacheAnalytics) pruneRollupsLocked(now time.Time) {
-	cutoff := now.UTC().AddDate(0, 0, -(cacheAnalyticsMaxDays - 1)).Format("2006-01-02")
+	dayCutoff := now.UTC().AddDate(0, 0, -(cacheAnalyticsMaxDays - 1)).Format("2006-01-02")
 	for day := range ca.state.DailyRollups {
-		if day < cutoff {
+		if day < dayCutoff {
 			delete(ca.state.DailyRollups, day)
 		}
 	}
+	// Keep one extra UTC day so UTC-12..UTC+14 viewers never lose boundary hours.
+	hourCutoff := now.UTC().AddDate(0, 0, -cacheAnalyticsMaxDays).Format("2006-01-02T15")
+	for hour := range ca.state.HourlyRollups {
+		if hour < hourCutoff {
+			delete(ca.state.HourlyRollups, hour)
+		}
+	}
+}
+
+func resolveAnalyticsLocation(tzName string) *time.Location {
+	trimmed := strings.TrimSpace(tzName)
+	if trimmed != "" && len(trimmed) <= 64 {
+		if loc, err := time.LoadLocation(trimmed); err == nil && loc != nil {
+			return loc
+		}
+	}
+	if time.Local != nil {
+		return time.Local
+	}
+	return time.UTC
+}
+
+func (ca *CacheAnalytics) rollupDaysInLocationLocked(now time.Time, loc *time.Location) ([]DailyRollup, RollupTotals, RollupTotals) {
+	if loc == nil {
+		loc = resolveAnalyticsLocation("")
+	}
+	nowLocal := now.In(loc)
+	todayLocal := nowLocal.Format("2006-01-02")
+	cut7 := nowLocal.AddDate(0, 0, -6).Format("2006-01-02")
+	cut30 := nowLocal.AddDate(0, 0, -29).Format("2006-01-02")
+
+	byDay := make(map[string]*DailyRollup)
+	addDay := func(dateKey string, totals RollupTotals) {
+		d, ok := byDay[dateKey]
+		if !ok {
+			d = &DailyRollup{Date: dateKey}
+			byDay[dateKey] = d
+		}
+		addRollupTotals(&d.RollupTotals, totals)
+	}
+
+	// Preserve legacy pre-upgrade DailyRollups; clamp any UTC-tomorrow bucket back onto todayLocal.
+	for _, d := range ca.state.DailyRollups {
+		if d == nil || d.Date == "" {
+			continue
+		}
+		targetDate := d.Date
+		if targetDate > todayLocal {
+			targetDate = todayLocal
+		}
+		addDay(targetDate, d.RollupTotals)
+	}
+
+	for _, h := range ca.state.HourlyRollups {
+		if h == nil || h.Hour == "" {
+			continue
+		}
+		var localDate string
+		if ts, err := time.ParseInLocation("2006-01-02T15", h.Hour, time.UTC); err == nil {
+			localDate = ts.In(loc).Format("2006-01-02")
+		} else if len(h.Hour) >= 10 {
+			localDate = h.Hour[:10]
+		} else {
+			continue
+		}
+		addDay(localDate, h.RollupTotals)
+	}
+
+	series := make([]DailyRollup, 0, len(byDay))
+	var tot7, tot30 RollupTotals
+	for _, d := range byDay {
+		series = append(series, *d)
+		if d.Date >= cut7 {
+			addRollupTotals(&tot7, d.RollupTotals)
+		}
+		if d.Date >= cut30 {
+			addRollupTotals(&tot30, d.RollupTotals)
+		}
+	}
+	sort.Slice(series, func(i, j int) bool { return series[i].Date < series[j].Date })
+	return series, tot7, tot30
 }
 
 func (ca *CacheAnalytics) drainPendingTransfersLocked(now time.Time) {
@@ -832,13 +925,13 @@ func (ca *CacheAnalytics) drainPendingTransfersLocked(now time.Time) {
 	if dl == 0 && sd == 0 && ss == 0 {
 		return
 	}
-	day := ca.ensureDayLocked(now)
+	hour := ca.ensureHourLocked(now)
 	ca.state.Lifetime.BytesDownloaded += dl
 	ca.state.Lifetime.BytesServedDisk += sd
 	ca.state.Lifetime.BytesServedS3 += ss
-	day.BytesDownloaded += dl
-	day.BytesServedDisk += sd
-	day.BytesServedS3 += ss
+	hour.BytesDownloaded += dl
+	hour.BytesServedDisk += sd
+	hour.BytesServedS3 += ss
 	ca.dirty = true
 }
 
@@ -1175,12 +1268,12 @@ func (ca *CacheAnalytics) RecordCommit(key string, meta FileMeta, tier, originSo
 	mt, title, seriesID, quality, year, season, episode, durSecs := cloneEventMetadata(vodMeta)
 
 	ca.mu.Lock()
-	day := ca.ensureDayLocked(now)
+	hour := ca.ensureHourLocked(now)
 	ca.state.Lifetime.Commits++
-	day.Commits++
+	hour.Commits++
 	if origin == "prehydrate" {
 		ca.state.Lifetime.Prehydrates++
-		day.Prehydrates++
+		hour.Prehydrates++
 		ca.state.PrehydrationROI.CommittedCount++
 		ca.state.PrehydrationROI.CommittedBytes += meta.TotalSize
 	}
@@ -1220,11 +1313,11 @@ func (ca *CacheAnalytics) RecordAbandon(key, originSource string, downloadedByte
 	}
 
 	ca.mu.Lock()
-	day := ca.ensureDayLocked(now)
+	hour := ca.ensureHourLocked(now)
 	ca.state.Lifetime.Abandons++
-	day.Abandons++
+	hour.Abandons++
 	ca.state.Lifetime.UncommittedOriginBytes += downloadedBytes
-	day.UncommittedOriginBytes += downloadedBytes
+	hour.UncommittedOriginBytes += downloadedBytes
 	ca.dirty = true
 	ca.mu.Unlock()
 
@@ -1326,9 +1419,9 @@ func (ca *CacheAnalytics) RecordDemotion(entry CacheIndexEntry, fromTier, toTier
 
 	ca.mu.Lock()
 	ca.ensureMapsLocked(now)
-	day := ca.ensureDayLocked(now)
+	hour := ca.ensureHourLocked(now)
 	ca.state.Lifetime.Demotions++
-	day.Demotions++
+	hour.Demotions++
 	if strings.EqualFold(fromTier, IndexTierDisk) {
 		origin := normalizeOriginBucket(entry.OriginSource)
 		sizeBkt := SizeBucket(entry.Size)
@@ -1414,9 +1507,9 @@ func (ca *CacheAnalytics) RecordEviction(entry CacheIndexEntry, reason string, s
 	}
 
 	ca.mu.Lock()
-	day := ca.ensureDayLocked(now)
+	hour := ca.ensureHourLocked(now)
 	ca.state.Lifetime.Evictions++
-	day.Evictions++
+	hour.Evictions++
 
 	switch outcome {
 	case "never_watched":
@@ -1570,11 +1663,11 @@ func (ca *CacheAnalytics) CheckAndRecordRemiss(key, fallbackTitle, fallbackMedia
 		sinceEvictSecs = nowUnix - g.EvictedAt
 	}
 
-	day := ca.ensureDayLocked(now)
+	hour := ca.ensureHourLocked(now)
 	ca.state.Lifetime.Remisses++
 	ca.state.Lifetime.RemissBytes += sz
-	day.Remisses++
-	day.RemissBytes += sz
+	hour.Remisses++
+	hour.RemissBytes += sz
 
 	ca.state.Remiss.CountTotal++
 	ca.state.Remiss.BytesTotal += sz
@@ -1926,7 +2019,15 @@ func (ca *CacheAnalytics) BuildAnalyticsResponse(idx *CacheIndex, tierFilter str
 
 // BuildAnalyticsResponseWithLimit builds /api/cache/analytics with a configurable per-tier queue limit (default 50, clamped 5..200).
 func (ca *CacheAnalytics) BuildAnalyticsResponseWithLimit(idx *CacheIndex, tierFilter string, queueLimit int) CacheAnalyticsResponse {
+	return ca.BuildAnalyticsResponseWithOptions(idx, tierFilter, queueLimit, nil)
+}
+
+// BuildAnalyticsResponseWithOptions builds /api/cache/analytics with queue limit and optional viewer timezone.
+func (ca *CacheAnalytics) BuildAnalyticsResponseWithOptions(idx *CacheIndex, tierFilter string, queueLimit int, loc *time.Location) CacheAnalyticsResponse {
 	queueLimit = clampAnalyticsQueueLimit(queueLimit)
+	if loc == nil {
+		loc = resolveAnalyticsLocation("")
+	}
 	now := time.Now().UTC()
 	if ca != nil {
 		now = ca.nowFn().UTC()
@@ -1936,6 +2037,7 @@ func (ca *CacheAnalytics) BuildAnalyticsResponseWithLimit(idx *CacheIndex, tierF
 	var resp CacheAnalyticsResponse
 	resp.SchemaVersion = cacheAnalyticsSchemaVersion
 	resp.GeneratedAt = now.Format(time.RFC3339)
+	resp.Timezone = loc.String()
 	resp.Tier = tier
 
 	// Living ratio directly from current CacheIndex lifetime stats
@@ -1963,23 +2065,7 @@ func (ca *CacheAnalytics) BuildAnalyticsResponseWithLimit(idx *CacheIndex, tierF
 
 	resp.TrackingSince = ca.state.TrackingSince.UTC().Format(time.RFC3339)
 
-	cut7 := now.AddDate(0, 0, -6).Format("2006-01-02")
-	cut30 := now.AddDate(0, 0, -29).Format("2006-01-02")
-	var tot7, tot30 RollupTotals
-	series := make([]DailyRollup, 0, len(ca.state.DailyRollups))
-	for _, d := range ca.state.DailyRollups {
-		if d == nil {
-			continue
-		}
-		series = append(series, *d)
-		if d.Date >= cut7 {
-			addRollupTotals(&tot7, d.RollupTotals)
-		}
-		if d.Date >= cut30 {
-			addRollupTotals(&tot30, d.RollupTotals)
-		}
-	}
-	sort.Slice(series, func(i, j int) bool { return series[i].Date < series[j].Date })
+	series, tot7, tot30 := ca.rollupDaysInLocationLocked(now, loc)
 	resp.Windows.Window7d = computeWindowStats(tot7)
 	resp.Windows.Window30d = computeWindowStats(tot30)
 	resp.Windows.AllTime = computeWindowStats(ca.state.Lifetime)
@@ -2098,25 +2184,12 @@ func (ca *CacheAnalytics) SummarySnapshot() CacheAnalyticsSummary {
 	}
 	now := ca.nowFn().UTC()
 	nowUnix := now.Unix()
-	cut7 := now.AddDate(0, 0, -6).Format("2006-01-02")
-	cut30 := now.AddDate(0, 0, -29).Format("2006-01-02")
 	cut24h := nowUnix - int64(24*time.Hour/time.Second)
 
 	ca.mu.Lock()
 	ca.drainPendingTransfersLocked(now)
 	ca.ensureMapsLocked(now)
-	var tot7, tot30 RollupTotals
-	for _, d := range ca.state.DailyRollups {
-		if d == nil {
-			continue
-		}
-		if d.Date >= cut7 {
-			addRollupTotals(&tot7, d.RollupTotals)
-		}
-		if d.Date >= cut30 {
-			addRollupTotals(&tot30, d.RollupTotals)
-		}
-	}
+	_, tot7, tot30 := ca.rollupDaysInLocationLocked(now, resolveAnalyticsLocation(""))
 	var rem24h int64
 	for _, ev := range ca.state.Remiss.WindowEvents {
 		if ev.At >= cut24h {

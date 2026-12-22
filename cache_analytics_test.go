@@ -973,3 +973,167 @@ func TestForcedCancelWithActiveClient_CleansUpS3ChunksAndRecordsAbandonOnce(t *t
 			expectedDownloaded, resp.Windows.AllTime.Abandons, resp.Windows.AllTime.UncommittedOriginBytes)
 	}
 }
+
+func TestCacheAnalytics_HourlyRollupsViewerTimezoneGrouping(t *testing.T) {
+	saveAndRestoreAnalyticsGlobals(t)
+
+	stateDir := t.TempDir()
+	curNow := time.Date(2026, 12, 22, 1, 0, 0, 0, time.UTC)
+	ca := newCacheAnalyticsWithClock(stateDir, 0, func() time.Time { return curNow })
+	defer ca.Stop()
+	setGlobalCacheAnalytics(ca)
+
+	// 2026-12-22T01:00Z == 2026-12-21 20:00 EST (America/Toronto) == 2026-12-22 10:00 JST (Asia/Tokyo)
+	ca.RecordCommit("night.mkv", FileMeta{TotalSize: 1000}, IndexTierDisk, "live", VODMetadata{Title: "Night"})
+	ca.RecordTransferDelta(1000, 2500, 0)
+	if err := ca.Flush(); err != nil {
+		t.Fatalf("flush night: %v", err)
+	}
+
+	// 2026-12-22T15:00Z == 2026-12-22 10:00 EST (America/Toronto)
+	curNow = time.Date(2026, 12, 22, 15, 0, 0, 0, time.UTC)
+	ca.RecordCommit("morning.mkv", FileMeta{TotalSize: 2000}, IndexTierS3, "live", VODMetadata{Title: "Morning"})
+	ca.RecordTransferDelta(2000, 0, 5000)
+	if err := ca.Flush(); err != nil {
+		t.Fatalf("flush morning: %v", err)
+	}
+
+	curNow = time.Date(2026, 12, 22, 16, 0, 0, 0, time.UTC)
+
+	query := func(tz string) CacheAnalyticsResponse {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/cache/analytics?tier=all&tz="+tz, nil)
+		rec := httptest.NewRecorder()
+		handleAPICacheAnalytics(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("tz=%s expected 200, got %d", tz, rec.Code)
+		}
+		var out CacheAnalyticsResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("tz=%s unmarshal: %v", tz, err)
+		}
+		return out
+	}
+
+	// America/Toronto splits events across 2026-12-21 and 2026-12-22
+	torResp := query("America/Toronto")
+	if torResp.Timezone != "America/Toronto" {
+		t.Fatalf("expected timezone America/Toronto, got %q", torResp.Timezone)
+	}
+	if len(torResp.Windows.DailySeries) != 2 {
+		t.Fatalf("expected 2 Toronto daily buckets, got %+v", torResp.Windows.DailySeries)
+	}
+	d1, d2 := torResp.Windows.DailySeries[0], torResp.Windows.DailySeries[1]
+	if d1.Date != "2026-12-21" || d1.BytesDownloaded != 1000 || d1.BytesServedDisk != 2500 || d1.Commits != 1 {
+		t.Fatalf("unexpected Toronto 2026-12-21 bucket: %+v", d1)
+	}
+	if d2.Date != "2026-12-22" || d2.BytesDownloaded != 2000 || d2.BytesServedS3 != 5000 || d2.Commits != 1 {
+		t.Fatalf("unexpected Toronto 2026-12-22 bucket: %+v", d2)
+	}
+
+	// UTC keeps both events on 2026-12-22
+	utcResp := query("UTC")
+	if utcResp.Timezone != "UTC" {
+		t.Fatalf("expected timezone UTC, got %q", utcResp.Timezone)
+	}
+	if len(utcResp.Windows.DailySeries) != 1 {
+		t.Fatalf("tz=UTC expected 1 daily bucket, got %+v", utcResp.Windows.DailySeries)
+	}
+	utcDay := utcResp.Windows.DailySeries[0]
+	if utcDay.Date != "2026-12-22" || utcDay.BytesDownloaded != 3000 || utcDay.BytesServedDisk != 2500 || utcDay.BytesServedS3 != 5000 || utcDay.Commits != 2 {
+		t.Fatalf("tz=UTC unexpected 2026-12-22 bucket: %+v", utcDay)
+	}
+
+	// Asia/Tokyo (UTC+9): 01:00Z -> 2026-12-22 10:00 JST, 15:00Z -> 2026-12-23 00:00 JST
+	tokyoResp := query("Asia/Tokyo")
+	if tokyoResp.Timezone != "Asia/Tokyo" {
+		t.Fatalf("expected timezone Asia/Tokyo, got %q", tokyoResp.Timezone)
+	}
+	if len(tokyoResp.Windows.DailySeries) != 2 {
+		t.Fatalf("tz=Asia/Tokyo expected 2 daily buckets, got %+v", tokyoResp.Windows.DailySeries)
+	}
+	if tokyoResp.Windows.DailySeries[0].Date != "2026-12-22" || tokyoResp.Windows.DailySeries[0].Commits != 1 ||
+		tokyoResp.Windows.DailySeries[1].Date != "2026-12-23" || tokyoResp.Windows.DailySeries[1].Commits != 1 {
+		t.Fatalf("tz=Asia/Tokyo unexpected daily buckets: %+v", tokyoResp.Windows.DailySeries)
+	}
+
+	// Invalid tz falls back gracefully with HTTP 200
+	badResp := query("Not/A_Real_Zone")
+	if badResp.Timezone == "" || badResp.Timezone == "Not/A_Real_Zone" {
+		t.Fatalf("expected graceful fallback timezone, got %q", badResp.Timezone)
+	}
+	if badResp.Windows.AllTime.Commits != 2 {
+		t.Fatalf("expected intact totals on invalid tz fallback, got %+v", badResp.Windows.AllTime)
+	}
+}
+
+func TestCacheAnalytics_LegacyDailyAndHourlyMergeWithoutDoubleCount(t *testing.T) {
+	stateDir := t.TempDir()
+	torontoLoc, err := time.LoadLocation("America/Toronto")
+	if err != nil {
+		t.Fatalf("load America/Toronto: %v", err)
+	}
+
+	legacyJSON := `{
+		"schema_version": 1,
+		"tracking_since": "2026-12-20T00:00:00Z",
+		"lifetime": {
+			"bytes_downloaded": 3500,
+			"bytes_served_disk": 7000,
+			"commits": 4
+		},
+		"daily_rollups": {
+			"2026-12-20": {"date": "2026-12-20", "bytes_downloaded": 1000, "bytes_served_disk": 2000, "commits": 1},
+			"2026-12-21": {"date": "2026-12-21", "bytes_downloaded": 2000, "bytes_served_disk": 4000, "commits": 2},
+			"2026-12-22": {"date": "2026-12-22", "bytes_downloaded": 500,  "bytes_served_disk": 1000, "commits": 1}
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(stateDir, "cache_analytics.json"), []byte(legacyJSON), 0644); err != nil {
+		t.Fatalf("write legacy json: %v", err)
+	}
+
+	// Simulate upgrading at 2026-12-22T01:30Z (2026-12-21 20:30 EST in America/Toronto)
+	curNow := time.Date(2026, 12, 22, 1, 30, 0, 0, time.UTC)
+	ca := newCacheAnalyticsWithClock(stateDir, 0, func() time.Time { return curNow })
+	defer ca.Stop()
+
+	ca.RecordCommit("post_upgrade.mkv", FileMeta{TotalSize: 300}, IndexTierDisk, "live", VODMetadata{Title: "Post"})
+	ca.RecordTransferDelta(300, 900, 0)
+
+	assertMerged := func(label string, r CacheAnalyticsResponse) {
+		t.Helper()
+		if len(r.Windows.DailySeries) != 2 {
+			t.Fatalf("%s: expected 2 daily buckets (no future 2026-12-22), got %+v", label, r.Windows.DailySeries)
+		}
+		d20, d21 := r.Windows.DailySeries[0], r.Windows.DailySeries[1]
+		if d20.Date != "2026-12-20" || d20.BytesDownloaded != 1000 || d20.BytesServedDisk != 2000 || d20.Commits != 1 {
+			t.Fatalf("%s: unexpected 2026-12-20 bucket: %+v", label, d20)
+		}
+		if d21.Date != "2026-12-21" || d21.BytesDownloaded != 2800 || d21.BytesServedDisk != 5900 || d21.Commits != 4 {
+			t.Fatalf("%s: unexpected 2026-12-21 bucket: %+v", label, d21)
+		}
+		if r.Windows.AllTime.BytesDownloaded != 3800 || r.Windows.AllTime.BytesServedDisk != 7900 || r.Windows.AllTime.Commits != 5 {
+			t.Fatalf("%s: unexpected AllTime stats: %+v", label, r.Windows.AllTime)
+		}
+	}
+
+	assertMerged("pre-flush", ca.BuildAnalyticsResponseWithOptions(nil, "all", 50, torontoLoc))
+
+	if err := ca.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	ca.Stop()
+
+	// Verify reload preserves both legacy daily_rollups and new hourly_rollups without double-counting
+	caReload := newCacheAnalyticsWithClock(stateDir, 0, func() time.Time { return curNow })
+	defer caReload.Stop()
+	assertMerged("post-reload", caReload.BuildAnalyticsResponseWithOptions(nil, "all", 50, torontoLoc))
+
+	caReload.mu.Lock()
+	_, hasLegacy22 := caReload.state.DailyRollups["2026-12-22"]
+	_, hasHourly := caReload.state.HourlyRollups["2026-12-22T01"]
+	caReload.mu.Unlock()
+	if !hasLegacy22 || !hasHourly {
+		t.Fatalf("expected both legacy daily_rollups[2026-12-22] (%v) and hourly_rollups[2026-12-22T01] (%v) persisted", hasLegacy22, hasHourly)
+	}
+}

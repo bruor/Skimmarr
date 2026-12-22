@@ -224,9 +224,30 @@
             return resp;
         }
 
+        function getViewerTimezone() {
+            try {
+                const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+                return typeof tz === 'string' ? tz.trim() : '';
+            } catch (_) {
+                return '';
+            }
+        }
+
+        function formatLocalISODate(isoStr) {
+            const dt = new Date(isoStr);
+            if (!Number.isFinite(dt.getTime())) {
+                return String(isoStr || '').slice(0, 10);
+            }
+            const y = dt.getFullYear();
+            const m = String(dt.getMonth() + 1).padStart(2, '0');
+            const d = String(dt.getDate()).padStart(2, '0');
+            return `${y}-${m}-${d}`;
+        }
+
         async function fetchCacheAnalytics(tier, force = false) {
             const t = tier || ratioModalState.compTier || 'all';
             const lim = ratioModalState.queueLimit || 50;
+            const tz = getViewerTimezone();
             const ck = analyticsCacheKey(t, lim);
             const cached = ratioModalState.cache[ck];
             if (!force && cached && (Date.now() - cached.fetchedAt) < RATIO_ANALYTICS_TTL_MS) {
@@ -237,7 +258,8 @@
             ratioModalState.error[ck] = '';
             updateRatioAnalyticsStatus();
             try {
-                const resp = await adminFetch(`/api/cache/analytics?tier=${encodeURIComponent(t)}&queue_limit=${encodeURIComponent(lim)}`);
+                const tzQuery = tz ? `&tz=${encodeURIComponent(tz)}` : '';
+                const resp = await adminFetch(`/api/cache/analytics?tier=${encodeURIComponent(t)}&queue_limit=${encodeURIComponent(lim)}${tzQuery}`);
                 if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
                 const data = await resp.json();
                 ratioModalState.cache[ck] = { fetchedAt: Date.now(), data };
@@ -370,7 +392,7 @@
             } else if (ratioModalState.error[ck]) {
                 setTextIfChanged(statusEl, `Analytics error: ${ratioModalState.error[ck]}`);
             } else if (cur && cur.tracking_since) {
-                setTextIfChanged(statusEl, `Since ${cur.tracking_since.slice(0, 10)}`);
+                setTextIfChanged(statusEl, `Since ${formatLocalISODate(cur.tracking_since)}`);
             } else {
                 setTextIfChanged(statusEl, 'No data yet');
             }
