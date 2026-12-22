@@ -3123,3 +3123,194 @@ func TestAutoDiscoverDispatcharrURLRequiresProxyVodPath(t *testing.T) {
 		t.Fatalf("expected https://tv.example.com/dispatcharr, got %q", got)
 	}
 }
+
+func TestStallAbandonTimeoutDefault30mAndProbeStays5m(t *testing.T) {
+	saveAndRestorePhase1Globals(t)
+	origBroker := GlobalLogBroker
+	origZero := zeroProgressSuspensionTimeout
+	origProbe := probeIdleEvictionTimeout
+	t.Cleanup(func() {
+		GlobalLogBroker = origBroker
+		zeroProgressSuspensionTimeout = origZero
+		probeIdleEvictionTimeout = origProbe
+	})
+
+	if got := ((*Config)(nil)).GetStallAbandonTimeout(); got != 30*time.Minute {
+		t.Fatalf("expected nil Config.GetStallAbandonTimeout()=30m, got %v", got)
+	}
+	if got := (&Config{}).GetStallAbandonTimeout(); got != 30*time.Minute {
+		t.Fatalf("expected zero Config.GetStallAbandonTimeout()=30m, got %v", got)
+	}
+	t.Setenv("STALL_ABANDON_TIMEOUT", "")
+	_ = os.Unsetenv("STALL_ABANDON_TIMEOUT")
+	parsed := parseConfigFromEnv()
+	if got := parsed.GetStallAbandonTimeout(); got != 30*time.Minute {
+		t.Fatalf("expected parseConfigFromEnv default STALL_ABANDON_TIMEOUT=30m, got %v", got)
+	}
+
+	tmpDir := t.TempDir()
+	GlobalConfig = &Config{
+		StorageBackend:            "disk",
+		CacheDir:                  filepath.Join(tmpDir, "cache"),
+		TmpDir:                    filepath.Join(tmpDir, "tmp"),
+		StateDir:                  filepath.Join(tmpDir, "state"),
+		EnableEpisodePrehydration: true,
+	}
+	_ = os.MkdirAll(GlobalConfig.CacheDir, 0755)
+	_ = os.MkdirAll(GlobalConfig.TmpDir, 0755)
+	GlobalStorage = NewLocalStorageBackend(GlobalConfig.CacheDir, GlobalConfig.TmpDir)
+	GlobalLogBroker = nil
+	zeroProgressSuspensionTimeout = defaultStallAbandonTimeout
+	probeIdleEvictionTimeout = defaultProbeIdleEvictionTimeout
+
+	GlobalRegistry = &CacheRegistry{
+		Files:       make(map[string]*FileCacheState),
+		Connections: make(map[string]*ClientConnection),
+		Sessions:    make(map[string]*ClientSession),
+	}
+	pm := &PrehydrationManager{
+		activePrehydrations: make(map[string]bool),
+		stopCh:              make(chan struct{}),
+		notifyCh:            make(chan struct{}, 10),
+	}
+	GlobalPrehydrationManager = pm
+
+	now := time.Now()
+
+	// 1. Probe buffer idle for 6m (>5m probe timeout) must be evicted.
+	probeKey := "probe_idle_6m.mkv"
+	probeFS := NewFileCacheState(probeKey, "http://upstream/probe.mkv", filepath.Join(GlobalConfig.CacheDir, probeKey), filepath.Join(GlobalConfig.TmpDir, probeKey+".part"), filepath.Join(GlobalConfig.TmpDir, probeKey+".json"), "video/x-matroska", "", "", 1000)
+	probeFS.IsProbe = true
+	probeFS.IsYielding = true
+	probeFS.IsPrehydrating = true
+	probeFS.WriterActive = false
+	probeFS.NextURLs = []string{"http://upstream/probe_next.mkv"}
+	atomic.StoreInt64(&probeFS.LastProgressTimeNano, now.Add(-6*time.Minute).UnixNano())
+
+	// 2. Active prehydration idle for 6m (<30m abandon timeout) must stay alive.
+	pre6mKey := "pre_idle_6m.mkv"
+	pre6mFS := NewFileCacheState(pre6mKey, "http://upstream/pre6.mkv", filepath.Join(GlobalConfig.CacheDir, pre6mKey), filepath.Join(GlobalConfig.TmpDir, pre6mKey+".part"), filepath.Join(GlobalConfig.TmpDir, pre6mKey+".json"), "video/x-matroska", "", "", 1000)
+	pre6mFS.IsPrehydrating = true
+	pre6mFS.WriterActive = true
+	pre6mFS.NextURLs = []string{"http://upstream/pre6_next.mkv"}
+	atomic.StoreInt64(&pre6mFS.LastProgressTimeNano, now.Add(-6*time.Minute).UnixNano())
+
+	// 3. Active prehydration idle for 31m (>30m abandon timeout) must be abandoned + baton passed.
+	pre31mKey := "pre_idle_31m.mkv"
+	pre31mFS := NewFileCacheState(pre31mKey, "http://upstream/pre31.mkv", filepath.Join(GlobalConfig.CacheDir, pre31mKey), filepath.Join(GlobalConfig.TmpDir, pre31mKey+".part"), filepath.Join(GlobalConfig.TmpDir, pre31mKey+".json"), "video/x-matroska", "", "", 1000)
+	pre31mFS.IsPrehydrating = true
+	pre31mFS.WriterActive = true
+	pre31mFS.NextURLs = []string{"http://upstream/pre31_next.mkv"}
+	atomic.StoreInt64(&pre31mFS.LastProgressTimeNano, now.Add(-31*time.Minute).UnixNano())
+	_ = os.WriteFile(pre31mFS.PartPath, make([]byte, 128), 0644)
+
+	GlobalRegistry.Lock.Lock()
+	GlobalRegistry.Files[probeKey] = probeFS
+	GlobalRegistry.Files[pre6mKey] = pre6mFS
+	GlobalRegistry.Files[pre31mKey] = pre31mFS
+	GlobalRegistry.Lock.Unlock()
+	GlobalRegistry.RegisterProbeBuffer(probeKey)
+
+	pm.checkZeroProgressSuspension()
+
+	GlobalRegistry.Lock.RLock()
+	_, probeStillPresent := GlobalRegistry.Files[probeKey]
+	_, pre6mStillPresent := GlobalRegistry.Files[pre6mKey]
+	_, pre31mStillPresent := GlobalRegistry.Files[pre31mKey]
+	probeLRULen := len(GlobalRegistry.probeLRU)
+	GlobalRegistry.Lock.RUnlock()
+
+	if probeStillPresent || probeLRULen != 0 {
+		t.Fatalf("expected 6m idle probe buffer to be evicted (present=%v, probeLRULen=%d)", probeStillPresent, probeLRULen)
+	}
+	if !pre6mStillPresent {
+		t.Fatalf("expected 6m idle prehydration to stay alive under 30m default STALL_ABANDON_TIMEOUT")
+	}
+	if pre31mStillPresent {
+		t.Fatalf("expected 31m idle prehydration to be abandoned under 30m default STALL_ABANDON_TIMEOUT")
+	}
+	pm.mu.Lock()
+	var queued []string
+	for _, qt := range pm.queue {
+		queued = append(queued, qt.TargetURL)
+	}
+	pm.mu.Unlock()
+	if len(queued) != 1 || queued[0] != "http://upstream/pre31_next.mkv" {
+		t.Fatalf("expected only pre31_next.mkv enqueued by baton pass, got %v", queued)
+	}
+}
+
+func TestResumeStateResetsLastProgressTimeNano(t *testing.T) {
+	saveAndRestorePhase1Globals(t)
+	origBroker := GlobalLogBroker
+	origZero := zeroProgressSuspensionTimeout
+	t.Cleanup(func() {
+		GlobalLogBroker = origBroker
+		zeroProgressSuspensionTimeout = origZero
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	tmpDir := t.TempDir()
+	GlobalConfig = &Config{
+		StorageBackend:            "disk",
+		CacheDir:                  filepath.Join(tmpDir, "cache"),
+		TmpDir:                    filepath.Join(tmpDir, "tmp"),
+		StateDir:                  filepath.Join(tmpDir, "state"),
+		MaxUpstreamWorkers:        1,
+		EnableEpisodePrehydration: true,
+	}
+	_ = os.MkdirAll(GlobalConfig.CacheDir, 0755)
+	_ = os.MkdirAll(GlobalConfig.TmpDir, 0755)
+	GlobalStorage = NewLocalStorageBackend(GlobalConfig.CacheDir, GlobalConfig.TmpDir)
+	GlobalLogBroker = nil
+	zeroProgressSuspensionTimeout = defaultStallAbandonTimeout
+
+	GlobalRegistry = &CacheRegistry{
+		Files:       make(map[string]*FileCacheState),
+		Connections: make(map[string]*ClientConnection),
+		Sessions:    make(map[string]*ClientSession),
+	}
+	pm := &PrehydrationManager{
+		activePrehydrations: make(map[string]bool),
+		stopCh:              make(chan struct{}),
+		notifyCh:            make(chan struct{}, 10),
+	}
+	GlobalPrehydrationManager = pm
+
+	const key = "resume_reset_progress.mkv"
+	state := NewFileCacheState(key, srv.URL+"/"+key, filepath.Join(GlobalConfig.CacheDir, key), filepath.Join(GlobalConfig.TmpDir, key+".part"), filepath.Join(GlobalConfig.TmpDir, key+".json"), "video/x-matroska", "", "", 10*1024*1024)
+	state.IsYielding = true
+	state.IsPrehydrating = true
+	state.WriterActive = false
+	atomic.StoreInt64(&state.LastProgressTimeNano, time.Now().Add(-45*time.Minute).UnixNano())
+
+	GlobalRegistry.Lock.Lock()
+	GlobalRegistry.Files[key] = state
+	GlobalRegistry.Lock.Unlock()
+
+	defer func() {
+		CancelCoordinator(state)
+		state.coordMu.Lock()
+		state.coordMu.Unlock()
+	}()
+
+	pm.ResumeState(state)
+
+	elapsed := time.Since(time.Unix(0, atomic.LoadInt64(&state.LastProgressTimeNano)))
+	if elapsed >= 5*time.Second {
+		t.Fatalf("expected ResumeState to reset LastProgressTimeNano to now, got elapsed=%v", elapsed)
+	}
+
+	pm.checkZeroProgressSuspension()
+
+	GlobalRegistry.Lock.RLock()
+	_, stillPresent := GlobalRegistry.Files[key]
+	GlobalRegistry.Lock.RUnlock()
+	if !stillPresent {
+		t.Fatalf("expected resumed prehydration %s not to be abandoned immediately after long yield", key)
+	}
+}

@@ -739,7 +739,7 @@ func TestDeadZeroFillStaysAliveInGraceAndAbandonsOnTimeout(t *testing.T) {
 	GlobalPrehydrationManager = pm
 
 	oldAbandon := zeroProgressSuspensionTimeout
-	zeroProgressSuspensionTimeout = 5 * time.Minute // Let GlobalConfig.GetStallAbandonTimeout() drive 120ms!
+	zeroProgressSuspensionTimeout = defaultStallAbandonTimeout // Let GlobalConfig.GetStallAbandonTimeout() drive 120ms!
 	defer func() { zeroProgressSuspensionTimeout = oldAbandon }()
 
 	key := "grace_gapped_abandon.mkv"

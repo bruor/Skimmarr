@@ -74,7 +74,7 @@ services:
       # - UPSTREAM_READ_TIMEOUT=0s # 0s = unlimited; set e.g. 30s or 90s to bound stalled reads
       # - UPSTREAM_STALL_TIMEOUT=10s # 1x urgent (at edge), 2x proactive (buffered), 3x prehydration (legacy alias: STARVATION_STALL_TIMEOUT)
       # - STALL_TEARDOWN_COOLDOWN=2s
-      # - STALL_ABANDON_TIMEOUT=5m # Overall 0-progress abandonment timeout after live/grace ends
+      # - STALL_ABANDON_TIMEOUT=30m # Overall 0-progress abandonment timeout after live/grace ends (probes stay at 5m)
       - CLIENT_HYDRATION_WAIT=2s
       - SCHEDULER_MIN_TIME=2s
 

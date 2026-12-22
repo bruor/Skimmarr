@@ -265,7 +265,7 @@ See [`integrations/dispatcharr/README.md`](integrations/dispatcharr/README.md) f
 | `SCHEDULER_MIN_TIME` | `2s` | Minimum run time before preempting a worker (`0`/`none` disables). Prevents rapid seek churn. |
 | `UPSTREAM_STALL_TIMEOUT` | `10s` | Base upstream stall threshold (`1×` urgent at edge, `2×` proactive while buffered, `3×` background prehydration; legacy alias: `STARVATION_STALL_TIMEOUT`). |
 | `STALL_TEARDOWN_COOLDOWN` | `2s` | Base cooldown between repeated stall-breakout socket teardowns when dead-zone probing finds no readable offset ahead. |
-| `STALL_ABANDON_TIMEOUT` | `5m` | Overall zero-progress timeout (after clients disconnect and `LIVE_SESSION_GRACE` expires) before abandoning an unhealed file, purging `.part` & S3/NAS staged chunks, and passing the binge baton. |
+| `STALL_ABANDON_TIMEOUT` | `30m` | Overall zero-progress timeout (after clients disconnect and `LIVE_SESSION_GRACE` expires) before abandoning an unhealed file, purging `.part` & S3/NAS staged chunks, and passing the binge baton. Idle `Probed (Idle)` RAM buffers stay capped at `5m` in code. |
 | `UPSTREAM_READ_TIMEOUT` | `0s` (`unlimited`) | Inactivity read timeout on upstream sockets (`0s` tolerates burst/pause IPTV throttling). |
 | `MAX_UPSTREAM_RETRIES` | `0` (`unlimited`) | Consecutive retry limit per worker before termination (`0` retries with exponential backoff). |
 

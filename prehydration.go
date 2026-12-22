@@ -17,7 +17,10 @@ import (
 	"time"
 )
 
-var zeroProgressSuspensionTimeout = 5 * time.Minute
+const defaultProbeIdleEvictionTimeout = 5 * time.Minute
+
+var zeroProgressSuspensionTimeout = defaultStallAbandonTimeout
+var probeIdleEvictionTimeout = defaultProbeIdleEvictionTimeout
 
 type ProviderProfileDetail struct {
 	ProfileID        int    `json:"profile_id"`
@@ -719,10 +722,11 @@ func (pm *PrehydrationManager) checkExpiredLiveHolds() {
 
 // checkZeroProgressSuspension inspects active prehydrations that have 0 connected clients
 // and no active live grace hold.
-// If an active prehydration has made 0 net-new media bytes progress for >= STALL_ABANDON_TIMEOUT (default 5m):
+// If an active prehydration has made 0 net-new media bytes progress for >= STALL_ABANDON_TIMEOUT (default 30m):
 // 1. Abandon upstream coordinator/workers and purge incomplete .part + staged S3/NAS chunks (Option 2).
 // 2. Pass the chaining baton: if state.NextURLs has queued episodes, pop NextURLs[0],
 //    enqueue it for prehydration, and clear state.NextURLs so bingewatching continues!
+// Idle probe buffers ("Probed (Idle)") use an independent 5m eviction timeout (probeIdleEvictionTimeout).
 func (pm *PrehydrationManager) checkZeroProgressSuspension() {
 	GlobalRegistry.Lock.RLock()
 	files := make([]*FileCacheState, 0, len(GlobalRegistry.Files))
@@ -732,9 +736,10 @@ func (pm *PrehydrationManager) checkZeroProgressSuspension() {
 	GlobalRegistry.Lock.RUnlock()
 
 	timeout := zeroProgressSuspensionTimeout
-	if timeout == 5*time.Minute && GlobalConfig != nil {
+	if timeout == defaultStallAbandonTimeout && GlobalConfig != nil {
 		timeout = GlobalConfig.GetStallAbandonTimeout()
 	}
+	probeTimeout := probeIdleEvictionTimeout
 	nowNano := time.Now().UnixNano()
 
 	for _, fs := range files {
@@ -751,14 +756,14 @@ func (pm *PrehydrationManager) checkZeroProgressSuspension() {
 				continue
 			}
 			stallDuration := time.Duration(nowNano - lastProg)
-			if stallDuration < timeout {
+			if stallDuration < probeTimeout {
 				fs.Lock.Unlock()
 				continue
 			}
 
 			// Probe buffer expired without playback!
 			log.Printf("[Probe] Probe buffer %s made ZERO progress for %s (>= %s). Evicting probe and cancelling chain.",
-				fs.Key, stallDuration.Round(time.Second), timeout)
+				fs.Key, stallDuration.Round(time.Second), probeTimeout)
 
 			fs.NextURLs = nil
 			key := fs.Key
@@ -1048,6 +1053,7 @@ func (pm *PrehydrationManager) ResumeState(state *FileCacheState) {
 	}
 	state.IsYielding = false
 	state.IsPrehydrating = true
+	atomic.StoreInt64(&state.LastProgressTimeNano, time.Now().UnixNano())
 	state.Lock.Unlock()
 
 	pm.mu.Lock()

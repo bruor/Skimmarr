@@ -295,14 +295,16 @@ func (c *Config) GetPrehydrateStallTimeout() time.Duration {
 	return 3 * c.GetUpstreamStallTimeout()
 }
 
+const defaultStallAbandonTimeout = 30 * time.Minute
+
 func (c *Config) GetStallAbandonTimeout() time.Duration {
 	if c == nil {
-		return 5 * time.Minute
+		return defaultStallAbandonTimeout
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if c.StallAbandonTimeout <= 0 {
-		return 5 * time.Minute
+		return defaultStallAbandonTimeout
 	}
 	return c.StallAbandonTimeout
 }
@@ -1100,7 +1102,7 @@ func parseConfigFromEnv() *Config {
 		MaxUpstreamRetries:      getEnvInt("MAX_UPSTREAM_RETRIES", 0),
 		StarvationStallTimeout:  upstreamStallTimeout,
 		StallTeardownCooldown:   getEnvDuration("STALL_TEARDOWN_COOLDOWN", 2*time.Second),
-		StallAbandonTimeout:     getEnvDuration("STALL_ABANDON_TIMEOUT", 5*time.Minute),
+		StallAbandonTimeout:     getEnvDuration("STALL_ABANDON_TIMEOUT", defaultStallAbandonTimeout),
 		LogVerbose:              getEnvBool("LOG_VERBOSE", false),
 		WritebackBufferSize:     getEnvSize("WRITEBACK_BUFFER_SIZE", 64*1024*1024), // 64MB
 		StorageBackend:          getEnv("STORAGE_BACKEND", "disk"),
