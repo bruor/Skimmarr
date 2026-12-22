@@ -1202,6 +1202,7 @@ func collectDashboardSnapshot() dashboardSnapshot {
 		s3BufMgr = s3b.readBuffers
 	}
 
+	cacheIdx := getGlobalCacheIndex()
 	dashSessions := make([]dashboardSession, 0, len(liveSessions))
 	for _, sess := range liveSessions {
 		sTitle, sMediaType := resolveMetadataForDashboard(sess.Key, sess.URL, nil, &missingMetaURLs)
@@ -1210,6 +1211,16 @@ func collectDashboardSnapshot() dashboardSnapshot {
 			ClientSession: sess,
 			Title:         sTitle,
 			MediaType:     sMediaType,
+		}
+		if !seenActiveKeys[sess.Key] && ds.CacheSource == "" && cacheIdx != nil {
+			if entry, ok := cacheIdx.Get(sess.Key); ok && entry != nil && !entry.PendingRecompose {
+				switch entry.Tier {
+				case IndexTierS3:
+					ds.CacheSource = string(TierS3)
+				case IndexTierDisk, IndexTierBoth:
+					ds.CacheSource = string(TierDisk)
+				}
+			}
 		}
 		if ds.ReadSource == "" {
 			if ds.InCache {

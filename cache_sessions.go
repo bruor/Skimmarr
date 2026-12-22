@@ -277,6 +277,48 @@ func (r *CacheRegistry) SweepExpiredSessions() {
 	recordExpiredSessionTelemetry(expired)
 }
 
+func (r *CacheRegistry) purgeIdleSessionsForKeyLocked(key string) []*playbackEndEvent {
+	if r == nil || r.Sessions == nil || key == "" {
+		return nil
+	}
+	var ended []*playbackEndEvent
+	for id, session := range r.Sessions {
+		if session == nil || session.Key != key || len(session.Conns) != 0 {
+			continue
+		}
+		if !session.PendingProbe {
+			completed := isSessionCompleted(session.Offset, session.TotalSize, session.TailMetaOffset)
+			ended = append(ended, &playbackEndEvent{
+				key:           session.Key,
+				url:           session.URL,
+				tier:          session.CacheSource,
+				size:          session.TotalSize,
+				servedBytes:   session.BytesServed,
+				completionPct: computeSessionCompletionPct(session, completed),
+				isHit:         session.InCache,
+				hasReuseGap:   session.HasReuseGap,
+				reuseGapSecs:  session.ReuseGapSecs,
+			})
+		}
+		delete(r.Sessions, id)
+	}
+	return ended
+}
+
+// PurgeIdleSessionsForKey removes idle grace-held sessions for key without recording a grace timeout.
+func (r *CacheRegistry) PurgeIdleSessionsForKey(key string) int {
+	if r == nil || key == "" {
+		return 0
+	}
+	r.Lock.Lock()
+	ended := r.purgeIdleSessionsForKeyLocked(key)
+	r.Lock.Unlock()
+	for _, pe := range ended {
+		recordPlaybackEndEvent(pe)
+	}
+	return len(ended)
+}
+
 type graduatedPlaybackEvent struct {
 	sessionID  string
 	key        string
@@ -683,6 +725,10 @@ func (r *CacheRegistry) UnregisterConnection(connID string) {
 }
 
 func (r *CacheRegistry) UnregisterConnectionWithProbe(connID string, isProbe bool) {
+	r.UnregisterConnectionWithOptions(connID, isProbe, false)
+}
+
+func (r *CacheRegistry) UnregisterConnectionWithOptions(connID string, isProbe bool, dropIdleSession bool) {
 	purgedCompleted := false
 	var holdEvent *sessionTelemetryRef
 	var completedEvent *sessionTelemetryRef
@@ -712,10 +758,11 @@ func (r *CacheRegistry) UnregisterConnectionWithProbe(connID string, isProbe boo
 				tailMeta := effectiveConnTailMeta(cc, session)
 				effectiveProbe := isProbe || (cc != nil && isTailProbeConn(cc, session, finalOffset))
 				if effectiveProbe {
-					if len(session.Conns) == 0 && (session.PendingProbe || isSessionCompleted(session.Offset, session.TotalSize, tailMeta)) {
+					completed := isSessionCompleted(session.Offset, session.TotalSize, tailMeta)
+					if len(session.Conns) == 0 && (session.PendingProbe || dropIdleSession || completed) {
 						if !session.PendingProbe {
 							purgedCompleted = true
-							if session.IdleSince.IsZero() {
+							if completed && session.IdleSince.IsZero() {
 								completedEvent = &sessionTelemetryRef{ua: session.UserAgent, username: session.Username}
 							}
 							playbackEnd = &playbackEndEvent{
@@ -724,7 +771,7 @@ func (r *CacheRegistry) UnregisterConnectionWithProbe(connID string, isProbe boo
 								tier:          session.CacheSource,
 								size:          session.TotalSize,
 								servedBytes:   session.BytesServed,
-								completionPct: computeSessionCompletionPct(session, isSessionCompleted(session.Offset, session.TotalSize, tailMeta)),
+								completionPct: computeSessionCompletionPct(session, completed),
 								isHit:         session.InCache,
 								hasReuseGap:   session.HasReuseGap,
 								reuseGapSecs:  session.ReuseGapSecs,
@@ -744,9 +791,10 @@ func (r *CacheRegistry) UnregisterConnectionWithProbe(connID string, isProbe boo
 						}
 					}
 				}
-				if len(session.Conns) == 0 && isSessionCompleted(session.Offset, session.TotalSize, tailMeta) {
+				completed := isSessionCompleted(session.Offset, session.TotalSize, tailMeta)
+				if len(session.Conns) == 0 && (completed || dropIdleSession) {
 					if !session.PendingProbe {
-						if session.IdleSince.IsZero() {
+						if completed && session.IdleSince.IsZero() {
 							completedEvent = &sessionTelemetryRef{ua: session.UserAgent, username: session.Username}
 						}
 						playbackEnd = &playbackEndEvent{
@@ -755,7 +803,7 @@ func (r *CacheRegistry) UnregisterConnectionWithProbe(connID string, isProbe boo
 							tier:          session.CacheSource,
 							size:          session.TotalSize,
 							servedBytes:   session.BytesServed,
-							completionPct: 100,
+							completionPct: computeSessionCompletionPct(session, completed),
 							isHit:         session.InCache,
 							hasReuseGap:   session.HasReuseGap,
 							reuseGapSecs:  session.ReuseGapSecs,

@@ -209,32 +209,44 @@ func CancelCoordinator(state *FileCacheState) {
 		(tier == TierDisk && finalPath != "" && FileExists(finalPath))
 
 	if clientsCount == 0 {
-		GlobalRegistry.Lock.Lock()
-		existingState, exists := GlobalRegistry.Files[key]
-		if exists && (existingState == state || existingState == nil) {
-			delete(GlobalRegistry.Files, key)
-			GlobalRegistry.Lock.Unlock()
-			if state.cleanupDone.CompareAndSwap(false, true) {
+		if GlobalRegistry != nil {
+			var purgedPlaybackEnds []*playbackEndEvent
+			GlobalRegistry.Lock.Lock()
+			existingState, exists := GlobalRegistry.Files[key]
+			if exists && (existingState == state || existingState == nil) {
+				delete(GlobalRegistry.Files, key)
 				if !alreadyCommitted {
-					state.recordAbandonOnce(abandonOrigin, state.abandonedBytes(), abandonMeta)
+					purgedPlaybackEnds = GlobalRegistry.purgeIdleSessionsForKeyLocked(key)
 				}
-				releaseAccountedCacheBytes(state)
-				if FileExists(partPath) {
-					_ = os.Remove(partPath)
+				GlobalRegistry.Lock.Unlock()
+				for _, pe := range purgedPlaybackEnds {
+					recordPlaybackEndEvent(pe)
 				}
-				if metaPath != "" && FileExists(metaPath) {
-					_ = os.Remove(metaPath)
+				if state.cleanupDone.CompareAndSwap(false, true) {
+					if !alreadyCommitted {
+						state.recordAbandonOnce(abandonOrigin, state.abandonedBytes(), abandonMeta)
+					}
+					releaseAccountedCacheBytes(state)
+					if FileExists(partPath) {
+						_ = os.Remove(partPath)
+					}
+					if metaPath != "" && FileExists(metaPath) {
+						_ = os.Remove(metaPath)
+					}
+					if chunkManager == nil || !chunkManager.IsRecomposed() {
+						triggerAsyncTargetCleanup(chunkManager, GlobalStorage, key, "[Coord]")
+					}
+					log.Printf("[Coord] Manually cancelled hydration and removed partial cache files: %s", key)
 				}
-				if chunkManager == nil || !chunkManager.IsRecomposed() {
-					triggerAsyncTargetCleanup(chunkManager, GlobalStorage, key, "[Coord]")
-				}
-				log.Printf("[Coord] Manually cancelled hydration and removed partial cache files: %s", key)
+			} else {
+				GlobalRegistry.Lock.Unlock()
 			}
-		} else {
-			GlobalRegistry.Lock.Unlock()
 		}
 	} else {
 		log.Printf("[Coord] Manually cancelled hydration for %s (%d active clients remain)", key, clientsCount)
+		if !alreadyCommitted && GlobalRegistry != nil {
+			GlobalRegistry.PurgeIdleSessionsForKey(key)
+		}
 	}
 
 	GlobalRegistry.ClearFailedProbe(key)
@@ -512,11 +524,19 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 					}
 					triggerAsyncTargetCleanup(cmToClose, GlobalStorage, state.Key, "[Coord]")
 
+					var purgedPlaybackEnds []*playbackEndEvent
 					GlobalRegistry.Lock.Lock()
 					if cur, exists := GlobalRegistry.Files[state.Key]; exists && (cur == state || cur == nil) {
 						delete(GlobalRegistry.Files, state.Key)
+						purgedPlaybackEnds = GlobalRegistry.purgeIdleSessionsForKeyLocked(state.Key)
 					}
 					GlobalRegistry.Lock.Unlock()
+					for _, pe := range purgedPlaybackEnds {
+						recordPlaybackEndEvent(pe)
+					}
+					if len(purgedPlaybackEnds) > 0 && GlobalLogBroker != nil {
+						go GlobalLogBroker.BroadcastStateUpdate()
+					}
 					log.Printf("[Coord] Removed incomplete cache file from registry and disk: %s", state.Key)
 				}
 			}

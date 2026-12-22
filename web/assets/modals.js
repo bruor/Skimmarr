@@ -2009,34 +2009,31 @@
                 }
 
                 const ident = formatMediaIdentity(rep);
-                setTextIfChanged(dialogEyebrow, file ? 'Hydration & Stream Inspector · Live SSE' : 'Cached Stream Inspector · Live SSE');
+                const cacheInfo = resolveStreamCacheState(file, attached, data.storage_backend);
+                const isCompletedCached = cacheInfo.isCompletedCached;
+                const cacheTier = cacheInfo.cacheTier;
+                const anyActiveViewer = attached.some(s => (s.active_conns || 0) > 0);
+                setTextIfChanged(dialogEyebrow, file ? 'Hydration & Stream Inspector · Live SSE' : (isCompletedCached ? 'Cached Stream Inspector · Live SSE' : 'Stream Inspector · Live SSE'));
                 setTextIfChanged(dialogTitle, `${ident.badge ? `[${ident.badge}] ` : ''}${ident.label}`);
-
-                const isCompletedCached = !file || (
-                    file.total_size > 0 &&
-                    file.downloaded_bytes >= file.total_size &&
-                    file.upstream_status !== 'Committing' &&
-                    file.upstream_status !== 'Pending Recompose'
-                );
-                const cacheTier = file ? (file.target_tier || 'disk').toLowerCase() :
-                    ((attached[0] && attached[0].cache_source) || data.storage_backend || 'disk').toLowerCase();
 
                 let statusBadge = `<span class="pill ${cacheTier === 's3' ? 'pill-s3-dark' : 'pill-green'}">Cached · ${cacheTier.toUpperCase()}</span>`;
                 let speedBadge = '';
-                if (!isCompletedCached && file) {
+                if (!file && !isCompletedCached) {
+                    statusBadge = `<span class="pill ${anyActiveViewer ? 'pill-neutral' : 'pill-amber'}">${anyActiveViewer ? 'Uncached' : 'Idle · Uncached'}</span>`;
+                } else if (!isCompletedCached && file) {
                     const st = formatHydrationStatus(file);
                     statusBadge = renderStatusPillHtml(st);
                     speedBadge = `<span class="pill pill-cyan pill-speed-detail"><span class="num-slot num-spd">${formatBytes(file.download_speed || 0)}/s</span><span class="pill-sub-avg">(Avg <span class="num-slot num-spd">${formatBytes(file.avg_download_speed || 0)}/s</span>)</span></span>`;
                 }
 
-                let targetLabel = cacheTier.toUpperCase();
+                let targetLabel = (cacheTier || 'uncached').toUpperCase();
                 if (file) {
                     if (file.staging_target === 'nas') targetLabel = 'DISK (NAS Staged)';
                     else if (file.staging_target === 's3') targetLabel = 'S3 (Direct Staged)';
                 }
 
                 const totalSize = (file && file.total_size) || (attached[0] && attached[0].total_size) || 0;
-                const downloaded = file ? (file.downloaded_bytes || 0) : totalSize;
+                const downloaded = file ? (file.downloaded_bytes || 0) : (isCompletedCached ? totalSize : 0);
 
                 let rangeReadoutLeft = '';
                 let rangeReadoutRight = '';
@@ -2083,7 +2080,7 @@
                     } else {
                         rangeReadoutRight = targetLabel;
                     }
-                } else {
+                } else if (file) {
                     const dlPct = totalSize > 0 ? ((downloaded / totalSize) * 100).toFixed(1) : '0.0';
                     let playSuffix = '';
                     if (attached.length > 0 && totalSize > 0) {
@@ -2097,6 +2094,16 @@
                             ? 'Yielding'
                             : ((file.is_prehydrating || file.upstream_status === 'Prehydrating') ? 'Prehydrating' : 'Hydrating'));
                     rangeReadoutRight = `${statusWord} · ${targetLabel}`;
+                } else {
+                    if (attached.length > 0) {
+                        const playOff = attached[0].offset || 0;
+                        const playPct = totalSize > 0 ? ((playOff / totalSize) * 100).toFixed(1) : '0.0';
+                        const viewersNote = attached.length > 1 ? ` · ${attached.length} viewers` : '';
+                        rangeReadoutLeft = `Playback: <b style="color:var(--text)"><span class="num-slot num-bytes">${formatBytes(playOff)}</span> (<span class="num-slot num-pct">${playPct}%</span>)</b>${viewersNote}`;
+                    } else {
+                        rangeReadoutLeft = `Not cached`;
+                    }
+                    rangeReadoutRight = 'Not Cached';
                 }
 
                 let telemetryGrid = '';
@@ -2116,11 +2123,19 @@
                             <div class="stat-box"><span class="stat-k">Workers / Queue</span><span class="stat-v">${file.active_workers || 0} / ${file.max_workers || 2}</span><span class="stat-s">${file.observed_cooldown > 0 ? `Cooldown: ${file.observed_cooldown.toFixed(1)}s` : `${file.queued_prehydrations || 0} prehydrations queued`}</span></div>
                         </div>
                     `;
-                } else {
+                } else if (isCompletedCached) {
                     telemetryGrid = `
                         <div class="stat-grid">
                             <div class="stat-box"><span class="stat-k">Cache Tier</span><span class="stat-v" style="color:${cacheTier === 's3' ? 'var(--s3-light)' : 'var(--emerald)'}">${cacheTier.toUpperCase()} HIT</span><span class="stat-s">100% cached</span></div>
                             <div class="stat-box"><span class="stat-k">File Size</span><span class="stat-v">${formatBytes(totalSize)}</span><span class="stat-s">Zero upstream load</span></div>
+                            <div class="stat-box"><span class="stat-k">Viewers</span><span class="stat-v">${attached.length}</span><span class="stat-s">Grouped below</span></div>
+                        </div>
+                    `;
+                } else {
+                    telemetryGrid = `
+                        <div class="stat-grid">
+                            <div class="stat-box"><span class="stat-k">Cache Tier</span><span class="stat-v" style="color:var(--amber)">UNCACHED</span><span class="stat-s">Not in persistent cache</span></div>
+                            <div class="stat-box"><span class="stat-k">File Size</span><span class="stat-v">${formatBytes(totalSize)}</span><span class="stat-s">No active hydration</span></div>
                             <div class="stat-box"><span class="stat-k">Viewers</span><span class="stat-v">${attached.length}</span><span class="stat-s">Grouped below</span></div>
                         </div>
                     `;
@@ -2171,7 +2186,7 @@
                                 ${attached.map(s => {
                                     const pct = totalSize > 0 ? `${((s.offset / totalSize) * 100).toFixed(1)}%` : '--';
                                     const bufStr = (s.buffer_bytes || 0) > 0 ? ` · ◀<span class="num-slot" style="min-inline-size:4.1ch;">${formatCompactBuf(s.buffer_lookback_bytes)}</span>·<span class="num-slot" style="min-inline-size:4.1ch;">${formatCompactBuf(s.buffer_ahead_bytes)}</span>▶` : '';
-                                    return `<div class="kv-row" style="cursor:pointer;" data-action="open-session" data-key="${escapeHtmlStr(key)}" data-session-id="${escapeHtmlStr(s.id)}"><span><b style="color:var(--text)">${escapeHtmlStr(s.username || s.remote_addr)}</b> · ${escapeHtmlStr(parseClientApp(s.user_agent))}</span><span>${escapeHtmlStr((s.read_source || cacheTier).toUpperCase())}${bufStr} · <span class="num-slot num-pct">${pct}</span> ›</span></div>`;
+                                    return `<div class="kv-row" style="cursor:pointer;" data-action="open-session" data-key="${escapeHtmlStr(key)}" data-session-id="${escapeHtmlStr(s.id)}"><span><b style="color:var(--text)">${escapeHtmlStr(s.username || s.remote_addr)}</b> · ${escapeHtmlStr(parseClientApp(s.user_agent))}</span><span>${escapeHtmlStr((s.read_source || cacheTier || 'idle').toUpperCase())}${bufStr} · <span class="num-slot num-pct">${pct}</span> ›</span></div>`;
                                 }).join('')}
                             </div>
                         </div>
@@ -2194,7 +2209,7 @@
                     <div style="display:flex;gap:7px;flex-wrap:wrap;align-items:center;">
                         ${statusBadge}
                         ${speedBadge}
-                        ${!isCompletedCached ? `<span class="pill pill-neutral">${targetLabel}</span>` : ''}
+                        ${!isCompletedCached && file ? `<span class="pill pill-neutral">${targetLabel}</span>` : ''}
                     </div>
                     <div class="sub-box">
                         <div class="sec-lbl" style="margin-bottom:0;"><span>Range Map</span><span>${formatBytes(totalSize)}</span></div>

@@ -937,11 +937,16 @@ func (pm *PrehydrationManager) AbandonStalledState(state *FileCacheState, reason
 	}
 
 	if GlobalRegistry != nil {
+		var purgedPlaybackEnds []*playbackEndEvent
 		GlobalRegistry.Lock.Lock()
 		if cur, exists := GlobalRegistry.Files[key]; exists && (cur == state || cur == nil) {
 			delete(GlobalRegistry.Files, key)
+			purgedPlaybackEnds = GlobalRegistry.purgeIdleSessionsForKeyLocked(key)
 		}
 		GlobalRegistry.Lock.Unlock()
+		for _, pe := range purgedPlaybackEnds {
+			recordPlaybackEndEvent(pe)
+		}
 	}
 
 	if pm != nil {

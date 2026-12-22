@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -515,5 +517,318 @@ func TestDashboardAddWorkerParityAndWorkerCount(t *testing.T) {
 	f = snap.ActiveFiles[0]
 	if f.ActiveWorkers != 2 || f.CanAddWorker || !strings.Contains(f.AddWorkerBlockReason, "Maximum upstream workers already active (2/2)") {
 		t.Fatalf("expected 2/2 workers to block CanAddWorker, got active=%d canAdd=%v reason=%q", f.ActiveWorkers, f.CanAddWorker, f.AddWorkerBlockReason)
+	}
+}
+
+func TestCancelCoordinator_PrunesIdleGraceSessionsForUncommittedKey(t *testing.T) {
+	saveAndRestorePhase1Globals(t)
+	origBroker := GlobalLogBroker
+	origGT := GlobalGraceTelemetry
+	t.Cleanup(func() {
+		GlobalLogBroker = origBroker
+		GlobalGraceTelemetry = origGT
+	})
+
+	tmpDir := t.TempDir()
+	GlobalConfig = &Config{
+		StorageBackend:   "disk",
+		CacheDir:         filepath.Join(tmpDir, "cache"),
+		TmpDir:           filepath.Join(tmpDir, "tmp"),
+		StateDir:         filepath.Join(tmpDir, "state"),
+		LiveSessionGrace: 2 * time.Minute,
+	}
+	_ = os.MkdirAll(GlobalConfig.CacheDir, 0755)
+	_ = os.MkdirAll(GlobalConfig.TmpDir, 0755)
+	GlobalStorage = NewLocalStorageBackend(GlobalConfig.CacheDir, GlobalConfig.TmpDir)
+	GlobalLogBroker = nil
+	GlobalPrehydrationManager = nil
+	gt := NewGraceTelemetry("")
+	GlobalGraceTelemetry = gt
+	InitRegistry()
+
+	now := time.Now()
+	const key = "uncommitted_cancelled_idle.mkv"
+	const otherKey = "unrelated_idle.mkv"
+	const committedKey = "already_committed_idle.mkv"
+
+	partPath := filepath.Join(GlobalConfig.TmpDir, key+".part")
+	_ = os.WriteFile(partPath, make([]byte, 1024), 0644)
+	state := NewFileCacheState(key, "http://origin.example/"+key, filepath.Join(GlobalConfig.CacheDir, key), partPath, partPath+".json", "video/x-matroska", "", "", 10*1024*1024)
+	state.DiskMaterialized = true
+	state.UpstreamStatus = "Downloading"
+
+	committedPath := filepath.Join(GlobalConfig.CacheDir, committedKey)
+	_ = os.WriteFile(committedPath, make([]byte, 1024), 0644)
+	committedState := NewFileCacheState(committedKey, "http://origin.example/"+committedKey, committedPath, filepath.Join(GlobalConfig.TmpDir, committedKey+".part"), "", "video/x-matroska", "", "", 10*1024*1024)
+	committedState.UpstreamStatus = "Completed"
+
+	GlobalRegistry.Lock.Lock()
+	GlobalRegistry.Files[key] = state
+	GlobalRegistry.Files[committedKey] = committedState
+	GlobalRegistry.Sessions["idle-cancelled"] = &ClientSession{
+		ID:          "idle-cancelled",
+		Key:         key,
+		URL:         "http://origin.example/" + key,
+		RemoteAddr:  "127.0.0.1:1234",
+		UserAgent:   "Lavf/59.27.100",
+		Offset:      64 * 1024,
+		MaxOffset:   64 * 1024,
+		TotalSize:   10 * 1024 * 1024,
+		StartTime:   now.Add(-20 * time.Second).Unix(),
+		LastActive:  now.Add(-5 * time.Second),
+		IdleSince:   now.Add(-5 * time.Second),
+		InCache:     false,
+		CacheSource: "",
+		ActiveConns: 0,
+		Conns:       map[string]*SessionConnInfo{},
+	}
+	GlobalRegistry.Sessions["idle-other"] = &ClientSession{
+		ID:          "idle-other",
+		Key:         otherKey,
+		URL:         "http://origin.example/" + otherKey,
+		RemoteAddr:  "127.0.0.1:2345",
+		UserAgent:   "VLC/3.0.20",
+		Offset:      128 * 1024,
+		MaxOffset:   128 * 1024,
+		TotalSize:   10 * 1024 * 1024,
+		StartTime:   now.Add(-20 * time.Second).Unix(),
+		LastActive:  now.Add(-5 * time.Second),
+		IdleSince:   now.Add(-5 * time.Second),
+		InCache:     true,
+		CacheSource: "disk",
+		ActiveConns: 0,
+		Conns:       map[string]*SessionConnInfo{},
+	}
+	GlobalRegistry.Sessions["idle-committed"] = &ClientSession{
+		ID:          "idle-committed",
+		Key:         committedKey,
+		URL:         "http://origin.example/" + committedKey,
+		RemoteAddr:  "127.0.0.1:3456",
+		UserAgent:   "Emby/1.0",
+		Offset:      256 * 1024,
+		MaxOffset:   256 * 1024,
+		TotalSize:   10 * 1024 * 1024,
+		StartTime:   now.Add(-20 * time.Second).Unix(),
+		LastActive:  now.Add(-5 * time.Second),
+		IdleSince:   now.Add(-5 * time.Second),
+		InCache:     false,
+		CacheSource: "disk",
+		ActiveConns: 0,
+		Conns:       map[string]*SessionConnInfo{},
+	}
+	GlobalRegistry.Lock.Unlock()
+
+	CancelCoordinator(state)
+
+	GlobalRegistry.Lock.RLock()
+	_, cancelledStillExists := GlobalRegistry.Sessions["idle-cancelled"]
+	_, otherStillExists := GlobalRegistry.Sessions["idle-other"]
+	GlobalRegistry.Lock.RUnlock()
+	if cancelledStillExists {
+		t.Fatalf("expected idle grace session for cancelled uncommitted key %s to be pruned", key)
+	}
+	if !otherStillExists {
+		t.Fatalf("expected unrelated idle session for %s to remain intact", otherKey)
+	}
+
+	snap := collectDashboardSnapshot()
+	for _, s := range snap.ActiveSessions {
+		if s.Key == key {
+			t.Fatalf("expected dashboard snapshot not to include cancelled key %s, got %+v", key, s)
+		}
+	}
+
+	gtSnap := gt.Snapshot(S3ReadBufferLiveStats{})
+	if gtSnap.Sessions.Overall.ExpiredUnused != 0 {
+		t.Fatalf("expected CancelCoordinator not to count a grace timeout (ExpiredUnused=0), got %d", gtSnap.Sessions.Overall.ExpiredUnused)
+	}
+
+	// Already-committed file must keep its idle grace session on CancelCoordinator.
+	CancelCoordinator(committedState)
+	GlobalRegistry.Lock.RLock()
+	_, committedStillExists := GlobalRegistry.Sessions["idle-committed"]
+	GlobalRegistry.Lock.RUnlock()
+	if !committedStillExists {
+		t.Fatalf("expected idle grace session for already-committed key %s to be preserved", committedKey)
+	}
+}
+
+func TestForcedCancelWithActiveClient_PrunesSessionOnReaderClose(t *testing.T) {
+	saveAndRestorePhase1Globals(t)
+	origBroker := GlobalLogBroker
+	t.Cleanup(func() {
+		GlobalLogBroker = origBroker
+	})
+
+	tmpDir := t.TempDir()
+	GlobalConfig = &Config{
+		StorageBackend:   "disk",
+		CacheDir:         filepath.Join(tmpDir, "cache"),
+		TmpDir:           filepath.Join(tmpDir, "tmp"),
+		StateDir:         filepath.Join(tmpDir, "state"),
+		LiveSessionGrace: 2 * time.Minute,
+	}
+	_ = os.MkdirAll(GlobalConfig.CacheDir, 0755)
+	_ = os.MkdirAll(GlobalConfig.TmpDir, 0755)
+	GlobalStorage = NewLocalStorageBackend(GlobalConfig.CacheDir, GlobalConfig.TmpDir)
+	GlobalLogBroker = nil
+	GlobalPrehydrationManager = nil
+	InitRegistry()
+
+	const key = "forced_cancel_session_prune.mkv"
+	const totalSize = int64(10 * 1024 * 1024)
+	partPath := filepath.Join(GlobalConfig.TmpDir, key+".part")
+
+	_, coordCancel := context.WithCancel(context.Background())
+	state := NewFileCacheState(key, "http://origin.example/"+key, filepath.Join(GlobalConfig.CacheDir, key), partPath, partPath+".json", "video/x-matroska", "", "", totalSize)
+	_ = os.WriteFile(state.PartPath, make([]byte, 128*1024), 0644)
+	state.DiskMaterialized = true
+	state.WriterActive = true
+	state.Cancel = coordCancel
+	state.RangeSet.Add(0, 64*1024)
+
+	GlobalRegistry.Lock.Lock()
+	GlobalRegistry.Files[key] = state
+	GlobalRegistry.Lock.Unlock()
+
+	req := httptest.NewRequest(http.MethodGet, "/stream?url=http://origin.example/"+key, nil)
+	req.RemoteAddr = "172.20.0.7:51234"
+	req.Header.Set("User-Agent", "Lavf/59.27.100")
+	reader := NewCacheReader(context.Background(), state, req)
+	GlobalRegistry.MarkConnectionGraduated(reader.clientID)
+	GlobalRegistry.UpdateConnectionOffset(reader.clientID, 64*1024)
+
+	// Force-cancel while the client is active, then unwind reader.Close().
+	CancelCoordinator(state)
+	if err := reader.Close(); err != nil {
+		t.Fatalf("reader.Close() failed after forced cancel: %v", err)
+	}
+
+	GlobalRegistry.Lock.RLock()
+	_, fileExists := GlobalRegistry.Files[key]
+	sessCount := 0
+	for _, s := range GlobalRegistry.Sessions {
+		if s != nil && s.Key == key {
+			sessCount++
+		}
+	}
+	GlobalRegistry.Lock.RUnlock()
+
+	if fileExists {
+		t.Fatalf("expected %s to be removed from GlobalRegistry.Files", key)
+	}
+	if FileExists(state.PartPath) {
+		t.Fatalf("expected partial file %s to be deleted", state.PartPath)
+	}
+	if sessCount != 0 {
+		t.Fatalf("expected 0 sessions remaining for %s after forced cancel + reader.Close(), got %d", key, sessCount)
+	}
+	snap := collectDashboardSnapshot()
+	if len(snap.ActiveSessions) != 0 {
+		t.Fatalf("expected dashboard snapshot ActiveSessions to be empty, got %+v", snap.ActiveSessions)
+	}
+}
+
+func TestDashboardSnapshot_DoesNotClaimUncachedSessionIsOnDisk_AndEnrichesCommittedSession(t *testing.T) {
+	saveAndRestorePhase1Globals(t)
+	origBroker := GlobalLogBroker
+	t.Cleanup(func() {
+		GlobalLogBroker = origBroker
+	})
+
+	tmpDir := t.TempDir()
+	GlobalConfig = &Config{
+		StorageBackend:   "hybrid",
+		CacheDir:         filepath.Join(tmpDir, "cache"),
+		TmpDir:           filepath.Join(tmpDir, "tmp"),
+		StateDir:         filepath.Join(tmpDir, "state"),
+		LiveSessionGrace: 2 * time.Minute,
+	}
+	GlobalLogBroker = nil
+	GlobalPrehydrationManager = nil
+	GlobalRegistry = &CacheRegistry{
+		Files:       make(map[string]*FileCacheState),
+		Connections: make(map[string]*ClientConnection),
+		Sessions:    make(map[string]*ClientSession),
+	}
+
+	idx := NewCacheIndex(filepath.Join(tmpDir, "cache_index.json"))
+	GlobalCacheIndex = idx
+	GlobalS3Index = idx
+
+	now := time.Now()
+	const uncachedKey = "uncached_orphaned.mkv"
+	const diskKey = "live_committed_disk.mkv"
+	const s3Key = "live_committed_s3.mkv"
+
+	idx.RecordCommitForTier(diskKey, FileMeta{TotalSize: 4096}, IndexTierDisk)
+	idx.RecordCommitForTier(s3Key, FileMeta{TotalSize: 8192}, IndexTierS3)
+
+	GlobalRegistry.Lock.Lock()
+	GlobalRegistry.Sessions["s-uncached"] = &ClientSession{
+		ID:          "s-uncached",
+		Key:         uncachedKey,
+		URL:         "http://origin.example/" + uncachedKey,
+		Offset:      1024,
+		MaxOffset:   1024,
+		TotalSize:   102400,
+		StartTime:   now.Add(-15 * time.Second).Unix(),
+		LastActive:  now.Add(-2 * time.Second),
+		InCache:     false,
+		CacheSource: "",
+		ReadSource:  "ram",
+		ActiveConns: 0,
+		Conns:       map[string]*SessionConnInfo{},
+	}
+	GlobalRegistry.Sessions["s-disk"] = &ClientSession{
+		ID:          "s-disk",
+		Key:         diskKey,
+		URL:         "http://origin.example/" + diskKey,
+		Offset:      1024,
+		MaxOffset:   1024,
+		TotalSize:   4096,
+		StartTime:   now.Add(-10 * time.Second).Unix(),
+		LastActive:  now.Add(-2 * time.Second),
+		InCache:     false,
+		CacheSource: "",
+		ActiveConns: 0,
+		Conns:       map[string]*SessionConnInfo{},
+	}
+	GlobalRegistry.Sessions["s-s3"] = &ClientSession{
+		ID:          "s-s3",
+		Key:         s3Key,
+		URL:         "http://origin.example/" + s3Key,
+		Offset:      1024,
+		MaxOffset:   1024,
+		TotalSize:   8192,
+		StartTime:   now.Add(-5 * time.Second).Unix(),
+		LastActive:  now.Add(-2 * time.Second),
+		InCache:     false,
+		CacheSource: "",
+		ActiveConns: 0,
+		Conns:       map[string]*SessionConnInfo{},
+	}
+	GlobalRegistry.Lock.Unlock()
+
+	snap := collectDashboardSnapshot()
+	byID := make(map[string]dashboardSession, len(snap.ActiveSessions))
+	for _, s := range snap.ActiveSessions {
+		byID[s.ID] = s
+	}
+
+	if got, ok := byID["s-uncached"]; !ok {
+		t.Fatalf("expected s-uncached session in snapshot")
+	} else if got.InCache || got.CacheSource != "" {
+		t.Fatalf("expected uncached session to stay InCache=false CacheSource=\"\", got InCache=%v CacheSource=%q", got.InCache, got.CacheSource)
+	}
+	if got, ok := byID["s-disk"]; !ok {
+		t.Fatalf("expected s-disk session in snapshot")
+	} else if got.InCache || got.CacheSource != string(TierDisk) {
+		t.Fatalf("expected live-committed disk session to preserve InCache=false and enrich CacheSource=\"disk\", got InCache=%v CacheSource=%q", got.InCache, got.CacheSource)
+	}
+	if got, ok := byID["s-s3"]; !ok {
+		t.Fatalf("expected s-s3 session in snapshot")
+	} else if got.InCache || got.CacheSource != string(TierS3) {
+		t.Fatalf("expected live-committed s3 session to preserve InCache=false and enrich CacheSource=\"s3\", got InCache=%v CacheSource=%q", got.InCache, got.CacheSource)
 	}
 }

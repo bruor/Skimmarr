@@ -173,6 +173,7 @@
                 }
 
                 usedKeys.add(f.key);
+                const cacheInfo = resolveStreamCacheState(f, attached, data.storage_backend);
                 liveGroups.push({
                     key: f.key,
                     file: f,
@@ -181,7 +182,8 @@
                     title: f.title,
                     media_type: f.media_type,
                     total_size: f.total_size,
-                    cacheTier: (f.target_tier || 'disk').toLowerCase(),
+                    cacheTier: cacheInfo.cacheTier,
+                    isCompletedCached: cacheInfo.isCompletedCached,
                 });
             });
 
@@ -190,9 +192,7 @@
                 if (usedKeys.has(k) || probeKeySet.has(k)) return;
                 const grpSessions = sMapByKey[k];
                 const first = grpSessions[0] || {};
-                const defaultBackend = (data.storage_backend || 'disk').toLowerCase();
-                let tier = (first.cache_source || defaultBackend || 'disk').toLowerCase();
-                if (tier === 'hybrid') tier = 'disk';
+                const cacheInfo = resolveStreamCacheState(null, grpSessions, data.storage_backend);
                 liveGroups.push({
                     key: k,
                     file: null,
@@ -201,7 +201,8 @@
                     title: first.title || '',
                     media_type: first.media_type || '',
                     total_size: first.total_size || 0,
-                    cacheTier: tier,
+                    cacheTier: cacheInfo.cacheTier,
+                    isCompletedCached: cacheInfo.isCompletedCached,
                 });
             });
 
@@ -839,12 +840,9 @@
 
                 // Right column status + 3s rolling speed
                 const file = group.file;
-                const isCompletedCached = !file || (
-                    file.total_size > 0 &&
-                    file.downloaded_bytes >= file.total_size &&
-                    file.upstream_status !== 'Committing' &&
-                    file.upstream_status !== 'Pending Recompose'
-                );
+                const isCompletedCached = group.isCompletedCached !== undefined
+                    ? group.isCompletedCached
+                    : resolveStreamCacheState(file, group.sessions, latestServerState.storage_backend).isCompletedCached;
 
                 if (isCompletedCached) {
                     const tierLabel = group.cacheTier === 's3' ? 'Cached · S3' : 'Cached · DISK';
@@ -852,7 +850,7 @@
                     setHtmlIfChanged(refs.statusPill, escapeHtmlStr(tierLabel));
                     setClassIfChanged(refs.statusPill, tierClass);
                     refs.speedPill.style.display = 'none';
-                } else {
+                } else if (file) {
                     const st = formatHydrationStatus(file);
                     setHtmlIfChanged(refs.statusPill, renderStatusPillInnerHtml(st));
                     setClassIfChanged(refs.statusPill, `pill ${st.pillClass}${st.pct ? ' pill-live-pct' : ''}`);
@@ -868,6 +866,11 @@
                         refs.speedPill.style.background = 'rgba(56, 189, 248, 0.05)';
                     }
                     setClassIfChanged(refs.speedPill, file.is_stalled ? 'speed-pill stalled' : 'speed-pill');
+                } else {
+                    const anyActive = group.sessions.some(s => (s.active_conns || 0) > 0);
+                    setHtmlIfChanged(refs.statusPill, anyActive ? 'Uncached' : 'Idle · Uncached');
+                    setClassIfChanged(refs.statusPill, anyActive ? 'pill pill-neutral' : 'pill pill-amber');
+                    refs.speedPill.style.display = 'none';
                 }
 
                 const anyStarving = (file && file.starving_queue && file.starving_queue.length > 0) ||

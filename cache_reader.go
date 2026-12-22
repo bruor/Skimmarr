@@ -494,10 +494,11 @@ func (r *CacheReader) Close() error {
 			r.state.cancelledChunkManager = nil
 		}
 	}
+	dropIdleSession := shouldCleanUpTmp || shouldCleanUpIncomplete || (remainingClients == 0 && isCancelled && !alreadyCommitted)
 	r.state.Lock.Unlock()
 
 	GlobalRegistry.UpdateConnectionStarvation(r.clientID, -1)
-	GlobalRegistry.UnregisterConnectionWithProbe(r.clientID, isProbe)
+	GlobalRegistry.UnregisterConnectionWithOptions(r.clientID, isProbe, dropIdleSession)
 
 	if isProbe && remainingClients == 0 {
 		log.Printf("[Reader] Client %s closed probe (%d bytes read). Retaining in-memory probe buffer for %s (status: Probed (Idle))", r.clientID, totalRead, r.state.Key)
@@ -545,11 +546,16 @@ func (r *CacheReader) Close() error {
 				}
 				releaseAccountedCacheBytes(r.state)
 				if GlobalRegistry != nil {
+					var purgedPlaybackEnds []*playbackEndEvent
 					GlobalRegistry.Lock.Lock()
 					if existingState, exists := GlobalRegistry.Files[r.state.Key]; exists && existingState == r.state {
 						delete(GlobalRegistry.Files, r.state.Key)
+						purgedPlaybackEnds = GlobalRegistry.purgeIdleSessionsForKeyLocked(r.state.Key)
 					}
 					GlobalRegistry.Lock.Unlock()
+					for _, pe := range purgedPlaybackEnds {
+						recordPlaybackEndEvent(pe)
+					}
 				}
 				if GlobalLogBroker != nil {
 					go GlobalLogBroker.BroadcastStateUpdate()
@@ -570,16 +576,23 @@ func (r *CacheReader) Close() error {
 		}
 		if shouldCleanUpIncomplete {
 			canClean := true
+			var purgedPlaybackEnds []*playbackEndEvent
 			if GlobalRegistry != nil {
 				GlobalRegistry.Lock.Lock()
 				if existingState, exists := GlobalRegistry.Files[r.state.Key]; exists {
 					if existingState == r.state || existingState == nil {
 						delete(GlobalRegistry.Files, r.state.Key)
+						if !alreadyCommitted {
+							purgedPlaybackEnds = GlobalRegistry.purgeIdleSessionsForKeyLocked(r.state.Key)
+						}
 					} else {
 						canClean = false
 					}
 				}
 				GlobalRegistry.Lock.Unlock()
+			}
+			for _, pe := range purgedPlaybackEnds {
+				recordPlaybackEndEvent(pe)
 			}
 			if canClean && r.state.cleanupDone.CompareAndSwap(false, true) {
 				if !alreadyCommitted {
@@ -594,6 +607,9 @@ func (r *CacheReader) Close() error {
 					triggerAsyncTargetCleanup(cleanupCM, GlobalStorage, r.state.Key, "[Reader]")
 				}
 				log.Printf("[Reader] Removed incomplete cache file on last client exit: %s", r.state.Key)
+			}
+			if GlobalLogBroker != nil {
+				go GlobalLogBroker.BroadcastStateUpdate()
 			}
 		} else if pendingRecomposeExit {
 			GlobalRegistry.Lock.Lock()
@@ -615,13 +631,18 @@ func (r *CacheReader) Close() error {
 				if grace > 0 {
 					nowHold := time.Now()
 					r.state.Lock.Lock()
-					shouldHold := len(r.state.Clients) == 0 && !r.state.IsPrehydrating && !r.state.IsYielding && !r.state.IsCommitting && !r.state.IsProbe && !r.state.RangeSet.IsComplete(r.state.TotalSize)
+					cancelledAfterUnlock := r.state.UpstreamStatus == "Cancelled"
+					shouldHold := !cancelledAfterUnlock && len(r.state.Clients) == 0 && !r.state.IsPrehydrating && !r.state.IsYielding && !r.state.IsCommitting && !r.state.IsProbe && !r.state.RangeSet.IsComplete(r.state.TotalSize)
 					if shouldHold {
 						r.state.LiveHoldStartedAt = nowHold
 						r.state.LiveHoldUntil = nowHold.Add(grace)
 					}
 					r.state.Lock.Unlock()
-					if shouldHold {
+					if cancelledAfterUnlock && !alreadyCommitted && GlobalRegistry != nil {
+						if GlobalRegistry.PurgeIdleSessionsForKey(r.state.Key) > 0 && GlobalLogBroker != nil {
+							go GlobalLogBroker.BroadcastStateUpdate()
+						}
+					} else if shouldHold {
 						getGraceTelemetry().RecordLiveHydrationHoldStarted(grace < configuredGrace)
 						log.Printf("[Prehydration] Last live client disconnected from %s. Holding live session door open for %s before downshifting.", r.state.Key, grace)
 						if GlobalLogBroker != nil {

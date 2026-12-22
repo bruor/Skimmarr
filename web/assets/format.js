@@ -354,6 +354,41 @@
             return 'rgba(110, 231, 183, 0)';
         }
 
+        function resolveStreamCacheState(file, sessions, defaultBackend) {
+            if (file) {
+                const completed = file.total_size > 0 &&
+                    file.downloaded_bytes >= file.total_size &&
+                    file.upstream_status !== 'Committing' &&
+                    file.upstream_status !== 'Pending Recompose' &&
+                    !file.transfer_kind;
+                let tier = (file.target_tier || 'disk').toLowerCase();
+                if (tier === 'hybrid') tier = 'disk';
+                const isCached = completed && (tier === 'disk' || tier === 's3');
+                return { isCompletedCached: isCached, cacheTier: tier, hasPersistentCache: isCached };
+            }
+            const list = Array.isArray(sessions) ? sessions : [];
+            let explicitSource = '';
+            let anyInCache = false;
+            for (let i = 0; i < list.length; i++) {
+                const s = list[i];
+                if (!s) continue;
+                const src = (s.cache_source || '').toLowerCase();
+                if (!explicitSource && (src === 'disk' || src === 's3')) {
+                    explicitSource = src;
+                }
+                if (s.in_cache) anyInCache = true;
+            }
+            if (explicitSource) {
+                return { isCompletedCached: true, cacheTier: explicitSource, hasPersistentCache: true };
+            }
+            if (anyInCache) {
+                const rawFallback = (defaultBackend || 'disk').toLowerCase();
+                const fallback = rawFallback === 's3' ? 's3' : 'disk';
+                return { isCompletedCached: true, cacheTier: fallback, hasPersistentCache: true };
+            }
+            return { isCompletedCached: false, cacheTier: '', hasPersistentCache: false };
+        }
+
         // Render sleek single-track progress bar with leading-edge worker fade & 2-tone S3
         function renderStreamBar(canvas, opts) {
             if (!canvas || !opts) return;
@@ -387,16 +422,11 @@
             ctx.fill();
             ctx.clip();
 
-            const isCompletedCached = !file || (
-                file.total_size > 0 &&
-                file.downloaded_bytes >= file.total_size &&
-                file.upstream_status !== 'Committing' &&
-                file.upstream_status !== 'Pending Recompose' &&
-                !file.transfer_kind
-            );
+            const cacheInfo = resolveStreamCacheState(file, sessions, cacheTier || '');
+            const isCompletedCached = cacheInfo.isCompletedCached;
 
             if (isCompletedCached) {
-                const tier = (cacheTier || (file && file.target_tier) || 'disk').toLowerCase();
+                const tier = (cacheTier || cacheInfo.cacheTier || (file && file.target_tier) || 'disk').toLowerCase();
                 if (tier === 's3') {
                     const grad = ctx.createLinearGradient(0, 0, displayWidth, 0);
                     grad.addColorStop(0, 'rgba(107, 33, 168, 0.85)');
@@ -406,7 +436,7 @@
                     ctx.fillStyle = 'rgba(52, 211, 153, 0.52)';
                 }
                 ctx.fillRect(0, trackY, displayWidth, trackHeight);
-            } else {
+            } else if (file) {
                 const isTransfer = file.transfer_kind === 'demote' || file.transfer_kind === 'backup';
                 let baseColor = '#34d399';
                 if (isTransfer) {

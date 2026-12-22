@@ -175,11 +175,16 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 			}
 			releaseAccountedCacheBytes(state)
 			if GlobalRegistry != nil {
+				var purgedPlaybackEnds []*playbackEndEvent
 				GlobalRegistry.Lock.Lock()
 				if cur, exists := GlobalRegistry.Files[state.Key]; exists && cur == state {
 					delete(GlobalRegistry.Files, state.Key)
+					purgedPlaybackEnds = GlobalRegistry.purgeIdleSessionsForKeyLocked(state.Key)
 				}
 				GlobalRegistry.Lock.Unlock()
+				for _, pe := range purgedPlaybackEnds {
+					recordPlaybackEndEvent(pe)
+				}
 			}
 			log.Printf("%s Ephemeral TierTmp stream finalized and cleaned up: %s", logPrefix, state.Key)
 		} else {
