@@ -447,10 +447,6 @@ func (d *HybridDemoter) RunDemotionPass(ctx context.Context) (int, int64, error)
 		restorePending(true)
 		return 0, 0, ErrStorageCircuitOpen
 	}
-	if !IsS3Healthy() && reqDeficit == 0 {
-		restorePending(false)
-		return 0, 0, ErrStorageCircuitOpen
-	}
 
 	allCands, localTotalBytes, effectiveCap, hasCap, err := scanL1Candidates(ctx, d.storage, d.cfg.GetCacheDir(), d.index, d.registry, d.cfg, true)
 	if err != nil {
@@ -459,6 +455,10 @@ func (d *HybridDemoter) RunDemotionPass(ctx context.Context) (int, int64, error)
 	}
 
 	hasHardTarget := hasCap && localTotalBytes > effectiveCap
+	if !IsS3Healthy() && reqDeficit == 0 && !hasHardTarget {
+		restorePending(false)
+		return 0, 0, ErrStorageCircuitOpen
+	}
 	hardTarget := effectiveCap
 
 	hasSpecTarget := hasCap && reqHeadroom > 0
@@ -623,6 +623,9 @@ func (d *HybridDemoter) RunDemotionPass(ctx context.Context) (int, int64, error)
 					log.Printf("[HybridDemoter] Pre-stage upload for %s preempted by hard L1 deficit (L1 retained)", cand.Key)
 					d.TriggerLifecycleScan()
 					return errPrestagePreempted
+				}
+				if ctx.Err() != nil {
+					return ctx.Err()
 				}
 				RecordS3Failure(uerr)
 				log.Printf("[HybridDemoter] S3 pre-stage failed for %s (L1 retained): %v", cand.Key, uerr)

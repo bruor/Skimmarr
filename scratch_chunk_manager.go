@@ -206,7 +206,7 @@ func NewScratchChunkManagerWithTarget(state *FileCacheState, target ChunkTarget,
 	}
 
 	maxInFlight := int64(512 * 1024 * 1024)    // 512MB default (TMP_FILE_MAX_BYTES)
-	minFreeDisk := int64(1 * 1024 * 1024 * 1024) // 1GB default (TMP_MIN_DISK_FREE_BYTES)
+	minFreeDisk := int64(2 * 1024 * 1024 * 1024) // 2GB default (TMP_MIN_DISK_FREE_BYTES)
 	if GlobalConfig != nil {
 		maxInFlight = GlobalConfig.GetTmpFileMaxBytes()
 		minFreeDisk = EffectiveTmpMinDiskFreeBytes(GlobalConfig, GetStorageTopology())
@@ -261,7 +261,7 @@ func NewScratchChunkManagerWithTarget(state *FileCacheState, target ChunkTarget,
 // bounded by TMP_FILE_MAX_BYTES and EffectiveTmpMinDiskFreeBytes.
 func NewRingBufferScratchChunkManager(state *FileCacheState) *ScratchChunkManager {
 	maxInFlight := int64(512 * 1024 * 1024)
-	minFreeDisk := int64(1 * 1024 * 1024 * 1024)
+	minFreeDisk := int64(2 * 1024 * 1024 * 1024)
 	chunkSize := int64(16 * 1024 * 1024)
 	if GlobalConfig != nil {
 		if tmpMax := GlobalConfig.GetTmpFileMaxBytes(); tmpMax > 0 {
@@ -585,7 +585,13 @@ func (m *ScratchChunkManager) HasScratchBudgetForOffset(offset int64, isHealing 
 	if !m.isDiskFreeOK() {
 		return false
 	}
-	return inFlight < m.maxInFlightBytes || m.canBypassSoftBudget(offset, isHealing, inFlight)
+	if inFlight < m.maxInFlightBytes || m.canBypassSoftBudget(offset, isHealing, inFlight) {
+		if GlobalRegistry != nil && GlobalRegistry.CanProbeTmpPressure() {
+			m.maybeReclaimSharedL1ForTmp(false)
+		}
+		return true
+	}
+	return false
 }
 
 // WaitScratchBudgetForOffset pauses the caller when scratch budget or disk free space is exhausted,

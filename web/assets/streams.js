@@ -303,9 +303,9 @@
             const volAvail = Math.max(0, volFree - tmpMin);
             const tmpLowShared = tmpMin > 0 && volFree <= tmpMin;
             const tmpTightShared = !tmpLowShared && tmpMin > 0 && volAvail < tmpMin;
-            const tmpPressShared = (tmpUsed + volAvail) > 0 ? (tmpUsed / (tmpUsed + volAvail)) * 100 : (tmpUsed > 0 ? 100 : 0);
             const totalSpan = dUsed + tmpUsed + volFree;
             const usableSpan = Math.max(0, totalSpan - tmpMin);
+            const tmpPressShared = usableSpan > 0 ? (tmpUsed / usableSpan) * 100 : (tmpUsed > 0 ? 100 : 0);
             const combinedUsed = dUsed + tmpUsed;
             const sharedDFillW = totalSpan > 0 ? Math.min(100, (dUsed / totalSpan) * 100) : 0;
             const sharedDAllocW = totalSpan > 0 ? Math.min(100, (effCap / totalSpan) * 100) : 0;

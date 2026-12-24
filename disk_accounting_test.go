@@ -686,7 +686,11 @@ func TestUnifiedL1Engine_PreEvictDelegatesToDemoterAndFallsBackOnS3Outage(t *tes
 		t.Fatalf("expected S3 circuit open")
 	}
 
-	// Speculative RequestHeadroom must NOT delete un-backed local files during S3 outage.
+	// Speculative RequestHeadroom (within CACHE_MAX_BYTES=1200, no hard-cap breach) must NOT delete
+	// local files during an S3 outage.
+	cfg.mu.Lock()
+	cfg.CacheMaxBytes = 1200
+	cfg.mu.Unlock()
 	demoter.mu.Lock()
 	demoter.pendingHeadroomBytes = 800
 	demoter.mu.Unlock()
@@ -698,6 +702,9 @@ func TestUnifiedL1Engine_PreEvictDelegatesToDemoterAndFallsBackOnS3Outage(t *tes
 			t.Fatalf("expected speculative pass not to delete %s during S3 outage", k)
 		}
 	}
+	cfg.mu.Lock()
+	cfg.CacheMaxBytes = 1000
+	cfg.mu.Unlock()
 
 	// Step 1: 400B hard deficit removes already-backed both_cold.mkv first.
 	reg.PreEvict(200) // 1200 + 200 - 1000 = 400
@@ -1038,16 +1045,6 @@ func withMockDiskFreeSpace(t *testing.T, fn func(path string) (uint64, error)) {
 }
 
 func TestReclaimL1ForTmpPressure_InstantTierBothAndDemoterFallback(t *testing.T) {
-	withMockDiskFreeSpace(t, func(path string) (uint64, error) {
-		return 500, nil
-	})
-	saveAndRestorePhase1Globals(t)
-	clearPhase0ConfigEnv(t)
-
-	const bucket = "tmp-reclaim-bucket"
-	mockS3 := NewMockS3Server(bucket)
-	t.Cleanup(mockS3.Close)
-
 	base := t.TempDir()
 	cacheDir := filepath.Join(base, "cache")
 	tmpDir := filepath.Join(base, "tmp")
@@ -1057,6 +1054,22 @@ func TestReclaimL1ForTmpPressure_InstantTierBothAndDemoterFallback(t *testing.T)
 			t.Fatal(err)
 		}
 	}
+	oldDiskPath := filepath.Join(cacheDir, "diskonly_old.mkv")
+	newDiskPath := filepath.Join(cacheDir, "diskonly_new.mkv")
+
+	// Mock freeSpace=500 (< l1Floor=1512, exact deficit 1012 B) until diskonly_old.mkv is demoted, then 1700 (>= 1512).
+	withMockDiskFreeSpace(t, func(path string) (uint64, error) {
+		if FileExists(oldDiskPath) {
+			return 500, nil
+		}
+		return 1700, nil
+	})
+	saveAndRestorePhase1Globals(t)
+	clearPhase0ConfigEnv(t)
+
+	const bucket = "tmp-reclaim-bucket"
+	mockS3 := NewMockS3Server(bucket)
+	t.Cleanup(mockS3.Close)
 
 	local := NewLocalStorageBackend(cacheDir, tmpDir)
 	s3Backend, err := NewS3StorageBackend(S3Config{
@@ -1078,7 +1091,7 @@ func TestReclaimL1ForTmpPressure_InstantTierBothAndDemoterFallback(t *testing.T)
 		CacheDir:                cacheDir,
 		TmpDir:                  tmpDir,
 		StateDir:                stateDir,
-		CacheMaxBytes:           1000,
+		CacheMaxBytes:           0,
 		CacheMinDiskFreeBytes:   1000,
 		TmpMinDiskFreeBytes:     1000,
 		TmpFileMaxBytes:         512,
@@ -1147,9 +1160,10 @@ func TestReclaimL1ForTmpPressure_InstantTierBothAndDemoterFallback(t *testing.T)
 		}
 		idx.mu.Unlock()
 	}
-	seed("both.mkv", 1000, true, now.Add(-2*time.Hour))
-	seed("diskonly.mkv", 2000, false, now.Add(-1*time.Hour))
-	atomic.StoreInt64(&reg.TotalCacheSize, 3000)
+	seed("both.mkv", 1000, true, now.Add(-3*time.Hour))
+	seed("diskonly_old.mkv", 1200, false, now.Add(-2*time.Hour))
+	seed("diskonly_new.mkv", 1200, false, now.Add(-1*time.Hour))
+	atomic.StoreInt64(&reg.TotalCacheSize, 3400)
 
 	// Phase 1: synchronous instant reclaim of Tier=="both" copy.
 	reclaimed := reg.ReclaimL1ForTmpPressure(1000, false)
@@ -1159,27 +1173,33 @@ func TestReclaimL1ForTmpPressure_InstantTierBothAndDemoterFallback(t *testing.T)
 	if FileExists(filepath.Join(cacheDir, "both.mkv")) {
 		t.Fatalf("expected both.mkv removed from L1 disk")
 	}
-	if !FileExists(filepath.Join(cacheDir, "diskonly.mkv")) {
-		t.Fatalf("expected diskonly.mkv untouched during Tier=both fast path")
+	if !FileExists(oldDiskPath) || !FileExists(newDiskPath) {
+		t.Fatalf("expected Disk-only files untouched during Tier=both fast path")
 	}
-	if got := reg.GetTotalSize(); got != 2000 {
-		t.Fatalf("expected TotalCacheSize=2000 after instant reclaim, got %d", got)
+	if got := reg.GetTotalSize(); got != 2400 {
+		t.Fatalf("expected TotalCacheSize=2400 after instant reclaim, got %d", got)
 	}
 	if tier := idx.GetTier("both.mkv"); tier != IndexTierS3 {
 		t.Fatalf("expected both.mkv tier=%s, got %s", IndexTierS3, tier)
 	}
 
-	// Phase 2: no Tier=="both" left; falls back via PreEvict -> HybridDemoter.RequestHardDeficit.
+	// Phase 2: no Tier=="both" left; PreEvict(0) computes exact deficit (1512 - 500 = 1012 B)
+	// so HybridDemoter demotes only diskonly_old.mkv (1200 B) and does not over-evict diskonly_new.mkv.
 	reg.lastTmpReclaimNano.Store(0)
-	reclaimed2 := reg.ReclaimL1ForTmpPressure(1500, true)
+	reclaimed2 := reg.ReclaimL1ForTmpPressure(1012, true)
 	if reclaimed2 != 0 {
 		t.Fatalf("expected 0 synchronous bytes reclaimed with only Disk-only files left, got %d", reclaimed2)
 	}
 	if !waitForPhase1Condition(5*time.Second, func() bool {
-		return idx.GetTier("diskonly.mkv") == IndexTierS3 && !FileExists(filepath.Join(cacheDir, "diskonly.mkv"))
+		return idx.GetTier("diskonly_old.mkv") == IndexTierS3 && !FileExists(oldDiskPath)
 	}) {
-		t.Fatalf("expected HybridDemoter fallback to demote diskonly.mkv to S3 (tier=%s, exists=%v)",
-			idx.GetTier("diskonly.mkv"), FileExists(filepath.Join(cacheDir, "diskonly.mkv")))
+		t.Fatalf("expected HybridDemoter fallback to demote diskonly_old.mkv to S3 (tier=%s, exists=%v)",
+			idx.GetTier("diskonly_old.mkv"), FileExists(oldDiskPath))
+	}
+	time.Sleep(150 * time.Millisecond)
+	if !FileExists(newDiskPath) || idx.GetTier("diskonly_new.mkv") == IndexTierS3 {
+		t.Fatalf("expected diskonly_new.mkv retained on L1 (no 2x over-eviction; tier=%s, exists=%v)",
+			idx.GetTier("diskonly_new.mkv"), FileExists(newDiskPath))
 	}
 }
 
@@ -1402,5 +1422,426 @@ func TestScratchChunkManager_UnblocksOnSharedFSByReclaimingL1(t *testing.T) {
 	}
 	if tier := idx.GetTier("both.mkv"); tier != IndexTierS3 {
 		t.Fatalf("expected both.mkv tier=%s, got %s", IndexTierS3, tier)
+	}
+}
+
+func TestHasScratchBudgetForOffset_ProactivelyReclaimsL1InCushion(t *testing.T) {
+	base := t.TempDir()
+	cacheDir := filepath.Join(base, "cache")
+	tmpDir := filepath.Join(base, "tmp")
+	stateDir := filepath.Join(base, "state")
+	for _, d := range []string{cacheDir, tmpDir, stateDir} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bothPath := filepath.Join(cacheDir, "both.mkv")
+
+	// freeSpace=1200 sits inside [osReserve=1000, l1Floor=1512) so diskOK is true while L1 is under pressure.
+	withMockDiskFreeSpace(t, func(path string) (uint64, error) {
+		return 1200, nil
+	})
+	saveAndRestorePhase1Globals(t)
+	clearPhase0ConfigEnv(t)
+
+	const bucket = "cushion-proactive-bucket"
+	mockS3 := NewMockS3Server(bucket)
+	t.Cleanup(mockS3.Close)
+
+	local := NewLocalStorageBackend(cacheDir, tmpDir)
+	s3Backend, err := NewS3StorageBackend(S3Config{
+		Bucket:       bucket,
+		Endpoint:     mockS3.URL(),
+		Region:       "us-east-1",
+		AccessKey:    "ak",
+		SecretKey:    "sk",
+		UsePathStyle: true,
+		DisableSSL:   true,
+		ChunkSize:    64 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("NewS3StorageBackend: %v", err)
+	}
+	tiered := NewTieredStorageBackend(local, s3Backend)
+	cfg := &Config{
+		StorageBackend:          "hybrid",
+		CacheDir:                cacheDir,
+		TmpDir:                  tmpDir,
+		StateDir:                stateDir,
+		CacheMaxBytes:           10000,
+		CacheMinDiskFreeBytes:   1000,
+		TmpMinDiskFreeBytes:     1000,
+		TmpFileMaxBytes:         512,
+		CacheRevalidateInterval: time.Hour,
+	}
+	SetStorageTopology(&StorageTopology{
+		TmpDir:                tmpDir,
+		CacheDir:              cacheDir,
+		StateDir:              stateDir,
+		UsesCacheDir:          true,
+		SameFilesystem:        true,
+		TmpMountTotalBytes:    100 * 1024 * 1024,
+		EffectiveTmpMinFree:   1000,
+		EffectiveCacheMinFree: 1512,
+	})
+
+	reg := &CacheRegistry{
+		Files:       make(map[string]*FileCacheState),
+		Connections: make(map[string]*ClientConnection),
+	}
+	idx := NewCacheIndex(filepath.Join(stateDir, "cache_index.json"))
+	GlobalConfig = cfg
+	GlobalStorage = tiered
+	GlobalRegistry = reg
+	GlobalCacheIndex = idx
+	GlobalS3Index = idx
+
+	ctx := context.Background()
+	payload := bytes.Repeat([]byte("P"), 1000)
+	src := filepath.Join(tmpDir, "both.mkv.src")
+	if err := os.WriteFile(src, payload, 0644); err != nil {
+		t.Fatal(err)
+	}
+	meta := FileMeta{URL: "http://origin/both.mkv", TotalSize: 1000, Completed: true, LastValidated: time.Now().Add(-time.Hour).Unix()}
+	if err := local.CommitLocalFile(ctx, "both.mkv", src, meta); err != nil {
+		t.Fatal(err)
+	}
+	s3Src := filepath.Join(tmpDir, "both.mkv.s3src")
+	if err := os.WriteFile(s3Src, payload, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s3Backend.CommitLocalFile(ctx, "both.mkv", s3Src, meta); err != nil {
+		t.Fatal(err)
+	}
+	idx.RecordCommitForTier("both.mkv", meta, IndexTierBoth)
+	idx.mu.Lock()
+	if e := idx.entries["both.mkv"]; e != nil {
+		e.LastAccessed = time.Now().Add(-time.Hour).Unix()
+		e.CreatedAt = time.Now().Add(-time.Hour).Unix()
+	}
+	idx.mu.Unlock()
+	atomic.StoreInt64(&reg.TotalCacheSize, 1000)
+
+	partPath := filepath.Join(tmpDir, "active.mkv.part")
+	state := &FileCacheState{
+		Key:               "active.mkv",
+		URL:               "http://origin/active.mkv",
+		Path:              filepath.Join(cacheDir, "active.mkv"),
+		PartPath:          partPath,
+		MetaPath:          partPath + ".json",
+		TotalSize:         128 * 1024,
+		RangeSet:          NewRangeSet(),
+		DiskRangeSet:      NewRangeSet(),
+		Clients:           make(map[string]chan struct{}),
+		TargetTier:        TierS3,
+		UseScratchManager: true,
+	}
+	cm := NewScratchChunkManager(state, s3Backend, 64*1024)
+	t.Cleanup(cm.Close)
+
+	if !cm.HasScratchBudgetForOffset(0, false) {
+		t.Fatalf("expected HasScratchBudgetForOffset to return true while in cushion")
+	}
+	if FileExists(bothPath) {
+		t.Fatalf("expected proactive reclaim in HasScratchBudgetForOffset to unlink both.mkv")
+	}
+	if got := reg.GetTotalSize(); got != 0 {
+		t.Fatalf("expected TotalCacheSize=0 after proactive reclaim, got %d", got)
+	}
+	if tier := idx.GetTier("both.mkv"); tier != IndexTierS3 {
+		t.Fatalf("expected both.mkv tier=%s, got %s", IndexTierS3, tier)
+	}
+}
+
+func TestReclaimLocalL1_ContextCancelDoesNotDeleteUnbackedFile(t *testing.T) {
+	saveAndRestorePhase1Globals(t)
+	clearPhase0ConfigEnv(t)
+
+	const bucket = "cancel-safe-bucket"
+	mockS3 := NewMockS3Server(bucket)
+	t.Cleanup(mockS3.Close)
+
+	releaseCh := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseCh) }) }
+	uploadStarted := make(chan struct{}, 1)
+	mockS3.SetRawHook(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPut {
+			select {
+			case uploadStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-r.Context().Done():
+			case <-releaseCh:
+			}
+			return true
+		}
+		return false
+	})
+	t.Cleanup(func() {
+		release()
+		mockS3.SetRawHook(nil)
+	})
+
+	base := t.TempDir()
+	cacheDir := filepath.Join(base, "cache")
+	tmpDir := filepath.Join(base, "tmp")
+	stateDir := filepath.Join(base, "state")
+	for _, d := range []string{cacheDir, tmpDir, stateDir} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	local := NewLocalStorageBackend(cacheDir, tmpDir)
+	s3Backend, err := NewS3StorageBackend(S3Config{
+		Bucket:       bucket,
+		Endpoint:     mockS3.URL(),
+		Region:       "us-east-1",
+		AccessKey:    "ak",
+		SecretKey:    "sk",
+		UsePathStyle: true,
+		DisableSSL:   true,
+		ChunkSize:    64 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("NewS3StorageBackend: %v", err)
+	}
+	tiered := NewTieredStorageBackend(local, s3Backend)
+	cfg := &Config{
+		StorageBackend:          "hybrid",
+		CacheDir:                cacheDir,
+		TmpDir:                  tmpDir,
+		StateDir:                stateDir,
+		CacheMaxBytes:           0,
+		CacheMinDiskFreeBytes:   0,
+		CacheRevalidateInterval: time.Hour,
+	}
+	hm := NewStorageHealthMonitor(cfg, tiered)
+	t.Cleanup(hm.Stop)
+	setGlobalStorageHealth(hm)
+
+	reg := &CacheRegistry{
+		Files:       make(map[string]*FileCacheState),
+		Connections: make(map[string]*ClientConnection),
+	}
+	idx := NewCacheIndex(filepath.Join(stateDir, "cache_index.json"))
+	GlobalConfig = cfg
+	GlobalStorage = tiered
+	GlobalRegistry = reg
+	GlobalCacheIndex = idx
+	GlobalS3Index = idx
+
+	src := filepath.Join(tmpDir, "diskonly.mkv.src")
+	if err := os.WriteFile(src, bytes.Repeat([]byte("C"), 1000), 0644); err != nil {
+		t.Fatal(err)
+	}
+	meta := FileMeta{URL: "http://origin/diskonly.mkv", TotalSize: 1000, Completed: true, LastValidated: time.Now().Add(-time.Hour).Unix()}
+	if err := local.CommitLocalFile(context.Background(), "diskonly.mkv", src, meta); err != nil {
+		t.Fatal(err)
+	}
+	idx.RecordCommitForTier("diskonly.mkv", meta, IndexTierDisk)
+	atomic.StoreInt64(&reg.TotalCacheSize, 1000)
+
+	cands, totalBytes, effCap, hasCap, err := scanL1Candidates(context.Background(), tiered, cacheDir, idx, reg, cfg, false)
+	if err != nil {
+		t.Fatalf("scanL1Candidates: %v", err)
+	}
+
+	opCtx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, rerr := reclaimLocalL1(opCtx, l1ReclaimOptions{
+			Storage:      tiered,
+			Index:        idx,
+			Registry:     reg,
+			Config:       cfg,
+			EvictContext: EvictCtxL1Demote,
+			Urgency:      l1ReclaimHardDeficit,
+			BytesToFree:  1000,
+			LogPrefix:    "[TestCancel]",
+		}, cands, totalBytes, effCap, hasCap)
+		errCh <- rerr
+	}()
+
+	select {
+	case <-uploadStarted:
+	case <-time.After(3 * time.Second):
+		cancel()
+		release()
+		t.Fatal("timed out waiting for S3 upload to start")
+	}
+	cancel()
+	release()
+
+	if rerr := <-errCh; !errors.Is(rerr, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", rerr)
+	}
+	if !FileExists(filepath.Join(cacheDir, "diskonly.mkv")) {
+		t.Fatalf("expected un-backed local L1 file retained when context canceled mid-upload")
+	}
+	if got := reg.GetTotalSize(); got != 1000 {
+		t.Fatalf("expected TotalCacheSize unchanged at 1000, got %d", got)
+	}
+	if !IsS3Healthy() {
+		t.Fatalf("expected S3 health NOT tripped by context cancellation")
+	}
+}
+
+func TestHybridDemoter_S3OutageHardCapStillEvictsWithoutExplicitDeficit(t *testing.T) {
+	withMockDiskFreeSpace(t, func(path string) (uint64, error) {
+		return 100000, nil
+	})
+	saveAndRestorePhase1Globals(t)
+	clearPhase0ConfigEnv(t)
+
+	const bucket = "outage-hardcap-bucket"
+	mockS3 := NewMockS3Server(bucket)
+	t.Cleanup(mockS3.Close)
+
+	base := t.TempDir()
+	cacheDir := filepath.Join(base, "cache")
+	tmpDir := filepath.Join(base, "tmp")
+	stateDir := filepath.Join(base, "state")
+	for _, d := range []string{cacheDir, tmpDir, stateDir} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	local := NewLocalStorageBackend(cacheDir, tmpDir)
+	s3Backend, err := NewS3StorageBackend(S3Config{
+		Bucket:       bucket,
+		Endpoint:     mockS3.URL(),
+		Region:       "us-east-1",
+		AccessKey:    "ak",
+		SecretKey:    "sk",
+		UsePathStyle: true,
+		DisableSSL:   true,
+		ChunkSize:    64 * 1024,
+	})
+	if err != nil {
+		t.Fatalf("NewS3StorageBackend: %v", err)
+	}
+	tiered := NewTieredStorageBackend(local, s3Backend)
+	cfg := &Config{
+		StorageBackend:          "hybrid",
+		CacheDir:                cacheDir,
+		TmpDir:                  tmpDir,
+		StateDir:                stateDir,
+		CacheMaxBytes:           1500,
+		CacheMinDiskFreeBytes:   0,
+		TmpMinDiskFreeBytes:     0,
+		TmpFileMaxBytes:         512,
+		CacheRevalidateInterval: time.Hour,
+	}
+	hm := NewStorageHealthMonitor(cfg, tiered)
+	t.Cleanup(hm.Stop)
+	setGlobalStorageHealth(hm)
+	hm.RecordS3Failure(errors.New("503 down"))
+
+	reg := &CacheRegistry{
+		Files:       make(map[string]*FileCacheState),
+		Connections: make(map[string]*ClientConnection),
+	}
+	idx := NewCacheIndex(filepath.Join(stateDir, "cache_index.json"))
+	demoter := NewHybridDemoter(tiered, idx, reg, cfg)
+	t.Cleanup(demoter.Stop)
+
+	GlobalConfig = cfg
+	GlobalStorage = tiered
+	GlobalRegistry = reg
+	GlobalCacheIndex = idx
+	GlobalS3Index = idx
+	setGlobalHybridDemoter(demoter)
+
+	ctx := context.Background()
+	now := time.Now()
+	for i, k := range []string{"old.mkv", "new.mkv"} {
+		src := filepath.Join(tmpDir, k+".src")
+		if err := os.WriteFile(src, bytes.Repeat([]byte("O"), 1000), 0644); err != nil {
+			t.Fatal(err)
+		}
+		at := now.Add(-time.Duration(2-i) * time.Hour)
+		meta := FileMeta{URL: "http://origin/" + k, TotalSize: 1000, Completed: true, LastValidated: at.Unix()}
+		if err := local.CommitLocalFile(ctx, k, src, meta); err != nil {
+			t.Fatal(err)
+		}
+		idx.RecordCommitForTier(k, meta, IndexTierDisk)
+		idx.mu.Lock()
+		if e := idx.entries[k]; e != nil {
+			e.LastAccessed = at.Unix()
+			e.CreatedAt = at.Unix()
+		}
+		idx.mu.Unlock()
+	}
+	atomic.StoreInt64(&reg.TotalCacheSize, 2000)
+
+	removed, freed, err := demoter.RunDemotionPass(ctx)
+	if err != nil {
+		t.Fatalf("expected RunDemotionPass to enforce hard cap during S3 outage without error, got %v", err)
+	}
+	if removed != 1 || freed != 1000 {
+		t.Fatalf("expected 1 file (1000 B) evicted locally, got removed=%d freed=%d", removed, freed)
+	}
+	if FileExists(filepath.Join(cacheDir, "old.mkv")) || !FileExists(filepath.Join(cacheDir, "new.mkv")) {
+		t.Fatalf("expected old.mkv evicted and new.mkv retained")
+	}
+	if got := reg.GetTotalSize(); got != 1000 {
+		t.Fatalf("expected TotalCacheSize=1000, got %d", got)
+	}
+}
+
+func TestPreEvict_HybridDoesNotDropConcurrentIncomingSize(t *testing.T) {
+	withMockDiskFreeSpace(t, func(path string) (uint64, error) {
+		return 100000, nil
+	})
+	saveAndRestorePhase1Globals(t)
+	clearPhase0ConfigEnv(t)
+
+	cfg := &Config{
+		StorageBackend:        "hybrid",
+		CacheDir:              t.TempDir(),
+		TmpDir:                t.TempDir(),
+		CacheMaxBytes:         5000,
+		CacheMinDiskFreeBytes: 0,
+		TmpMinDiskFreeBytes:   0,
+		TmpFileMaxBytes:       512,
+	}
+	reg := &CacheRegistry{
+		Files:          make(map[string]*FileCacheState),
+		Connections:    make(map[string]*ClientConnection),
+		TotalCacheSize: 3000,
+		Evicting:       true, // simulate overlapping PreEvict call
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	demoter := &HybridDemoter{
+		registry:  reg,
+		triggerCh: make(chan struct{}, 1),
+		ctx:       ctx,
+		cancel:    cancel,
+	}
+	GlobalConfig = cfg
+	GlobalRegistry = reg
+	setGlobalHybridDemoter(demoter)
+
+	reg.PreEvict(4000)
+
+	demoter.mu.Lock()
+	gotDeficit := demoter.pendingDeficitBytes
+	demoter.mu.Unlock()
+	if gotDeficit != 2000 {
+		t.Fatalf("expected hybrid PreEvict to delegate deficit 2000 even while Evicting=true, got %d", gotDeficit)
+	}
+
+	// Verify idle-probe byte accounting releases cleanly without leaking TotalCacheSize.
+	probeState := &FileCacheState{Key: "probe.mkv", TargetTier: TierDisk}
+	reg.AddAccountedDownloadBytes(probeState, 750)
+	if got := reg.GetTotalSize(); got != 3750 {
+		t.Fatalf("expected TotalCacheSize=3750 after probe download, got %d", got)
+	}
+	releaseAccountedCacheBytes(probeState)
+	if got := reg.GetTotalSize(); got != 3000 {
+		t.Fatalf("expected TotalCacheSize=3000 after probe release, got %d", got)
 	}
 }

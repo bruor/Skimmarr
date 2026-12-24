@@ -781,6 +781,7 @@ func (pm *PrehydrationManager) checkZeroProgressSuspension() {
 			if cancel != nil {
 				cancel()
 			}
+			releaseAccountedCacheBytes(fs)
 			_ = os.Remove(partPath)
 			_ = os.Remove(metaPath)
 

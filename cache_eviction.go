@@ -651,7 +651,9 @@ func (r *CacheRegistry) ReclaimL1ForTmpPressure(neededBytes int64, urgent bool) 
 	}
 
 	if remaining := neededBytes - reclaimed; remaining > 0 {
-		r.PreEvict(remaining)
+		// Pass 0 so PreEvict computes the exact live deficit (minDiskFree - freeSpace + unwrittenActiveBytes)
+		// instead of double-counting remaining on top of minDiskFree.
+		r.PreEvict(0)
 	}
 	return reclaimed
 }
@@ -689,29 +691,57 @@ func (r *CacheRegistry) PreEvict(incomingSizeBytes int64) {
 	if (GlobalConfig != nil && !GlobalConfig.UsesCacheDir()) || !IsNASHealthy() {
 		return
 	}
-	r.Lock.Lock()
-	if r.Evicting {
-		r.pendingEvict = true
-		r.Lock.Unlock()
-		return
+	// In hybrid mode with an active HybridDemoter owned by this registry, bypass r.Evicting so
+	// concurrent PreEvict calls never drop incomingSizeBytes (RequestHardDeficit coalesces via max).
+	var delegateDemoter *HybridDemoter
+	if GlobalConfig != nil && GlobalConfig.EffectiveStorageBackend() == "hybrid" {
+		if demoter := getGlobalHybridDemoter(); demoter != nil && demoter.registry == r {
+			delegateDemoter = demoter
+		}
 	}
 
-	r.Evicting = true
-	r.pendingEvict = false
-	files := make([]*FileCacheState, 0, len(r.Files))
-	activeKeys := make(map[string]bool, len(r.Files)+len(r.Connections))
-	for k, f := range r.Files {
-		activeKeys[k] = true
-		if f != nil {
-			files = append(files, f)
+	var files []*FileCacheState
+	var activeKeys map[string]bool
+	if delegateDemoter != nil {
+		r.Lock.RLock()
+		files = make([]*FileCacheState, 0, len(r.Files))
+		activeKeys = make(map[string]bool, len(r.Files)+len(r.Connections))
+		for k, f := range r.Files {
+			activeKeys[k] = true
+			if f != nil {
+				files = append(files, f)
+			}
 		}
-	}
-	for _, conn := range r.Connections {
-		if conn != nil && conn.Key != "" {
-			activeKeys[conn.Key] = true
+		for _, conn := range r.Connections {
+			if conn != nil && conn.Key != "" {
+				activeKeys[conn.Key] = true
+			}
 		}
+		r.Lock.RUnlock()
+	} else {
+		r.Lock.Lock()
+		if r.Evicting {
+			r.pendingEvict = true
+			r.Lock.Unlock()
+			return
+		}
+		r.Evicting = true
+		r.pendingEvict = false
+		files = make([]*FileCacheState, 0, len(r.Files))
+		activeKeys = make(map[string]bool, len(r.Files)+len(r.Connections))
+		for k, f := range r.Files {
+			activeKeys[k] = true
+			if f != nil {
+				files = append(files, f)
+			}
+		}
+		for _, conn := range r.Connections {
+			if conn != nil && conn.Key != "" {
+				activeKeys[conn.Key] = true
+			}
+		}
+		r.Lock.Unlock()
 	}
-	r.Lock.Unlock()
 
 	var unwrittenActiveBytes int64
 	for _, f := range files {
@@ -746,7 +776,7 @@ func (r *CacheRegistry) PreEvict(incomingSizeBytes int64) {
 	var freeSpace uint64
 	if minDiskFree > 0 {
 		var spaceErr error
-		freeSpace, spaceErr = GetDiskFreeSpace(cacheDir)
+		freeSpace, spaceErr = queryDiskFreeSpace(cacheDir)
 		if spaceErr == nil {
 			requiredFree := uint64(totalPending) + uint64(minDiskFree)
 			if freeSpace < requiredFree {
@@ -761,13 +791,15 @@ func (r *CacheRegistry) PreEvict(incomingSizeBytes int64) {
 	}
 
 	if bytesToFree <= 0 {
-		r.Lock.Lock()
-		reRun := r.pendingEvict
-		r.pendingEvict = false
-		r.Evicting = false
-		r.Lock.Unlock()
-		if reRun {
-			r.PreEvict(0)
+		if delegateDemoter == nil {
+			r.Lock.Lock()
+			reRun := r.pendingEvict
+			r.pendingEvict = false
+			r.Evicting = false
+			r.Lock.Unlock()
+			if reRun {
+				r.PreEvict(0)
+			}
 		}
 		return
 	}
@@ -789,21 +821,13 @@ func (r *CacheRegistry) PreEvict(incomingSizeBytes int64) {
 			float64(bytesToFree)/(1024*1024), float64(availableFreeable)/(1024*1024))
 	}
 
-	// In hybrid mode with an active HybridDemoter owned by this registry, route hard deficits
-	// through the single L1 engine (which preempts Phase 2 pre-staging and falls back to local eviction if S3 is down).
-	if GlobalConfig != nil && GlobalConfig.EffectiveStorageBackend() == "hybrid" {
-		if demoter := getGlobalHybridDemoter(); demoter != nil && demoter.registry == r {
-			r.Lock.Lock()
-			r.pendingEvict = false
-			r.Evicting = false
-			r.Lock.Unlock()
-			log.Printf("[Evictor] Delegating %.2f MB hard L1 deficit to HybridDemoter (incoming=%.2f MB, unwrittenActive=%.2f MB)",
-				float64(bytesToFree)/(1024*1024),
-				float64(incomingSizeBytes)/(1024*1024),
-				float64(unwrittenActiveBytes)/(1024*1024))
-			demoter.RequestHardDeficit(bytesToFree)
-			return
-		}
+	if delegateDemoter != nil {
+		log.Printf("[Evictor] Delegating %.2f MB hard L1 deficit to HybridDemoter (incoming=%.2f MB, unwrittenActive=%.2f MB)",
+			float64(bytesToFree)/(1024*1024),
+			float64(incomingSizeBytes)/(1024*1024),
+			float64(unwrittenActiveBytes)/(1024*1024))
+		delegateDemoter.RequestHardDeficit(bytesToFree)
+		return
 	}
 
 	log.Printf("[Evictor] Fast pre-flight check passed. Spawning background evictor for incoming file (%.2f MB, active unwritten: %.2f MB). Cache size: %.2f GB (limit: %.2f GB), Free Disk Space: %.2f GB (min: %.2f GB). Need to free %.2f MB.",

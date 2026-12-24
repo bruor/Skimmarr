@@ -420,6 +420,9 @@ func reclaimLocalL1(ctx context.Context, opts l1ReclaimOptions, allCands []l1Can
 					}
 
 					if uerr != nil {
+						if ctx.Err() != nil {
+							return buildResult(), ctx.Err()
+						}
 						RecordS3Failure(uerr)
 						if !allowLocalFallback {
 							log.Printf("%s S3 upload failed for %s during demotion; preserving local L1 copy: %v",
