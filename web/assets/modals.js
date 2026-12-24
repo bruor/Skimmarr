@@ -1644,7 +1644,7 @@
                                     <div class="tier-alloc disk" style="width:${sm.sharedDAllocW.toFixed(1)}%;"></div>
                                     <div class="tier-fill ${sm.dDanger ? 'danger' : 'disk'}" style="width:${sm.sharedDFillW.toFixed(1)}%;" title="${sm.diskLabelTitle} Used · ${formatBytes(sm.dUsed)}"></div>
                                     <div class="${sharedTmpCls}" style="display:block;right:${sm.sharedTmpRight.toFixed(1)}%;width:${sm.sharedTmpW.toFixed(1)}%;" title="${sharedTmpTitle}"></div>
-                                    ${sm.sharedResW > 0 ? `<div class="tier-res${sm.tmpLowShared ? ' danger' : ''}" style="width:${sm.sharedResW.toFixed(1)}%;" title="TMP Reserve · ${formatBytes(sm.tmpMin)}"></div>` : ''}
+                                    ${sm.sharedResW > 0 ? `<div class="tier-res${sm.tmpLowShared ? ' danger' : ''}" style="width:${sm.sharedResW.toFixed(1)}%;" title="OS Reserve · ${formatBytes(sm.tmpMin)}"></div>` : ''}
                                     ${showSharedCap ? `<div class="${sharedCapCls}" style="display:block;left:${sharedCapPos >= 99.5 ? 'calc(100% - 2px)' : `${sharedCapPos.toFixed(1)}%`};" title="${sm.diskLabelTitle} Effective Max · ${formatBytes(sm.effCap)}"></div>` : ''}
                                 </div>
                             </div>
@@ -1692,7 +1692,7 @@
                             <div style="font-family:var(--mono);font-size:0.66rem;color:var(--dim);word-break:break-all;">${escapeHtmlStr(st.cache_dir || '--')}${st.cache_fs_type ? ` (${escapeHtmlStr(st.cache_fs_type)})` : ''} · ${formatFileCount(st.cache_objects)} · ${formatTTLShort(st.cache_max_idle_age_seconds) || 'No TTL'}</div>
                             <div style="font-family:var(--mono);font-size:0.68rem;color:var(--muted);display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;">
                                 <span>Used: ${formatBytes(sm.dUsed)} / Eff Cap: ${formatBytes(sm.effCap)}${sm.dMax > 0 ? ` (Max ${formatBytes(sm.dMax)})` : ''}</span>
-                                <span>Free ${formatBytes(sm.dFree)} − ${formatBytes(sm.dMin)} res = ${formatBytes(sm.dAvail)}</span>
+                                <span>${sm.sameFS && sm.dCushion > 0 ? `Free ${formatBytes(sm.dFree)} − ${formatBytes(sm.dMin)} (${formatBytes(sm.tmpMin)} OS + ${formatBytes(sm.dCushion)} cushion) = ${formatBytes(sm.dAvail)}` : `Free ${formatBytes(sm.dFree)} − ${formatBytes(sm.dMin)} res = ${formatBytes(sm.dAvail)}`}</span>
                             </div>
                             ${st.s3_enabled ? `<div style="font-family:var(--mono);font-size:0.67rem;color:var(--s3-light);">Hybrid: Lifecycle Pre-Stage · Pre-Staged on S3: ${formatBytes(sm.l1BackedBytes)} (${formatFileCount(sm.l1BackedObjects)}) · Eviction Policy: ${escapeHtmlStr((st.eviction_policy || 'scored').toUpperCase())}</div>` : `<div style="font-family:var(--mono);font-size:0.67rem;color:var(--muted);">Eviction Policy: ${escapeHtmlStr((st.eviction_policy || 'scored').toUpperCase())}</div>`}
                             ${data.nas_last_error ? `<div style="font-family:var(--mono);font-size:0.66rem;color:var(--red);">Last Error: ${escapeHtmlStr(data.nas_last_error)}</div>` : ''}

@@ -444,10 +444,41 @@ func (m *ScratchChunkManager) isDiskFreeOK() bool {
 		diskPath = dir
 	}
 	if diskPath != "" && minFree > 0 {
-		diskFree, err := GetDiskFreeSpace(diskPath)
+		diskFree, err := queryDiskFreeSpace(diskPath)
 		return err != nil || diskFree >= uint64(minFree)
 	}
 	return true
+}
+
+func (m *ScratchChunkManager) maybeReclaimSharedL1ForTmp(urgent bool) bool {
+	if m == nil || GlobalRegistry == nil || GlobalConfig == nil || !IsNASHealthy() {
+		return false
+	}
+	topo := GetStorageTopology()
+	if topo == nil || !topo.SameFilesystem || !topo.UsesCacheDir {
+		return false
+	}
+	diskPath := ""
+	if m.state != nil {
+		diskPath = m.state.PartPath
+	}
+	if dir := filepath.Dir(diskPath); dir != "" && dir != "." {
+		diskPath = dir
+	} else {
+		diskPath = GlobalConfig.GetTmpDir()
+	}
+	if diskPath == "" {
+		return false
+	}
+	l1Floor := EffectiveCacheMinDiskFreeBytes(GlobalConfig, topo)
+	if l1Floor <= 0 {
+		return false
+	}
+	diskFree, err := queryDiskFreeSpace(diskPath)
+	if err != nil || diskFree >= uint64(l1Floor) {
+		return false
+	}
+	return GlobalRegistry.ReclaimL1ForTmpPressure(int64(uint64(l1Floor)-diskFree), urgent) > 0
 }
 
 func (m *ScratchChunkManager) canBypassSoftBudget(offset int64, isHealing bool, inFlight int64) bool {
@@ -585,11 +616,17 @@ func (m *ScratchChunkManager) WaitScratchBudgetForOffset(ctx context.Context, of
 		budgetOK := inFlight < m.maxInFlightBytes || m.canBypassSoftBudget(offset, isHealing, inFlight)
 
 		if budgetOK && diskOK {
+			if GlobalRegistry != nil && GlobalRegistry.CanProbeTmpPressure() {
+				m.maybeReclaimSharedL1ForTmp(false)
+			}
 			return nil
 		}
 
 		if blockedSince.IsZero() {
 			blockedSince = time.Now()
+		}
+		if !diskOK && m.maybeReclaimSharedL1ForTmp(true) {
+			continue
 		}
 
 		if diskOK && !budgetOK && !m.IsRingBufferMode() && m.target != nil && m.state != nil {

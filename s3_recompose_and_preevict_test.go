@@ -69,11 +69,11 @@ func TestConfigPhase0EnvParsingAndLegacyWarnings(t *testing.T) {
 	if cfg.GetTmpFileMaxBytes() != 512*1024*1024 {
 		t.Errorf("Expected default TMP_FILE_MAX_BYTES=512MB, got %d", cfg.GetTmpFileMaxBytes())
 	}
-	if cfg.GetTmpMinDiskFreeBytes() != 1*1024*1024*1024 {
-		t.Errorf("Expected default TMP_MIN_DISK_FREE_BYTES=1GB, got %d", cfg.GetTmpMinDiskFreeBytes())
+	if cfg.GetTmpMinDiskFreeBytes() != 2*1024*1024*1024 {
+		t.Errorf("Expected default TMP_MIN_DISK_FREE_BYTES=2GB, got %d", cfg.GetTmpMinDiskFreeBytes())
 	}
-	if cfg.GetCacheMinDiskFreeBytes() != 10*1024*1024*1024 {
-		t.Errorf("Expected default CACHE_MIN_DISK_FREE_BYTES=10GB, got %d", cfg.GetCacheMinDiskFreeBytes())
+	if cfg.GetCacheMinDiskFreeBytes() != 2*1024*1024*1024 {
+		t.Errorf("Expected default CACHE_MIN_DISK_FREE_BYTES=2GB, got %d", cfg.GetCacheMinDiskFreeBytes())
 	}
 	if cfg.GetCacheMaxIdleAge() != 720*time.Hour {
 		t.Errorf("Expected default CACHE_MAX_IDLE_AGE=720h, got %s", cfg.GetCacheMaxIdleAge())

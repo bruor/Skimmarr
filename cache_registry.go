@@ -45,8 +45,10 @@ type CacheRegistry struct {
 	MaxObservedSpeed     int64
 	Evicting             bool
 	pendingEvict         bool
-	lastProbeTime        int64
-	deferredCacheDirScan atomic.Bool
+	lastProbeTime             int64
+	lastTmpProactiveCheckNano atomic.Int64
+	lastTmpReclaimNano        atomic.Int64
+	deferredCacheDirScan      atomic.Bool
 	cfg                  *Config
 	stopCh               chan struct{}
 	stopOnce             sync.Once
@@ -75,6 +77,20 @@ func (r *CacheRegistry) RecordProbeActivity() {
 		return
 	}
 	atomic.StoreInt64(&r.lastProbeTime, time.Now().UnixNano())
+}
+
+// CanProbeTmpPressure returns true at most once per second so hot-path scratch
+// budget checks perform zero extra disk-free syscalls between ticks.
+func (r *CacheRegistry) CanProbeTmpPressure() bool {
+	if r == nil {
+		return false
+	}
+	now := time.Now().UnixNano()
+	prev := r.lastTmpProactiveCheckNano.Load()
+	if prev > 0 && now-prev < int64(time.Second) {
+		return false
+	}
+	return r.lastTmpProactiveCheckNano.CompareAndSwap(prev, now)
 }
 
 func (r *CacheRegistry) IsProbeActive() bool {

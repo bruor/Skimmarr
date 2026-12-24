@@ -201,8 +201,8 @@ See [`integrations/dispatcharr/README.md`](integrations/dispatcharr/README.md) f
 
 | Variable | Default | Description |
 | :--- | :---: | :--- |
-| `TMP_FILE_MAX_BYTES` | `512MB` | Per-file scratch budget in `TMP_DIR` before hole-punching catches up (floored to ≥ `2 × chunk size`). |
-| `TMP_MIN_DISK_FREE_BYTES` | `1GB` | Free-space floor monitored on `TMP_DIR` (auto-clamped to 25% of mount size on small SSD/tmpfs mounts). |
+| `TMP_FILE_MAX_BYTES` | `512MB` | Per-file scratch budget in `TMP_DIR` before hole-punching catches up (floored to ≥ `2 × chunk size`; `1GB`–`2GB` recommended for heavy multi-stream/deadzone workloads). On shared volumes, also sizes L1's elastic cushion above the OS reserve. |
+| `TMP_MIN_DISK_FREE_BYTES` | `2GB` | Free-space floor monitored on `TMP_DIR` (auto-clamped to 25% of mount size on small SSD/tmpfs mounts). On a shared volume with `CACHE_DIR`, `max(TMP_MIN_DISK_FREE_BYTES, CACHE_MIN_DISK_FREE_BYTES)` is the hard OS reserve. |
 | `WRITEBACK_BUFFER_SIZE` | `64MB` | In-memory writeback ring buffer and `LiveBuffer` sliding window serving live-edge playback from RAM. |
 | `NAS_SEQUENTIAL_STAGE` | `auto` | Cross-filesystem `TMP_DIR` → `CACHE_DIR` staging order (`auto` enforces sequential offset order on CIFS/SMB/FUSE mounts; `true`/`false` overrides). |
 
@@ -217,7 +217,7 @@ See [`integrations/dispatcharr/README.md`](integrations/dispatcharr/README.md) f
 | :--- | :---: | :--- |
 | `CACHE_MAX_ITEM_PCT` | `50` | Hard safety ceiling: max % of effective L1 capacity allowed for any single disk item (`0` disables; larger files stream via `tmp`/S3). |
 | `EVICTION_POLICY` | `scored` | Cache eviction/demotion ordering policy (`scored` uses the Unified v2 retention scorer across L1 & S3; `lru` enables legacy strict-LRU ordering). |
-| `CACHE_MIN_DISK_FREE_BYTES` | `10GB` | Physical free-space safety buffer reserved on `CACHE_DIR`. |
+| `CACHE_MIN_DISK_FREE_BYTES` | `2GB` | Physical free-space safety buffer reserved on `CACHE_DIR`. On a shared volume with `TMP_DIR`, `osReserve = max(TMP_MIN_DISK_FREE_BYTES, CACHE_MIN_DISK_FREE_BYTES)` and L1 proactively yields whenever free space drops below `osReserve + TMP_FILE_MAX_BYTES`; on separate volumes each limit guards its own mount independently. |
 | `CACHE_MAX_IDLE_AGE` | `720h` | Maximum idle age (`30d`) before unplayed cached files are evicted. |
 | `CACHE_EVICT_INTERVAL` | `6h` | Background interval between idle-age and stale-chunk cleanup sweeps. |
 | `CACHE_REVALIDATE_INTERVAL` | `1h` | Age threshold before revalidating cached items against upstream `ETag`/`Last-Modified`. |

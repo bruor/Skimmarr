@@ -284,20 +284,20 @@
             const dMax = st.cache_max_bytes || 0;
             const dFree = st.cache_free_bytes || 0;
             const dMin = st.cache_min_free_bytes || 0;
+            const tmpUsed = st.tmp_used_bytes || 0;
+            const tmpFree = st.tmp_free_bytes || 0;
+            const tmpMin = st.tmp_min_free_bytes || 0;
+            const dCushion = sameFS ? Math.max(0, dMin - tmpMin) : 0;
             const dAvail = Math.max(0, dFree - dMin);
             const dPool = Math.max(0, dUsed + dFree - dMin);
             const dBound = dMax > 0 && dPool < dMax;
             const effCap = dMax > 0 ? Math.min(dMax, dPool) : dPool;
             const dHeadroom = dMax > 0 ? Math.min(dAvail, Math.max(0, dMax - dUsed)) : dAvail;
-            // Rotating cache stays emerald under normal LRU/demotion cycling; alert only on health faults, reserve breach, or CACHE_MAX_BYTES > usable disk.
-            const dDanger = st.cache_healthy === false || Boolean(data && data.nas_circuit_open) || (dMin > 0 && dFree < dMin);
+            // Rotating cache stays emerald under normal LRU/demotion cycling; on a shared FS alert only on health faults or actual OS reserve breach.
+            const dDanger = st.cache_healthy === false || Boolean(data && data.nas_circuit_open) || (sameFS ? (tmpMin > 0 && dFree <= tmpMin) : (dMin > 0 && dFree < dMin));
             const dWarn = !dDanger && dBound;
             const l1BackedBytes = st.l1_backed_bytes || 0;
             const l1BackedObjects = st.l1_backed_objects || 0;
-
-            const tmpUsed = st.tmp_used_bytes || 0;
-            const tmpFree = st.tmp_free_bytes || 0;
-            const tmpMin = st.tmp_min_free_bytes || 0;
 
             const volFree = dFree > 0 ? dFree : tmpFree;
             const volAvail = Math.max(0, volFree - tmpMin);
@@ -331,7 +331,7 @@
             return {
                 sameFS, diskLabel, diskLabelTitle,
                 sUsed, sMax, sPct, sDanger,
-                dUsed, dMax, dFree, dMin, dAvail, dPool, dBound, effCap, dHeadroom, dDanger, dWarn, l1BackedBytes, l1BackedObjects,
+                dUsed, dMax, dFree, dMin, dCushion, dAvail, dPool, dBound, effCap, dHeadroom, dDanger, dWarn, l1BackedBytes, l1BackedObjects,
                 tmpUsed, tmpFree, tmpMin,
                 volFree, volAvail, tmpLowShared, tmpTightShared, tmpPressShared, totalSpan, usableSpan, combinedUsed,
                 sharedDFillW, sharedDAllocW, sharedResW, sharedTmpW, sharedTmpRight,
@@ -526,7 +526,7 @@
                         if (dAllocEl) dAllocEl.style.width = `${sm.sharedDAllocW.toFixed(1)}%`;
                         if (dResEl) {
                             dResEl.style.width = sm.sharedResW > 0 ? `${sm.sharedResW.toFixed(1)}%` : '0%';
-                            dResEl.title = sm.tmpMin > 0 ? `TMP Reserve · ${formatBytes(sm.tmpMin)}` : '';
+                            dResEl.title = sm.tmpMin > 0 ? `OS Reserve · ${formatBytes(sm.tmpMin)}` : '';
                             setClassIfChanged(dResEl, sm.tmpLowShared ? 'tier-res danger' : 'tier-res');
                         }
                         if (sharedTmpFillEl) {

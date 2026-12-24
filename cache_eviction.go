@@ -389,44 +389,7 @@ func (r *CacheRegistry) tryAdmitHybridL1Locked(totalSize int64, key, targetURL, 
 	}
 
 	rankInactiveCandidates := func(cands []backedL1Candidate, evictCtx EvictionContext) ([]backedL1Candidate, []ScoredCandidate) {
-		evCands := make([]EvictionCandidate, 0, len(cands))
-		byName := make(map[string]backedL1Candidate, len(cands))
-		for _, bc := range cands {
-			byName[bc.Name] = bc
-			var ec EvictionCandidate
-			if idx != nil {
-				if ent, ok := idx.Get(bc.Name); ok && ent != nil {
-					ec = NewEvictionCandidateFromIndex(*ent, bc.AlreadyOnS3)
-				}
-			}
-			if ec.Key == "" {
-				tier := IndexTierDisk
-				if bc.AlreadyOnS3 {
-					tier = IndexTierBoth
-				}
-				ec = EvictionCandidate{Key: bc.Name, Size: bc.Size, Tier: tier, AlreadyOnS3: bc.AlreadyOnS3}
-			}
-			ec.Size = bc.Size
-			ec.LastAccessed = bc.LastAccessed.Unix()
-			ec.LastAccessedNano = bc.LastAccessed.UnixNano()
-			ec.AlreadyOnS3 = bc.AlreadyOnS3
-			if hasCap && effectiveCap > 0 {
-				ec.L1CapBytes = effectiveCap
-			}
-			evCands = append(evCands, ec)
-		}
-		EnrichCandidatesWithScoringContext(evCands, scoringCtx, l1Weights.TrailingAheadWindowHours, nowUTC)
-		ranked := RankCandidates(evictCtx, evCands, policy, &l1Weights, nowUTC)
-		reordered := make([]backedL1Candidate, 0, len(ranked))
-		for _, sc := range ranked {
-			if orig, ok := byName[sc.Key]; ok {
-				reordered = append(reordered, orig)
-			}
-		}
-		if len(reordered) == len(cands) {
-			return reordered, ranked
-		}
-		return cands, ranked
+		return rankBackedL1Candidates(cands, evictCtx, idx, scoringCtx, policy, l1Weights, effectiveCap, hasCap, nowUTC)
 	}
 
 	// Instant synchronous reclaim of inactive local copies already safely backed on S3.
@@ -539,6 +502,158 @@ func (r *CacheRegistry) tryAdmitHybridL1Locked(totalSize int64, key, targetURL, 
 
 	shouldNudge = hasCap && remainingInactive > 0
 	return false, shouldNudge, reclaimedCount > 0, reason
+}
+
+func rankBackedL1Candidates(
+	cands []backedL1Candidate,
+	evictCtx EvictionContext,
+	idx *CacheIndex,
+	scoringCtx *ScoringContext,
+	policy string,
+	weights ScoringWeights,
+	effectiveCap int64,
+	hasCap bool,
+	nowUTC time.Time,
+) ([]backedL1Candidate, []ScoredCandidate) {
+	evCands := make([]EvictionCandidate, 0, len(cands))
+	byName := make(map[string]backedL1Candidate, len(cands))
+	for _, bc := range cands {
+		byName[bc.Name] = bc
+		var ec EvictionCandidate
+		if idx != nil {
+			if ent, ok := idx.Get(bc.Name); ok && ent != nil {
+				ec = NewEvictionCandidateFromIndex(*ent, bc.AlreadyOnS3)
+			}
+		}
+		if ec.Key == "" {
+			tier := IndexTierDisk
+			if bc.AlreadyOnS3 {
+				tier = IndexTierBoth
+			}
+			ec = EvictionCandidate{Key: bc.Name, Size: bc.Size, Tier: tier, AlreadyOnS3: bc.AlreadyOnS3}
+		}
+		ec.Size = bc.Size
+		ec.LastAccessed = bc.LastAccessed.Unix()
+		ec.LastAccessedNano = bc.LastAccessed.UnixNano()
+		ec.AlreadyOnS3 = bc.AlreadyOnS3
+		if hasCap && effectiveCap > 0 {
+			ec.L1CapBytes = effectiveCap
+		}
+		evCands = append(evCands, ec)
+	}
+	EnrichCandidatesWithScoringContext(evCands, scoringCtx, weights.TrailingAheadWindowHours, nowUTC)
+	ranked := RankCandidates(evictCtx, evCands, policy, &weights, nowUTC)
+	reordered := make([]backedL1Candidate, 0, len(ranked))
+	for _, sc := range ranked {
+		if orig, ok := byName[sc.Key]; ok {
+			reordered = append(reordered, orig)
+		}
+	}
+	if len(reordered) == len(cands) {
+		return reordered, ranked
+	}
+	return cands, ranked
+}
+
+// ReclaimL1ForTmpPressure proactively frees L1 space when TMP_DIR and CACHE_DIR share
+// a filesystem and free space dips into L1's elastic pressure cushion (or below the OS reserve).
+// In hybrid mode with healthy S3 it unlinks inactive Tier=="both" local copies synchronously
+// (<1ms), then delegates any remaining deficit to PreEvict.
+func (r *CacheRegistry) ReclaimL1ForTmpPressure(neededBytes int64, urgent bool) int64 {
+	if r == nil || GlobalConfig == nil || !GlobalConfig.UsesCacheDir() || !IsNASHealthy() || neededBytes <= 0 {
+		return 0
+	}
+	topo := GetStorageTopology()
+	if topo == nil || !topo.SameFilesystem {
+		return 0
+	}
+
+	cooldown := time.Second
+	if urgent {
+		cooldown = 200 * time.Millisecond
+	}
+	now := time.Now().UnixNano()
+	prev := r.lastTmpReclaimNano.Load()
+	if prev > 0 && now-prev < int64(cooldown) {
+		return 0
+	}
+	if !r.lastTmpReclaimNano.CompareAndSwap(prev, now) {
+		return 0
+	}
+
+	var reclaimed int64
+	reclaimedCount := 0
+	var idx *CacheIndex
+	if GlobalConfig.EffectiveStorageBackend() == "hybrid" && IsS3Healthy() {
+		idx = getGlobalCacheIndex()
+		if idx != nil {
+			cacheDir := GlobalConfig.GetCacheDir()
+			minDiskFree := EffectiveCacheMinDiskFreeBytes(GlobalConfig, topo)
+			maxBytes := GlobalConfig.GetCacheMaxBytes()
+			policy := activeEvictionPolicy(GlobalConfig)
+			l1Weights := DefaultL1ScoringWeights()
+			tieredStorage, _ := GlobalStorage.(*TieredStorageBackend)
+
+			r.hybridAdmitMu.Lock()
+			snap := r.snapshotL1DiskState(cacheDir, idx)
+			if len(snap.BackedCandidates) > 0 {
+				freeSpace, spaceErr := queryDiskFreeSpace(cacheDir)
+				effectiveCap, hasCap := computeEffectiveL1CapBytes(maxBytes, minDiskFree, snap.onDiskL1Bytes(), freeSpace, spaceErr == nil)
+				scoringCtx := idx.SnapshotScoringContext()
+				rankedBacked, _ := rankBackedL1Candidates(snap.BackedCandidates, EvictCtxL1Reclaim, idx, scoringCtx, policy, l1Weights, effectiveCap, hasCap, time.Now().UTC())
+				for _, cand := range rankedBacked {
+					if reclaimed >= neededBytes {
+						break
+					}
+					if r.IsKeyInUse(cand.Name) {
+						continue
+					}
+					curEntry, ok := idx.Get(cand.Name)
+					if !ok || (curEntry.Tier != IndexTierBoth && curEntry.Tier != IndexTierS3) {
+						continue
+					}
+					var removed bool
+					var delErr error
+					if tieredStorage != nil && tieredStorage.Local() != nil {
+						removed, delErr = tieredStorage.DeleteLocalIfPresent(context.Background(), cand.Name)
+					} else {
+						removed, delErr = removeLocalCacheFile(cand.Path)
+					}
+					if delErr != nil {
+						log.Printf("[TMPReclaim] Failed instant Tier=both reclaim of %s: %v", cand.Name, delErr)
+						continue
+					}
+					if !removed {
+						continue
+					}
+					r.UpdateSize(-cand.Size)
+					idx.MarkAddedToTier(cand.Name, IndexTierS3)
+					idx.MarkRemovedFromTier(cand.Name, IndexTierDisk)
+					idx.RecordDemotionDiskToS3(1, cand.Size)
+					idx.MarkDemoted(cand.Name)
+					if ca := getCacheAnalytics(); ca != nil {
+						demEntry := *curEntry
+						demEntry.Tier = IndexTierS3
+						ca.RecordDemotion(demEntry, IndexTierDisk, IndexTierS3, "tmp_pressure_reclaim")
+					}
+					reclaimed += cand.Size
+					reclaimedCount++
+				}
+			}
+			r.hybridAdmitMu.Unlock()
+
+			if reclaimedCount > 0 {
+				_ = idx.Flush()
+				log.Printf("[TMPReclaim] Instantly reclaimed %d Tier=both L1 file(s) (%.2f MB) for shared-volume TMP pressure",
+					reclaimedCount, float64(reclaimed)/(1024*1024))
+			}
+		}
+	}
+
+	if remaining := neededBytes - reclaimed; remaining > 0 {
+		r.PreEvict(remaining)
+	}
+	return reclaimed
 }
 
 func isAuxiliaryCacheFile(name string) bool {

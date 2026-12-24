@@ -332,7 +332,7 @@ func (c *Config) GetCacheMaxBytes() int64 {
 
 func (c *Config) GetCacheMinDiskFreeBytes() int64 {
 	if c == nil {
-		return 10 * 1024 * 1024 * 1024
+		return 2 * 1024 * 1024 * 1024
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -371,7 +371,7 @@ func (c *Config) SetTmpFileMaxBytes(val int64) {
 
 func (c *Config) GetTmpMinDiskFreeBytes() int64 {
 	if c == nil {
-		return 1 * 1024 * 1024 * 1024
+		return 2 * 1024 * 1024 * 1024
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -1087,9 +1087,9 @@ func parseConfigFromEnv() *Config {
 		StateDir:                getEnv("STATE_DIR", ""),
 		CacheMaxBytes:           getEnvSize("CACHE_MAX_BYTES", 50*1024*1024*1024), // 50GB
 		CacheMaxItemPct:         cacheMaxItemPct,
-		CacheMinDiskFreeBytes:   getEnvSize("CACHE_MIN_DISK_FREE_BYTES", 10*1024*1024*1024), // 10GB
-		TmpFileMaxBytes:         getEnvSize("TMP_FILE_MAX_BYTES", 512*1024*1024),            // 512MB
-		TmpMinDiskFreeBytes:     getEnvSize("TMP_MIN_DISK_FREE_BYTES", 1*1024*1024*1024),    // 1GB
+		CacheMinDiskFreeBytes:   getEnvSize("CACHE_MIN_DISK_FREE_BYTES", 2*1024*1024*1024), // 2GB
+		TmpFileMaxBytes:         getEnvSize("TMP_FILE_MAX_BYTES", 512*1024*1024),           // 512MB
+		TmpMinDiskFreeBytes:     getEnvSize("TMP_MIN_DISK_FREE_BYTES", 2*1024*1024*1024),   // 2GB
 		CacheRevalidateInterval: getEnvDuration("CACHE_REVALIDATE_INTERVAL", 1*time.Hour),
 		SchedulerMinTime:        getEnvDuration("SCHEDULER_MIN_TIME", 2*time.Second),
 		UpstreamReadTimeout:     getEnvDuration("UPSTREAM_READ_TIMEOUT", 0),

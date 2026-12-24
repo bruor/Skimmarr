@@ -205,11 +205,18 @@ func computeEffectiveLimits(cfgTmpMinFree, cfgTmpFileMax, cfgCacheMinFree int64,
 	}
 
 	effectiveCacheMinFree = cfgCacheMinFree
-	if usesCacheDir && sameFS && (cfgCacheMinFree > 0 || effectiveTmpMinFree > 0) {
-		floor := effectiveTmpMinFree + cfgTmpFileMax
-		if floor > effectiveCacheMinFree {
-			effectiveCacheMinFree = floor
-			cacheRaised = true
+	if usesCacheDir && sameFS {
+		// On a shared volume, protect a single hard OS low-disk reserve across both tiers
+		// and keep TMP_FILE_MAX_BYTES above it as L1's elastic pressure floor.
+		if cfgCacheMinFree > effectiveTmpMinFree {
+			effectiveTmpMinFree = cfgCacheMinFree
+		}
+		if effectiveTmpMinFree > 0 || cfgCacheMinFree > 0 {
+			floor := effectiveTmpMinFree + cfgTmpFileMax
+			if floor > effectiveCacheMinFree {
+				effectiveCacheMinFree = floor
+				cacheRaised = true
+			}
 		}
 	}
 	return effectiveTmpMinFree, effectiveCacheMinFree, tmpClamped, cacheRaised
@@ -354,16 +361,17 @@ func InitStorageTopology(cfg *Config) *StorageTopology {
 	return topo
 }
 
-// EffectiveTmpMinDiskFreeBytes returns the active TMP_DIR free-space floor after applying small-mount clamping.
+// EffectiveTmpMinDiskFreeBytes returns the active TMP_DIR free-space floor after applying
+// small-mount clamping and shared-volume OS reserve unification.
 func EffectiveTmpMinDiskFreeBytes(cfg *Config, topo *StorageTopology) int64 {
 	if cfg == nil {
 		if topo != nil {
 			return topo.EffectiveTmpMinFree
 		}
-		return 1 * 1024 * 1024 * 1024
+		return 2 * 1024 * 1024 * 1024
 	}
 	cfgTmpMin := cfg.GetTmpMinDiskFreeBytes()
-	if topo != nil && topo.TmpDir == cfg.GetTmpDir() && topo.TmpMountTotalBytes > 0 {
+	if topo != nil && topo.TmpDir == cfg.GetTmpDir() && (topo.TmpMountTotalBytes > 0 || (topo.UsesCacheDir && topo.SameFilesystem && topo.CacheDir == cfg.GetCacheDir())) {
 		effTmp, _, _, _ := computeEffectiveLimits(
 			cfgTmpMin,
 			cfg.GetTmpFileMaxBytes(),
@@ -383,7 +391,7 @@ func EffectiveCacheMinDiskFreeBytes(cfg *Config, topo *StorageTopology) int64 {
 		if topo != nil {
 			return topo.EffectiveCacheMinFree
 		}
-		return 10 * 1024 * 1024 * 1024
+		return 2 * 1024 * 1024 * 1024
 	}
 	cfgCacheMin := cfg.GetCacheMinDiskFreeBytes()
 	if topo != nil && topo.UsesCacheDir && topo.TmpDir == cfg.GetTmpDir() && topo.CacheDir == cfg.GetCacheDir() {

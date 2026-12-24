@@ -198,6 +198,45 @@ func TestPhase1ConfigAndTopologyAutoDetection(t *testing.T) {
 		t.Errorf("Expected separate volumes not to raise cacheMin, got raised=%v cacheMin=%d", raisedSep, cacheMinSep)
 	}
 
+	const gb = int64(1024 * 1024 * 1024)
+	// Shared FS with equal 2GB reserves and 2GB TMP_FILE_MAX_BYTES => osReserve=2GB, l1ReleaseFloor=4GB.
+	eqTmp, eqCache, _, eqRaised := computeEffectiveLimits(2*gb, 2*gb, 2*gb, 100*uint64(gb), true, true)
+	if eqTmp != 2*gb || !eqRaised || eqCache != 4*gb {
+		t.Errorf("Expected shared (2GB,2GB,2GB) => (2GB,4GB,raised=true), got (%d,%d,raised=%v)", eqTmp, eqCache, eqRaised)
+	}
+	// Shared FS with CACHE_MIN (10GB) > TMP_MIN (2GB) => osReserve=10GB, l1ReleaseFloor=12GB.
+	hiTmp, hiCache, _, hiRaised := computeEffectiveLimits(2*gb, 2*gb, 10*gb, 100*uint64(gb), true, true)
+	if hiTmp != 10*gb || !hiRaised || hiCache != 12*gb {
+		t.Errorf("Expected shared (2GB,2GB,10GB) => (10GB,12GB,raised=true), got (%d,%d,raised=%v)", hiTmp, hiCache, hiRaised)
+	}
+	// Separate FS with TMP_MIN=2GB, CACHE_MIN=10GB, TMP_FILE_MAX=2GB => independent (2GB,10GB).
+	sepTmp, sepCache, _, sepRaised := computeEffectiveLimits(2*gb, 2*gb, 10*gb, 100*uint64(gb), true, false)
+	if sepTmp != 2*gb || sepRaised || sepCache != 10*gb {
+		t.Errorf("Expected separate (2GB,2GB,10GB) => (2GB,10GB,raised=false), got (%d,%d,raised=%v)", sepTmp, sepCache, sepRaised)
+	}
+	// Shared FS with TmpMountTotalBytes==0 still unifies EffectiveTmpMinDiskFreeBytes to max(TMP_MIN, CACHE_MIN).
+	zeroMountCfg := &Config{
+		StorageBackend:        "disk",
+		TmpDir:                "/tmp/sk-t",
+		CacheDir:              "/tmp/sk-c",
+		TmpMinDiskFreeBytes:   2 * gb,
+		CacheMinDiskFreeBytes: 10 * gb,
+		TmpFileMaxBytes:       2 * gb,
+	}
+	zeroMountTopo := &StorageTopology{
+		TmpDir:             "/tmp/sk-t",
+		CacheDir:           "/tmp/sk-c",
+		UsesCacheDir:       true,
+		SameFilesystem:     true,
+		TmpMountTotalBytes: 0,
+	}
+	if got := EffectiveTmpMinDiskFreeBytes(zeroMountCfg, zeroMountTopo); got != 10*gb {
+		t.Errorf("Expected EffectiveTmpMinDiskFreeBytes=10GB with TmpMountTotalBytes=0 on shared FS, got %d", got)
+	}
+	if got := EffectiveCacheMinDiskFreeBytes(zeroMountCfg, zeroMountTopo); got != 12*gb {
+		t.Errorf("Expected EffectiveCacheMinDiskFreeBytes=12GB with TmpMountTotalBytes=0 on shared FS, got %d", got)
+	}
+
 	// Live InitStorageTopology on temp dirs skips CACHE_DIR creation when backend=tmp
 	root := t.TempDir()
 	tmpDir := filepath.Join(root, "tmp")

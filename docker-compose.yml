@@ -31,8 +31,11 @@ services:
       # - NAS_SEQUENTIAL_STAGE=auto # Valid options: auto, true, false
 
       # --- Scratch Budget & In-Memory Writeback ---
+      # Consider 1GB-2GB for heavy multi-stream/deadzone workloads (on shared volumes this also sizes L1's elastic cushion above the OS reserve).
       - TMP_FILE_MAX_BYTES=512MB
-      - TMP_MIN_DISK_FREE_BYTES=1GB
+      # On a shared volume (TMP_DIR & CACHE_DIR on the same filesystem), max(TMP_MIN_DISK_FREE_BYTES, CACHE_MIN_DISK_FREE_BYTES)
+      # is the shared OS reserve, and osReserve + TMP_FILE_MAX_BYTES is L1's elastic pressure floor. On separate volumes they act independently.
+      - TMP_MIN_DISK_FREE_BYTES=2GB
       # Per-file in-memory RAM LiveBuffer sliding window for serving active client connections
       # and coalescing async writes (separate from TMP_DIR disk scratch; min 16MB, max 256MB)
       # - WRITEBACK_BUFFER_SIZE=64MB
@@ -41,7 +44,7 @@ services:
       # CACHE_MAX_BYTES supports size units (e.g. 50GB, 1TB) or 0/none/off/disabled to rely solely on disk free space
       - CACHE_MAX_BYTES=50GB
       - CACHE_MAX_ITEM_PCT=50
-      - CACHE_MIN_DISK_FREE_BYTES=10GB
+      - CACHE_MIN_DISK_FREE_BYTES=2GB
       - CACHE_MAX_IDLE_AGE=720h
       - CACHE_EVICT_INTERVAL=6h
       - CACHE_REVALIDATE_INTERVAL=1h

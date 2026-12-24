@@ -1237,19 +1237,6 @@ func TestComputeEffectiveL1CapBytes(t *testing.T) {
 }
 
 func TestPhase3DynamicDiskPoolHybridDemotionAndAdmission(t *testing.T) {
-	withMockDiskFreeSpace := func(t *testing.T, fn func(path string) (uint64, error)) {
-		t.Helper()
-		diskFreeSpaceMu.Lock()
-		orig := diskFreeSpaceProvider
-		diskFreeSpaceProvider = fn
-		diskFreeSpaceMu.Unlock()
-		t.Cleanup(func() {
-			diskFreeSpaceMu.Lock()
-			diskFreeSpaceProvider = orig
-			diskFreeSpaceMu.Unlock()
-		})
-	}
-
 	dirRegularBytes := func(dir string) int64 {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
@@ -1285,6 +1272,12 @@ func TestPhase3DynamicDiskPoolHybridDemotionAndAdmission(t *testing.T) {
 			}
 		}
 
+		// On shared FS, computeEffectiveLimits sets effectiveCacheMinFree = max(tmpMin, cacheMin) + TmpFileMaxBytes.
+		// Subtract TmpFileMaxBytes (512) so these tests keep effectiveCacheMinFree == minFree.
+		cfgCacheMin := minFree
+		if cfgCacheMin > 512 {
+			cfgCacheMin -= 512
+		}
 		GlobalConfig = &Config{
 			StorageBackend:          "hybrid",
 			CacheDir:                cacheDir,
@@ -1292,7 +1285,8 @@ func TestPhase3DynamicDiskPoolHybridDemotionAndAdmission(t *testing.T) {
 			StateDir:                stateDir,
 			CacheMaxBytes:           maxBytes,
 			CacheMaxItemPct:         maxItemPct,
-			CacheMinDiskFreeBytes:   minFree,
+			CacheMinDiskFreeBytes:   cfgCacheMin,
+			TmpMinDiskFreeBytes:     0,
 			TmpFileMaxBytes:         512,
 			CacheRevalidateInterval: 1 * time.Hour,
 			S3Config: S3Config{
