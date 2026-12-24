@@ -111,8 +111,35 @@ func HasHealthyPersistentTier(cfg *Config, storage StorageBackend) bool {
 // StorageHealthMonitor wraps health.Monitor with Skimmarr runtime recovery callbacks.
 type StorageHealthMonitor struct {
 	*health.Monitor
-	cfg     *Config
-	storage StorageBackend
+	cfg           *Config
+	storage       StorageBackend
+	depsMu        sync.RWMutex
+	registry      *CacheRegistry
+	prehydration  *PrehydrationManager
+	hybridDemoter *HybridDemoter
+	cacheIndex    *CacheIndex
+	logBroker     *LogBroker
+}
+
+// SetRuntimeDeps wires explicit Skimmarr subsystem references used by outage
+// and recovery callbacks so StorageHealthMonitor does not rely on package globals.
+func (m *StorageHealthMonitor) SetRuntimeDeps(
+	reg *CacheRegistry,
+	pm *PrehydrationManager,
+	demoter *HybridDemoter,
+	idx *CacheIndex,
+	broker *LogBroker,
+) {
+	if m == nil {
+		return
+	}
+	m.depsMu.Lock()
+	m.registry = reg
+	m.prehydration = pm
+	m.hybridDemoter = demoter
+	m.cacheIndex = idx
+	m.logBroker = broker
+	m.depsMu.Unlock()
 }
 
 func extractS3Backend(storage StorageBackend) *S3StorageBackend {
@@ -181,39 +208,68 @@ func NewStorageHealthMonitor(cfg *Config, storage StorageBackend) *StorageHealth
 	return hm
 }
 
+func (m *StorageHealthMonitor) runtimeDeps() (*CacheRegistry, *PrehydrationManager, *HybridDemoter, *CacheIndex, *LogBroker) {
+	m.depsMu.RLock()
+	reg := m.registry
+	pm := m.prehydration
+	demoter := m.hybridDemoter
+	idx := m.cacheIndex
+	broker := m.logBroker
+	m.depsMu.RUnlock()
+
+	if reg == nil {
+		reg = GlobalRegistry
+	}
+	if pm == nil {
+		pm = GlobalPrehydrationManager
+	}
+	if demoter == nil {
+		demoter = getGlobalHybridDemoter()
+	}
+	if idx == nil {
+		idx = getGlobalCacheIndex()
+	}
+	if broker == nil {
+		broker = GlobalLogBroker
+	}
+	return reg, pm, demoter, idx, broker
+}
+
 func (m *StorageHealthMonitor) notifyRecovery(tier string) {
+	reg, pm, demoter, idx, broker := m.runtimeDeps()
 	if tier == "nas" {
-		if reg := GlobalRegistry; reg != nil && reg.deferredCacheDirScan.CompareAndSwap(true, false) {
+		if reg != nil && reg.deferredCacheDirScan.CompareAndSwap(true, false) {
 			if m.cfg != nil {
 				InitStorageTopology(m.cfg)
 			}
 			reg.ScanCacheDirOnRecovery()
 		}
 	}
-	if pm := GlobalPrehydrationManager; pm != nil {
+	if pm != nil {
 		pm.ClearTierContention(tier)
 		pm.NotifyStorageRecovered()
 	}
-	if d := getGlobalHybridDemoter(); d != nil {
-		d.TriggerLifecycleScan()
+	if demoter != nil {
+		demoter.TriggerLifecycleScan()
 	}
 	if tier == "s3" {
-		if idx := getGlobalCacheIndex(); idx != nil {
+		if idx != nil {
 			idx.TriggerPendingRecompose()
 		}
 	}
-	if GlobalLogBroker != nil {
-		go GlobalLogBroker.BroadcastStateUpdate()
+	if broker != nil {
+		go broker.BroadcastStateUpdate()
 	}
 }
 
 func (m *StorageHealthMonitor) onOutageTripped() {
+	reg, pm, _, _, broker := m.runtimeDeps()
 	if !HasHealthyPersistentTier(m.cfg, m.storage) {
-		if pm := GlobalPrehydrationManager; pm != nil {
-			pm.PauseForStorageOutageWith(m.cfg, m.storage, GlobalRegistry)
+		if pm != nil {
+			pm.PauseForStorageOutageWith(m.cfg, m.storage, reg)
 		}
 	}
-	if GlobalLogBroker != nil {
-		go GlobalLogBroker.BroadcastStateUpdate()
+	if broker != nil {
+		go broker.BroadcastStateUpdate()
 	}
 }

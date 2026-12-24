@@ -683,13 +683,17 @@ func (dt *DeadZoneTelemetry) Snapshot() DeadZoneTelemetrySnapshot {
 	}
 }
 
-func handleDebugDeadZoneTelemetryReset(w http.ResponseWriter, r *http.Request) {
+func (a *App) handleDebugDeadZoneTelemetryReset(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if err := getDeadZoneTelemetry().Reset(); err != nil {
+	dt := a.DeadZoneTelemetry
+	if dt == nil {
+		dt = getDeadZoneTelemetry()
+	}
+	if err := dt.Reset(); err != nil {
 		http.Error(w, fmt.Sprintf("Failed to reset dead-zone telemetry: %v", err), http.StatusInternalServerError)
 		return
 	}
@@ -698,4 +702,8 @@ func handleDebugDeadZoneTelemetryReset(w http.ResponseWriter, r *http.Request) {
 		"status":   "ok",
 		"reset_at": time.Now().UTC().Format(time.RFC3339),
 	})
+}
+
+func handleDebugDeadZoneTelemetryReset(w http.ResponseWriter, r *http.Request) {
+	globalAppView().handleDebugDeadZoneTelemetryReset(w, r)
 }

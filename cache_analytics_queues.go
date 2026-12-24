@@ -173,22 +173,26 @@ func PreviewTieredQueues(idx *CacheIndex, limit int, now time.Time) *TieredEvict
 }
 
 func buildAnalyticsRuntimeInfo() *AnalyticsRuntimeInfo {
+	return buildAnalyticsRuntimeInfoFor(GlobalConfig, getGlobalCacheIndex())
+}
+
+func buildAnalyticsRuntimeInfoFor(cfg *Config, idx *CacheIndex) *AnalyticsRuntimeInfo {
 	info := &AnalyticsRuntimeInfo{
 		EffectiveBackend: "disk",
-		EvictionPolicy:   activeEvictionPolicy(GlobalConfig),
+		EvictionPolicy:   activeEvictionPolicy(cfg),
 		L1Weights:        DefaultL1ScoringWeights(),
 		S3Weights:        DefaultS3ScoringWeights(),
 	}
-	if GlobalConfig != nil {
-		if b := strings.TrimSpace(GlobalConfig.GetStorageBackend()); b != "" {
+	if cfg != nil {
+		if b := strings.TrimSpace(cfg.GetStorageBackend()); b != "" {
 			info.EffectiveBackend = strings.ToLower(b)
 		}
-		info.L1ConfiguredCapBytes = GlobalConfig.GetCacheMaxBytes()
-		info.S3ConfiguredCapBytes = GlobalConfig.GetS3MaxBytes()
-		info.MaxIdleAgeSeconds = int64(GlobalConfig.GetCacheMaxIdleAge() / time.Second)
-		info.HybridLifecyclePrestage = GlobalConfig.EffectiveStorageBackend() == "hybrid"
+		info.L1ConfiguredCapBytes = cfg.GetCacheMaxBytes()
+		info.S3ConfiguredCapBytes = cfg.GetS3MaxBytes()
+		info.MaxIdleAgeSeconds = int64(cfg.GetCacheMaxIdleAge() / time.Second)
+		info.HybridLifecyclePrestage = cfg.EffectiveStorageBackend() == "hybrid"
 	}
-	if idx := getGlobalCacheIndex(); idx != nil {
+	if idx != nil {
 		_, bothBytes := idx.BothStats()
 		info.L1BackedBytes = bothBytes
 	}
@@ -411,6 +415,10 @@ func (ca *CacheAnalytics) BuildAnalyticsResponseWithLimit(idx *CacheIndex, tierF
 
 // BuildAnalyticsResponseWithOptions builds /api/cache/analytics with queue limit and optional viewer timezone.
 func (ca *CacheAnalytics) BuildAnalyticsResponseWithOptions(idx *CacheIndex, tierFilter string, queueLimit int, loc *time.Location) CacheAnalyticsResponse {
+	return ca.BuildAnalyticsResponseWithRuntime(idx, GlobalConfig, tierFilter, queueLimit, loc)
+}
+
+func (ca *CacheAnalytics) BuildAnalyticsResponseWithRuntime(idx *CacheIndex, cfg *Config, tierFilter string, queueLimit int, loc *time.Location) CacheAnalyticsResponse {
 	queueLimit = clampAnalyticsQueueLimit(queueLimit)
 	if loc == nil {
 		loc = resolveAnalyticsLocation("")
@@ -536,7 +544,7 @@ func (ca *CacheAnalytics) BuildAnalyticsResponseWithOptions(idx *CacheIndex, tie
 
 	nowUTC := ca.nowFn().UTC()
 	resp.EvictionQueues = PreviewTieredQueues(idx, queueLimit, nowUTC)
-	isHybridBackend := GlobalConfig != nil && strings.EqualFold(GlobalConfig.GetStorageBackend(), "hybrid")
+	isHybridBackend := cfg != nil && strings.EqualFold(cfg.GetStorageBackend(), "hybrid")
 	switch {
 	case tier == "s3" && resp.EvictionQueues != nil:
 		resp.EvictionPreview = resp.EvictionQueues.S3
@@ -545,7 +553,7 @@ func (ca *CacheAnalytics) BuildAnalyticsResponseWithOptions(idx *CacheIndex, tie
 	default:
 		resp.EvictionPreview = PreviewEvictionQueue(idx, tier, queueLimit, nowUTC)
 	}
-	resp.RuntimeConfig = buildAnalyticsRuntimeInfo()
+	resp.RuntimeConfig = buildAnalyticsRuntimeInfoFor(cfg, idx)
 
 	resp.EventLog = ca.snapshotEventLog()
 	return resp

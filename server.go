@@ -114,9 +114,15 @@ const (
 	maxAdminJSONBodyBytes        = 1 << 20
 )
 
-func requireAdminAuth(next http.HandlerFunc) http.HandlerFunc {
+func (a *App) requireAdminAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		expected := GlobalConfig.GetAdminToken()
+		var cfg *Config
+		if a != nil {
+			cfg = a.Config
+		} else {
+			cfg = GlobalConfig
+		}
+		expected := cfg.GetAdminToken()
 		if expected == "" {
 			next(w, r)
 			return
@@ -140,6 +146,51 @@ func requireAdminAuth(next http.HandlerFunc) http.HandlerFunc {
 
 		next(w, r)
 	}
+}
+
+func requireAdminAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		globalAppView().requireAdminAuth(next)(w, r)
+	}
+}
+
+func (a *App) newServerMux() *http.ServeMux {
+	mux := http.NewServeMux()
+
+	// Media streams proxy routes
+	mux.HandleFunc("/u/", handleMediaStream)
+	mux.HandleFunc("/stream", handleMediaStream)
+
+	// Admin / Dashboard static route
+	mux.HandleFunc("/", handleDashboardUI)
+	assetServer := http.StripPrefix("/assets/", http.FileServer(http.FS(webAssetsFS())))
+	mux.HandleFunc("/assets/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache, must-revalidate")
+		w.Header().Set("ETag", fmt.Sprintf("\"%s\"", ServerInstanceID))
+		assetServer.ServeHTTP(w, r)
+	})
+	mux.HandleFunc("/dashboard/sse", a.handleSSE)
+	mux.HandleFunc("/api/version", handleAPIVersion)
+	mux.HandleFunc("/api/hydration/cancel", a.requireAdminAuth(a.handleCancelHydration))
+	mux.HandleFunc("/api/hydration/add-worker", a.requireAdminAuth(a.handleAddWorker))
+	mux.HandleFunc("/api/sessions", a.requireAdminAuth(a.handleAPISessions))
+	mux.HandleFunc("/api/cache/analytics", a.requireAdminAuth(a.handleAPICacheAnalytics))
+	mux.HandleFunc("/api/cache/simulate", a.requireAdminAuth(a.handleAPICacheSimulate))
+	mux.HandleFunc("/api/cache/simulate/sweep", a.requireAdminAuth(a.handleAPICacheSimulateSweep))
+	mux.HandleFunc("/api/cache/backfill-metadata", a.requireAdminAuth(a.handleAPICacheBackfillMetadata))
+
+	// Live Diagnostics Suite
+	mux.HandleFunc("/debug/state", a.requireAdminAuth(a.handleDebugState))
+	mux.HandleFunc("/debug/grace-telemetry/reset", a.requireAdminAuth(a.handleDebugGraceTelemetryReset))
+	mux.HandleFunc("/debug/dead-zone-telemetry/reset", a.requireAdminAuth(a.handleDebugDeadZoneTelemetryReset))
+	mux.HandleFunc("/debug/cache-analytics/reset", a.requireAdminAuth(a.handleDebugCacheAnalyticsReset))
+	mux.HandleFunc("/debug/pprof/", a.requireAdminAuth(pprof.Index))
+	mux.HandleFunc("/debug/pprof/cmdline", a.requireAdminAuth(pprof.Cmdline))
+	mux.HandleFunc("/debug/pprof/profile", a.requireAdminAuth(pprof.Profile))
+	mux.HandleFunc("/debug/pprof/symbol", a.requireAdminAuth(pprof.Symbol))
+	mux.HandleFunc("/debug/pprof/trace", a.requireAdminAuth(pprof.Trace))
+
+	return mux
 }
 
 func newServerMux() *http.ServeMux {
@@ -227,16 +278,6 @@ func serveMediaContent(w http.ResponseWriter, r *http.Request, name string, modT
 	http.ServeContent(w, serveReq, name, modTime, content)
 }
 
-func StartServerWithContext(ctx context.Context, shutdownTimeout time.Duration) error {
-	port := GlobalConfig.GetPort()
-	log.Printf("[Server] Starting HTTP Proxy Server on port %s", port)
-	ln, err := net.Listen("tcp", port)
-	if err != nil {
-		return err
-	}
-	return ServeWithContext(ctx, ln, newServerMux(), shutdownTimeout)
-}
-
 func ServeWithContext(ctx context.Context, ln net.Listener, handler http.Handler, shutdownTimeout time.Duration) error {
 	if shutdownTimeout <= 0 {
 		shutdownTimeout = defaultHTTPShutdownTimeout
@@ -299,85 +340,9 @@ func waitForPendingCommits(timeout time.Duration) bool {
 	}
 }
 
-// ShutdownComponents cancels active coordinator workers, stops background pollers,
-// drains in-flight cache commits, flushes persistent index/telemetry stores, and
-// stops the log broker last so shutdown diagnostics are persisted.
+// ShutdownComponents delegates graceful shutdown to the package-level App view.
 func ShutdownComponents(commitTimeout time.Duration) {
-	// 1. Cancel active coordinator worker contexts without destructive file deletion.
-	if GlobalRegistry != nil {
-		GlobalRegistry.Lock.RLock()
-		files := make([]*FileCacheState, 0, len(GlobalRegistry.Files))
-		for _, fs := range GlobalRegistry.Files {
-			if fs != nil {
-				files = append(files, fs)
-			}
-		}
-		GlobalRegistry.Lock.RUnlock()
-
-		for _, fs := range files {
-			fs.Lock.Lock()
-			cancel := fs.Cancel
-			fs.Lock.Unlock()
-			if cancel != nil {
-				cancel()
-			}
-		}
-	}
-
-	// 2. Stop background workers & pollers.
-	if GlobalPrehydrationManager != nil {
-		GlobalPrehydrationManager.Stop()
-	}
-	if d := getGlobalHybridDemoter(); d != nil {
-		d.Stop()
-	}
-	if GlobalRegistry != nil {
-		GlobalRegistry.Stop()
-	}
-	if h := getGlobalStorageHealth(); h != nil {
-		h.Stop()
-	}
-
-	// 3. Wait for in-flight async cache commits.
-	if !waitForPendingCommits(commitTimeout) {
-		log.Printf("[Main] Warning: timed out waiting for pending cache commits after %s", commitTimeout)
-	}
-
-	// 4. Stop & flush persistent index & telemetry stores.
-	idx := getGlobalCacheIndex()
-	if idx != nil {
-		idx.Stop()
-		if err := idx.Flush(); err != nil {
-			log.Printf("[Main] Warning: failed to flush cache index during shutdown: %v", err)
-		}
-	}
-	if GlobalS3Index != nil && GlobalS3Index != idx {
-		GlobalS3Index.Stop()
-		if err := GlobalS3Index.Flush(); err != nil {
-			log.Printf("[Main] Warning: failed to flush S3 index during shutdown: %v", err)
-		}
-	}
-	if ca := getCacheAnalytics(); ca != nil {
-		ca.Stop()
-	}
-	globalGraceTelemetryMu.Lock()
-	gt := GlobalGraceTelemetry
-	globalGraceTelemetryMu.Unlock()
-	if gt != nil {
-		gt.Stop()
-	}
-	globalDeadZoneTelemetryMu.Lock()
-	dt := GlobalDeadZoneTelemetry
-	globalDeadZoneTelemetryMu.Unlock()
-	if dt != nil {
-		dt.Stop()
-	}
-
-	// 5. Flush and stop LogBroker last so shutdown logs are persisted.
-	log.Println("[Main] Graceful shutdown complete.")
-	if GlobalLogBroker != nil {
-		GlobalLogBroker.Stop()
-	}
+	globalAppView().Shutdown(commitTimeout)
 }
 
 func handleMediaStream(w http.ResponseWriter, r *http.Request) {
@@ -941,36 +906,48 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 	serveMediaContent(w, r, cacheFileName, modTime, reader)
 }
 
-func handleDebugState(w http.ResponseWriter, r *http.Request) {
-	data := collectDashboardSnapshot().toBaseMap()
+func (a *App) handleDebugState(w http.ResponseWriter, r *http.Request) {
+	data := a.collectDashboardSnapshot().toBaseMap()
 
-	if idx := getGlobalCacheIndex(); idx != nil {
-		diskCount, diskBytes, s3Count, s3Bytes, _ := idx.StatsByTier()
+	if a.CacheIndex != nil {
+		diskCount, diskBytes, s3Count, s3Bytes, _ := a.CacheIndex.StatsByTier()
 		data["s3_cached_objects"] = s3Count
 		data["s3_cached_bytes"] = s3Bytes
-		if GlobalConfig != nil {
-			data["s3_max_bytes"] = GlobalConfig.GetS3MaxBytes()
+		if a.Config != nil {
+			data["s3_max_bytes"] = a.Config.GetS3MaxBytes()
 		}
 		data["disk_cached_objects"] = diskCount
 		data["disk_cached_bytes"] = diskBytes
-		data["cache_max_idle_age_seconds"] = int64(GlobalConfig.GetCacheMaxIdleAge().Seconds())
+		data["cache_max_idle_age_seconds"] = int64(a.Config.GetCacheMaxIdleAge().Seconds())
 	}
 
 	var s3Live S3ReadBufferLiveStats
-	if s3b := extractS3Backend(GlobalStorage); s3b != nil && s3b.readBuffers != nil {
+	if s3b := extractS3Backend(a.Storage); s3b != nil && s3b.readBuffers != nil {
 		s3Live = s3b.readBuffers.StatsSnapshot()
 	}
-	data["grace_telemetry"] = getGraceTelemetry().Snapshot(s3Live)
-	data["dead_zone_telemetry"] = getDeadZoneTelemetry().Snapshot()
-	if ca := getCacheAnalytics(); ca != nil {
-		data["cache_analytics_summary"] = ca.SummarySnapshot()
+	gt := a.GraceTelemetry
+	if gt == nil {
+		gt = getGraceTelemetry()
+	}
+	dt := a.DeadZoneTelemetry
+	if dt == nil {
+		dt = getDeadZoneTelemetry()
+	}
+	data["grace_telemetry"] = gt.Snapshot(s3Live)
+	data["dead_zone_telemetry"] = dt.Snapshot()
+	if a.CacheAnalytics != nil {
+		data["cache_analytics_summary"] = a.CacheAnalytics.SummarySnapshot()
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(data)
 }
 
-func handleAPICacheAnalytics(w http.ResponseWriter, r *http.Request) {
+func handleDebugState(w http.ResponseWriter, r *http.Request) {
+	globalAppView().handleDebugState(w, r)
+}
+
+func (a *App) handleAPICacheAnalytics(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
@@ -984,38 +961,44 @@ func handleAPICacheAnalytics(w http.ResponseWriter, r *http.Request) {
 			queueLimit = parsed
 		}
 	}
-	ca := getCacheAnalytics()
-	idx := getGlobalCacheIndex()
 	loc := resolveAnalyticsLocation(q.Get("tz"))
-	resp := ca.BuildAnalyticsResponseWithOptions(idx, tier, queueLimit, loc)
+	resp := a.CacheAnalytics.BuildAnalyticsResponseWithRuntime(a.CacheIndex, a.Config, tier, queueLimit, loc)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
-func handleAPICacheBackfillMetadata(w http.ResponseWriter, r *http.Request) {
+func handleAPICacheAnalytics(w http.ResponseWriter, r *http.Request) {
+	globalAppView().handleAPICacheAnalytics(w, r)
+}
+
+func (a *App) handleAPICacheBackfillMetadata(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	idx := getGlobalCacheIndex()
+	idx := a.CacheIndex
 	if idx == nil {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(MetadataBackfillReport{})
 		return
 	}
 	force := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("force")), "true")
-	if force && GlobalVODMetadataCache != nil {
-		GlobalVODMetadataCache.ResetBackoff()
+	if force && a.VODMetadata != nil {
+		a.VODMetadata.ResetBackoff()
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	rep := idx.BackfillMetadata(ctx, GlobalStorage, force)
+	rep := idx.BackfillMetadata(ctx, a.Storage, force)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(rep)
 }
 
-func handleAPICacheSimulate(w http.ResponseWriter, r *http.Request) {
+func handleAPICacheBackfillMetadata(w http.ResponseWriter, r *http.Request) {
+	globalAppView().handleAPICacheBackfillMetadata(w, r)
+}
+
+func (a *App) handleAPICacheSimulate(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
 		w.Header().Set("Allow", "GET, POST")
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
@@ -1088,8 +1071,8 @@ func handleAPICacheSimulate(w http.ResponseWriter, r *http.Request) {
 	req.Weights = parsedWeights
 
 	stateDir := ""
-	if GlobalConfig != nil {
-		stateDir = GlobalConfig.GetStateDir()
+	if a.Config != nil {
+		stateDir = a.Config.GetStateDir()
 	}
 	resp, err := SimulateFromEventLog(stateDir, req)
 	if err != nil {
@@ -1100,7 +1083,11 @@ func handleAPICacheSimulate(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
-func handleAPICacheSimulateSweep(w http.ResponseWriter, r *http.Request) {
+func handleAPICacheSimulate(w http.ResponseWriter, r *http.Request) {
+	globalAppView().handleAPICacheSimulate(w, r)
+}
+
+func (a *App) handleAPICacheSimulateSweep(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
 		w.Header().Set("Allow", "GET, POST")
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
@@ -1175,8 +1162,8 @@ func handleAPICacheSimulateSweep(w http.ResponseWriter, r *http.Request) {
 	req.Weights = parsedWeights
 
 	stateDir := ""
-	if GlobalConfig != nil {
-		stateDir = GlobalConfig.GetStateDir()
+	if a.Config != nil {
+		stateDir = a.Config.GetStateDir()
 	}
 	resp, err := SimulateCapacitySweep(stateDir, req)
 	if err != nil {
@@ -1187,15 +1174,18 @@ func handleAPICacheSimulateSweep(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
-func handleDebugCacheAnalyticsReset(w http.ResponseWriter, r *http.Request) {
+func handleAPICacheSimulateSweep(w http.ResponseWriter, r *http.Request) {
+	globalAppView().handleAPICacheSimulateSweep(w, r)
+}
+
+func (a *App) handleDebugCacheAnalyticsReset(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	ca := getCacheAnalytics()
-	if ca != nil {
-		if err := ca.Reset(); err != nil {
+	if a.CacheAnalytics != nil {
+		if err := a.CacheAnalytics.Reset(); err != nil {
 			http.Error(w, fmt.Sprintf("Failed to reset cache analytics: %v", err), http.StatusInternalServerError)
 			return
 		}
@@ -1205,6 +1195,10 @@ func handleDebugCacheAnalyticsReset(w http.ResponseWriter, r *http.Request) {
 		"status":   "ok",
 		"reset_at": time.Now().UTC().Format(time.RFC3339),
 	})
+}
+
+func handleDebugCacheAnalyticsReset(w http.ResponseWriter, r *http.Request) {
+	globalAppView().handleDebugCacheAnalyticsReset(w, r)
 }
 
 func handleAPIVersion(w http.ResponseWriter, r *http.Request) {
@@ -1217,13 +1211,16 @@ func handleAPIVersion(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func handleAPISessions(w http.ResponseWriter, r *http.Request) {
+func (a *App) handleAPISessions(w http.ResponseWriter, r *http.Request) {
 	userFilter := r.URL.Query().Get("user")
 	if userFilter == "" {
 		userFilter = r.URL.Query().Get("username")
 	}
 
-	activeSessions := GlobalRegistry.GetActiveSessions()
+	var activeSessions []ClientSession
+	if a.Registry != nil {
+		activeSessions = a.Registry.GetActiveSessions()
+	}
 	filtered := make([]ClientSession, 0)
 	for _, session := range activeSessions {
 		session.URL = redactUpstreamURL(session.URL)
@@ -1242,6 +1239,10 @@ func handleAPISessions(w http.ResponseWriter, r *http.Request) {
 		"user":     userFilter,
 		"sessions": filtered,
 	})
+}
+
+func handleAPISessions(w http.ResponseWriter, r *http.Request) {
+	globalAppView().handleAPISessions(w, r)
 }
 
 func loadDashboardHTML() ([]byte, error) {
@@ -1341,16 +1342,16 @@ func getCacheKeyAndExt(targetURL string) (string, string) {
 	return key, ext
 }
 
-func lookupActiveRegistryFile(key string) (*FileCacheState, bool) {
-	if GlobalRegistry == nil || key == "" {
+func (a *App) lookupActiveRegistryFile(key string) (*FileCacheState, bool) {
+	if a == nil || a.Registry == nil || key == "" {
 		return nil, false
 	}
-	GlobalRegistry.Lock.RLock()
-	defer GlobalRegistry.Lock.RUnlock()
-	if fileState, exists := GlobalRegistry.Files[key]; exists && fileState != nil {
+	a.Registry.Lock.RLock()
+	defer a.Registry.Lock.RUnlock()
+	if fileState, exists := a.Registry.Files[key]; exists && fileState != nil {
 		return fileState, true
 	}
-	for k, f := range GlobalRegistry.Files {
+	for k, f := range a.Registry.Files {
 		if f != nil && (k == key || strings.HasPrefix(k, key+".") || strings.TrimSuffix(k, filepath.Ext(k)) == key) {
 			return f, true
 		}
@@ -1358,7 +1359,7 @@ func lookupActiveRegistryFile(key string) (*FileCacheState, bool) {
 	return nil, false
 }
 
-func handleCancelHydration(w http.ResponseWriter, r *http.Request) {
+func (a *App) handleCancelHydration(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost && r.Method != http.MethodDelete {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
@@ -1396,7 +1397,7 @@ func handleCancelHydration(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fileState, exists := lookupActiveRegistryFile(key)
+	fileState, exists := a.lookupActiveRegistryFile(key)
 	if !exists {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
@@ -1435,7 +1436,11 @@ func handleCancelHydration(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func handleAddWorker(w http.ResponseWriter, r *http.Request) {
+func handleCancelHydration(w http.ResponseWriter, r *http.Request) {
+	globalAppView().handleCancelHydration(w, r)
+}
+
+func (a *App) handleAddWorker(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
@@ -1463,15 +1468,15 @@ func handleAddWorker(w http.ResponseWriter, r *http.Request) {
 	}
 
 	maxWorkers := 2
-	if GlobalConfig != nil {
-		maxWorkers = GlobalConfig.GetMaxUpstreamWorkers()
+	if a.Config != nil {
+		maxWorkers = a.Config.GetMaxUpstreamWorkers()
 	}
 	if maxWorkers <= 1 {
 		http.Error(w, "MAX_UPSTREAM_WORKERS must be > 1 to add an additional worker", http.StatusConflict)
 		return
 	}
 
-	fileState, exists := lookupActiveRegistryFile(key)
+	fileState, exists := a.lookupActiveRegistryFile(key)
 	if !exists {
 		http.Error(w, "Hydration not active", http.StatusNotFound)
 		return
@@ -1510,6 +1515,10 @@ func handleAddWorker(w http.ResponseWriter, r *http.Request) {
 		"key":      key,
 		"midpoint": mid,
 	})
+}
+
+func handleAddWorker(w http.ResponseWriter, r *http.Request) {
+	globalAppView().handleAddWorker(w, r)
 }
 
 func getMimeTypeByExt(ext string) string {

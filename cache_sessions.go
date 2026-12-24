@@ -983,7 +983,7 @@ func (r *CacheRegistry) GetActiveSessions() []ClientSession {
 	r.Lock.Lock()
 
 	now := time.Now()
-	sessionIdleTTL := effectiveSessionIdleTTL()
+	sessionIdleTTL := effectiveSessionIdleTTLFor(r.cfg)
 	var expired []expiredSessionRecord
 
 	if r.Sessions != nil {

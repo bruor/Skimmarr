@@ -41,6 +41,27 @@ type LogBroker struct {
 	stateActiveInterval time.Duration
 	stateIdleInterval   time.Duration
 	statePayloadBuilder func() ([]byte, error) // nil defaults to buildStatePayload
+	activityCheck       func() bool            // nil falls back to GlobalRegistry / GlobalHybridDemoter
+}
+
+// SetStatePayloadBuilder wires the SSE state payload builder for this LogBroker.
+func (lb *LogBroker) SetStatePayloadBuilder(fn func() ([]byte, error)) {
+	if lb == nil {
+		return
+	}
+	lb.lock.Lock()
+	lb.statePayloadBuilder = fn
+	lb.lock.Unlock()
+}
+
+// SetActivityCheck wires the active/idle cadence predicate for stateBroadcasterLoop.
+func (lb *LogBroker) SetActivityCheck(fn func() bool) {
+	if lb == nil {
+		return
+	}
+	lb.lock.Lock()
+	lb.activityCheck = fn
+	lb.lock.Unlock()
 }
 
 var GlobalLogBroker *LogBroker
@@ -360,10 +381,18 @@ func (lb *LogBroker) stateBroadcasterLoop() {
 		}
 
 		interval := idleInterval
-		hasActivity := GlobalRegistry != nil && GlobalRegistry.HasActiveActivity()
-		if !hasActivity {
-			if d := getGlobalHybridDemoter(); d != nil && d.HasActiveTransfers() {
-				hasActivity = true
+		lb.lock.Lock()
+		actCheck := lb.activityCheck
+		lb.lock.Unlock()
+		var hasActivity bool
+		if actCheck != nil {
+			hasActivity = actCheck()
+		} else {
+			hasActivity = GlobalRegistry != nil && GlobalRegistry.HasActiveActivity()
+			if !hasActivity {
+				if d := getGlobalHybridDemoter(); d != nil && d.HasActiveTransfers() {
+					hasActivity = true
+				}
 			}
 		}
 		if hasActivity {
@@ -393,7 +422,7 @@ func (lb *LogBroker) stateBroadcasterLoop() {
 	}
 }
 
-func handleSSE(w http.ResponseWriter, r *http.Request) {
+func (a *App) handleSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
@@ -405,11 +434,12 @@ func handleSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	broker := a.LogBroker
 	eventChan := make(chan SSEEvent, 200)
-	if GlobalLogBroker != nil {
-		GlobalLogBroker.Register(eventChan)
-		defer GlobalLogBroker.Unregister(eventChan)
-		if hist := GlobalLogBroker.SnapshotHistory(); len(hist) > 0 {
+	if broker != nil {
+		broker.Register(eventChan)
+		defer broker.Unregister(eventChan)
+		if hist := broker.SnapshotHistory(); len(hist) > 0 {
 			if histBytes, err := json.Marshal(hist); err == nil {
 				if _, werr := fmt.Fprintf(w, "event: log_history\ndata: %s\n\n", string(histBytes)); werr != nil {
 					return
@@ -421,7 +451,7 @@ func handleSSE(w http.ResponseWriter, r *http.Request) {
 
 	// Send initial state immediately for first paint; subsequent ticks arrive via
 	// the single shared LogBroker.stateBroadcasterLoop().
-	if err := sendStateUpdate(w, flusher); err != nil {
+	if err := a.sendStateUpdate(w, flusher); err != nil {
 		return
 	}
 
@@ -441,6 +471,10 @@ func handleSSE(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+func handleSSE(w http.ResponseWriter, r *http.Request) {
+	globalAppView().handleSSE(w, r)
 }
 
 func (lb *LogBroker) BroadcastStateUpdate() {
@@ -515,8 +549,8 @@ func (lb *LogBroker) broadcastStateUpdate(wakeLoop bool) {
 	}
 }
 
-func sendStateUpdate(w http.ResponseWriter, flusher http.Flusher) error {
-	payload, err := buildStatePayload()
+func (a *App) sendStateUpdate(w http.ResponseWriter, flusher http.Flusher) error {
+	payload, err := a.buildStatePayload()
 	if err != nil {
 		return err
 	}
@@ -527,6 +561,10 @@ func sendStateUpdate(w http.ResponseWriter, flusher http.Flusher) error {
 	}
 	flusher.Flush()
 	return nil
+}
+
+func sendStateUpdate(w http.ResponseWriter, flusher http.Flusher) error {
+	return globalAppView().sendStateUpdate(w, flusher)
 }
 
 type dashboardClientPos struct {
@@ -732,12 +770,16 @@ func (s dashboardSnapshot) toBaseMap() map[string]interface{} {
 }
 
 func resolveMetadataForDashboard(cacheKey, rawURL string, fallbackHint *VODMetadata, missingURLs *[]string) (title, mediaType string) {
+	return resolveMetadataForDashboardWith(GlobalVODMetadataCache, getGlobalCacheIndex(), cacheKey, rawURL, fallbackHint, missingURLs)
+}
+
+func resolveMetadataForDashboardWith(metaCache *VODMetadataCache, idx *CacheIndex, cacheKey, rawURL string, fallbackHint *VODMetadata, missingURLs *[]string) (title, mediaType string) {
 	mediaType = inferFallbackMediaType(rawURL)
 	var resolved VODMetadata
 	hasResolved := false
 
-	if GlobalVODMetadataCache != nil {
-		if meta, ok := GlobalVODMetadataCache.LookupByKeyOrURL(cacheKey, rawURL); ok {
+	if metaCache != nil {
+		if meta, ok := metaCache.LookupByKeyOrURL(cacheKey, rawURL); ok {
 			resolved = meta
 			hasResolved = true
 		}
@@ -750,7 +792,7 @@ func resolveMetadataForDashboard(cacheKey, rawURL string, fallbackHint *VODMetad
 			hasResolved = true
 		}
 	}
-	if idx := getGlobalCacheIndex(); idx != nil && cacheKey != "" {
+	if idx != nil && cacheKey != "" {
 		if entry, ok := idx.Get(cacheKey); ok && entry != nil {
 			em := vodMetadataFromEntry(entry)
 			if HasAnyMetadata(em) {
@@ -784,19 +826,35 @@ func resolveMetadataForDashboard(cacheKey, rawURL string, fallbackHint *VODMetad
 }
 
 func collectDashboardSnapshot() dashboardSnapshot {
+	return globalAppView().collectDashboardSnapshot()
+}
+
+func (a *App) collectDashboardSnapshot() dashboardSnapshot {
+	if a == nil {
+		a = globalAppView()
+	}
+	cfg := a.Config
+	reg := a.Registry
+	storage := a.Storage
+	cacheIdx := a.CacheIndex
+	demoter := a.HybridDemoter
+	pm := a.Prehydration
+	hm := a.StorageHealth
+	metaCache := a.VODMetadata
+
 	var activeSessions []ClientSession
-	if GlobalRegistry != nil {
-		activeSessions = GlobalRegistry.GetActiveSessions()
+	if reg != nil {
+		activeSessions = reg.GetActiveSessions()
 	}
 
 	var files []*FileCacheState
-	if GlobalRegistry != nil {
-		GlobalRegistry.Lock.RLock()
-		files = make([]*FileCacheState, 0, len(GlobalRegistry.Files))
-		for _, fileState := range GlobalRegistry.Files {
+	if reg != nil {
+		reg.Lock.RLock()
+		files = make([]*FileCacheState, 0, len(reg.Files))
+		for _, fileState := range reg.Files {
 			files = append(files, fileState)
 		}
-		GlobalRegistry.Lock.RUnlock()
+		reg.Lock.RUnlock()
 	}
 
 	var activeFiles []dashboardFile
@@ -813,8 +871,8 @@ func collectDashboardSnapshot() dashboardSnapshot {
 	var inFlightDiskUnaccountedBytes int64
 	var unsyncedDL, unsyncedSV, unsyncedSVDisk, unsyncedSVS3 int64
 	stallTimeout := 10 * time.Second
-	if GlobalConfig != nil {
-		stallTimeout = GlobalConfig.GetUpstreamStallTimeout()
+	if cfg != nil {
+		stallTimeout = cfg.GetUpstreamStallTimeout()
 	}
 	for _, fileState := range files {
 		fileDL, fileSV := fileState.UnsyncedTransferBytes()
@@ -888,7 +946,7 @@ func collectDashboardSnapshot() dashboardSnapshot {
 				idleSec = int(time.Since(time.Unix(0, lastProg)).Seconds())
 			}
 			probeHint := fileState.MetaHint
-			probeTitle, probeMediaType := resolveMetadataForDashboard(fileState.Key, fileState.URL, &probeHint, &missingMetaURLs)
+			probeTitle, probeMediaType := resolveMetadataForDashboardWith(metaCache, cacheIdx, fileState.Key, fileState.URL, &probeHint, &missingMetaURLs)
 			probeBuffers = append(probeBuffers, dashboardProbeBuffer{
 				Key:            fileState.Key,
 				URL:            redactUpstreamURL(fileState.URL),
@@ -997,7 +1055,7 @@ func collectDashboardSnapshot() dashboardSnapshot {
 
 		effectiveUA := fileState.UpstreamUserAgent
 		if effectiveUA == "" {
-			effectiveUA = GlobalConfig.GetUpstreamUserAgent()
+			effectiveUA = cfg.GetUpstreamUserAgent()
 		}
 
 		status := fileState.UpstreamStatus
@@ -1048,8 +1106,8 @@ func collectDashboardSnapshot() dashboardSnapshot {
 				diskWrittenBytes = flushedBytes
 			} else if targetTier == string(TierTmp) {
 				tmpScratchBytes = flushedBytes
-				if GlobalConfig != nil {
-					tmpScratchMaxBytes = GlobalConfig.GetTmpFileMaxBytes()
+				if cfg != nil {
+					tmpScratchMaxBytes = cfg.GetTmpFileMaxBytes()
 				}
 			}
 		}
@@ -1065,7 +1123,7 @@ func collectDashboardSnapshot() dashboardSnapshot {
 
 		seenActiveKeys[k] = true
 		fileHint := fileState.MetaHint
-		fileTitle, fileMediaType := resolveMetadataForDashboard(k, fileState.URL, &fileHint, &missingMetaURLs)
+		fileTitle, fileMediaType := resolveMetadataForDashboardWith(metaCache, cacheIdx, k, fileState.URL, &fileHint, &missingMetaURLs)
 		reportedWorkers := len(workerInfos)
 		if reportedWorkers == 0 {
 			reportedWorkers = activeCount
@@ -1081,7 +1139,7 @@ func collectDashboardSnapshot() dashboardSnapshot {
 			ActiveWriter:         fileState.WriterActive,
 			ActiveClients:        len(fileState.Clients),
 			ActiveWorkers:        reportedWorkers,
-			MaxWorkers:           GlobalConfig.GetMaxUpstreamWorkers(),
+			MaxWorkers:           cfg.GetMaxUpstreamWorkers(),
 			StarvingQueue:        starveQueue,
 			StarvingList:         starvingCopy,
 			DownloadSpeed:        fileState.DownloadSpeed,
@@ -1118,7 +1176,7 @@ func collectDashboardSnapshot() dashboardSnapshot {
 		activeFiles = append(activeFiles, entry)
 	}
 
-	if demoter := getGlobalHybridDemoter(); demoter != nil {
+	if demoter != nil {
 		for _, tr := range demoter.SnapshotActiveTransfers() {
 			if seenActiveKeys[tr.Key] {
 				continue
@@ -1145,7 +1203,7 @@ func collectDashboardSnapshot() dashboardSnapshot {
 			if transferURL == "" {
 				transferURL = tr.Key
 			}
-			trTitle, trMediaType := resolveMetadataForDashboard(tr.Key, transferURL, nil, &missingMetaURLs)
+			trTitle, trMediaType := resolveMetadataForDashboardWith(metaCache, cacheIdx, tr.Key, transferURL, nil, &missingMetaURLs)
 			activeFiles = append(activeFiles, dashboardFile{
 				Key:              tr.Key,
 				URL:              redactUpstreamURL(transferURL),
@@ -1202,14 +1260,13 @@ func collectDashboardSnapshot() dashboardSnapshot {
 	})
 
 	var s3BufMgr *s3ReadBufferManager
-	if s3b := extractS3Backend(GlobalStorage); s3b != nil {
+	if s3b := extractS3Backend(storage); s3b != nil {
 		s3BufMgr = s3b.readBuffers
 	}
 
-	cacheIdx := getGlobalCacheIndex()
 	dashSessions := make([]dashboardSession, 0, len(liveSessions))
 	for _, sess := range liveSessions {
-		sTitle, sMediaType := resolveMetadataForDashboard(sess.Key, sess.URL, nil, &missingMetaURLs)
+		sTitle, sMediaType := resolveMetadataForDashboardWith(metaCache, cacheIdx, sess.Key, sess.URL, nil, &missingMetaURLs)
 		sess.URL = redactUpstreamURL(sess.URL)
 		ds := dashboardSession{
 			ClientSession: sess,
@@ -1278,11 +1335,11 @@ func collectDashboardSnapshot() dashboardSnapshot {
 	}
 
 	var queuedList []dashboardQueuedPrehydration
-	if GlobalPrehydrationManager != nil {
-		for _, qt := range GlobalPrehydrationManager.SnapshotQueue() {
+	if pm != nil {
+		for _, qt := range pm.SnapshotQueue() {
 			qKey, qExt := getCacheKeyAndExt(qt.TargetURL)
 			qtHint := qt.MetaHint
-			qTitle, qMediaType := resolveMetadataForDashboard(qKey+qExt, qt.TargetURL, &qtHint, &missingMetaURLs)
+			qTitle, qMediaType := resolveMetadataForDashboardWith(metaCache, cacheIdx, qKey+qExt, qt.TargetURL, &qtHint, &missingMetaURLs)
 			var notBeforeUnix int64
 			if !qt.NotBefore.IsZero() {
 				notBeforeUnix = qt.NotBefore.Unix()
@@ -1299,8 +1356,8 @@ func collectDashboardSnapshot() dashboardSnapshot {
 		}
 	}
 
-	if GlobalVODMetadataCache != nil && len(missingMetaURLs) > 0 {
-		GlobalVODMetadataCache.EnqueueMissing(missingMetaURLs)
+	if metaCache != nil && len(missingMetaURLs) > 0 {
+		metaCache.EnqueueMissing(missingMetaURLs)
 	}
 
 	activeVODClients := 0
@@ -1315,12 +1372,12 @@ func collectDashboardSnapshot() dashboardSnapshot {
 	activeVODUpstream += inFlightHeaderProbes
 
 	probeActive := activeVODProbes > 0
-	if !probeActive && GlobalRegistry != nil {
-		probeActive = GlobalRegistry.IsProbeActive()
+	if !probeActive && reg != nil {
+		probeActive = reg.IsProbeActive()
 	}
 
 	healthSnap := StorageHealthSnapshot{NASHealthy: true, S3Healthy: true}
-	if hm := getGlobalStorageHealth(); hm != nil {
+	if hm != nil {
 		healthSnap = hm.Snapshot()
 	}
 
@@ -1328,11 +1385,11 @@ func collectDashboardSnapshot() dashboardSnapshot {
 	var diskIdxBytes, s3UsedBytes, l1BackedBytes int64
 	var totalDL, totalSV, servedDisk, servedS3 int64
 	var lifecycleStats CacheLifecycleStats
-	if idx := getGlobalCacheIndex(); idx != nil {
-		diskObjects, diskIdxBytes, s3Objects, s3UsedBytes, _ = idx.StatsByTier()
-		l1BackedObjects, l1BackedBytes = idx.BothStats()
-		totalDL, totalSV, servedDisk, servedS3 = idx.TransferStats()
-		lifecycleStats = idx.LifecycleStats()
+	if cacheIdx != nil {
+		diskObjects, diskIdxBytes, s3Objects, s3UsedBytes, _ = cacheIdx.StatsByTier()
+		l1BackedObjects, l1BackedBytes = cacheIdx.BothStats()
+		totalDL, totalSV, servedDisk, servedS3 = cacheIdx.TransferStats()
+		lifecycleStats = cacheIdx.LifecycleStats()
 	}
 	totalDL += unsyncedDL
 	totalSV += unsyncedSV
@@ -1347,10 +1404,10 @@ func collectDashboardSnapshot() dashboardSnapshot {
 		hitRatioPct = float64(totalSV-totalDL) / float64(totalSV) * 100.0
 	}
 
-	effBackend := GlobalConfig.EffectiveStorageBackend()
+	effBackend := cfg.EffectiveStorageBackend()
 	topo := GetStorageTopology()
-	tmpDir := GlobalConfig.GetTmpDir()
-	cacheDir := GlobalConfig.GetCacheDir()
+	tmpDir := cfg.GetTmpDir()
+	cacheDir := cfg.GetCacheDir()
 	if topo != nil {
 		if topo.TmpDir != "" {
 			tmpDir = topo.TmpDir
@@ -1363,15 +1420,15 @@ func collectDashboardSnapshot() dashboardSnapshot {
 	s3Enabled := effBackend == "s3" || effBackend == "hybrid"
 
 	cacheUsedBytes := int64(0)
-	if GlobalRegistry != nil {
-		cacheUsedBytes = GlobalRegistry.GetTotalSize()
+	if reg != nil {
+		cacheUsedBytes = reg.GetTotalSize()
 	}
 	if cacheUsedBytes == 0 && diskIdxBytes > 0 {
 		cacheUsedBytes = diskIdxBytes + inFlightDiskBytes
 	} else {
 		cacheUsedBytes += inFlightDiskUnaccountedBytes
 	}
-	s3Cfg := GlobalConfig.GetS3Config()
+	s3Cfg := cfg.GetS3Config()
 
 	hybridLifecyclePrestage := cacheEnabled && s3Enabled
 
@@ -1390,94 +1447,98 @@ func collectDashboardSnapshot() dashboardSnapshot {
 	cacheIsRemote := cacheEnabled && isRemoteFSType(cacheFSType)
 
 	storageInfo := dashboardStorageInfo{
-		EffectiveBackend:   effBackend,
-		TmpDir:             tmpDir,
-		TmpUsedBytes:       tmpUsedBytes,
-		TmpObjects:         tmpObjects,
-		TmpFileMaxBytes:    GlobalConfig.GetTmpFileMaxBytes(),
-		TmpFreeBytes:       atomic.LoadUint64(&GlobalTmpDiskFreeBytes),
-		TmpMinFreeBytes:    EffectiveTmpMinDiskFreeBytes(GlobalConfig, topo),
-		CacheEnabled:       cacheEnabled,
-		CacheDir:           cacheDir,
-		CacheUsedBytes:     cacheUsedBytes,
-		CacheObjects:       diskObjects,
-		CacheMaxBytes:      GlobalConfig.GetCacheMaxBytes(),
-		CacheFreeBytes:     atomic.LoadUint64(&GlobalDiskFreeBytes),
-		CacheMinFreeBytes:  EffectiveCacheMinDiskFreeBytes(GlobalConfig, topo),
-		CacheHealthy:       healthSnap.NASHealthy,
-		S3Enabled:          s3Enabled,
-		S3Bucket:           s3Cfg.Bucket,
-		S3Endpoint:         s3Cfg.Endpoint,
-		S3UsedBytes:        s3UsedBytes,
-		S3Objects:          s3Objects,
-		S3MaxBytes:           s3Cfg.MaxBytes,
-		S3Healthy:            healthSnap.S3Healthy,
-		CacheMaxIdleAgeSec:   int64(GlobalConfig.GetCacheMaxIdleAge().Seconds()),
-		CacheBytesDownloaded: totalDL,
-		CacheBytesServed:     totalSV,
-		CacheBytesServedDisk: servedDisk,
-		CacheBytesServedS3:   servedS3,
-		CacheRatio:           cacheRatio,
-		CacheHitRatioPct:     hitRatioPct,
-		DemotedDiskToS3:      lifecycleStats.DemotedDiskToS3,
-		DemotedDiskToS3Bytes: lifecycleStats.DemotedDiskToS3Bytes,
-		EvictedCapacity:      lifecycleStats.EvictedCapacity,
-		EvictedCapacityBytes: lifecycleStats.EvictedCapacityBytes,
+		EffectiveBackend:        effBackend,
+		TmpDir:                  tmpDir,
+		TmpUsedBytes:            tmpUsedBytes,
+		TmpObjects:              tmpObjects,
+		TmpFileMaxBytes:         cfg.GetTmpFileMaxBytes(),
+		TmpFreeBytes:            atomic.LoadUint64(&GlobalTmpDiskFreeBytes),
+		TmpMinFreeBytes:         EffectiveTmpMinDiskFreeBytes(cfg, topo),
+		CacheEnabled:            cacheEnabled,
+		CacheDir:                cacheDir,
+		CacheUsedBytes:          cacheUsedBytes,
+		CacheObjects:            diskObjects,
+		CacheMaxBytes:           cfg.GetCacheMaxBytes(),
+		CacheFreeBytes:          atomic.LoadUint64(&GlobalDiskFreeBytes),
+		CacheMinFreeBytes:       EffectiveCacheMinDiskFreeBytes(cfg, topo),
+		CacheHealthy:            healthSnap.NASHealthy,
+		S3Enabled:               s3Enabled,
+		S3Bucket:                s3Cfg.Bucket,
+		S3Endpoint:              s3Cfg.Endpoint,
+		S3UsedBytes:             s3UsedBytes,
+		S3Objects:               s3Objects,
+		S3MaxBytes:              s3Cfg.MaxBytes,
+		S3Healthy:               healthSnap.S3Healthy,
+		CacheMaxIdleAgeSec:      int64(cfg.GetCacheMaxIdleAge().Seconds()),
+		CacheBytesDownloaded:    totalDL,
+		CacheBytesServed:        totalSV,
+		CacheBytesServedDisk:    servedDisk,
+		CacheBytesServedS3:      servedS3,
+		CacheRatio:              cacheRatio,
+		CacheHitRatioPct:        hitRatioPct,
+		DemotedDiskToS3:         lifecycleStats.DemotedDiskToS3,
+		DemotedDiskToS3Bytes:    lifecycleStats.DemotedDiskToS3Bytes,
+		EvictedCapacity:         lifecycleStats.EvictedCapacity,
+		EvictedCapacityBytes:    lifecycleStats.EvictedCapacityBytes,
 		EvictedTTL:              lifecycleStats.EvictedTTL,
 		EvictedTTLBytes:         lifecycleStats.EvictedTTLBytes,
 		L1BackedObjects:         l1BackedObjects,
 		L1BackedBytes:           l1BackedBytes,
 		HybridLifecyclePrestage: hybridLifecyclePrestage,
-		EvictionPolicy:          GlobalConfig.GetEvictionPolicy(),
-		SameFilesystem:           sameFS,
-		CacheIsRemote:            cacheIsRemote,
-		CacheFSType:              cacheFSType,
-		TmpFSType:                tmpFSType,
+		EvictionPolicy:          cfg.GetEvictionPolicy(),
+		SameFilesystem:          sameFS,
+		CacheIsRemote:           cacheIsRemote,
+		CacheFSType:             cacheFSType,
+		TmpFSType:               tmpFSType,
 	}
 
 	var totalCacheSize int64
 	var maxObservedSpeed int64
-	if GlobalRegistry != nil {
-		totalCacheSize = GlobalRegistry.GetTotalSize()
-		maxObservedSpeed = GlobalRegistry.GetMaxObservedSpeed()
+	if reg != nil {
+		totalCacheSize = reg.GetTotalSize()
+		maxObservedSpeed = reg.GetMaxObservedSpeed()
 	}
 
 	snap := dashboardSnapshot{
-		StorageBackend:          GlobalConfig.GetStorageBackend(),
+		StorageBackend:          cfg.GetStorageBackend(),
 		TotalCacheSize:          totalCacheSize,
-		MaxCacheSize:            GlobalConfig.GetCacheMaxBytes(),
+		MaxCacheSize:            cfg.GetCacheMaxBytes(),
 		MaxObservedSpeed:        maxObservedSpeed,
 		DiskFreeBytes:           atomic.LoadUint64(&GlobalDiskFreeBytes),
-		MinDiskFreeBytes:        GlobalConfig.GetCacheMinDiskFreeBytes(),
+		MinDiskFreeBytes:        cfg.GetCacheMinDiskFreeBytes(),
 		Storage:                 storageInfo,
 		ActiveFiles:             activeFiles,
 		ActiveSessions:          dashSessions,
 		QueuedPrehydrationsList: queuedList,
 		ActiveVODClients:        activeVODClients,
-		ActiveVODUpstream: activeVODUpstream,
-		ActiveVODProbes:   activeVODProbes,
-		ProbeActive:       probeActive,
-		ProbeBuffers:      probeBuffers,
-		NASHealthy:        healthSnap.NASHealthy,
-		S3Healthy:         healthSnap.S3Healthy,
-		NASCircuitOpen:    healthSnap.NASCircuitOpen,
-		S3CircuitOpen:     healthSnap.S3CircuitOpen,
-		NASLastError:      healthSnap.NASLastError,
-		S3LastError:       healthSnap.S3LastError,
+		ActiveVODUpstream:       activeVODUpstream,
+		ActiveVODProbes:         activeVODProbes,
+		ProbeActive:             probeActive,
+		ProbeBuffers:            probeBuffers,
+		NASHealthy:              healthSnap.NASHealthy,
+		S3Healthy:               healthSnap.S3Healthy,
+		NASCircuitOpen:          healthSnap.NASCircuitOpen,
+		S3CircuitOpen:           healthSnap.S3CircuitOpen,
+		NASLastError:            healthSnap.NASLastError,
+		S3LastError:             healthSnap.S3LastError,
 	}
-	if GlobalPrehydrationManager != nil {
-		if capReport := GlobalPrehydrationManager.GetLatestCapacity(); capReport != nil {
+	if pm != nil {
+		if capReport := pm.GetLatestCapacity(); capReport != nil {
 			snap.ProviderCapacity = capReport
 		}
 	}
 	return snap
 }
 
-func buildStatePayload() ([]byte, error) {
-	snap := collectDashboardSnapshot()
+func (a *App) buildStatePayload() ([]byte, error) {
+	snap := a.collectDashboardSnapshot()
 	data := snap.toBaseMap()
 	data["server_instance_id"] = ServerInstanceID
 	data["max_observed_speed"] = snap.MaxObservedSpeed
 	data["min_disk_free_bytes"] = snap.MinDiskFreeBytes
 	return json.Marshal(data)
+}
+
+func buildStatePayload() ([]byte, error) {
+	return globalAppView().buildStatePayload()
 }
