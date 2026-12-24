@@ -392,7 +392,22 @@ func recreateMetadata(filePath, metaPath, url string) error {
 }
 
 // probeUpstream attempts to determine the file's size, Content-Type, ETag, and Last-Modified headers.
+type probeResult struct {
+	TotalSize        int64
+	ContentType      string
+	ETag             string
+	LastModified     string
+	NotModified      bool
+	IsStatelessProxy bool
+	ProfileID        int64
+}
+
 func probeUpstream(ctx context.Context, targetURL string, playerHeader http.Header, meta *FileMeta) (int64, string, string, string, bool, error) {
+	res, err := probeUpstreamDetailed(ctx, targetURL, playerHeader, meta)
+	return res.TotalSize, res.ContentType, res.ETag, res.LastModified, res.NotModified, err
+}
+
+func probeUpstreamDetailed(ctx context.Context, targetURL string, playerHeader http.Header, meta *FileMeta) (probeResult, error) {
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 45*time.Second)
@@ -410,39 +425,44 @@ func probeUpstream(ctx context.Context, targetURL string, playerHeader http.Head
 		}
 	}()
 
+	isDispatcharr := isDispatcharrVODURL(targetURL)
 	originalHost := GetCleanHost(targetURL)
-	preferredMethod := GetProbeMethod(originalHost)
+	preferredMethod := ProbeMethodRange
+	if !isDispatcharr {
+		preferredMethod = GetProbeMethod(originalHost)
+	}
 	fallbackMethod := ProbeMethodStandard
 	if preferredMethod == ProbeMethodStandard {
 		fallbackMethod = ProbeMethodRange
 	}
 
-	runMethod := func(method ProbeMethod) (int64, string, string, string, bool, error) {
-		if method == ProbeMethodStandard {
-			return tryStandardProbe(ctx, targetURL, playerHeader, meta)
-		}
-		return tryRangeProbe(ctx, targetURL, playerHeader, meta)
+	runMethod := func(method ProbeMethod) (probeResult, error) {
+		return executeProbe(ctx, targetURL, playerHeader, meta, method, isDispatcharr)
 	}
 
 	log.Printf("[Probe] Probing %s (Host: %s, Preferred Method: %s)", redactUpstreamURL(targetURL), originalHost, preferredMethod)
 
 	attemptStart := time.Now()
-	size, ctype, etag, lm, notModified, err := runMethod(preferredMethod)
+	res, err := runMethod(preferredMethod)
 	if err == nil {
-		SetProbeMethod(originalHost, preferredMethod)
-		return size, ctype, etag, lm, notModified, nil
+		if !isDispatcharr {
+			SetProbeMethod(originalHost, preferredMethod)
+		}
+		return res, nil
 	}
 
 	// Retry once with the SAME method on transient 500/502/504 or fast (<20s) network/timeout
 	// failures so cold-start origin/gateway timeouts recover without flipping learned ProbeMethod.
 	if isProbeTransientRetryable(err, time.Since(attemptStart)) && ctx.Err() == nil {
 		log.Printf("[Probe] %s probe for host %s hit transient failure (%v); retrying once with same method...", preferredMethod, originalHost, err)
-		size, ctype, etag, lm, notModified, err = runMethod(preferredMethod)
+		res, err = runMethod(preferredMethod)
 		if err == nil {
-			SetProbeMethod(originalHost, preferredMethod)
-			return size, ctype, etag, lm, notModified, nil
+			if !isDispatcharr {
+				SetProbeMethod(originalHost, preferredMethod)
+			}
+			return res, nil
 		}
-		return 0, "", "", "", false, err
+		return probeResult{}, err
 	}
 
 	if shouldSkipProbeMethodFallback(err) {
@@ -450,22 +470,24 @@ func probeUpstream(ctx context.Context, targetURL string, playerHeader http.Head
 			desc := describeCatastrophicProbeError(err)
 			log.Printf("[Probe] %s probe hit catastrophic failure on host %s [%s]: %v. Aborting immediately.", preferredMethod, originalHost, desc, err)
 		}
-		return 0, "", "", "", false, err
+		return probeResult{}, err
 	}
 
 	log.Printf("[Probe] %s probe failed for host %s: %v. Trying %s fallback...", preferredMethod, originalHost, err, fallbackMethod)
-	size, ctype, etag, lm, notModified, ferr := runMethod(fallbackMethod)
+	res, ferr := runMethod(fallbackMethod)
 	if ferr == nil {
-		SetProbeMethod(originalHost, fallbackMethod)
-		return size, ctype, etag, lm, notModified, nil
+		if !isDispatcharr {
+			SetProbeMethod(originalHost, fallbackMethod)
+		}
+		return res, nil
 	}
 	if isCatastrophicProbeError(ferr) {
 		desc := describeCatastrophicProbeError(ferr)
 		log.Printf("[Probe] %s probe hit catastrophic failure on host %s [%s]: %v. Aborting immediately.", fallbackMethod, originalHost, desc, ferr)
-		return 0, "", "", "", false, ferr
+		return probeResult{}, ferr
 	}
 
-	return 0, "", "", "", false, fmt.Errorf("all probe methods failed; last error: %w", ferr)
+	return probeResult{}, fmt.Errorf("all probe methods failed; last error: %w", ferr)
 }
 
 func probeTimeoutFromContext(ctx context.Context) time.Duration {
@@ -485,73 +507,27 @@ func probeTimeoutFromContext(ctx context.Context) time.Duration {
 }
 
 func tryRangeProbe(ctx context.Context, targetURL string, playerHeader http.Header, meta *FileMeta) (int64, string, string, string, bool, error) {
-	probeCtx, cancelProbe := context.WithCancel(ctx)
-	defer cancelProbe()
-
-	req, err := http.NewRequestWithContext(probeCtx, "GET", targetURL, nil)
-	if err != nil {
-		return 0, "", "", "", false, err
-	}
-
-	req.Header.Set("Range", "bytes=0-0")
-	CopySafeHeaders(playerHeader, req.Header)
-	applySkimmarrUpstreamHeaders(req, targetURL, "probe", probeTimeoutFromContext(probeCtx), 0)
-
-	// Set conditional headers if metadata is present
-	if meta != nil {
-		if meta.ETag != "" {
-			req.Header.Set("If-None-Match", meta.ETag)
-		}
-		if meta.LastModified != "" {
-			req.Header.Set("If-Modified-Since", meta.LastModified)
-		}
-	}
-
-	resp, err := UpstreamHTTPClient.Do(req)
-	if err != nil {
-		return 0, "", "", "", false, err
-	}
-	defer func() {
-		cancelProbe()
-		_ = resp.Body.Close()
-	}()
-
-	if resp.StatusCode == http.StatusNotModified {
-		return 0, "", resp.Header.Get("ETag"), resp.Header.Get("Last-Modified"), true, nil
-	}
-
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		return 0, "", "", "", false, &probeStatusError{StatusCode: resp.StatusCode}
-	}
-
-	contentType := resp.Header.Get("Content-Type")
-	if strings.HasPrefix(strings.ToLower(contentType), "text/html") {
-		return 0, "", "", "", false, fmt.Errorf("upstream returned HTML content type %q (likely a CDN block or redirect)", contentType)
-	}
-
-	// Cache successful target host
-	finalHost := GetCleanHost(resp.Request.URL.String())
-	if finalHost != "" {
-		SetProbeMethod(finalHost, ProbeMethodRange)
-	}
-
-	size, err := parseTotalSizeFromHeaders(resp.Header)
-	if err != nil {
-		return 0, "", "", "", false, err
-	}
-
-	return size, contentType, resp.Header.Get("ETag"), resp.Header.Get("Last-Modified"), false, nil
+	res, err := executeProbe(ctx, targetURL, playerHeader, meta, ProbeMethodRange, isDispatcharrVODURL(targetURL))
+	return res.TotalSize, res.ContentType, res.ETag, res.LastModified, res.NotModified, err
 }
 
 func tryStandardProbe(ctx context.Context, targetURL string, playerHeader http.Header, meta *FileMeta) (int64, string, string, string, bool, error) {
+	res, err := executeProbe(ctx, targetURL, playerHeader, meta, ProbeMethodStandard, isDispatcharrVODURL(targetURL))
+	return res.TotalSize, res.ContentType, res.ETag, res.LastModified, res.NotModified, err
+}
+
+func executeProbe(ctx context.Context, targetURL string, playerHeader http.Header, meta *FileMeta, method ProbeMethod, isDispatcharr bool) (probeResult, error) {
 	probeCtx, cancelProbe := context.WithCancel(ctx)
 	defer cancelProbe()
 
 	req, err := http.NewRequestWithContext(probeCtx, "GET", targetURL, nil)
 	if err != nil {
-		return 0, "", "", "", false, err
+		return probeResult{}, err
 	}
 
+	if method == ProbeMethodRange {
+		req.Header.Set("Range", "bytes=0-0")
+	}
 	CopySafeHeaders(playerHeader, req.Header)
 	applySkimmarrUpstreamHeaders(req, targetURL, "probe", probeTimeoutFromContext(probeCtx), 0)
 
@@ -567,55 +543,84 @@ func tryStandardProbe(ctx context.Context, targetURL string, playerHeader http.H
 
 	resp, err := UpstreamHTTPClient.Do(req)
 	if err != nil {
-		return 0, "", "", "", false, err
+		return probeResult{}, err
 	}
 	defer func() {
 		cancelProbe()
 		_ = resp.Body.Close()
 	}()
 
+	isStateless, profileID := parseResponseStatelessHeaders(resp)
+
 	if resp.StatusCode == http.StatusNotModified {
-		return 0, "", resp.Header.Get("ETag"), resp.Header.Get("Last-Modified"), true, nil
+		return probeResult{
+			ETag:             resp.Header.Get("ETag"),
+			LastModified:     resp.Header.Get("Last-Modified"),
+			NotModified:      true,
+			IsStatelessProxy: isStateless,
+			ProfileID:        profileID,
+		}, nil
 	}
 
-	if resp.StatusCode != http.StatusOK {
-		return 0, "", "", "", false, &probeStatusError{StatusCode: resp.StatusCode}
+	if method == ProbeMethodRange {
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+			return probeResult{}, &probeStatusError{StatusCode: resp.StatusCode}
+		}
+	} else if resp.StatusCode != http.StatusOK {
+		return probeResult{}, &probeStatusError{StatusCode: resp.StatusCode}
 	}
 
 	contentType := resp.Header.Get("Content-Type")
 	if strings.HasPrefix(strings.ToLower(contentType), "text/html") {
-		return 0, "", "", "", false, fmt.Errorf("upstream returned HTML content type %q (likely a CDN block or redirect)", contentType)
+		return probeResult{}, fmt.Errorf("upstream returned HTML content type %q (likely a CDN block or redirect)", contentType)
 	}
 
-	// Cache successful target host
-	finalHost := GetCleanHost(resp.Request.URL.String())
-	if finalHost != "" {
-		SetProbeMethod(finalHost, ProbeMethodStandard)
+	// Cache successful target host (skip for shared Dispatcharr /proxy/vod/ hosts)
+	if !isDispatcharr {
+		if finalHost := GetCleanHost(resp.Request.URL.String()); finalHost != "" {
+			SetProbeMethod(finalHost, method)
+		}
 	}
 
-	// For standard GET, the size is returned in the Content-Length header
-	contentLengthStr := resp.Header.Get("Content-Length")
-	if contentLengthStr == "" {
-		// Fall back to checking Content-Range just in case the server responded with 206 or Content-Range
-		contentRange := resp.Header.Get("Content-Range")
-		if contentRange != "" {
-			matches := contentRangeRegex.FindStringSubmatch(contentRange)
-			if len(matches) > 1 {
-				size, err := strconv.ParseInt(matches[1], 10, 64)
-				if err == nil {
-					return size, contentType, resp.Header.Get("ETag"), resp.Header.Get("Last-Modified"), false, nil
+	var size int64
+	if method == ProbeMethodRange {
+		size, err = parseTotalSizeFromHeaders(resp.Header)
+		if err != nil {
+			return probeResult{}, err
+		}
+	} else {
+		contentLengthStr := resp.Header.Get("Content-Length")
+		if contentLengthStr == "" {
+			if contentRange := resp.Header.Get("Content-Range"); contentRange != "" {
+				if matches := contentRangeRegex.FindStringSubmatch(contentRange); len(matches) > 1 {
+					if parsed, perr := strconv.ParseInt(matches[1], 10, 64); perr == nil {
+						return probeResult{
+							TotalSize:        parsed,
+							ContentType:      contentType,
+							ETag:             resp.Header.Get("ETag"),
+							LastModified:     resp.Header.Get("Last-Modified"),
+							IsStatelessProxy: isStateless,
+							ProfileID:        profileID,
+						}, nil
+					}
 				}
 			}
+			return probeResult{}, fmt.Errorf("Content-Length header is missing in standard probe")
 		}
-		return 0, "", "", "", false, fmt.Errorf("Content-Length header is missing in standard probe")
+		size, err = strconv.ParseInt(contentLengthStr, 10, 64)
+		if err != nil {
+			return probeResult{}, fmt.Errorf("invalid Content-Length value %q: %w", contentLengthStr, err)
+		}
 	}
 
-	size, err := strconv.ParseInt(contentLengthStr, 10, 64)
-	if err != nil {
-		return 0, "", "", "", false, fmt.Errorf("invalid Content-Length value %q: %w", contentLengthStr, err)
-	}
-
-	return size, contentType, resp.Header.Get("ETag"), resp.Header.Get("Last-Modified"), false, nil
+	return probeResult{
+		TotalSize:        size,
+		ContentType:      contentType,
+		ETag:             resp.Header.Get("ETag"),
+		LastModified:     resp.Header.Get("Last-Modified"),
+		IsStatelessProxy: isStateless,
+		ProfileID:        profileID,
+	}, nil
 }
 
 type probeStatusError struct {

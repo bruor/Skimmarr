@@ -234,9 +234,6 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 		}
 		releaseAccountedCacheBytes(state)
 
-		if GlobalRegistry != nil {
-			GlobalRegistry.MarkConnectionsAsInCache(state.Key)
-		}
 		if commitErr != nil {
 			log.Printf("%s S3 commit/recomposition FAILED for %s: %v", logPrefix, state.Key, commitErr)
 			canPreserveChunks := cm != nil && cm.IsMultipart() && cm.AllChunksUploaded()
@@ -334,9 +331,6 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 			releaseAccountedCacheBytes(state)
 			state.SetUpstreamStatus("Error")
 		} else {
-			if GlobalRegistry != nil {
-				GlobalRegistry.MarkConnectionsAsInCache(state.Key)
-			}
 			state.SetUpstreamStatus("Completed")
 			log.Printf("%s Cached file finalized and committed to NAS cache: %s", logPrefix, state.Key)
 		}
@@ -387,9 +381,6 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 			if newBytes, merr := json.Marshal(meta); merr == nil {
 				_ = writeMetaFileAtomic(metaPath, newBytes)
 			}
-			if GlobalRegistry != nil {
-				GlobalRegistry.MarkConnectionsAsInCache(state.Key)
-			}
 			state.SetUpstreamStatus("Completed")
 
 			if GlobalRegistry != nil {
@@ -417,18 +408,12 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 			if !earlyPrehydrateRelease {
 				return
 			}
-			if GlobalRegistry != nil {
-				GlobalRegistry.MarkConnectionsAsInCache(state.Key)
-			}
 			state.SetUpstreamStatus("Completed")
 		}
 	} else {
 		if cf, ferr := os.Open(state.Path); ferr == nil {
 			FadviseDontNeed(cf.Fd(), 0, 0)
 			_ = cf.Close()
-		}
-		if GlobalRegistry != nil {
-			GlobalRegistry.MarkConnectionsAsInCache(state.Key)
 		}
 		state.SetUpstreamStatus("Completed")
 		if GlobalRegistry != nil {

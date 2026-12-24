@@ -257,11 +257,6 @@ func (d *HybridDemoter) TriggerLifecycleScan() {
 	}
 }
 
-// TriggerWatermarkDemotion aliases TriggerLifecycleScan for compatibility.
-func (d *HybridDemoter) TriggerWatermarkDemotion() {
-	d.TriggerLifecycleScan()
-}
-
 // RequestHeadroom records a one-shot L1 free headroom target (in bytes) and triggers
 // asynchronous emergency demotion when Tier="both" instant reclaim is exhausted.
 // Concurrent requests retain the max rather than summing so Disk is never over-evicted.
@@ -369,16 +364,6 @@ func (d *HybridDemoter) localFilePath(key string) string {
 		}
 	}
 	return ""
-}
-
-type demoteCandidate struct {
-	Key            string
-	Size           int64
-	AlreadyOnS3    bool
-	LastAccessed   time.Time
-	IsBeingWatched bool
-	EvCand         EvictionCandidate
-	PrestageReason string
 }
 
 func (d *HybridDemoter) hasUrgentHeadroomPressure() bool {
@@ -539,7 +524,7 @@ func (d *HybridDemoter) RunDemotionPass(ctx context.Context) (int, int64, error)
 			log.Printf("[HybridDemoter] Reclaimed %d asset(s) (%d bytes) from L1 (remaining L1: %d bytes, cap=%d bytes, deficitReq=%d, headroomReq=%d)",
 				demoted, freed, localTotalBytes, effectiveCap, reqDeficit, reqHeadroom)
 		}
-		hadUnreclaimedShortfall = res.HasHardShortfall || (hasCap && (reqHeadroom > 0 || localTotalBytes > effectiveCap))
+		hadUnreclaimedShortfall = res.HasHardShortfall || (hasSpecTarget && localTotalBytes > specTarget) || (hasCap && localTotalBytes > effectiveCap)
 	}
 
 	if !IsS3Healthy() {
@@ -627,11 +612,9 @@ func (d *HybridDemoter) RunDemotionPass(ctx context.Context) (int, int64, error)
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				RecordS3Failure(uerr)
 				log.Printf("[HybridDemoter] S3 pre-stage failed for %s (L1 retained): %v", cand.Key, uerr)
 				return uerr
 			}
-			RecordS3Success()
 			if d.index != nil {
 				if _, exists := d.index.Get(cand.Key); !exists {
 					d.index.RecordCommitForTier(cand.Key, *localMeta, IndexTierBoth)

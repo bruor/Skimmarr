@@ -9,13 +9,11 @@ import (
 
 // TmpStorageBackend implements StorageBackend for ephemeral tmp-only mode where
 // streams buffer through TMP_DIR without touching or creating CACHE_DIR.
-type TmpStorageBackend struct {
-	tmpDir string
-}
+type TmpStorageBackend struct{}
 
 // NewTmpStorageBackend creates an ephemeral tmp-only storage backend.
-func NewTmpStorageBackend(tmpDir string) *TmpStorageBackend {
-	return &TmpStorageBackend{tmpDir: tmpDir}
+func NewTmpStorageBackend(_ string) *TmpStorageBackend {
+	return &TmpStorageBackend{}
 }
 
 func (b *TmpStorageBackend) Type() string {

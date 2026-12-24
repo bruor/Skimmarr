@@ -90,7 +90,6 @@ type FileCacheState struct {
 	TotalSize     int64
 	RangeSet      *RangeSet
 	DiskRangeSet  *RangeSet
-	Cond          *sync.Cond
 	ContentType   string
 	ETag          string
 	LastModified  string
@@ -451,7 +450,6 @@ func NewFileCacheStateWithMeta(key, targetURL, cacheFilePath, partPath, metaPath
 
 	s.TargetTier = targetTier
 	s.UseScratchManager = useScratch
-	s.Cond = sync.NewCond(&s.Lock)
 	return s
 }
 
@@ -992,15 +990,6 @@ func (s *FileCacheState) IsPrehydrateHealCoolingDown(now time.Time) bool {
 	s.Lock.Lock()
 	defer s.Lock.Unlock()
 	return !s.prehydrateHealCooldownUntil.IsZero() && now.Before(s.prehydrateHealCooldownUntil)
-}
-
-func (s *FileCacheState) ClearPrehydrateHealCooldown() {
-	if s == nil {
-		return
-	}
-	s.Lock.Lock()
-	s.prehydrateHealCooldownUntil = time.Time{}
-	s.Lock.Unlock()
 }
 
 // PromoteGapToDead upgrades an existing quarantined gap containing offset to GapDeadZeroFill.

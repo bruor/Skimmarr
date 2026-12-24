@@ -155,16 +155,18 @@ func (r *CacheRegistry) snapshotL1DiskState(cacheDir string, idx *CacheIndex) l1
 				continue
 			}
 			name := entry.Name()
+			if filepath.Ext(name) == ".staging" {
+				if info, err := entry.Info(); err == nil {
+					baseKey := strings.TrimSuffix(name, ".staging")
+					stagedBytes[baseKey] = info.Size()
+				}
+				continue
+			}
 			if isAuxiliaryCacheFile(name) {
 				continue
 			}
 			info, err := entry.Info()
 			if err != nil {
-				continue
-			}
-			if filepath.Ext(name) == ".staging" {
-				baseKey := strings.TrimSuffix(name, ".staging")
-				stagedBytes[baseKey] = info.Size()
 				continue
 			}
 			if activeKeys[name] {

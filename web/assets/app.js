@@ -66,7 +66,7 @@
             consoleLines.length = 0;
             for (let i = 0; i < lines.length; i++) {
                 const line = String(lines[i] || '').trim();
-                if (!line || (line.includes('Block ') && line.includes('completed'))) continue;
+                if (!line) continue;
                 consoleLines.push(line);
             }
             if (consoleLines.length > MAX_LOG_LINES) {
@@ -87,7 +87,7 @@
 
             for (let i = 0; i < parts.length; i++) {
                 const line = parts[i].trim();
-                if (!line || (line.includes('Block ') && line.includes('completed'))) continue;
+                if (!line) continue;
                 consoleLines.push(line);
                 if (consoleLines.length > MAX_LOG_LINES) consoleLines.shift();
                 lastLine = line;

@@ -705,13 +705,6 @@ func runDownloadWorker(
 	}
 }
 
-// FindNextUnclaimedGap searches for the next un-downloaded byte gap that is NOT currently
-// being downloaded in-flight by any other active worker.
-func (s *FileCacheState) FindNextUnclaimedGap(workerID int, fromOffset int64) (start, end int64, found bool) {
-	start, end, _, found = s.findNextUnclaimedGap(workerID, fromOffset)
-	return start, end, found
-}
-
 // findNextUnclaimedGap selects the highest-priority unclaimed gap using a 5-level priority order:
 //  1. Uncovered starving offset (not marked GapDeadZeroFill).
 //  2. Reader-ahead safety runway (< 64MB ahead of any active reader).

@@ -506,7 +506,6 @@
                     const dAllocEl = document.getElementById('tier-alloc-disk');
                     const dResEl = document.getElementById('tier-res-disk');
                     const dCapEl = document.getElementById('tier-cap-disk');
-                    const dDemoteEl = document.getElementById('tier-demote-disk');
 
                     if (sm.sameFS) {
                         if (sm.tmpLowShared) anyTierDanger = true;
@@ -555,10 +554,6 @@
                                 dCapEl.title = '';
                             }
                         }
-                        if (dDemoteEl) {
-                            dDemoteEl.style.display = 'none';
-                            dDemoteEl.title = '';
-                        }
                     } else {
                         if (sharedTmpFillEl) {
                             sharedTmpFillEl.style.display = 'none';
@@ -593,10 +588,6 @@
                                 dCapEl.style.display = 'none';
                                 dCapEl.title = '';
                             }
-                        }
-                        if (dDemoteEl) {
-                            dDemoteEl.style.display = 'none';
-                            dDemoteEl.title = '';
                         }
                     }
                 } else {

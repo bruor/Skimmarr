@@ -613,3 +613,48 @@ func TestPhase2HybridAdmissionBypassAndSingleStatHIT(t *testing.T) {
 		t.Errorf("Expected bypassed overflow.mp4 not to enter CACHE_DIR")
 	}
 }
+
+func TestSnapshotL1DiskStateAccountsStagingFilesWithoutDoubleCount(t *testing.T) {
+	cacheDir := t.TempDir()
+	tmpDir := t.TempDir()
+
+	reg := &CacheRegistry{
+		Files:    make(map[string]*FileCacheState),
+		Sessions: make(map[string]*ClientSession),
+	}
+
+	const totalSize = 100 * 1024
+	const stagedSize = 60 * 1024
+	key := "staging_test.mkv"
+	stagingPath := filepath.Join(cacheDir, key+".staging")
+	if err := os.WriteFile(stagingPath, bytes.Repeat([]byte("S"), stagedSize), 0644); err != nil {
+		t.Fatalf("write staging file: %v", err)
+	}
+
+	st := &FileCacheState{
+		Key:               key,
+		Path:              filepath.Join(cacheDir, key),
+		PartPath:          filepath.Join(tmpDir, key+".part"),
+		TotalSize:         totalSize,
+		RangeSet:          NewRangeSet(),
+		DiskRangeSet:      NewRangeSet(),
+		TargetTier:        TierDisk,
+		UseScratchManager: true,
+		DiskMaterialized:  true,
+		Clients:           make(map[string]chan struct{}),
+		Starving:          make(map[string]int64),
+		StarvingSince:     make(map[string]time.Time),
+	}
+	nasTarget := NewNASStagingTarget(st.Path, st.Path+".json", false)
+	cm := NewScratchChunkManagerWithTarget(st, nasTarget, 64*1024)
+	defer cm.Close()
+	st.ChunkManager = cm
+	reg.Files[key] = st
+
+	snap := reg.snapshotL1DiskState(cacheDir, nil)
+	wantRemaining := int64(totalSize - stagedSize)
+	if snap.UnwrittenActiveL1Bytes != wantRemaining {
+		t.Fatalf("expected UnwrittenActiveL1Bytes=%d (total %d - staged %d), got %d",
+			wantRemaining, totalSize, stagedSize, snap.UnwrittenActiveL1Bytes)
+	}
+}

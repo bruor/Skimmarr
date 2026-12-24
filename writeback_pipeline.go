@@ -366,11 +366,6 @@ func (lb *LiveBuffer) Clear() {
 	lb.curBytes = 0
 }
 
-// FlushToFile writes all currently retained chunks in LiveBuffer to file
-func (lb *LiveBuffer) FlushToFile(file *os.File) error {
-	return lb.FlushToFileAndTrack(file, nil)
-}
-
 // FlushToFileAndTrack writes retained chunks in LiveBuffer to file and records written ranges in rs.
 func (lb *LiveBuffer) FlushToFileAndTrack(file *os.File, rs *RangeSet) error {
 	if lb == nil || file == nil {

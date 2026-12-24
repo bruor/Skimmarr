@@ -15,7 +15,6 @@ import (
 // LocalStorageBackend implements StorageBackend using the local filesystem
 type LocalStorageBackend struct {
 	cacheDir string
-	tmpDir   string
 	mu       sync.RWMutex
 }
 
@@ -26,7 +25,6 @@ func NewLocalStorageBackend(cacheDir, tmpDir string) *LocalStorageBackend {
 	_ = os.MkdirAll(tmpDir, 0755)
 	return &LocalStorageBackend{
 		cacheDir: cacheDir,
-		tmpDir:   tmpDir,
 	}
 }
 
@@ -62,11 +60,13 @@ func (b *LocalStorageBackend) StatWithTier(ctx context.Context, key string) (*Fi
 	info, err := os.Stat(filePath)
 	if err != nil {
 		if os.IsNotExist(err) {
+			RecordNASSuccess()
 			return nil, "", false, nil
 		}
 		RecordNASFailure(err)
 		return nil, "", false, err
 	}
+	RecordNASSuccess()
 
 	metaPath := filePath + ".json"
 	metaBytes, err := os.ReadFile(metaPath)
@@ -143,6 +143,7 @@ func (b *LocalStorageBackend) Open(ctx context.Context, key string) (StorageRead
 		return nil, err
 	}
 
+	RecordNASSuccess()
 	return &localFileReadSeeker{
 		file: f,
 		size: info.Size(),
@@ -192,6 +193,7 @@ func (b *LocalStorageBackend) OpenRange(ctx context.Context, key string, offset,
 		r = io.LimitReader(f, length)
 	}
 
+	RecordNASSuccess()
 	return &rangeReadCloser{
 		file:   f,
 		reader: r,

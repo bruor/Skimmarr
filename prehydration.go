@@ -67,7 +67,6 @@ type PrehydrationTask struct {
 type PrehydrationManager struct {
 	mu                                sync.RWMutex
 	latestCapacity                    *ProviderCapacityReport
-	lastPollTime                      time.Time
 	discoveredDispatcharrURL          string
 	queue                             []*PrehydrationTask
 	activePrehydrations               map[string]bool      // Set of canonical cacheFileNames actively running prehydration
@@ -275,7 +274,6 @@ func (pm *PrehydrationManager) pollCapacityOnce() {
 
 	pm.mu.Lock()
 	pm.latestCapacity = &report
-	pm.lastPollTime = time.Now()
 	pm.prehydrationsStartedSinceLastPoll = 0
 	pm.mu.Unlock()
 
@@ -1041,7 +1039,8 @@ func (pm *PrehydrationManager) YieldState(state *FileCacheState, reason string) 
 	}
 }
 
-// ResumeState resumes a prehydration that was previously in Yielding state.
+// ResumeState resumes a prehydration that was previously in Yielding state
+// (or promotes an idle probe buffer into a full background prehydration).
 func (pm *PrehydrationManager) ResumeState(state *FileCacheState) {
 	if state == nil {
 		return
@@ -1052,17 +1051,43 @@ func (pm *PrehydrationManager) ResumeState(state *FileCacheState) {
 		state.Lock.Unlock()
 		return
 	}
+	wasProbe := state.IsProbe
+	tier := state.targetTierLocked()
+	if wasProbe && tier == TierTmp {
+		state.Lock.Unlock()
+		return
+	}
 	state.IsYielding = false
+	state.IsProbe = false
 	state.IsPrehydrating = true
+	if wasProbe {
+		state.UpstreamStatus = "Prehydrating"
+	}
+	key := state.Key
+	totalSize := state.TotalSize
+	isDiskMat := state.DiskMaterialized
+	cm := state.ChunkManager
 	atomic.StoreInt64(&state.LastProgressTimeNano, time.Now().UnixNano())
 	state.Lock.Unlock()
 
+	if wasProbe {
+		if GlobalRegistry != nil {
+			GlobalRegistry.UnregisterProbeBuffer(key)
+		}
+		if !isDiskMat && (cm == nil || !cm.IsRecomposed()) {
+			if GlobalRegistry != nil && totalSize > 0 && tier == TierDisk {
+				GlobalRegistry.PreEvict(totalSize)
+			}
+			_ = state.MaterializeDiskFile()
+		}
+	}
+
 	pm.mu.Lock()
-	pm.activePrehydrations[state.Key] = true
+	pm.activePrehydrations[key] = true
 	pm.prehydrationsStartedSinceLastPoll++
 	pm.mu.Unlock()
 
-	log.Printf("[Prehydration] Resuming yielded file: %s at offset %d", state.Key, state.RangeSet.TotalBytes())
+	log.Printf("[Prehydration] Resuming yielded file: %s at offset %d", key, state.RangeSet.TotalBytes())
 	if cm := state.GetChunkManager(); cm != nil {
 		cm.ResumeUploads()
 	}
@@ -1543,7 +1568,8 @@ func (pm *PrehydrationManager) executePrehydration(task *PrehydrationTask) {
 	header.Set("User-Agent", GlobalConfig.GetUpstreamUserAgent())
 
 	log.Printf("[Prehydration] Probing upstream for upcoming episode: %s", redactUpstreamURL(targetURL))
-	totalSize, contentType, etag, lastMod, _, err := probeUpstream(context.Background(), targetURL, header, nil)
+	probeRes, err := probeUpstreamDetailed(context.Background(), targetURL, header, nil)
+	totalSize, contentType, etag, lastMod := probeRes.TotalSize, probeRes.ContentType, probeRes.ETag, probeRes.LastModified
 	if err != nil || totalSize <= 0 {
 		pm.mu.Lock()
 		if pm.prehydrationsStartedSinceLastPoll > 0 {
@@ -1588,6 +1614,9 @@ func (pm *PrehydrationManager) executePrehydration(task *PrehydrationTask) {
 	}
 
 	state = NewFileCacheStateWithMeta(cacheFileName, targetURL, cacheFilePath, partPath, metaPath, contentType, etag, lastMod, totalSize, "prehydrate", task.MetaHint)
+	if probeRes.IsStatelessProxy {
+		state.MarkStatelessDispatcharrProxy()
+	}
 	if state.GetTargetTier() == TierTmp {
 		pm.mu.Lock()
 		if pm.prehydrationsStartedSinceLastPoll > 0 {

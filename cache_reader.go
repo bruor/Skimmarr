@@ -147,11 +147,6 @@ func NewCacheReader(ctx context.Context, state *FileCacheState, req *http.Reques
 	return r
 }
 
-func (r *CacheReader) getFile() (*os.File, error) {
-	f, _, err := r.getFileWithOrigin()
-	return f, err
-}
-
 func finalCachePathExists(path string) bool {
 	return path != "" && IsNASHealthy() && FileExists(path)
 }

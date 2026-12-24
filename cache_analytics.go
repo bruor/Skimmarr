@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
 	"log"
 	"math"
 	"os"
@@ -2217,5 +2216,3 @@ func (ca *CacheAnalytics) SummarySnapshot() CacheAnalyticsSummary {
 	summary.EventLogDropped = evLog.DroppedEvents
 	return summary
 }
-
-var _ = fmt.Sprint

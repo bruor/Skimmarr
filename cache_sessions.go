@@ -979,12 +979,6 @@ func (r *CacheRegistry) UpdateConnectionReadSource(connID, source string) {
 	}
 }
 
-func (r *CacheRegistry) MarkConnectionsAsInCache(key string) {
-	r.Lock.Lock()
-	defer r.Lock.Unlock()
-	// Do not mutate InCache for active connections/sessions so ongoing CDN playback sessions retain their [ CDN ] origin badge!
-}
-
 func (r *CacheRegistry) GetActiveSessions() []ClientSession {
 	r.Lock.Lock()
 

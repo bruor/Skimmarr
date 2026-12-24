@@ -423,7 +423,6 @@ func reclaimLocalL1(ctx context.Context, opts l1ReclaimOptions, allCands []l1Can
 						if ctx.Err() != nil {
 							return buildResult(), ctx.Err()
 						}
-						RecordS3Failure(uerr)
 						if !allowLocalFallback {
 							log.Printf("%s S3 upload failed for %s during demotion; preserving local L1 copy: %v",
 								logPrefix, cand.Key, uerr)
@@ -432,7 +431,6 @@ func reclaimLocalL1(ctx context.Context, opts l1ReclaimOptions, allCands []l1Can
 						log.Printf("%s Warning: S3 demotion failed for %s during hard L1 reclaim (%v); evicting local copy anyway to reclaim disk space",
 							logPrefix, cand.Key, uerr)
 					} else {
-						RecordS3Success()
 						backedOnS3 = true
 						if opts.Index != nil {
 							if _, exists := opts.Index.Get(cand.Key); !exists {

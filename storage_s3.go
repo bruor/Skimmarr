@@ -25,7 +25,6 @@ import (
 )
 
 const (
-	defaultS3ReadAheadSize         = 2 * 1024 * 1024 // 2MB initial streaming read window
 	defaultS3RequestTimeout        = 120 * time.Second
 	defaultS3ResponseHeaderTimeout = 60 * time.Second
 	defaultS3RecomposeTimeout      = 30 * time.Minute
@@ -476,8 +475,6 @@ func (b *S3StorageBackend) StatWithTier(ctx context.Context, key string) (*FileM
 	}
 	return &meta, TierS3, true, nil
 }
-
-const s3ReadRequestTimeout = 30 * time.Second
 
 type s3ReadSeeker struct {
 	backend   *S3StorageBackend

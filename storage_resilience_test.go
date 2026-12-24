@@ -471,3 +471,23 @@ func TestInitRegistryStartsHealthMonitorBeforeLoadExistingCacheWithoutHangingBoo
 	t.Fatalf("timed out waiting for deferred CACHE_DIR scan after NAS recovery (healthy=%v total=%d deferred=%v)",
 		IsNASHealthy(), GlobalRegistry.GetTotalCacheSize(), GlobalRegistry.deferredCacheDirScan.Load())
 }
+
+func TestS3UploadFromFileLocalOpenErrorDoesNotTripS3Circuit(t *testing.T) {
+	hm := NewStorageHealthMonitor(nil, nil)
+	prevHM := getGlobalStorageHealth()
+	setGlobalStorageHealth(hm)
+	defer func() {
+		hm.Stop()
+		setGlobalStorageHealth(prevHM)
+	}()
+
+	s3b := &S3StorageBackend{bucket: "test-bucket"}
+	missingPath := filepath.Join(t.TempDir(), "does-not-exist.mkv")
+	err := s3b.UploadFromFileWithProgress(context.Background(), "k.mkv", missingPath, FileMeta{}, nil)
+	if !os.IsNotExist(err) {
+		t.Fatalf("expected os.ErrNotExist from missing local file, got %v", err)
+	}
+	if !hm.IsS3Healthy() {
+		t.Fatalf("local os.Open error during S3 upload must NOT trip S3 circuit breaker")
+	}
+}

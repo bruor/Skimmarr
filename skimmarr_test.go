@@ -3320,7 +3320,6 @@ func TestNonBlockingCommit(t *testing.T) {
 	state.Lock.Unlock()
 
 	state.SetUpstreamStatus("Completed")
-	GlobalRegistry.MarkConnectionsAsInCache(key)
 
 	err := os.Rename(state.PartPath, state.Path)
 	if err != nil {

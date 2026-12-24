@@ -93,64 +93,6 @@
             return `${val.toFixed(1)} ${sizes[i]}`;
         }
 
-        function pickUnit(bytes) {
-            const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-            if (!bytes || bytes <= 0) return { unit: 'B', div: 1 };
-            const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
-            return { unit: units[i], div: Math.pow(1024, i) };
-        }
-
-        function formatDenom(bytes, div) {
-            return String(Number((Math.max(0, bytes || 0) / div).toFixed(1)));
-        }
-
-        function formatCleanBytes(bytes, unitOverride) {
-            const u = unitOverride || pickUnit(bytes || 0);
-            return `${formatDenom(bytes, u.div)} ${u.unit}`;
-        }
-
-        function formatFractionSameUnit(used, limit) {
-            if (limit > 0) {
-                const u = pickUnit(limit);
-                return { text: `${formatDenom(used, u.div)} / ${formatDenom(limit, u.div)} ${u.unit}`, unit: u.unit, div: u.div };
-            }
-            const u = pickUnit(used || 0);
-            return { text: `${formatDenom(used, u.div)} ${u.unit} / ∞`, unit: u.unit, div: u.div };
-        }
-
-        function formatWholeBytes(bytes) {
-            if (!bytes || bytes <= 0) return '0 B';
-            const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-            let i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
-            let val = Math.round(bytes / Math.pow(1024, i));
-            if (val >= 1024 && i < units.length - 1) {
-                i += 1;
-                val = Math.round(bytes / Math.pow(1024, i));
-            }
-            return `${val} ${units[i]}`;
-        }
-
-        function formatWholeFractionSameUnit(used, limit) {
-            const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-            if (limit > 0) {
-                let i = Math.min(units.length - 1, Math.floor(Math.log(limit) / Math.log(1024)));
-                let div = Math.pow(1024, i);
-                if (Math.round(limit / div) >= 1024 && i < units.length - 1) {
-                    i += 1;
-                    div = Math.pow(1024, i);
-                }
-                const uUsed = Math.round(Math.max(0, used || 0) / div);
-                const uLimit = Math.round(limit / div);
-                const denomDigits = Math.max(1, String(uLimit).length);
-                const maxNumDigits = Math.max(denomDigits, String(uUsed).length);
-                const maxChars = maxNumDigits + 3 + denomDigits + 1 + units[i].length;
-                return { text: `${uUsed} / ${uLimit} ${units[i]}`, maxChars, unit: units[i], div };
-            }
-            const uStr = formatWholeBytes(used || 0);
-            const text = `${uStr} / ∞`;
-            return { text, maxChars: Math.max(9, text.length), unit: pickUnit(used || 0).unit, div: pickUnit(used || 0).div };
-        }
-
         function formatCompactBuf(bytes) {
             if (!bytes || bytes <= 0) return '0M';
             if (bytes < 1000 * 1024) return `${Math.max(1, Math.round(bytes / 1024))}K`;

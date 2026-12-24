@@ -585,7 +585,7 @@ func TestGlobalRegistryAndFileStateNoLockInversionDeadlock(t *testing.T) {
 		}
 	}()
 
-	// Goroutine 2: GlobalRegistry write operations (MarkConnectionsAsInCache, UpdateConnectionOffset, GetActiveSessions)
+	// Goroutine 2: GlobalRegistry write operations (UpdateConnectionOffset, GetActiveSessions)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -594,7 +594,6 @@ func TestGlobalRegistryAndFileStateNoLockInversionDeadlock(t *testing.T) {
 			case <-done:
 				return
 			default:
-				GlobalRegistry.MarkConnectionsAsInCache("test_file_0.mkv")
 				_ = GlobalRegistry.GetActiveSessions()
 				GlobalRegistry.UpdateConnectionOffset("test-conn-1", 1024)
 				time.Sleep(1 * time.Millisecond)
@@ -3312,5 +3311,110 @@ func TestResumeStateResetsLastProgressTimeNano(t *testing.T) {
 	GlobalRegistry.Lock.RUnlock()
 	if !stillPresent {
 		t.Fatalf("expected resumed prehydration %s not to be abandoned immediately after long yield", key)
+	}
+}
+
+func TestResumeStatePromotesIdleProbeOutOfProbeMode(t *testing.T) {
+	origCfg := GlobalConfig
+	origReg := GlobalRegistry
+	origStorage := GlobalStorage
+	origPM := GlobalPrehydrationManager
+	origClient := UpstreamHTTPClient
+	defer func() {
+		GlobalConfig = origCfg
+		GlobalRegistry = origReg
+		GlobalStorage = origStorage
+		GlobalPrehydrationManager = origPM
+		UpstreamHTTPClient = origClient
+	}()
+
+	tmpDir := t.TempDir()
+	cacheDir := filepath.Join(tmpDir, "cache")
+	scratchDir := filepath.Join(tmpDir, "tmp")
+	_ = os.MkdirAll(cacheDir, 0755)
+	_ = os.MkdirAll(scratchDir, 0755)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	UpstreamHTTPClient = srv.Client()
+
+	GlobalConfig = &Config{
+		CacheDir:                  cacheDir,
+		TmpDir:                    scratchDir,
+		StorageBackend:            "disk",
+		CacheMaxBytes:             500 * 1024 * 1024,
+		CacheMaxItemPct:           100,
+		MaxUpstreamWorkers:        1,
+		StarvationStallTimeout:    10 * time.Second,
+		StallAbandonTimeout:       30 * time.Minute,
+		LiveSessionGrace:          2 * time.Minute,
+		MinReadThresholdBytes:     5 * 1024 * 1024,
+		MaxProbeBuffers:           16,
+		WritebackBufferSize:       1024 * 1024,
+		PrehydrateYieldBackoff:    30 * time.Second,
+		EnableEpisodePrehydration: true,
+	}
+	GlobalStorage = NewLocalStorageBackend(cacheDir, scratchDir)
+	GlobalRegistry = &CacheRegistry{
+		Files:    make(map[string]*FileCacheState),
+		Sessions: make(map[string]*ClientSession),
+	}
+	pm := &PrehydrationManager{
+		activePrehydrations: make(map[string]bool),
+		stopCh:              make(chan struct{}),
+		notifyCh:            make(chan struct{}, 1),
+		pollCh:              make(chan struct{}, 1),
+	}
+	GlobalPrehydrationManager = pm
+
+	const key = "idle_probe_promote.mkv"
+	state := NewFileCacheState(key, srv.URL+"/"+key, filepath.Join(cacheDir, key), filepath.Join(scratchDir, key+".part"), filepath.Join(cacheDir, key+".json"), "video/x-matroska", "", "", 10*1024*1024)
+	state.Lock.Lock()
+	state.IsProbe = true
+	state.IsYielding = true
+	state.IsPrehydrating = true
+	state.UpstreamStatus = "Probed (Idle)"
+	state.WriterActive = false
+	state.Lock.Unlock()
+
+	GlobalRegistry.Lock.Lock()
+	GlobalRegistry.Files[key] = state
+	GlobalRegistry.Lock.Unlock()
+	GlobalRegistry.RegisterProbeBuffer(key)
+
+	defer func() {
+		CancelCoordinator(state)
+		state.coordMu.Lock()
+		state.coordMu.Unlock()
+	}()
+
+	pm.ResumeState(state)
+
+	state.Lock.Lock()
+	isProbe := state.IsProbe
+	isYielding := state.IsYielding
+	isPre := state.IsPrehydrating
+	status := state.UpstreamStatus
+	state.Lock.Unlock()
+
+	if isProbe || isYielding || !isPre {
+		t.Fatalf("expected ResumeState to promote idle probe to active prehydration, got isProbe=%v isYielding=%v isPre=%v", isProbe, isYielding, isPre)
+	}
+	if status == "Probed (Idle)" {
+		t.Fatalf("expected UpstreamStatus to leave Probed (Idle), got %q", status)
+	}
+	GlobalRegistry.Lock.RLock()
+	stillInProbeLRU := false
+	for _, k := range GlobalRegistry.probeLRU {
+		if k == key {
+			stillInProbeLRU = true
+			break
+		}
+	}
+	GlobalRegistry.Lock.RUnlock()
+	if stillInProbeLRU {
+		t.Fatalf("expected promoted probe %s to be removed from probeLRU", key)
 	}
 }

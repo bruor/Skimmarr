@@ -195,7 +195,7 @@ func (m *StorageHealthMonitor) notifyRecovery(tier string) {
 		pm.NotifyStorageRecovered()
 	}
 	if d := getGlobalHybridDemoter(); d != nil {
-		d.TriggerWatermarkDemotion()
+		d.TriggerLifecycleScan()
 	}
 	if tier == "s3" {
 		if idx := getGlobalCacheIndex(); idx != nil {

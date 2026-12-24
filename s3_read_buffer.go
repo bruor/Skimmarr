@@ -23,7 +23,6 @@ const (
 
 var (
 	errS3SpanUnavailable = errors.New("s3 span unavailable")
-	errS3ChunkRecomposed = errors.New("s3 chunk recomposed")
 )
 
 type s3RangeOpener func(ctx context.Context, off, length int64) (io.ReadCloser, error)
@@ -220,7 +219,6 @@ func isNonRetryableS3ReadErr(err error) bool {
 	}
 	if errors.Is(err, context.Canceled) ||
 		errors.Is(err, errS3SpanUnavailable) ||
-		errors.Is(err, errS3ChunkRecomposed) ||
 		errors.Is(err, ErrStorageCircuitOpen) ||
 		isS3NotFoundError(err) {
 		return true
@@ -240,7 +238,6 @@ func shouldRecordS3ReadHealthFailure(err error) bool {
 		return false
 	}
 	return !errors.Is(err, errS3SpanUnavailable) &&
-		!errors.Is(err, errS3ChunkRecomposed) &&
 		!isS3NotFoundError(err) &&
 		!errors.Is(err, context.Canceled)
 }
@@ -1507,27 +1504,6 @@ func (m *s3ReadBufferManager) Acquire(
 	m.enforceGlobalCapLocked()
 	m.mu.Unlock()
 	return newBuf
-}
-
-func (m *s3ReadBufferManager) bufSizeOrDefault() int64 {
-	if m != nil && m.bufSize > 0 {
-		return m.bufSize
-	}
-	return defaultS3ReadBufferSize
-}
-
-func (m *s3ReadBufferManager) aheadSizeOrDefault() int64 {
-	if m != nil && m.aheadSize > 0 {
-		return m.aheadSize
-	}
-	return 32 * 1024 * 1024
-}
-
-func (m *s3ReadBufferManager) lookbackSizeOrDefault() int64 {
-	if m != nil && m.lookbackSize >= 0 {
-		return m.lookbackSize
-	}
-	return 96 * 1024 * 1024
 }
 
 func (m *s3ReadBufferManager) idleTimeoutOrDefault() time.Duration {

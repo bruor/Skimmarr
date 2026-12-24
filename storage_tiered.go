@@ -51,12 +51,10 @@ func (b *TieredStorageBackend) StatWithTier(ctx context.Context, key string) (*F
 	if b.local != nil && IsNASHealthy() {
 		meta, tier, exists, err := b.local.StatWithTier(ctx, key)
 		if err == nil {
-			RecordNASSuccess()
 			if exists {
 				return meta, tier, true, nil
 			}
 		} else {
-			RecordNASFailure(err)
 			localErr = err
 		}
 	}
@@ -92,11 +90,7 @@ func (b *TieredStorageBackend) OpenWithMeta(ctx context.Context, key string, met
 		if b.local != nil && IsNASHealthy() {
 			r, err := b.local.Open(ctx, key)
 			if err == nil {
-				RecordNASSuccess()
 				return r, nil
-			}
-			if !os.IsNotExist(err) {
-				RecordNASFailure(err)
 			}
 			if b.s3 != nil && IsS3Healthy() {
 				return b.s3.Open(ctx, key)
@@ -114,11 +108,7 @@ func (b *TieredStorageBackend) OpenWithMeta(ctx context.Context, key string, met
 		if b.local != nil && IsNASHealthy() {
 			r, err := b.local.Open(ctx, key)
 			if err == nil {
-				RecordNASSuccess()
 				return r, nil
-			}
-			if !os.IsNotExist(err) {
-				RecordNASFailure(err)
 			}
 		}
 		if b.s3 != nil && IsS3Healthy() {
@@ -135,11 +125,7 @@ func (b *TieredStorageBackend) OpenRange(ctx context.Context, key string, offset
 	if b.local != nil && IsNASHealthy() {
 		rc, err := b.local.OpenRange(ctx, key, offset, length)
 		if err == nil {
-			RecordNASSuccess()
 			return rc, nil
-		}
-		if !os.IsNotExist(err) {
-			RecordNASFailure(err)
 		}
 		if b.s3 == nil || !IsS3Healthy() {
 			return nil, err

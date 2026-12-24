@@ -74,18 +74,6 @@ func (c *Config) Unlock() {
 	}
 }
 
-func (c *Config) RLock() {
-	if c != nil {
-		c.mu.RLock()
-	}
-}
-
-func (c *Config) RUnlock() {
-	if c != nil {
-		c.mu.RUnlock()
-	}
-}
-
 func (c *Config) GetPort() string {
 	if c == nil {
 		return ":8080"
@@ -144,15 +132,6 @@ func (c *Config) GetStateDir() string {
 	return filepath.Join(tmpDir, "state")
 }
 
-func (c *Config) SetStateDir(val string) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.StateDir = val
-}
-
 func normalizeCacheMaxItemPct(val int) int {
 	if val < 0 {
 		return 50
@@ -194,15 +173,6 @@ func (c *Config) GetNASSequentialStage() string {
 	default:
 		return "auto"
 	}
-}
-
-func (c *Config) SetNASSequentialStage(val string) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.NASSequentialStage = val
 }
 
 func (c *Config) GetMaxUpstreamWorkers() int {
@@ -283,10 +253,6 @@ func (c *Config) GetUpstreamStallTimeout() time.Duration {
 	return c.StarvationStallTimeout
 }
 
-func (c *Config) GetStarvationStallTimeout() time.Duration {
-	return c.GetUpstreamStallTimeout()
-}
-
 func (c *Config) GetProactiveStallTimeout() time.Duration {
 	return 2 * c.GetUpstreamStallTimeout()
 }
@@ -339,15 +305,6 @@ func (c *Config) GetCacheMinDiskFreeBytes() int64 {
 	return c.CacheMinDiskFreeBytes
 }
 
-func (c *Config) SetCacheMinDiskFreeBytes(val int64) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.CacheMinDiskFreeBytes = val
-}
-
 func (c *Config) GetTmpFileMaxBytes() int64 {
 	if c == nil {
 		return 512 * 1024 * 1024
@@ -360,15 +317,6 @@ func (c *Config) GetTmpFileMaxBytes() int64 {
 	return c.TmpFileMaxBytes
 }
 
-func (c *Config) SetTmpFileMaxBytes(val int64) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.TmpFileMaxBytes = val
-}
-
 func (c *Config) GetTmpMinDiskFreeBytes() int64 {
 	if c == nil {
 		return 2 * 1024 * 1024 * 1024
@@ -376,15 +324,6 @@ func (c *Config) GetTmpMinDiskFreeBytes() int64 {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.TmpMinDiskFreeBytes
-}
-
-func (c *Config) SetTmpMinDiskFreeBytes(val int64) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.TmpMinDiskFreeBytes = val
 }
 
 func (c *Config) GetCacheRevalidateInterval() time.Duration {
@@ -442,15 +381,6 @@ func (c *Config) GetLogVerbose() bool {
 	return c.LogVerbose
 }
 
-func (c *Config) SetLogVerbose(val bool) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.LogVerbose = val
-}
-
 func (c *Config) GetWritebackBufferSize() int64 {
 	if c == nil {
 		return 64 * 1024 * 1024
@@ -461,15 +391,6 @@ func (c *Config) GetWritebackBufferSize() int64 {
 		return 64 * 1024 * 1024
 	}
 	return c.WritebackBufferSize
-}
-
-func (c *Config) SetWritebackBufferSize(val int64) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.WritebackBufferSize = val
 }
 
 type S3Config struct {
@@ -642,14 +563,6 @@ func (c *Config) GetS3Config() S3Config {
 	return cfg
 }
 
-func (c *Config) SetS3Config(s3Cfg S3Config) {
-	if c != nil {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		c.S3Config = s3Cfg
-	}
-}
-
 func (c *Config) GetS3MaxBytes() int64 {
 	if c == nil {
 		return 0
@@ -662,17 +575,6 @@ func (c *Config) GetS3MaxBytes() int64 {
 	return c.S3Config.MaxBytes
 }
 
-func (c *Config) SetS3MaxBytes(val int64) {
-	if c != nil {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if val < 0 {
-			val = 0
-		}
-		c.S3Config.MaxBytes = val
-	}
-}
-
 func (c *Config) GetCacheMaxIdleAge() time.Duration {
 	if c == nil {
 		return 720 * time.Hour
@@ -680,14 +582,6 @@ func (c *Config) GetCacheMaxIdleAge() time.Duration {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.CacheMaxIdleAge
-}
-
-func (c *Config) SetCacheMaxIdleAge(val time.Duration) {
-	if c != nil {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		c.CacheMaxIdleAge = val
-	}
 }
 
 func (c *Config) GetCacheEvictInterval() time.Duration {
@@ -700,14 +594,6 @@ func (c *Config) GetCacheEvictInterval() time.Duration {
 		return 6 * time.Hour
 	}
 	return c.CacheEvictInterval
-}
-
-func (c *Config) SetCacheEvictInterval(val time.Duration) {
-	if c != nil {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		c.CacheEvictInterval = val
-	}
 }
 
 func (c *Config) GetDispatcharrURL() string {
@@ -882,15 +768,6 @@ func (c *Config) GetMinReadThresholdBytes() int64 {
 	return c.MinReadThresholdBytes
 }
 
-func (c *Config) SetMinReadThresholdBytes(val int64) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.MinReadThresholdBytes = val
-}
-
 func (c *Config) GetMaxProbeBuffers() int {
 	if c == nil {
 		return 128
@@ -901,15 +778,6 @@ func (c *Config) GetMaxProbeBuffers() int {
 		return 128
 	}
 	return c.MaxProbeBuffers
-}
-
-func (c *Config) SetMaxProbeBuffers(val int) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.MaxProbeBuffers = val
 }
 
 func (c *Config) GetLiveSessionGrace() time.Duration {
@@ -945,15 +813,6 @@ func (c *Config) GetLogMaxBytes() int64 {
 	return c.LogMaxBytes
 }
 
-func (c *Config) SetLogMaxBytes(val int64) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.LogMaxBytes = val
-}
-
 func normalizeEvictionPolicy(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "lru":
@@ -973,15 +832,6 @@ func (c *Config) GetEvictionPolicy() string {
 	return normalizeEvictionPolicy(val)
 }
 
-func (c *Config) SetEvictionPolicy(val string) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.EvictionPolicy = normalizeEvictionPolicy(val)
-}
-
 func (c *Config) GetCacheEventLogMaxBytes() int64 {
 	if c == nil {
 		return 0
@@ -992,15 +842,6 @@ func (c *Config) GetCacheEventLogMaxBytes() int64 {
 		return 0
 	}
 	return c.CacheEventLogMaxBytes
-}
-
-func (c *Config) SetCacheEventLogMaxBytes(val int64) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.CacheEventLogMaxBytes = val
 }
 
 func (c *Config) GetAdminToken() string {

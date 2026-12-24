@@ -1828,7 +1828,7 @@
 
                             const statusEl = card.querySelector('[data-pipe-role="status"]');
                             if (statusEl) {
-                                const statusKey = `${st.cls}|${st.label}`;
+                                const statusKey = `${st.pillClass}|${st.label}|${st.pct || ''}|${st.text || ''}`;
                                 if (statusEl._lastStatusKey !== statusKey) {
                                     statusEl._lastStatusKey = statusKey;
                                     statusEl.innerHTML = renderStatusPillHtml(st);
@@ -1931,7 +1931,7 @@
                             const ident = formatMediaIdentity(tr);
                             const st = formatHydrationStatus(tr);
                             const cp = tr.commit_progress || {};
-                            const kindChip = tr.transfer_kind === 'backup' ? 'EAGER BACKUP' : (tr.transfer_kind === 'demote' ? 'L1 → S3' : 'COMMIT');
+                            const kindChip = tr.transfer_kind === 'backup' ? 'S3 PRE-STAGE' : (tr.transfer_kind === 'demote' ? 'L1 → S3' : 'COMMIT');
                             const partsStr = tr.total_chunks > 0 ? `${tr.staged_chunks || cp.completed || 0} / ${tr.total_chunks} parts` : `${cp.completed || 0} / ${cp.total || 1}`;
 
                             setTextIfChanged(card.querySelector('[data-pipe-role="kind"]'), kindChip);
@@ -1940,7 +1940,7 @@
 
                             const statusEl = card.querySelector('[data-pipe-role="status"]');
                             if (statusEl) {
-                                const statusKey = `${st.cls}|${st.label}`;
+                                const statusKey = `${st.pillClass}|${st.label}|${st.pct || ''}|${st.text || ''}`;
                                 if (statusEl._lastStatusKey !== statusKey) {
                                     statusEl._lastStatusKey = statusKey;
                                     statusEl.innerHTML = renderStatusPillHtml(st);

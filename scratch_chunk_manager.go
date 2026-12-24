@@ -88,7 +88,6 @@ func (t *S3ChunkTarget) Cleanup(ctx context.Context, key string) error {
 type ScratchChunkManager struct {
 	key         string
 	state       *FileCacheState
-	storage     StorageBackend
 	target      ChunkTarget
 	chunkSize   int64
 	totalSize   int64
@@ -178,9 +177,7 @@ func NewScratchChunkManager(state *FileCacheState, storage StorageBackend, chunk
 	if storage != nil {
 		target = NewS3ChunkTarget(storage)
 	}
-	m := NewScratchChunkManagerWithTarget(state, target, chunkSize)
-	m.storage = storage
-	return m
+	return NewScratchChunkManagerWithTarget(state, target, chunkSize)
 }
 
 // NewScratchChunkManagerWithTarget creates a chunk manager targeting an explicit ChunkTarget.
@@ -224,18 +221,12 @@ func NewScratchChunkManagerWithTarget(state *FileCacheState, target ChunkTarget,
 		maxInFlight = 2 * dynChunkSize
 	}
 
-	var storage StorageBackend
-	if s3t, ok := target.(*S3ChunkTarget); ok {
-		storage = s3t.storage
-	}
-
 	ctx, cancel := context.WithCancel(context.Background())
 	uploadCtx, uploadCancel := context.WithCancel(ctx)
 
 	return &ScratchChunkManager{
 		key:                     state.Key,
 		state:                   state,
-		storage:                 storage,
 		target:                  target,
 		chunkSize:               dynChunkSize,
 		totalSize:               totalSize,

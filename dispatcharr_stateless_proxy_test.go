@@ -542,3 +542,45 @@ func TestLarge32MBDeadZoneSkipQuarantinesWithoutZeroFill(t *testing.T) {
 		t.Fatalf("unexpected gap snapshot: %+v", snap)
 	}
 }
+
+func TestProbeUpstreamDetailedPropagatesStatelessAndSkipsDispatcharrHostCache(t *testing.T) {
+	origClient := UpstreamHTTPClient
+	defer func() { UpstreamHTTPClient = origClient }()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(skimmarrHeaderStatelessProxy, "1")
+		w.Header().Set(skimmarrHeaderProfileID, "42")
+		if r.URL.Path == "/proxy/vod/movie/no-range" && r.Header.Get("Range") != "" {
+			// Simulate one origin behind Dispatcharr rejecting Range probes
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "video/x-matroska")
+		if r.Header.Get("Range") != "" {
+			w.Header().Set("Content-Range", "bytes 0-0/4096")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte{0x1a})
+			return
+		}
+		w.Header().Set("Content-Length", "4096")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	UpstreamHTTPClient = srv.Client()
+
+	host := GetCleanHost(srv.URL)
+	probeMethodsMu.Lock()
+	delete(probeMethods, host)
+	probeMethodsMu.Unlock()
+
+	res, err := probeUpstreamDetailed(context.Background(), srv.URL+"/proxy/vod/movie/no-range", http.Header{}, nil)
+	if err != nil {
+		t.Fatalf("expected standard fallback to succeed: %v", err)
+	}
+	if !res.IsStatelessProxy || res.ProfileID != 42 || res.TotalSize != 4096 {
+		t.Fatalf("unexpected probe result: %+v", res)
+	}
+	if got := GetProbeMethod(host); got != ProbeMethodRange {
+		t.Fatalf("Dispatcharr /proxy/vod/ fallback must NOT poison shared host probeMethods cache (got %s)", got)
+	}
+}

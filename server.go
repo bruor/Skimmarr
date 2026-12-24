@@ -34,16 +34,17 @@ func isCapacityBackpressureError(err error) bool {
 }
 
 type missProbeFlight struct {
-	done        chan struct{}
-	cancel      context.CancelFunc
-	waiters     int
-	totalSize   int64
-	contentType string
-	etag        string
-	lastMod     string
-	err         error
-	httpStatus  int
-	httpMessage string
+	done             chan struct{}
+	cancel           context.CancelFunc
+	waiters          int
+	totalSize        int64
+	contentType      string
+	etag             string
+	lastMod          string
+	isStatelessProxy bool
+	err              error
+	httpStatus       int
+	httpMessage      string
 }
 
 var (
@@ -226,12 +227,6 @@ func serveMediaContent(w http.ResponseWriter, r *http.Request, name string, modT
 	http.ServeContent(w, serveReq, name, modTime, content)
 }
 
-func StartServer() {
-	if err := StartServerWithContext(context.Background(), defaultHTTPShutdownTimeout); err != nil {
-		log.Fatalf("[Server] Failed to start server: %v", err)
-	}
-}
-
 func StartServerWithContext(ctx context.Context, shutdownTimeout time.Duration) error {
 	port := GlobalConfig.GetPort()
 	log.Printf("[Server] Starting HTTP Proxy Server on port %s", port)
@@ -384,8 +379,6 @@ func ShutdownComponents(commitTimeout time.Duration) {
 		GlobalLogBroker.Stop()
 	}
 }
-
-var globalConnIDSeq uint64
 
 func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 	username := r.URL.Query().Get("user")
@@ -623,8 +616,7 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 				fileSize := totalSize
 
 				tracker := &trackingReader{
-					reader:            reader,
-					lastEvictedOffset: startOffset,
+					reader: reader,
 					onRead: func(off int64, n int) {
 						if !skipSessionReg {
 							GlobalRegistry.UpdateConnectionOffset(connID, off+int64(n))
@@ -765,11 +757,11 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 				// Probe the upstream CDN to fetch total size, Content-Type, ETag, and Last-Modified headers
 				log.Printf("[Server] Cache MISS for %s. Probing upstream CDN for metadata...", key)
 				PrepareForLiveUpstreamRequest(probeCtx, targetURL, cacheFileName)
-				tSize, ctype, et, lm, _, perr := probeUpstream(probeCtx, targetURL, probeHeaders, nil)
+				probeRes, perr := probeUpstreamDetailed(probeCtx, targetURL, probeHeaders, nil)
 				if perr != nil && isCapacityBackpressureError(perr) {
 					if PreemptLowerPrioritySlot(probeCtx, SlotPriorityLivePrimary, cacheFileName, "Preempted after live probe backpressure") {
 						log.Printf("[Server] Retrying upstream probe for %s after preempting lower-priority slot", key)
-						tSize, ctype, et, lm, _, perr = probeUpstream(probeCtx, targetURL, probeHeaders, nil)
+						probeRes, perr = probeUpstreamDetailed(probeCtx, targetURL, probeHeaders, nil)
 					}
 				}
 				if perr != nil {
@@ -788,10 +780,11 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 					}
 					return
 				}
-				f.totalSize = tSize
-				f.contentType = ctype
-				f.etag = et
-				f.lastMod = lm
+				f.totalSize = probeRes.TotalSize
+				f.contentType = probeRes.ContentType
+				f.etag = probeRes.ETag
+				f.lastMod = probeRes.LastModified
+				f.isStatelessProxy = probeRes.IsStatelessProxy
 			}(flight)
 		}
 
@@ -838,8 +831,8 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Length", strconv.FormatInt(totalSize, 10))
 			w.Header().Set("Accept-Ranges", "bytes")
 			w.Header().Set("X-Cache", "MISS")
-			if etag != "" {
-				w.Header().Set("ETag", etag)
+			if normETag := normalizeHTTPETag(etag); normETag != "" {
+				w.Header().Set("ETag", normETag)
 			}
 			if lastMod != "" {
 				w.Header().Set("Last-Modified", lastMod)
@@ -856,6 +849,9 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 
 		// Construct candidate outside GlobalRegistry.Lock because NewFileCacheStateWithMeta calls AdmitToHybridL1WithContext / CanAdmitToDiskL1.
 		candidate := NewFileCacheStateWithMeta(cacheFileName, targetURL, cacheFilePath, partPath, metaPath, probeContentType, etag, lastMod, totalSize, "live", metaHint)
+		if flight.isStatelessProxy {
+			candidate.MarkStatelessDispatcharrProxy()
+		}
 		candidate.NextURLs = nextURLs
 		candidate.NextMetaHints = nextMetaHints
 
@@ -1311,10 +1307,9 @@ func base64DecodeSafe(str string) ([]byte, error) {
 }
 
 type trackingReader struct {
-	reader            StorageReadSeeker
-	onRead            func(off int64, n int)
-	currOffset        int64
-	lastEvictedOffset int64
+	reader     StorageReadSeeker
+	onRead     func(off int64, n int)
+	currOffset int64
 }
 
 func (tr *trackingReader) ReadAt(p []byte, off int64) (n int, err error) {
@@ -1329,7 +1324,6 @@ func (tr *trackingReader) Seek(offset int64, whence int) (int64, error) {
 	newPos, err := tr.reader.Seek(offset, whence)
 	if err == nil {
 		atomic.StoreInt64(&tr.currOffset, newPos)
-		atomic.StoreInt64(&tr.lastEvictedOffset, newPos)
 	}
 	return newPos, err
 }

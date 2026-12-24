@@ -832,3 +832,17 @@ func TestDashboardSnapshot_DoesNotClaimUncachedSessionIsOnDisk_AndEnrichesCommit
 		t.Fatalf("expected live-committed s3 session to preserve InCache=false and enrich CacheSource=\"s3\", got InCache=%v CacheSource=%q", got.InCache, got.CacheSource)
 	}
 }
+
+func TestPipelineModalStatusKeyTracksProgressPercent(t *testing.T) {
+	raw, err := embeddedWebFS.ReadFile("web/assets/modals.js")
+	if err != nil {
+		t.Fatalf("read embedded modals.js: %v", err)
+	}
+	js := string(raw)
+	if strings.Contains(js, "st.cls") {
+		t.Fatalf("modals.js must not reference nonexistent st.cls field in statusKey")
+	}
+	if !strings.Contains(js, "${st.pillClass}|${st.label}|${st.pct") {
+		t.Fatalf("modals.js pipeline statusKey must include st.pillClass, st.label, and st.pct so progress percentages update")
+	}
+}
