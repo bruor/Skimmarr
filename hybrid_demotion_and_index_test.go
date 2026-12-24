@@ -16,7 +16,7 @@ import (
 )
 
 func TestPhase3ConfigHybridWatermarksAndEagerBackup(t *testing.T) {
-	clearPhase0ConfigEnv(t)
+	clearConfigEnv(t)
 	origCfg := GlobalConfig
 	t.Cleanup(func() { GlobalConfig = origCfg })
 
@@ -48,8 +48,8 @@ func TestPhase3ConfigHybridWatermarksAndEagerBackup(t *testing.T) {
 }
 
 func TestPhase3RevalidateZeroCopyObjectAndSingleflight(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
-	clearPhase0ConfigEnv(t)
+	saveAndRestoreRuntimeGlobals(t)
+	clearConfigEnv(t)
 
 	const bucket = "test-bucket"
 	mockS3 := NewMockS3Server(bucket)
@@ -230,8 +230,8 @@ func TestPhase3RevalidateZeroCopyObjectAndSingleflight(t *testing.T) {
 }
 
 func TestPhase3UnifiedCacheIndexReconcileAndIdleEvictionBothTiers(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
-	clearPhase0ConfigEnv(t)
+	saveAndRestoreRuntimeGlobals(t)
+	clearConfigEnv(t)
 
 	ctx := context.Background()
 
@@ -420,8 +420,8 @@ func TestPhase3UnifiedCacheIndexReconcileAndIdleEvictionBothTiers(t *testing.T) 
 }
 
 func TestPhase3WatermarkDemotionEagerBackupAndPreEvictDemoteFirst(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
-	clearPhase0ConfigEnv(t)
+	saveAndRestoreRuntimeGlobals(t)
+	clearConfigEnv(t)
 
 	ctx := context.Background()
 
@@ -758,7 +758,7 @@ func TestPhase3WatermarkDemotionEagerBackupAndPreEvictDemoteFirst(t *testing.T) 
 		demoter.TriggerLifecycleScan()
 
 		readyKeys := []string{"active_ep.mp4", "movie_on_l1.mp4", "finished_ep.mp4", "cooling_pre.mp4"}
-		ok := waitForPhase1Condition(5*time.Second, func() bool {
+		ok := waitForCondition(5*time.Second, func() bool {
 			for _, k := range readyKeys {
 				if idx.GetTier(k) != IndexTierBoth {
 					return false
@@ -792,8 +792,8 @@ func TestPhase3WatermarkDemotionEagerBackupAndPreEvictDemoteFirst(t *testing.T) 
 func TestPhase3HybridInstantTierBothReclaimAndBoundedHeadroomNudge(t *testing.T) {
 	setupHybridEnv := func(t *testing.T, bucket string, maxBytes int64, maxItemPct int, preSeed func(tiered *TieredStorageBackend)) (*MockS3Server, *TieredStorageBackend, *CacheIndex, *HybridDemoter, string, string) {
 		t.Helper()
-		saveAndRestorePhase1Globals(t)
-		clearPhase0ConfigEnv(t)
+		saveAndRestoreRuntimeGlobals(t)
+		clearConfigEnv(t)
 
 		mockS3 := NewMockS3Server(bucket)
 		t.Cleanup(mockS3.Close)
@@ -894,7 +894,7 @@ func TestPhase3HybridInstantTierBothReclaimAndBoundedHeadroomNudge(t *testing.T)
 			seedTieredFiles(t, tb, "disk_only.mp4", 1800, false, now.Add(-1*time.Hour))
 		})
 
-		if !waitForPhase1Condition(3*time.Second, func() bool {
+		if !waitForCondition(3*time.Second, func() bool {
 			return idx.GetTier("backed_old.mp4") == IndexTierBoth && idx.GetTier("disk_only.mp4") == IndexTierDisk
 		}) {
 			t.Fatalf("Timed out waiting for startup reconcile (backed_old=%q, disk_only=%q)",
@@ -935,7 +935,7 @@ func TestPhase3HybridInstantTierBothReclaimAndBoundedHeadroomNudge(t *testing.T)
 			seedTieredFiles(t, tb, "warm_b.mp4", 1900, false, now.Add(-10*time.Minute))
 		})
 
-		if !waitForPhase1Condition(3*time.Second, func() bool {
+		if !waitForCondition(3*time.Second, func() bool {
 			return idx.GetTier("cold_a.mp4") == IndexTierDisk && idx.GetTier("warm_b.mp4") == IndexTierDisk
 		}) {
 			t.Fatalf("Timed out waiting for startup reconcile (cold_a=%q, warm_b=%q)",
@@ -978,7 +978,7 @@ func TestPhase3HybridInstantTierBothReclaimAndBoundedHeadroomNudge(t *testing.T)
 			t.Fatalf("Expected overflowing eligible 1500B item to bypass to TierS3 without blocking, got %s", sEligible1.GetTargetTier())
 		}
 
-		ok := waitForPhase1Condition(5*time.Second, func() bool {
+		ok := waitForCondition(5*time.Second, func() bool {
 			return !FileExists(tiered.Local().FilePath("cold_a.mp4")) && idx.GetTier("cold_a.mp4") == IndexTierS3
 		})
 		if !ok {
@@ -1012,7 +1012,7 @@ func TestPhase3HybridInstantTierBothReclaimAndBoundedHeadroomNudge(t *testing.T)
 			seedTieredFiles(t, tb, "f4.mp4", 900, false, now.Add(-1*time.Hour))
 		})
 
-		if !waitForPhase1Condition(3*time.Second, func() bool {
+		if !waitForCondition(3*time.Second, func() bool {
 			return idx.GetTier("f1.mp4") == IndexTierDisk &&
 				idx.GetTier("f2.mp4") == IndexTierDisk &&
 				idx.GetTier("f3.mp4") == IndexTierDisk &&
@@ -1039,7 +1039,7 @@ func TestPhase3HybridInstantTierBothReclaimAndBoundedHeadroomNudge(t *testing.T)
 			t.Fatalf("Expected overflowing 3800B item to route to TierS3, got %s", sBig.GetTargetTier())
 		}
 
-		ok := waitForPhase1Condition(5*time.Second, func() bool {
+		ok := waitForCondition(5*time.Second, func() bool {
 			return !FileExists(tiered.Local().FilePath("f1.mp4")) &&
 				!FileExists(tiered.Local().FilePath("f2.mp4")) &&
 				idx.GetTier("f1.mp4") == IndexTierS3 &&
@@ -1066,7 +1066,7 @@ func TestPhase3HybridInstantTierBothReclaimAndBoundedHeadroomNudge(t *testing.T)
 		})
 		GlobalConfig.EvictionPolicy = "scored"
 
-		if !waitForPhase1Condition(3*time.Second, func() bool {
+		if !waitForCondition(3*time.Second, func() bool {
 			return idx.GetTier("seed.mp4") == IndexTierDisk
 		}) {
 			t.Fatalf("Timed out waiting for seed.mp4 reconcile")
@@ -1256,8 +1256,8 @@ func TestPhase3DynamicDiskPoolHybridDemotionAndAdmission(t *testing.T) {
 
 	setupDynamicHybridEnv := func(t *testing.T, bucket string, maxBytes int64, maxItemPct int, minFree int64, preSeed func(tiered *TieredStorageBackend)) (*MockS3Server, *TieredStorageBackend, *CacheIndex, *HybridDemoter, string, string) {
 		t.Helper()
-		saveAndRestorePhase1Globals(t)
-		clearPhase0ConfigEnv(t)
+		saveAndRestoreRuntimeGlobals(t)
+		clearConfigEnv(t)
 
 		mockS3 := NewMockS3Server(bucket)
 		t.Cleanup(mockS3.Close)
@@ -1360,7 +1360,7 @@ func TestPhase3DynamicDiskPoolHybridDemotionAndAdmission(t *testing.T) {
 			seedLocalDiskFiles(t, tb, "f4.mp4", 950, now.Add(-1*time.Hour))
 		})
 
-		if !waitForPhase1Condition(3*time.Second, func() bool {
+		if !waitForCondition(3*time.Second, func() bool {
 			return idx.GetTier("f1.mp4") == IndexTierDisk && idx.GetTier("f4.mp4") == IndexTierDisk
 		}) {
 			t.Fatalf("Timed out waiting for startup reconcile")
@@ -1439,7 +1439,7 @@ func TestPhase3DynamicDiskPoolHybridDemotionAndAdmission(t *testing.T) {
 		cacheDirRef = cacheDir
 		cacheDirMu.Unlock()
 
-		if !waitForPhase1Condition(3*time.Second, func() bool {
+		if !waitForCondition(3*time.Second, func() bool {
 			return idx.GetTier("f1.mp4") == IndexTierDisk && idx.GetTier("f4.mp4") == IndexTierDisk
 		}) {
 			t.Fatalf("Timed out waiting for startup reconcile")
@@ -1473,7 +1473,7 @@ func TestPhase3DynamicDiskPoolHybridDemotionAndAdmission(t *testing.T) {
 		if sEligible1.GetTargetTier() != TierS3 {
 			t.Fatalf("Expected 800B item with 200B avail to bypass to TierS3, got %s", sEligible1.GetTargetTier())
 		}
-		if !waitForPhase1Condition(5*time.Second, func() bool {
+		if !waitForCondition(5*time.Second, func() bool {
 			return !FileExists(tiered.Local().FilePath("f1.mp4")) && idx.GetTier("f1.mp4") == IndexTierS3
 		}) {
 			t.Fatalf("Timed out waiting for nudged demotion of f1.mp4")
@@ -1509,7 +1509,7 @@ func TestPhase3DynamicDiskPoolHybridDemotionAndAdmission(t *testing.T) {
 			seedLocalDiskFiles(t, tb, "f4.mp4", 950, now.Add(-1*time.Hour))
 		})
 
-		if !waitForPhase1Condition(3*time.Second, func() bool {
+		if !waitForCondition(3*time.Second, func() bool {
 			return idx.GetTier("f1.mp4") == IndexTierDisk
 		}) {
 			t.Fatalf("Timed out waiting for startup reconcile")
@@ -1542,7 +1542,7 @@ func TestPhase3DynamicDiskPoolHybridDemotionAndAdmission(t *testing.T) {
 			seedLocalDiskFiles(t, tb, "f2.mp4", 1000, now.Add(-1*time.Hour))
 		})
 
-		if !waitForPhase1Condition(3*time.Second, func() bool {
+		if !waitForCondition(3*time.Second, func() bool {
 			return idx.GetTier("f1.mp4") == IndexTierDisk && idx.GetTier("f2.mp4") == IndexTierDisk
 		}) {
 			t.Fatalf("Timed out waiting for startup reconcile")

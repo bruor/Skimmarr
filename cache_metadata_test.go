@@ -106,7 +106,7 @@ func TestCacheKeyInvarianceAcrossStreamAndBase64Routes(t *testing.T) {
 }
 
 func TestCacheIndexBackwardsCompatPlaybackAndBackfill(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	stateDir := t.TempDir()
 	idxPath := filepath.Join(stateDir, "cache_index.json")
@@ -273,7 +273,7 @@ func TestCacheIndexBackwardsCompatPlaybackAndBackfill(t *testing.T) {
 }
 
 func TestResolveMetadataForDashboardDirectXCCascade(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	GlobalConfig = &Config{StorageBackend: "disk", StateDir: t.TempDir(), TmpDir: t.TempDir()}
 	GlobalRegistry = &CacheRegistry{
@@ -338,7 +338,7 @@ func TestResolveMetadataForDashboardDirectXCCascade(t *testing.T) {
 }
 
 func TestVODMetadata_StartupBaseURLAndXCParsing(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	GlobalPrehydrationManager = nil
 	GlobalConfig = &Config{DispatcharrURL: "http://dispatcharr.local:9191/"}
@@ -369,7 +369,7 @@ func TestVODMetadata_StartupBaseURLAndXCParsing(t *testing.T) {
 }
 
 func TestCacheIndex_BackfillHydratesMissingURLsMultiBatchAndEndpoint(t *testing.T) {
-	saveAndRestoreAnalyticsGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	tmpDir := t.TempDir()
 	cacheDir := filepath.Join(tmpDir, "cache")
@@ -487,7 +487,7 @@ func TestCacheIndex_BackfillHydratesMissingURLsMultiBatchAndEndpoint(t *testing.
 }
 
 func TestExtractParenthesizedYearAndBackfillOnLoad(t *testing.T) {
-	saveAndRestoreAnalyticsGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	cases := []struct {
 		name string

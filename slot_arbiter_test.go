@@ -20,31 +20,10 @@ import (
 	"time"
 )
 
-func saveArbiterTestGlobals(t *testing.T) {
-	t.Helper()
-	oldConfig := GlobalConfig
-	oldStorage := GlobalStorage
-	oldRegistry := GlobalRegistry
-	oldPM := GlobalPrehydrationManager
-	oldProbes := GlobalInFlightProbes.Load()
-	oldLogOut := log.Writer()
-
-	t.Cleanup(func() {
-		WaitForPendingCommits()
-		log.SetOutput(oldLogOut)
-		resetArbiterWarningStateForTest()
-		setGlobalStorageHealth(nil)
-		GlobalInFlightProbes.Store(oldProbes)
-		GlobalPrehydrationManager = oldPM
-		GlobalRegistry = oldRegistry
-		GlobalStorage = oldStorage
-		GlobalConfig = oldConfig
-	})
-}
-
 func setupIsolatedArbiterEnv(t *testing.T) string {
 	t.Helper()
-	saveArbiterTestGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
+	t.Cleanup(resetArbiterWarningStateForTest)
 	resetArbiterWarningStateForTest()
 
 	tmpDir := t.TempDir()
@@ -771,7 +750,8 @@ func TestSlotArbiterBlindStandaloneReactivePreemption(t *testing.T) {
 }
 
 func TestCanContinuePrehydrationSlot(t *testing.T) {
-	saveArbiterTestGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
+	t.Cleanup(resetArbiterWarningStateForTest)
 	tmpDir := t.TempDir()
 	GlobalConfig = &Config{
 		CacheDir:           tmpDir,

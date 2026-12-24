@@ -149,7 +149,7 @@ func TestEvictionScorer_ScoredRetentionAndNeutralMissingMetadata(t *testing.T) {
 }
 
 func TestEvictionPolicy_ShadowCounterfactualsAndPreview(t *testing.T) {
-	saveAndRestoreAnalyticsGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	stateDir := t.TempDir()
 	now := time.Now().UTC()
@@ -258,7 +258,7 @@ func TestEvictionPolicy_ShadowCounterfactualsAndPreview(t *testing.T) {
 }
 
 func TestCacheSimulator_TraceReplayAcrossRotatedJSONLAndEndpoint(t *testing.T) {
-	saveAndRestoreAnalyticsGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	stateDir := t.TempDir()
 	GlobalConfig = &Config{StateDir: stateDir}
@@ -484,7 +484,7 @@ func TestEvictionScorer_RecencyFallbackAndL1FinishedEpisodeLogic(t *testing.T) {
 }
 
 func TestCacheSimulator_ColdStartPreTraceHitsDoNotInflateRemisses(t *testing.T) {
-	saveAndRestoreAnalyticsGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	stateDir := t.TempDir()
 	GlobalConfig = &Config{StateDir: stateDir}
@@ -724,7 +724,7 @@ func TestEvictionPolicy_ConfigDefaultsAndUnifiedV2Invariants(t *testing.T) {
 	})
 
 	t.Run("SimulatorUnbiasedL1HybridAndPartialWeightsPOST", func(t *testing.T) {
-		saveAndRestoreAnalyticsGlobals(t)
+		saveAndRestoreRuntimeGlobals(t)
 		stateDir := t.TempDir()
 		GlobalConfig = &Config{StateDir: stateDir}
 		const gb = int64(1024 * 1024 * 1024)
@@ -890,7 +890,7 @@ func TestExplainCandidateScoreParityAndTags(t *testing.T) {
 }
 
 func TestPreviewTieredQueuesAndLimits(t *testing.T) {
-	saveAndRestoreAnalyticsGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	stateDir := t.TempDir()
 	GlobalConfig = &Config{StateDir: stateDir, StorageBackend: "hybrid", EvictionPolicy: "scored"}
 	now := time.Now().UTC()
@@ -981,7 +981,7 @@ func TestPreviewTieredQueuesAndLimits(t *testing.T) {
 }
 
 func TestSimulateCapacitySweepAndHTTP(t *testing.T) {
-	saveAndRestoreAnalyticsGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	stateDir := t.TempDir()
 	const gb = int64(1024 * 1024 * 1024)
 	GlobalConfig = &Config{

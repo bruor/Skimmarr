@@ -16,39 +16,6 @@ import (
 	"time"
 )
 
-func saveAndRestoreAnalyticsGlobals(t *testing.T) {
-	t.Helper()
-	oldCfg := GlobalConfig
-	oldIdx := GlobalCacheIndex
-	oldS3Idx := GlobalS3Index
-	oldReg := GlobalRegistry
-	oldStorage := GlobalStorage
-	oldMeta := GlobalVODMetadataCache
-	oldAnalytics := getCacheAnalytics()
-
-	t.Cleanup(func() {
-		if cur := getCacheAnalytics(); cur != nil && cur != oldAnalytics {
-			setGlobalCacheAnalytics(oldAnalytics)
-		} else {
-			cacheAnalyticsMu.Lock()
-			globalCacheAnalytics = oldAnalytics
-			cacheAnalyticsMu.Unlock()
-		}
-		if GlobalCacheIndex != nil && GlobalCacheIndex != oldIdx {
-			GlobalCacheIndex.Stop()
-		}
-		if GlobalRegistry != nil && GlobalRegistry != oldReg {
-			GlobalRegistry.Stop()
-		}
-		GlobalConfig = oldCfg
-		GlobalCacheIndex = oldIdx
-		GlobalS3Index = oldS3Idx
-		GlobalRegistry = oldReg
-		GlobalStorage = oldStorage
-		GlobalVODMetadataCache = oldMeta
-	})
-}
-
 func TestCacheAnalytics_PersistenceReloadCorruptAnd90DayRollups(t *testing.T) {
 	stateDir := t.TempDir()
 	base := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
@@ -335,7 +302,7 @@ func TestCacheAnalytics_RotatedJSONLAndZeroURLLeak(t *testing.T) {
 }
 
 func TestCacheAnalytics_HTTPEndpointsAndReset(t *testing.T) {
-	saveAndRestoreAnalyticsGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	stateDir := t.TempDir()
 	GlobalConfig = &Config{
@@ -444,7 +411,7 @@ func TestCacheAnalytics_HTTPEndpointsAndReset(t *testing.T) {
 }
 
 func TestCacheAnalytics_L1DemotionUsefulnessAndReuseTiming(t *testing.T) {
-	saveAndRestoreAnalyticsGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	stateDir := t.TempDir()
 	base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
@@ -641,24 +608,8 @@ func TestCacheAnalytics_L1DemotionUsefulnessAndReuseTiming(t *testing.T) {
 	}
 }
 
-func saveAndRestoreExtraCancelGlobals(t *testing.T) {
-	t.Helper()
-	oldPM := GlobalPrehydrationManager
-	oldBroker := GlobalLogBroker
-	oldHealth := getGlobalStorageHealth()
-	t.Cleanup(func() {
-		if cur := getGlobalStorageHealth(); cur != nil && cur != oldHealth {
-			cur.Stop()
-		}
-		setGlobalStorageHealth(oldHealth)
-		GlobalPrehydrationManager = oldPM
-		GlobalLogBroker = oldBroker
-	})
-}
-
 func TestCancelCoordinator_RecordsAbandonAndLogsS3ChunkCleanup(t *testing.T) {
-	saveAndRestoreAnalyticsGlobals(t)
-	saveAndRestoreExtraCancelGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	const bucket = "cancel-abandon-bucket"
 	mockS3 := NewMockS3Server(bucket)
@@ -796,8 +747,7 @@ func TestCancelCoordinator_RecordsAbandonAndLogsS3ChunkCleanup(t *testing.T) {
 }
 
 func TestCancelCoordinator_SkipsAbandonWhenAlreadyRecomposed(t *testing.T) {
-	saveAndRestoreAnalyticsGlobals(t)
-	saveAndRestoreExtraCancelGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	tmpDir := t.TempDir()
 	stateDir := filepath.Join(tmpDir, "state")
@@ -840,8 +790,7 @@ func TestCancelCoordinator_SkipsAbandonWhenAlreadyRecomposed(t *testing.T) {
 }
 
 func TestForcedCancelWithActiveClient_CleansUpS3ChunksAndRecordsAbandonOnce(t *testing.T) {
-	saveAndRestoreAnalyticsGlobals(t)
-	saveAndRestoreExtraCancelGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	const bucket = "forced-cancel-bucket"
 	mockS3 := NewMockS3Server(bucket)
@@ -975,7 +924,7 @@ func TestForcedCancelWithActiveClient_CleansUpS3ChunksAndRecordsAbandonOnce(t *t
 }
 
 func TestCacheAnalytics_HourlyRollupsViewerTimezoneGrouping(t *testing.T) {
-	saveAndRestoreAnalyticsGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	stateDir := t.TempDir()
 	curNow := time.Date(2026, 12, 22, 1, 0, 0, 0, time.UTC)

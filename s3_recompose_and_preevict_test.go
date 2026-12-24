@@ -20,43 +20,8 @@ import (
 	"time"
 )
 
-func clearPhase0ConfigEnv(t *testing.T) {
-	t.Helper()
-	keys := []string{
-		"PORT",
-		"STORAGE_BACKEND",
-		"CACHE_DIR",
-		"TMP_DIR",
-		"STATE_DIR",
-		"CACHE_MAX_BYTES",
-		"CACHE_MAX_ITEM_PCT",
-		"CACHE_MIN_DISK_FREE_BYTES",
-		"NAS_SEQUENTIAL_STAGE",
-		"TMP_FILE_MAX_BYTES",
-		"TMP_MIN_DISK_FREE_BYTES",
-		"CACHE_MAX_IDLE_AGE",
-		"CACHE_EVICT_INTERVAL",
-		"HYBRID_DEMOTE_THRESHOLD",
-		"HYBRID_EAGER_S3_BACKUP",
-		"S3_UPLOAD_CONCURRENCY",
-		"S3_RECOMPOSE_CONCURRENCY",
-		"UPSTREAM_USER_AGENT_MODE",
-		"BLOCK_SIZE",
-		"SCHEDULER_MIN_BYTES",
-		"MIN_DISK_FREE_BYTES",
-		"S3_SCRATCH_MAX_BYTES",
-		"S3_SCRATCH_MIN_FREE_BYTES",
-		"S3_MAX_IDLE_AGE",
-		"S3_EVICT_INTERVAL",
-	}
-	for _, k := range keys {
-		t.Setenv(k, "")
-		_ = os.Unsetenv(k)
-	}
-}
-
 func TestConfigPhase0EnvParsingAndLegacyWarnings(t *testing.T) {
-	clearPhase0ConfigEnv(t)
+	clearConfigEnv(t)
 
 	if warnings := detectLegacyConfigWarnings(); len(warnings) != 0 {
 		t.Fatalf("Expected 0 legacy warnings on clean env, got %v", warnings)

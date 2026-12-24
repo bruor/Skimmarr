@@ -135,10 +135,12 @@ func (pm *PrehydrationManager) Stop() {
 		return
 	}
 	pm.mu.Lock()
-	select {
-	case <-pm.stopCh:
-	default:
-		close(pm.stopCh)
+	if pm.stopCh != nil {
+		select {
+		case <-pm.stopCh:
+		default:
+			close(pm.stopCh)
+		}
 	}
 	pm.mu.Unlock()
 	pm.bgWg.Wait()

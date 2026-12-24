@@ -157,7 +157,7 @@ func TestDeadZoneTelemetry_MigratesV1ToV2PreservingNotFoundHistory(t *testing.T)
 }
 
 func TestDeadZoneTelemetry_PersistenceResetAndDebugEndpoints(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	tmpDir := t.TempDir()
 	stateDir := filepath.Join(tmpDir, "state")
 	_ = os.MkdirAll(stateDir, 0755)

@@ -19,44 +19,8 @@ import (
 	"time"
 )
 
-func saveAndRestoreResilienceGlobals(t *testing.T) {
-	t.Helper()
-	oldCfg := GlobalConfig
-	oldStorage := GlobalStorage
-	oldReg := GlobalRegistry
-	oldIdx := GlobalCacheIndex
-	oldS3Idx := GlobalS3Index
-	oldDemoter := getGlobalHybridDemoter()
-	oldHealth := getGlobalStorageHealth()
-	oldPM := GlobalPrehydrationManager
-	oldBroker := GlobalLogBroker
-	t.Cleanup(func() {
-		if d := getGlobalHybridDemoter(); d != nil && d != oldDemoter {
-			d.Stop()
-		}
-		if GlobalCacheIndex != nil && GlobalCacheIndex != oldIdx {
-			GlobalCacheIndex.Stop()
-		}
-		if curHealth := getGlobalStorageHealth(); curHealth != nil && curHealth != oldHealth {
-			curHealth.Stop()
-		}
-		if GlobalRegistry != nil && GlobalRegistry != oldReg {
-			GlobalRegistry.Stop()
-		}
-		GlobalConfig = oldCfg
-		GlobalStorage = oldStorage
-		GlobalRegistry = oldReg
-		GlobalCacheIndex = oldIdx
-		GlobalS3Index = oldS3Idx
-		setGlobalHybridDemoter(oldDemoter)
-		setGlobalStorageHealth(oldHealth)
-		GlobalPrehydrationManager = oldPM
-		GlobalLogBroker = oldBroker
-	})
-}
-
 func TestPendingRecomposePreservesChunksServesChunkedHITAndTransitionsToMonolithic(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	const bucket = "pending-recompose-bucket"
 	mockS3 := NewMockS3Server(bucket)
@@ -207,7 +171,7 @@ func TestPendingRecomposePreservesChunksServesChunkedHITAndTransitionsToMonolith
 }
 
 func TestCommitCompletedFileFailedRecomposeKeepsActiveViewerPlaying(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	const bucket = "active-viewer-recompose-fail"
 	mockS3 := NewMockS3Server(bucket)
@@ -389,7 +353,7 @@ func TestCommitCompletedFileFailedRecomposeKeepsActiveViewerPlaying(t *testing.T
 }
 
 func TestCancelHydrationRequiresForceWhenClientsActiveAndDisconnectsCleanly(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	tempDir := t.TempDir()
 	GlobalConfig = &Config{
@@ -487,7 +451,7 @@ func TestCancelHydrationRequiresForceWhenClientsActiveAndDisconnectsCleanly(t *t
 }
 
 func TestManualAddWorkerSplitsLargestGapAndRespectsGuards(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	// 1. Unit check: findLargestGapMidpoint splits around active worker cursors.
 	gapState := &FileCacheState{
@@ -716,7 +680,7 @@ func TestManualAddWorkerSplitsLargestGapAndRespectsGuards(t *testing.T) {
 }
 
 func TestDashboardHeadersAndPendingRecomposeVisibility(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	tempDir := t.TempDir()
 	GlobalConfig = &Config{
@@ -783,7 +747,7 @@ func TestDashboardHeadersAndPendingRecomposeVisibility(t *testing.T) {
 }
 
 func TestFindLargestGapMidpointAlignsToChunkBoundary(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	GlobalConfig = &Config{
 		TmpFileMaxBytes: 512 * 1024,
 	}
@@ -847,7 +811,7 @@ func TestFindLargestGapMidpointAlignsToChunkBoundary(t *testing.T) {
 }
 
 func TestDashboardSnapshotIncludesStorageTiers(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	tempDir := t.TempDir()
 	cacheDir := filepath.Join(tempDir, "cache")
@@ -911,7 +875,7 @@ func TestDashboardSnapshotIncludesStorageTiers(t *testing.T) {
 }
 
 func TestSameFSTierDiskStagesPartInCacheDirAndAccountsUnderDisk(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	tempDir := t.TempDir()
 	cacheDir := filepath.Join(tempDir, "cache")
@@ -1066,7 +1030,7 @@ func (t *slowMockChunkTarget) Cleanup(ctx context.Context, key string) error {
 }
 
 func TestSlowTargetUploadYieldsPrehydrationThenUnpairsToRingBuffer(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	setGlobalStorageHealth(nil)
 
 	tempDir := t.TempDir()
@@ -1176,7 +1140,7 @@ func TestSlowTargetUploadYieldsPrehydrationThenUnpairsToRingBuffer(t *testing.T)
 		t.Fatalf("Expected S3 tier contention to temporarily block new S3 prehydrations")
 	}
 
-	if !waitForPhase1Condition(2*time.Second, func() bool {
+	if !waitForCondition(2*time.Second, func() bool {
 		return slowTarget.aborted.Load() && slowTarget.cleanedUp.Load()
 	}) {
 		t.Fatalf("Expected slow in-flight PushChunk to abort (%v) and trigger Cleanup (%v)",
@@ -1222,7 +1186,7 @@ func (t *blockingThenReadyChunkTarget) ReadCommittedChunk(ctx context.Context, k
 func (t *blockingThenReadyChunkTarget) Cleanup(ctx context.Context, key string) error { return nil }
 
 func TestHealthyPacingDoesNotFlapPrehydrationWhileLowReadAheadPausesPrehydrationUploads(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	setGlobalStorageHealth(nil)
 
 	tempDir := t.TempDir()
@@ -1363,7 +1327,7 @@ func TestHealthyPacingDoesNotFlapPrehydrationWhileLowReadAheadPausesPrehydration
 		t.Fatalf("Expected low read-ahead to proactively yield prehydration before starvation (yielding=%v, preCtx=%v, contended=%v)",
 			yieldedOnLowBuf, preCtx.Err(), GlobalPrehydrationManager.IsTierUnderContention("s3"))
 	}
-	if !waitForPhase1Condition(2*time.Second, func() bool {
+	if !waitForCondition(2*time.Second, func() bool {
 		return preTarget.aborted.Load()
 	}) {
 		t.Fatalf("Expected yielded prehydration in-flight upload to abort via PauseUploads")
@@ -1378,7 +1342,7 @@ func TestHealthyPacingDoesNotFlapPrehydrationWhileLowReadAheadPausesPrehydration
 	// 4. Verify ResumeUploads cleanly restarts prehydration uploads once S3 contention clears.
 	preTarget.block.Store(false)
 	preCM.ResumeUploads()
-	if !waitForPhase1Condition(2*time.Second, func() bool {
+	if !waitForCondition(2*time.Second, func() bool {
 		return preTarget.pushedCh1.Load()
 	}) {
 		t.Fatalf("Expected prehydration ResumeUploads to push chunk 0 after unpausing")
@@ -1413,7 +1377,7 @@ func (t *noopChunkTarget) Cleanup(ctx context.Context, key string) error {
 }
 
 func TestManualAddWorkerLiveEdgeAllowedAndNoSilentDrop(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	const totalSize = int64(4 * 1024 * 1024)
 	payload := make([]byte, totalSize)
@@ -1519,7 +1483,7 @@ func TestManualAddWorkerLiveEdgeAllowedAndNoSilentDrop(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for Worker 1 initial data")
 	}
-	if !waitForPhase1Condition(2*time.Second, func() bool {
+	if !waitForCondition(2*time.Second, func() bool {
 		return state.RangeSet.TotalBytes() >= 128*1024
 	}) {
 		t.Fatal("timed out waiting for RangeSet to advance to 128KB")
@@ -1551,7 +1515,7 @@ func TestManualAddWorkerLiveEdgeAllowedAndNoSilentDrop(t *testing.T) {
 		t.Fatalf("expected 200 OK from handleAddWorker during live-edge wait, got %d (%s)", rrAdd.Code, rrAdd.Body.String())
 	}
 
-	if !waitForPhase1Condition(3*time.Second, func() bool {
+	if !waitForCondition(3*time.Second, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		for _, s := range requestedStarts {
@@ -1569,7 +1533,7 @@ func TestManualAddWorkerLiveEdgeAllowedAndNoSilentDrop(t *testing.T) {
 }
 
 func TestScratchBudgetSoftBypassAndDeadZoneSaturation(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	setGlobalStorageHealth(nil)
 
 	const chunkSize = int64(64 * 1024)
@@ -1743,7 +1707,7 @@ func TestScratchBudgetSoftBypassAndDeadZoneSaturation(t *testing.T) {
 }
 
 func TestBudgetWaitWorkerExemptFromStallAndPreConnectGate(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	setGlobalStorageHealth(nil)
 
 	const chunkSize = int64(64 * 1024)
@@ -1836,7 +1800,7 @@ func TestBudgetWaitWorkerExemptFromStallAndPreConnectGate(t *testing.T) {
 		WaitForPendingCommits()
 	}()
 
-	if !waitForPhase1Condition(2*time.Second, func() bool {
+	if !waitForCondition(2*time.Second, func() bool {
 		state.WorkersLock.Lock()
 		defer state.WorkersLock.Unlock()
 		return len(state.ActiveWorkers) == 1 && state.ActiveWorkers[0].StatusString(80*time.Millisecond) == "paused"
@@ -1870,7 +1834,7 @@ func TestBudgetWaitWorkerExemptFromStallAndPreConnectGate(t *testing.T) {
 
 	// Release budget -> worker immediately dials upstream and finishes downloading.
 	cm.SubInFlightBytes(128 * 1024)
-	if !waitForPhase1Condition(3*time.Second, func() bool {
+	if !waitForCondition(3*time.Second, func() bool {
 		return originHits.Load() > 0 && state.RangeSet.IsComplete(totalSize)
 	}) {
 		t.Fatalf("expected worker to resume and complete download once budget freed (hits=%d, downloaded=%d/%d)",

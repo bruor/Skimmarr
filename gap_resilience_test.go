@@ -111,7 +111,7 @@ func TestGapTrackerLifecycleAndInvariants(t *testing.T) {
 }
 
 func TestWorkerHeader206ZeroByteHangEscalatesToProbe(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	tmpDir := t.TempDir()
 	GlobalConfig = &Config{
 		CacheDir:           tmpDir,
@@ -219,7 +219,7 @@ func TestWorkerHeader206ZeroByteHangEscalatesToProbe(t *testing.T) {
 }
 
 func TestProactiveBufferedStallQuarantinesAndHealsBeforeReader(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	tmpDir := t.TempDir()
 	GlobalConfig = &Config{
 		CacheDir:               tmpDir,
@@ -400,7 +400,7 @@ func TestProactiveBufferedStallQuarantinesAndHealsBeforeReader(t *testing.T) {
 }
 
 func TestSingleWorkerRunwayOvertakeAndEOFBackfill(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	tmpDir := t.TempDir()
 	GlobalConfig = &Config{
 		CacheDir:               tmpDir,
@@ -538,7 +538,7 @@ func TestSingleWorkerRunwayOvertakeAndEOFBackfill(t *testing.T) {
 }
 
 func TestMultiWorkerScoutAndParallelHealer(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	tmpDir := t.TempDir()
 	GlobalConfig = &Config{
 		CacheDir:               tmpDir,
@@ -700,7 +700,7 @@ func TestMultiWorkerScoutAndParallelHealer(t *testing.T) {
 }
 
 func TestDeadZeroFillStaysAliveInGraceAndAbandonsOnTimeout(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	tmpDir := t.TempDir()
 	deletedCh := make(chan string, 1)
 	GlobalStorage = &mockChunkCleanupStorage{
@@ -830,7 +830,7 @@ func TestDeadZeroFillStaysAliveInGraceAndAbandonsOnTimeout(t *testing.T) {
 }
 
 func TestDashboardFileSerializesTrackedGaps(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	tmpDir := t.TempDir()
 	GlobalConfig = &Config{
 		CacheDir:       tmpDir,
@@ -882,7 +882,7 @@ func TestDashboardFileSerializesTrackedGaps(t *testing.T) {
 }
 
 func TestDispatcharr301SessionURLCaptureReuseAndInvalidation(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	tmpDir := t.TempDir()
 	GlobalConfig = &Config{
 		CacheDir:       tmpDir,
@@ -1124,7 +1124,7 @@ func TestDispatcharr301SessionURLCaptureReuseAndInvalidation(t *testing.T) {
 }
 
 func TestPrehydrateDeadZoneProbeProfile(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	tmpDir := t.TempDir()
 	GlobalConfig = &Config{
 		CacheDir:       tmpDir,
@@ -1225,7 +1225,7 @@ func TestPrehydrateDeadZoneProbeProfile(t *testing.T) {
 }
 
 func TestPrehydrateGapHealingBackoffCooldownAndLivePromotion(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	tmpDir := t.TempDir()
 	GlobalConfig = &Config{
 		CacheDir:              tmpDir,
@@ -1437,7 +1437,7 @@ func TestPrehydrateGapHealingBackoffCooldownAndLivePromotion(t *testing.T) {
 }
 
 func TestCoordinatorSkipsStaleStarvingOffsetBeforePreemption(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	tmpDir := t.TempDir()
 
 	GlobalConfig = &Config{

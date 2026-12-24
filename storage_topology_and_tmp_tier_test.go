@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,77 +20,9 @@ import (
 	"time"
 )
 
-func saveAndRestorePhase1Globals(t *testing.T) {
-	t.Helper()
-	oldCfg := GlobalConfig
-	oldReg := GlobalRegistry
-	oldStorage := GlobalStorage
-	oldCacheIdx := GlobalCacheIndex
-	oldS3Idx := GlobalS3Index
-	oldDemoter := getGlobalHybridDemoter()
-	oldHealth := getGlobalStorageHealth()
-	oldPM := GlobalPrehydrationManager
-	oldTopo := GetStorageTopology()
-
-	t.Cleanup(func() {
-		if h := getGlobalStorageHealth(); h != nil && h != oldHealth {
-			h.Stop()
-		}
-		if d := getGlobalHybridDemoter(); d != nil && d != oldDemoter {
-			d.Stop()
-		}
-		if GlobalCacheIndex != nil && GlobalCacheIndex != oldCacheIdx {
-			GlobalCacheIndex.Stop()
-		}
-		if GlobalS3Index != nil && GlobalS3Index != oldS3Idx && GlobalS3Index != GlobalCacheIndex {
-			GlobalS3Index.Stop()
-		}
-		if GlobalRegistry != nil && GlobalRegistry != oldReg {
-			GlobalRegistry.Stop()
-		}
-		if GlobalPrehydrationManager != nil && GlobalPrehydrationManager != oldPM {
-			GlobalPrehydrationManager.Stop()
-		}
-		GlobalConfig = oldCfg
-		GlobalRegistry = oldReg
-		GlobalStorage = oldStorage
-		GlobalCacheIndex = oldCacheIdx
-		GlobalS3Index = oldS3Idx
-		setGlobalHybridDemoter(oldDemoter)
-		setGlobalStorageHealth(oldHealth)
-		GlobalPrehydrationManager = oldPM
-		SetStorageTopology(oldTopo)
-	})
-}
-
-func waitForPhase1Condition(timeout time.Duration, cond func() bool) bool {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return true
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	return cond()
-}
-
-func newPhase1SeekUpstream(data []byte) *httptest.Server {
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodHead {
-			w.Header().Set("Content-Type", "video/mp4")
-			w.Header().Set("Accept-Ranges", "bytes")
-			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-			w.Header().Set("ETag", `"phase1-etag"`)
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		http.ServeContent(w, r, "video.mp4", time.Unix(1700000000, 0), bytes.NewReader(data))
-	}))
-}
-
 func TestPhase1ConfigAndTopologyAutoDetection(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
-	clearPhase0ConfigEnv(t)
+	saveAndRestoreRuntimeGlobals(t)
+	clearConfigEnv(t)
 
 	cfg := parseConfigFromEnv()
 	if cfg.GetStateDir() != filepath.Join(cfg.GetTmpDir(), "state") {
@@ -132,7 +63,7 @@ func TestPhase1ConfigAndTopologyAutoDetection(t *testing.T) {
 	}
 
 	// Custom STATE_DIR, CACHE_MAX_ITEM_PCT bounds, NAS_SEQUENTIAL_STAGE validation
-	clearPhase0ConfigEnv(t)
+	clearConfigEnv(t)
 	t.Setenv("STATE_DIR", "/var/lib/skimmarr")
 	t.Setenv("CACHE_MAX_ITEM_PCT", "0")
 	t.Setenv("NAS_SEQUENTIAL_STAGE", "bogus")
@@ -301,7 +232,7 @@ func TestIsRemoteFSType(t *testing.T) {
 }
 
 func TestPhase1ActiveFileSafeL1AdmissionAndBypass(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	root := t.TempDir()
 	cacheDir := filepath.Join(root, "cache")
@@ -375,7 +306,7 @@ func TestPhase1ActiveFileSafeL1AdmissionAndBypass(t *testing.T) {
 	if _, err := rand.Read(payload); err != nil {
 		t.Fatal(err)
 	}
-	upstream := newPhase1SeekUpstream(payload)
+	upstream := newRangeSeekUpstream(payload)
 	defer upstream.Close()
 
 	// Configure CACHE_MAX_BYTES = 300KB, CACHE_MAX_ITEM_PCT = 50 (max item 150KB),
@@ -411,7 +342,7 @@ func TestPhase1ActiveFileSafeL1AdmissionAndBypass(t *testing.T) {
 	partPath := filepath.Join(tmpDir, cacheKey+".part")
 
 	// Wait for post-close cleanup
-	ok := waitForPhase1Condition(3*time.Second, func() bool {
+	ok := waitForCondition(3*time.Second, func() bool {
 		GlobalRegistry.Lock.RLock()
 		_, inReg := GlobalRegistry.Files[cacheKey]
 		GlobalRegistry.Lock.RUnlock()
@@ -431,7 +362,7 @@ func TestPhase1ActiveFileSafeL1AdmissionAndBypass(t *testing.T) {
 }
 
 func TestPhase1TmpAndS3ModesSkipCacheDirAndMetadata(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	// --- Part A: Pure TMP mode + prehydration disabled + STATE_DIR preservation ---
 	rootTmp := t.TempDir()
@@ -497,7 +428,7 @@ func TestPhase1TmpAndS3ModesSkipCacheDirAndMetadata(t *testing.T) {
 	// End-to-end HTTP stream in tmp mode
 	payload := make([]byte, 128*1024)
 	_, _ = rand.Read(payload)
-	upstream := newPhase1SeekUpstream(payload)
+	upstream := newRangeSeekUpstream(payload)
 	defer upstream.Close()
 
 	proxySrv := httptest.NewServer(http.HandlerFunc(handleMediaStream))
@@ -518,7 +449,7 @@ func TestPhase1TmpAndS3ModesSkipCacheDirAndMetadata(t *testing.T) {
 
 	key, ext := getCacheKeyAndExt(upstream.URL + "/ep1.mp4")
 	tmpPart := filepath.Join(tmpDir, key+ext+".part")
-	if !waitForPhase1Condition(3*time.Second, func() bool { return !FileExists(tmpPart) }) {
+	if !waitForCondition(3*time.Second, func() bool { return !FileExists(tmpPart) }) {
 		t.Errorf("Expected %s to be deleted after tmp stream completion/close", tmpPart)
 	}
 	// Drain all Part A HTTP handler goroutines (including deferred CacheReader.Close)
@@ -679,7 +610,7 @@ func (r *recordingChunkTarget) ReadCommittedChunk(ctx context.Context, key strin
 func (r *recordingChunkTarget) Cleanup(ctx context.Context, key string) error { return nil }
 
 func TestPhase1CrossFSNASStagingHolePunchAndSequentialOrder(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	// 1. Test moveFileCrossFS EXDEV fallback via injectable renameFileFn
 	exdevDir := t.TempDir()
@@ -743,7 +674,7 @@ func TestPhase1CrossFSNASStagingHolePunchAndSequentialOrder(t *testing.T) {
 	// Make chunk 0 available, then chunk 1: must push 0 -> 1 -> 2 in strict order!
 	seqState.RangeSet.Add(0, chunkSize)
 	cmSeq.CheckAndTriggerUploads()
-	if !waitForPhase1Condition(2*time.Second, func() bool {
+	if !waitForCondition(2*time.Second, func() bool {
 		seqTarget.mu.Lock()
 		defer seqTarget.mu.Unlock()
 		return len(seqTarget.order) == 1
@@ -780,7 +711,7 @@ func TestPhase1CrossFSNASStagingHolePunchAndSequentialOrder(t *testing.T) {
 	cmPar := NewScratchChunkManagerWithTarget(parState, parTarget, chunkSize)
 	parState.RangeSet.Add(2*chunkSize, 3*chunkSize)
 	cmPar.CheckAndTriggerUploads()
-	if !waitForPhase1Condition(2*time.Second, func() bool {
+	if !waitForCondition(2*time.Second, func() bool {
 		parTarget.mu.Lock()
 		defer parTarget.mu.Unlock()
 		return len(parTarget.order) == 1 && parTarget.order[0] == 2
@@ -837,7 +768,7 @@ func TestPhase1CrossFSNASStagingHolePunchAndSequentialOrder(t *testing.T) {
 
 	payload := make([]byte, 256*1024) // 4 chunks * 64KB
 	_, _ = rand.Read(payload)
-	upstream := newPhase1SeekUpstream(payload)
+	upstream := newRangeSeekUpstream(payload)
 	defer upstream.Close()
 
 	proxySrv := httptest.NewServer(http.HandlerFunc(handleMediaStream))
@@ -860,7 +791,7 @@ func TestPhase1CrossFSNASStagingHolePunchAndSequentialOrder(t *testing.T) {
 	stagingPath := finalPath + ".staging"
 	partPath := filepath.Join(nasTmpDir, finalKey+".part")
 
-	if !waitForPhase1Condition(5*time.Second, func() bool {
+	if !waitForCondition(5*time.Second, func() bool {
 		GlobalRegistry.Lock.RLock()
 		_, active := GlobalRegistry.Files[finalKey]
 		GlobalRegistry.Lock.RUnlock()
@@ -907,7 +838,7 @@ func TestPhase1CrossFSNASStagingHolePunchAndSequentialOrder(t *testing.T) {
 	// Upload ONLY chunk 0 (64KB) so .staging stays incomplete (not yet committed to finalPath)
 	cancelState.RangeSet.Add(0, 64*1024)
 	cancelState.ChunkManager.CheckAndTriggerUploads()
-	if !waitForPhase1Condition(3*time.Second, func() bool {
+	if !waitForCondition(3*time.Second, func() bool {
 		return cancelState.ChunkManager.IsChunkUploaded(0) && FileExists(filepath.Join(nasCacheDir, cancelKey+".staging"))
 	}) {
 		t.Fatalf("Expected chunk 0 to stage into .staging before cancel")
@@ -944,7 +875,7 @@ func TestPhase1CrossFSNASStagingHolePunchAndSequentialOrder(t *testing.T) {
 	GlobalRegistry.Lock.Unlock()
 	CancelCoordinator(cancelState)
 
-	if !waitForPhase1Condition(3*time.Second, func() bool {
+	if !waitForCondition(3*time.Second, func() bool {
 		return !FileExists(filepath.Join(nasCacheDir, cancelKey+".staging")) && !FileExists(cancelState.PartPath)
 	}) {
 		entries, _ := os.ReadDir(nasCacheDir)

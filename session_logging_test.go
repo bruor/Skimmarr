@@ -60,7 +60,7 @@ func TestConfigLiveSessionGraceAndLogMaxBytesDefaults(t *testing.T) {
 }
 
 func TestS3CacheReaderPromotesPrehydrationAndSkipsMaterializeOnCompleted(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	const bucket = "s3-promote-bucket"
 	mockS3 := NewMockS3Server(bucket)
@@ -241,7 +241,7 @@ func TestS3CacheReaderPromotesPrehydrationAndSkipsMaterializeOnCompleted(t *test
 }
 
 func TestLiveSessionGraceAndTwoTierYieldFallback(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	tempDir := t.TempDir()
 	GlobalConfig = &Config{
@@ -435,7 +435,7 @@ func TestLiveSessionGraceAndTwoTierYieldFallback(t *testing.T) {
 }
 
 func TestHybridDemoterOperationalAndS3ChunkLogs(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	const bucket = "demote-logs-bucket"
 	mockS3 := NewMockS3Server(bucket)
@@ -541,7 +541,7 @@ func TestHybridDemoterOperationalAndS3ChunkLogs(t *testing.T) {
 }
 
 func TestLogBrokerDiskPersistenceRotationAndSSEReplay(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	stateDir := t.TempDir()
 	logPath := filepath.Join(stateDir, "skimmarr.log")
@@ -659,7 +659,7 @@ func stopTestCoordinator(t *testing.T, state *FileCacheState) {
 
 func TestTailPrefetchGatingUnifiedWorkerAndHTTP200Handling(t *testing.T) {
 	t.Run("DefaultOff_MultiWorkerDemandOnly", func(t *testing.T) {
-		saveAndRestoreResilienceGlobals(t)
+		saveAndRestoreRuntimeGlobals(t)
 
 		tempDir := t.TempDir()
 		GlobalConfig = &Config{
@@ -794,7 +794,7 @@ func TestTailPrefetchGatingUnifiedWorkerAndHTTP200Handling(t *testing.T) {
 	})
 
 	t.Run("FrontCues_SpawnsRegularWorkerAndDropsClampedFirst", func(t *testing.T) {
-		saveAndRestoreResilienceGlobals(t)
+		saveAndRestoreRuntimeGlobals(t)
 
 		tempDir := t.TempDir()
 		GlobalConfig = &Config{
@@ -978,7 +978,7 @@ func TestTailPrefetchGatingUnifiedWorkerAndHTTP200Handling(t *testing.T) {
 	})
 
 	t.Run("HTTP200IgnoredRange_SecondaryWorkerAbortsCleanly", func(t *testing.T) {
-		saveAndRestoreResilienceGlobals(t)
+		saveAndRestoreRuntimeGlobals(t)
 
 		tempDir := t.TempDir()
 		GlobalConfig = &Config{
@@ -1114,7 +1114,7 @@ func TestTailPrefetchGatingUnifiedWorkerAndHTTP200Handling(t *testing.T) {
 }
 
 func TestSingleWorkerLivePromotionGraceAndStarvationSeek(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	tempDir := t.TempDir()
 	GlobalConfig = &Config{
@@ -1291,7 +1291,7 @@ func TestSingleWorkerLivePromotionGraceAndStarvationSeek(t *testing.T) {
 
 func TestScratchChunkManagerGetUploadedRangesAndStagingStats(t *testing.T) {
 	t.Run("S3ChunkTarget", func(t *testing.T) {
-		saveAndRestoreResilienceGlobals(t)
+		saveAndRestoreRuntimeGlobals(t)
 
 		const bucket = "scratch-stats-s3"
 		mockS3 := NewMockS3Server(bucket)
@@ -1381,7 +1381,7 @@ func TestScratchChunkManagerGetUploadedRangesAndStagingStats(t *testing.T) {
 	})
 
 	t.Run("NASChunkTarget", func(t *testing.T) {
-		saveAndRestoreResilienceGlobals(t)
+		saveAndRestoreRuntimeGlobals(t)
 
 		root := t.TempDir()
 		cacheDir := filepath.Join(root, "cache")
@@ -1443,7 +1443,7 @@ func TestScratchChunkManagerGetUploadedRangesAndStagingStats(t *testing.T) {
 }
 
 func TestDashboardSnapshotMultiTierWorkersAndDemotionCards(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	const bucket = "dashboard-multitier-bucket"
 	mockS3 := NewMockS3Server(bucket)

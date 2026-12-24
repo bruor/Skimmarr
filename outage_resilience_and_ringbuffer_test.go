@@ -97,8 +97,8 @@ func TestPhase4RangeSetRemoveAndLiveBufferRemove(t *testing.T) {
 }
 
 func TestPhase4NonBlockingNASWatchdogDStateProtection(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
-	clearPhase0ConfigEnv(t)
+	saveAndRestoreRuntimeGlobals(t)
+	clearConfigEnv(t)
 
 	base := t.TempDir()
 	cacheDir := filepath.Join(base, "cache")
@@ -109,7 +109,7 @@ func TestPhase4NonBlockingNASWatchdogDStateProtection(t *testing.T) {
 	_ = os.MkdirAll(stateDir, 0755)
 
 	payload := makeDeterministicPayload(256 * 1024)
-	upstream := newPhase1SeekUpstream(payload)
+	upstream := newRangeSeekUpstream(payload)
 	defer upstream.Close()
 
 	GlobalConfig = &Config{
@@ -208,7 +208,7 @@ func TestPhase4NonBlockingNASWatchdogDStateProtection(t *testing.T) {
 
 	k1, ext1 := getCacheKeyAndExt(ep1URL)
 	ck1 := k1 + ext1
-	waitForPhase1Condition(3*time.Second, func() bool {
+	waitForCondition(3*time.Second, func() bool {
 		GlobalRegistry.Lock.RLock()
 		_, exists := GlobalRegistry.Files[ck1]
 		GlobalRegistry.Lock.RUnlock()
@@ -220,7 +220,7 @@ func TestPhase4NonBlockingNASWatchdogDStateProtection(t *testing.T) {
 
 	// Unblock hung probe -> NAS recovers automatically
 	releaseHang()
-	if !waitForPhase1Condition(2*time.Second, IsNASHealthy) {
+	if !waitForCondition(2*time.Second, IsNASHealthy) {
 		t.Fatalf("Timed out waiting for NAS circuit breaker to close after D-state probe unblocked")
 	}
 	if !GlobalPrehydrationManager.CanStartPrehydration(upstream.URL + "/next.mp4") {
@@ -241,7 +241,7 @@ func TestPhase4NonBlockingNASWatchdogDStateProtection(t *testing.T) {
 
 	k2, ext2 := getCacheKeyAndExt(ep2URL)
 	ck2 := k2 + ext2
-	if !waitForPhase1Condition(3*time.Second, func() bool {
+	if !waitForCondition(3*time.Second, func() bool {
 		GlobalRegistry.Lock.RLock()
 		_, inReg := GlobalRegistry.Files[ck2]
 		GlobalRegistry.Lock.RUnlock()
@@ -252,8 +252,8 @@ func TestPhase4NonBlockingNASWatchdogDStateProtection(t *testing.T) {
 }
 
 func TestPhase4RingBufferOverTmpMaxForwardNoRefetchAndBackwardSeek(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
-	clearPhase0ConfigEnv(t)
+	saveAndRestoreRuntimeGlobals(t)
+	clearConfigEnv(t)
 
 	base := t.TempDir()
 	tmpDir := filepath.Join(base, "tmp")
@@ -394,7 +394,7 @@ func TestPhase4RingBufferOverTmpMaxForwardNoRefetchAndBackwardSeek(t *testing.T)
 	_ = reader.Close()
 	state.coordMu.Lock()
 	state.coordMu.Unlock()
-	if !waitForPhase1Condition(3*time.Second, func() bool {
+	if !waitForCondition(3*time.Second, func() bool {
 		GlobalRegistry.Lock.RLock()
 		_, stillReg := GlobalRegistry.Files[cacheKey]
 		GlobalRegistry.Lock.RUnlock()
@@ -405,8 +405,8 @@ func TestPhase4RingBufferOverTmpMaxForwardNoRefetchAndBackwardSeek(t *testing.T)
 }
 
 func TestPhase4MidStreamS3OutageDegradesToRingBufferAndRecovers(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
-	clearPhase0ConfigEnv(t)
+	saveAndRestoreRuntimeGlobals(t)
+	clearConfigEnv(t)
 
 	const bucket = "midstream-s3-bucket"
 	mockS3 := NewMockS3Server(bucket)
@@ -429,7 +429,7 @@ func TestPhase4MidStreamS3OutageDegradesToRingBufferAndRecovers(t *testing.T) {
 	const totalSize = 384 * 1024 // 12 x 32KB chunks, 3x TMP_FILE_MAX_BYTES (128KB)
 	payload := makeDeterministicPayload(totalSize)
 
-	origin := newPhase1SeekUpstream(payload)
+	origin := newRangeSeekUpstream(payload)
 	defer origin.Close()
 
 	base := t.TempDir()
@@ -514,7 +514,7 @@ func TestPhase4MidStreamS3OutageDegradesToRingBufferAndRecovers(t *testing.T) {
 	if !bytes.Equal(gotAll, payload) {
 		t.Fatalf("Mid-stream S3 failover payload mismatch")
 	}
-	if !waitForPhase1Condition(10*time.Second, func() bool {
+	if !waitForCondition(10*time.Second, func() bool {
 		return cm.IsRingBufferMode() && !IsS3Healthy()
 	}) {
 		t.Fatalf("Expected ScratchChunkManager to enter ring-buffer mode (%v) and open S3 breaker (%v)",
@@ -536,7 +536,7 @@ func TestPhase4MidStreamS3OutageDegradesToRingBufferAndRecovers(t *testing.T) {
 	_ = reader.Close()
 	state.coordMu.Lock()
 	state.coordMu.Unlock()
-	waitForPhase1Condition(3*time.Second, func() bool {
+	waitForCondition(3*time.Second, func() bool {
 		GlobalRegistry.Lock.RLock()
 		_, inReg := GlobalRegistry.Files[cacheKey]
 		GlobalRegistry.Lock.RUnlock()
@@ -572,7 +572,7 @@ func TestPhase4MidStreamS3OutageDegradesToRingBufferAndRecovers(t *testing.T) {
 
 	rk, rext := getCacheKeyAndExt(recURL)
 	recKey := rk + rext
-	if !waitForPhase1Condition(10*time.Second, func() bool {
+	if !waitForCondition(10*time.Second, func() bool {
 		GlobalRegistry.Lock.RLock()
 		_, inReg := GlobalRegistry.Files[recKey]
 		GlobalRegistry.Lock.RUnlock()
@@ -584,8 +584,8 @@ func TestPhase4MidStreamS3OutageDegradesToRingBufferAndRecovers(t *testing.T) {
 }
 
 func TestPhase4HybridOutageRoutingMatrix(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
-	clearPhase0ConfigEnv(t)
+	saveAndRestoreRuntimeGlobals(t)
+	clearConfigEnv(t)
 
 	ctx := context.Background()
 	const bucket = "hybrid-outage-bucket"

@@ -2855,7 +2855,7 @@ func TestDashboardPayloadUpstreamAndCapacityAccounting(t *testing.T) {
 
 
 func TestOnPlayerPlaybackSelectivePredecessorClearingAndActiveDedup(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	tmpDir := t.TempDir()
 	cacheDir := filepath.Join(tmpDir, "files")
@@ -2956,7 +2956,7 @@ func TestOnPlayerPlaybackSelectivePredecessorClearingAndActiveDedup(t *testing.T
 }
 
 func TestCacheMissProbeDoesNotClearPredecessorOrPruneQueue(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	tmpDir := t.TempDir()
 	cacheDir := filepath.Join(tmpDir, "files")
@@ -3046,7 +3046,7 @@ func TestCacheMissProbeDoesNotClearPredecessorOrPruneQueue(t *testing.T) {
 		t.Fatalf("Expected full %d bytes, got %d", len(payload), len(body))
 	}
 
-	if !waitForPhase1Condition(3*time.Second, func() bool {
+	if !waitForCondition(3*time.Second, func() bool {
 		pm.mu.Lock()
 		defer pm.mu.Unlock()
 		return len(pm.queue) == 1 && pm.queue[0].TargetURL == ep8URL
@@ -3124,7 +3124,7 @@ func TestAutoDiscoverDispatcharrURLRequiresProxyVodPath(t *testing.T) {
 }
 
 func TestStallAbandonTimeoutDefault30mAndProbeStays5m(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	origBroker := GlobalLogBroker
 	origZero := zeroProgressSuspensionTimeout
 	origProbe := probeIdleEvictionTimeout
@@ -3240,7 +3240,7 @@ func TestStallAbandonTimeoutDefault30mAndProbeStays5m(t *testing.T) {
 }
 
 func TestResumeStateResetsLastProgressTimeNano(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	origBroker := GlobalLogBroker
 	origZero := zeroProgressSuspensionTimeout
 	t.Cleanup(func() {

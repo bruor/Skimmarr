@@ -886,7 +886,7 @@ func TestS3MaxBytesPostCommitAutoEviction(t *testing.T) {
 }
 
 func TestLifetimeCacheHitRatioAccountingAndPersistence(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	tempDir := t.TempDir()
 	GlobalConfig = &Config{
@@ -1066,7 +1066,7 @@ func TestTransferStatsReconcilesLegacyOrphanedServedBytes(t *testing.T) {
 }
 
 func TestCacheReaderPostCommitPeriodicTransferSync(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	tempDir := t.TempDir()
 	cacheDir := filepath.Join(tempDir, "cache")
@@ -1092,6 +1092,9 @@ func TestCacheReaderPostCommitPeriodicTransferSync(t *testing.T) {
 	}
 	setGlobalStorageHealth(nil)
 
+	if curIdx := getGlobalCacheIndex(); curIdx != nil {
+		curIdx.Stop()
+	}
 	idx := NewCacheIndex(filepath.Join(stateDir, "s3_index.json"))
 	GlobalCacheIndex = idx
 	GlobalS3Index = idx

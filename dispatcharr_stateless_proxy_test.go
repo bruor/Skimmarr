@@ -15,7 +15,7 @@ import (
 )
 
 func TestDeadZoneProbeClearsSessionURLOnFullTimeoutExhaustion(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	tmpDir := t.TempDir()
 	GlobalConfig = &Config{
 		CacheDir:       tmpDir,
@@ -81,7 +81,7 @@ func TestDeadZoneProbeClearsSessionURLOnFullTimeoutExhaustion(t *testing.T) {
 }
 
 func TestSkimmarrUpstreamHeadersScopedToDispatcharrProxyVodOnly(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	tmpDir := t.TempDir()
 	GlobalConfig = &Config{
 		CacheDir:               tmpDir,
@@ -155,7 +155,7 @@ func TestSkimmarrUpstreamHeadersScopedToDispatcharrProxyVodOnly(t *testing.T) {
 }
 
 func TestStatelessDispatcharrProxyWorkerAndProfileExclusionRotation(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	tmpDir := t.TempDir()
 	GlobalConfig = &Config{
 		CacheDir:               tmpDir,
@@ -320,7 +320,7 @@ func TestStockDispatcharrAllTimeoutProbeAppliesLongerFallbackCooldown(t *testing
 	dpURL := "http://dispatcharr:9191/proxy/vod/movie/44444444-4444-4444-4444-444444444444"
 	nonDPURL := "http://provider.example/movie/user/pass/44444.mkv"
 
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	GlobalConfig = &Config{
 		StallTeardownCooldown: 2 * time.Second,
 	}
@@ -352,7 +352,7 @@ func TestStockDispatcharrAllTimeoutProbeAppliesLongerFallbackCooldown(t *testing
 }
 
 func TestStatelessProbeHeadroomReceives504WithoutEarlyCancelAndCountsTimeout(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	tmpDir := t.TempDir()
 	GlobalConfig = &Config{
 		CacheDir:       tmpDir,
@@ -419,7 +419,7 @@ func TestStatelessProbeHeadroomReceives504WithoutEarlyCancelAndCountsTimeout(t *
 }
 
 func TestStatelessPrehydrateWorkerCapsReadTimeoutTo25s(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	tmpDir := t.TempDir()
 	GlobalConfig = &Config{
 		CacheDir:               tmpDir,
@@ -477,7 +477,7 @@ func TestStatelessPrehydrateWorkerCapsReadTimeoutTo25s(t *testing.T) {
 }
 
 func TestLarge32MBDeadZoneSkipQuarantinesWithoutZeroFill(t *testing.T) {
-	saveAndRestoreResilienceGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	tmpDir := t.TempDir()
 	GlobalConfig = &Config{
 		CacheDir:               tmpDir,

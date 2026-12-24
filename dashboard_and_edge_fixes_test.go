@@ -522,7 +522,7 @@ func TestDashboardAddWorkerParityAndWorkerCount(t *testing.T) {
 }
 
 func TestCancelCoordinator_PrunesIdleGraceSessionsForUncommittedKey(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	origBroker := GlobalLogBroker
 	origGT := GlobalGraceTelemetry
 	t.Cleanup(func() {
@@ -655,7 +655,7 @@ func TestCancelCoordinator_PrunesIdleGraceSessionsForUncommittedKey(t *testing.T
 }
 
 func TestForcedCancelWithActiveClient_PrunesSessionOnReaderClose(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	origBroker := GlobalLogBroker
 	t.Cleanup(func() {
 		GlobalLogBroker = origBroker
@@ -731,7 +731,7 @@ func TestForcedCancelWithActiveClient_PrunesSessionOnReaderClose(t *testing.T) {
 }
 
 func TestDashboardSnapshot_DoesNotClaimUncachedSessionIsOnDisk_AndEnrichesCommittedSession(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	origBroker := GlobalLogBroker
 	t.Cleanup(func() {
 		GlobalLogBroker = origBroker

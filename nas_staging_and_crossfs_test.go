@@ -18,8 +18,8 @@ import (
 )
 
 func TestPhase2ConfigHybridMode(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
-	clearPhase0ConfigEnv(t)
+	saveAndRestoreRuntimeGlobals(t)
+	clearConfigEnv(t)
 
 	t.Setenv("STORAGE_BACKEND", "hybrid")
 	t.Setenv("CACHE_DIR", "/data/cache")
@@ -307,7 +307,7 @@ func TestPhase2TieredStorageBackendContractAndFallback(t *testing.T) {
 }
 
 func TestPhase2HybridAdmissionBypassAndSingleStatHIT(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	mockS3 := NewMockS3Server("hybrid-bucket")
 	defer mockS3.Close()
@@ -425,7 +425,7 @@ func TestPhase2HybridAdmissionBypassAndSingleStatHIT(t *testing.T) {
 
 	smallKeyRaw, smallExt := getCacheKeyAndExt(upstream.URL + "/small.mp4")
 	smallKey := smallKeyRaw + smallExt
-	if !waitForPhase1Condition(3*time.Second, func() bool {
+	if !waitForCondition(3*time.Second, func() bool {
 		return FileExists(filepath.Join(cacheDir, smallKey)) && FileExists(filepath.Join(cacheDir, smallKey+".json"))
 	}) {
 		t.Fatalf("Expected small.mp4 to commit to CACHE_DIR L1")
@@ -493,7 +493,7 @@ func TestPhase2HybridAdmissionBypassAndSingleStatHIT(t *testing.T) {
 		t.Fatalf("oversized.mp4 live stream mismatch: status=%d len=%d", resp2.StatusCode, len(gotOver))
 	}
 
-	if !waitForPhase1Condition(5*time.Second, func() bool {
+	if !waitForCondition(5*time.Second, func() bool {
 		GlobalRegistry.Lock.RLock()
 		_, active := GlobalRegistry.Files[overKey]
 		GlobalRegistry.Lock.RUnlock()
@@ -595,7 +595,7 @@ func TestPhase2HybridAdmissionBypassAndSingleStatHIT(t *testing.T) {
 	if resp3.StatusCode != http.StatusOK || !bytes.Equal(gotOverflow, overflowData) {
 		t.Fatalf("overflow.mp4 stream mismatch: status=%d len=%d", resp3.StatusCode, len(gotOverflow))
 	}
-	if !waitForPhase1Condition(5*time.Second, func() bool {
+	if !waitForCondition(5*time.Second, func() bool {
 		GlobalRegistry.Lock.RLock()
 		_, active := GlobalRegistry.Files[overflowKey]
 		GlobalRegistry.Lock.RUnlock()

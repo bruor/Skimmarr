@@ -17,20 +17,6 @@ import (
 	"time"
 )
 
-func saveAndRestoreReadBufferTestGlobals(t *testing.T) {
-	t.Helper()
-	oldCfg := GlobalConfig
-	oldStorage := GlobalStorage
-	oldRegistry := GlobalRegistry
-	oldHealth := getGlobalStorageHealth()
-	t.Cleanup(func() {
-		GlobalConfig = oldCfg
-		GlobalStorage = oldStorage
-		GlobalRegistry = oldRegistry
-		setGlobalStorageHealth(oldHealth)
-	})
-}
-
 func newTestS3BackendWithMock(t *testing.T, modifyCfg func(*S3Config)) (*MockS3Server, *S3StorageBackend) {
 	t.Helper()
 	mockS3 := NewMockS3Server("test-bucket")
@@ -113,7 +99,7 @@ func assertNoPrefetchGoroutinesLeaked(t *testing.T) {
 }
 
 func TestS3SegregatedHTTP11Transports(t *testing.T) {
-	saveAndRestoreReadBufferTestGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	mockS3, backend := newTestS3BackendWithMock(t, nil)
 
 	if backend.readTransport == nil || backend.writeTransport == nil || backend.controlTransport == nil {
@@ -200,7 +186,7 @@ func TestS3SegregatedHTTP11Transports(t *testing.T) {
 }
 
 func TestS3SlidingBufferStreamingDeliveryAndReadAhead(t *testing.T) {
-	saveAndRestoreReadBufferTestGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	totalSize := int64(8 * 1024 * 1024)
 	payload := makeDeterministicPayload(int(totalSize))
@@ -332,7 +318,7 @@ func TestS3SlidingBufferStreamingDeliveryAndReadAhead(t *testing.T) {
 }
 
 func TestS3SlidingBufferSkipBackLookbackAndAheadRetention(t *testing.T) {
-	saveAndRestoreReadBufferTestGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	totalSize := int64(12 * 1024 * 1024)
 	payload := makeDeterministicPayload(int(totalSize))
@@ -446,7 +432,7 @@ func TestS3SlidingBufferSkipBackLookbackAndAheadRetention(t *testing.T) {
 }
 
 func TestS3SlidingBufferProbeGatingScrubbingJumpEvictionAndDisabled(t *testing.T) {
-	saveAndRestoreReadBufferTestGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	t.Run("ProbeGating", func(t *testing.T) {
 		totalSize := int64(4 * 1024 * 1024)
@@ -682,7 +668,7 @@ func TestS3SlidingBufferProbeGatingScrubbingJumpEvictionAndDisabled(t *testing.T
 }
 
 func TestS3SlidingBufferMultiHeadAndShallowSharing(t *testing.T) {
-	saveAndRestoreReadBufferTestGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	totalSize := int64(24 * 1024 * 1024)
 	payload := makeDeterministicPayload(int(totalSize))
@@ -822,7 +808,7 @@ func TestS3SlidingBufferMultiHeadAndShallowSharing(t *testing.T) {
 }
 
 func TestS3SlidingBufferTransientRetriesAndCircuitBreaker(t *testing.T) {
-	saveAndRestoreReadBufferTestGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	setupHealth := func(cfg *Config, b StorageBackend) *StorageHealthMonitor {
 		hm := NewStorageHealthMonitor(cfg, b)
@@ -957,7 +943,7 @@ func TestS3SlidingBufferTransientRetriesAndCircuitBreaker(t *testing.T) {
 }
 
 func TestS3SlidingBufferGlobalCapGraceExpiryAndGoroutineLeaks(t *testing.T) {
-	saveAndRestoreReadBufferTestGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	totalSize := int64(12 * 1024 * 1024)
 	payload1 := makeDeterministicPayload(int(totalSize))
@@ -1108,7 +1094,7 @@ func TestS3SlidingBufferGlobalCapGraceExpiryAndGoroutineLeaks(t *testing.T) {
 }
 
 func TestCacheReaderS3ChunkBufferAndFallback(t *testing.T) {
-	saveAndRestoreReadBufferTestGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	tempDir := t.TempDir()
 	GlobalConfig = &Config{
@@ -1241,7 +1227,7 @@ func TestCacheReaderS3ChunkBufferAndFallback(t *testing.T) {
 }
 
 func TestCacheReaderChunkToMonolithicDiscardsChunkBuffer(t *testing.T) {
-	saveAndRestoreReadBufferTestGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 	gt := setupIsolatedGraceTelemetry(t, "")
 
 	tempDir := t.TempDir()
@@ -1409,7 +1395,7 @@ func TestCacheReaderChunkToMonolithicDiscardsChunkBuffer(t *testing.T) {
 }
 
 func TestNASStagingTargetFDReuseAndCommitDrain(t *testing.T) {
-	saveAndRestoreReadBufferTestGlobals(t)
+	saveAndRestoreRuntimeGlobals(t)
 
 	hm := NewStorageHealthMonitor(&Config{StorageBackend: "nas", CacheDir: t.TempDir()}, nil)
 	setGlobalStorageHealth(hm)

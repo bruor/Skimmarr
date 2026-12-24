@@ -14,8 +14,8 @@ import (
 )
 
 func TestConcurrentDemoteAndEvictDoNotDoubleDecrement(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
-	clearPhase0ConfigEnv(t)
+	saveAndRestoreRuntimeGlobals(t)
+	clearConfigEnv(t)
 
 	const bucket = "race-acct-bucket"
 	mockS3 := NewMockS3Server(bucket)
@@ -143,8 +143,8 @@ func TestConcurrentDemoteAndEvictDoNotDoubleDecrement(t *testing.T) {
 }
 
 func TestOverlapDownloadAccountingAndCommitSettlement(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
-	clearPhase0ConfigEnv(t)
+	saveAndRestoreRuntimeGlobals(t)
+	clearConfigEnv(t)
 
 	base := t.TempDir()
 	cacheDir := filepath.Join(base, "cache")
@@ -284,8 +284,8 @@ func TestOverlapDownloadAccountingAndCommitSettlement(t *testing.T) {
 }
 
 func TestReconcileCommittedDiskSizeIfUnchanged(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
-	clearPhase0ConfigEnv(t)
+	saveAndRestoreRuntimeGlobals(t)
+	clearConfigEnv(t)
 
 	const bucket = "reconcile-size-bucket"
 	mockS3 := NewMockS3Server(bucket)
@@ -386,8 +386,8 @@ func TestReconcileCommittedDiskSizeIfUnchanged(t *testing.T) {
 }
 
 func TestDashboardSnapshotDoesNotDoubleCountInFlightDiskBytes(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
-	clearPhase0ConfigEnv(t)
+	saveAndRestoreRuntimeGlobals(t)
+	clearConfigEnv(t)
 
 	base := t.TempDir()
 	cacheDir := filepath.Join(base, "cache")
@@ -453,8 +453,8 @@ func TestDashboardSnapshotDoesNotDoubleCountInFlightDiskBytes(t *testing.T) {
 }
 
 func TestSweepExpiredAndRevalidatorDoNotDoubleDecrement(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
-	clearPhase0ConfigEnv(t)
+	saveAndRestoreRuntimeGlobals(t)
+	clearConfigEnv(t)
 
 	base := t.TempDir()
 	cacheDir := filepath.Join(base, "cache")
@@ -552,8 +552,8 @@ func TestSweepExpiredAndRevalidatorDoNotDoubleDecrement(t *testing.T) {
 }
 
 func TestUnifiedL1Engine_PreEvictDelegatesToDemoterAndFallsBackOnS3Outage(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
-	clearPhase0ConfigEnv(t)
+	saveAndRestoreRuntimeGlobals(t)
+	clearConfigEnv(t)
 
 	const bucket = "unified-l1-bucket"
 	mockS3 := NewMockS3Server(bucket)
@@ -659,7 +659,7 @@ func TestUnifiedL1Engine_PreEvictDelegatesToDemoterAndFallsBackOnS3Outage(t *tes
 	atomic.StoreInt64(&reg.TotalCacheSize, 1200)
 
 	reg.PreEvict(0)
-	if !waitForPhase1Condition(5*time.Second, func() bool {
+	if !waitForCondition(5*time.Second, func() bool {
 		return !FileExists(filepath.Join(cacheDir, "old_cold.mkv")) &&
 			idx.GetTier("old_cold.mkv") == IndexTierS3 &&
 			reg.GetTotalSize() == 600
@@ -708,7 +708,7 @@ func TestUnifiedL1Engine_PreEvictDelegatesToDemoterAndFallsBackOnS3Outage(t *tes
 
 	// Step 1: 400B hard deficit removes already-backed both_cold.mkv first.
 	reg.PreEvict(200) // 1200 + 200 - 1000 = 400
-	if !waitForPhase1Condition(5*time.Second, func() bool {
+	if !waitForCondition(5*time.Second, func() bool {
 		return !FileExists(filepath.Join(cacheDir, "both_cold.mkv")) && reg.GetTotalSize() == 800
 	}) {
 		t.Fatalf("expected both_cold.mkv evicted first (total=%d)", reg.GetTotalSize())
@@ -719,7 +719,7 @@ func TestUnifiedL1Engine_PreEvictDelegatesToDemoterAndFallsBackOnS3Outage(t *tes
 
 	// Step 2: Next 400B hard deficit drops cold Disk-only before Band 1A hot_live.
 	reg.PreEvict(600) // 800 + 600 - 1000 = 400
-	if !waitForPhase1Condition(5*time.Second, func() bool {
+	if !waitForCondition(5*time.Second, func() bool {
 		return !FileExists(filepath.Join(cacheDir, "disk_cold.mkv")) && reg.GetTotalSize() == 400
 	}) {
 		t.Fatalf("expected disk_cold.mkv evicted second (total=%d)", reg.GetTotalSize())
@@ -730,7 +730,7 @@ func TestUnifiedL1Engine_PreEvictDelegatesToDemoterAndFallsBackOnS3Outage(t *tes
 
 	// Step 3: Final 400B hard deficit evicts Band 1A disk_hot.mkv as a last resort.
 	reg.PreEvict(1000) // 400 + 1000 - 1000 = 400
-	if !waitForPhase1Condition(5*time.Second, func() bool {
+	if !waitForCondition(5*time.Second, func() bool {
 		return !FileExists(filepath.Join(cacheDir, "disk_hot.mkv")) && reg.GetTotalSize() == 0
 	}) {
 		t.Fatalf("expected Band 1A disk_hot.mkv evicted as last resort (total=%d)", reg.GetTotalSize())
@@ -738,8 +738,8 @@ func TestUnifiedL1Engine_PreEvictDelegatesToDemoterAndFallsBackOnS3Outage(t *tes
 }
 
 func TestUnifiedL1Engine_HardDeficitPreemptsPhase2PrestageAndAbortsMultipart(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
-	clearPhase0ConfigEnv(t)
+	saveAndRestoreRuntimeGlobals(t)
+	clearConfigEnv(t)
 
 	const bucket = "preempt-prestage-bucket"
 	mockS3 := NewMockS3Server(bucket)
@@ -879,7 +879,7 @@ func TestUnifiedL1Engine_HardDeficitPreemptsPhase2PrestageAndAbortsMultipart(t *
 	// Next pass must immediately reclaim the hard deficit (both.mkv).
 	releaseAll()
 	mockS3.SetRawHook(nil)
-	if !waitForPhase1Condition(5*time.Second, func() bool {
+	if !waitForCondition(5*time.Second, func() bool {
 		return !FileExists(filepath.Join(cacheDir, "both.mkv"))
 	}) {
 		t.Fatalf("expected Phase 1 to reclaim both.mkv after Phase 2 preemption")
@@ -887,8 +887,8 @@ func TestUnifiedL1Engine_HardDeficitPreemptsPhase2PrestageAndAbortsMultipart(t *
 }
 
 func TestEvictInactiveFilesCountsConcurrentExternalUnlinkWithoutOverEvicting(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
-	clearPhase0ConfigEnv(t)
+	saveAndRestoreRuntimeGlobals(t)
+	clearConfigEnv(t)
 
 	base := t.TempDir()
 	cacheDir := filepath.Join(base, "cache")
@@ -968,8 +968,8 @@ func TestEvictInactiveFilesCountsConcurrentExternalUnlinkWithoutOverEvicting(t *
 }
 
 func TestSweepStaleChunksAbortsStaleMultipartUploads(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
-	clearPhase0ConfigEnv(t)
+	saveAndRestoreRuntimeGlobals(t)
+	clearConfigEnv(t)
 
 	const bucket = "stale-mpu-bucket"
 	mockS3 := NewMockS3Server(bucket)
@@ -1064,8 +1064,8 @@ func TestReclaimL1ForTmpPressure_InstantTierBothAndDemoterFallback(t *testing.T)
 		}
 		return 1700, nil
 	})
-	saveAndRestorePhase1Globals(t)
-	clearPhase0ConfigEnv(t)
+	saveAndRestoreRuntimeGlobals(t)
+	clearConfigEnv(t)
 
 	const bucket = "tmp-reclaim-bucket"
 	mockS3 := NewMockS3Server(bucket)
@@ -1190,7 +1190,7 @@ func TestReclaimL1ForTmpPressure_InstantTierBothAndDemoterFallback(t *testing.T)
 	if reclaimed2 != 0 {
 		t.Fatalf("expected 0 synchronous bytes reclaimed with only Disk-only files left, got %d", reclaimed2)
 	}
-	if !waitForPhase1Condition(5*time.Second, func() bool {
+	if !waitForCondition(5*time.Second, func() bool {
 		return idx.GetTier("diskonly_old.mkv") == IndexTierS3 && !FileExists(oldDiskPath)
 	}) {
 		t.Fatalf("expected HybridDemoter fallback to demote diskonly_old.mkv to S3 (tier=%s, exists=%v)",
@@ -1204,8 +1204,8 @@ func TestReclaimL1ForTmpPressure_InstantTierBothAndDemoterFallback(t *testing.T)
 }
 
 func TestReclaimL1ForTmpPressure_NoOpOnSeparateFSAndUnhealthyNAS(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
-	clearPhase0ConfigEnv(t)
+	saveAndRestoreRuntimeGlobals(t)
+	clearConfigEnv(t)
 
 	base := t.TempDir()
 	cacheDir := filepath.Join(base, "cache")
@@ -1311,8 +1311,8 @@ func TestScratchChunkManager_UnblocksOnSharedFSByReclaimingL1(t *testing.T) {
 		}
 		return 2000, nil
 	})
-	saveAndRestorePhase1Globals(t)
-	clearPhase0ConfigEnv(t)
+	saveAndRestoreRuntimeGlobals(t)
+	clearConfigEnv(t)
 
 	const bucket = "tmp-unblock-bucket"
 	mockS3 := NewMockS3Server(bucket)
@@ -1441,8 +1441,8 @@ func TestHasScratchBudgetForOffset_ProactivelyReclaimsL1InCushion(t *testing.T) 
 	withMockDiskFreeSpace(t, func(path string) (uint64, error) {
 		return 1200, nil
 	})
-	saveAndRestorePhase1Globals(t)
-	clearPhase0ConfigEnv(t)
+	saveAndRestoreRuntimeGlobals(t)
+	clearConfigEnv(t)
 
 	const bucket = "cushion-proactive-bucket"
 	mockS3 := NewMockS3Server(bucket)
@@ -1554,8 +1554,8 @@ func TestHasScratchBudgetForOffset_ProactivelyReclaimsL1InCushion(t *testing.T) 
 }
 
 func TestReclaimLocalL1_ContextCancelDoesNotDeleteUnbackedFile(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
-	clearPhase0ConfigEnv(t)
+	saveAndRestoreRuntimeGlobals(t)
+	clearConfigEnv(t)
 
 	const bucket = "cancel-safe-bucket"
 	mockS3 := NewMockS3Server(bucket)
@@ -1692,8 +1692,8 @@ func TestHybridDemoter_S3OutageHardCapStillEvictsWithoutExplicitDeficit(t *testi
 	withMockDiskFreeSpace(t, func(path string) (uint64, error) {
 		return 100000, nil
 	})
-	saveAndRestorePhase1Globals(t)
-	clearPhase0ConfigEnv(t)
+	saveAndRestoreRuntimeGlobals(t)
+	clearConfigEnv(t)
 
 	const bucket = "outage-hardcap-bucket"
 	mockS3 := NewMockS3Server(bucket)
@@ -1795,8 +1795,8 @@ func TestPreEvict_HybridDoesNotDropConcurrentIncomingSize(t *testing.T) {
 	withMockDiskFreeSpace(t, func(path string) (uint64, error) {
 		return 100000, nil
 	})
-	saveAndRestorePhase1Globals(t)
-	clearPhase0ConfigEnv(t)
+	saveAndRestoreRuntimeGlobals(t)
+	clearConfigEnv(t)
 
 	cfg := &Config{
 		StorageBackend:        "hybrid",

@@ -10,8 +10,8 @@ import (
 )
 
 func TestAppLifecycleInitServeAndShutdown(t *testing.T) {
-	saveAndRestorePhase1Globals(t)
-	clearPhase0ConfigEnv(t)
+	saveAndRestoreRuntimeGlobals(t)
+	clearConfigEnv(t)
 
 	oldHTTPClient := UpstreamHTTPClient
 	oldLogBroker := GlobalLogBroker
