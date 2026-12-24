@@ -419,6 +419,7 @@ func TestEmbeddedDashboardAssetsServed(t *testing.T) {
 		{path: "/assets/dashboard.css", wantCode: http.StatusOK, wantTypeSub: "text/css", nonEmpty: true},
 		{path: "/assets/format.js", wantCode: http.StatusOK, wantTypeSub: "javascript", nonEmpty: true},
 		{path: "/assets/streams.js", wantCode: http.StatusOK, wantTypeSub: "javascript", nonEmpty: true},
+		{path: "/assets/analytics_modal.js", wantCode: http.StatusOK, wantTypeSub: "javascript", nonEmpty: true},
 		{path: "/assets/modals.js", wantCode: http.StatusOK, wantTypeSub: "javascript", nonEmpty: true},
 		{path: "/assets/app.js", wantCode: http.StatusOK, wantTypeSub: "javascript", nonEmpty: true},
 		{path: "/assets/nonexistent.js", wantCode: http.StatusNotFound},

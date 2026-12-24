@@ -545,5 +545,3 @@
 
             ctx.restore();
         }
-
-        // Global UI state
