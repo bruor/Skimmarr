@@ -209,38 +209,21 @@ func CancelCoordinator(state *FileCacheState) {
 		(tier == TierDisk && finalPath != "" && FileExists(finalPath))
 
 	if clientsCount == 0 {
-		if GlobalRegistry != nil {
-			var purgedPlaybackEnds []*playbackEndEvent
-			GlobalRegistry.Lock.Lock()
-			existingState, exists := GlobalRegistry.Files[key]
-			if exists && (existingState == state || existingState == nil) {
-				delete(GlobalRegistry.Files, key)
-				if !alreadyCommitted {
-					purgedPlaybackEnds = GlobalRegistry.purgeIdleSessionsForKeyLocked(key)
-				}
-				GlobalRegistry.Lock.Unlock()
-				for _, pe := range purgedPlaybackEnds {
-					recordPlaybackEndEvent(pe)
-				}
-				if state.cleanupDone.CompareAndSwap(false, true) {
-					if !alreadyCommitted {
-						state.recordAbandonOnce(abandonOrigin, state.abandonedBytes(), abandonMeta)
-					}
-					releaseAccountedCacheBytes(state)
-					if FileExists(partPath) {
-						_ = os.Remove(partPath)
-					}
-					if metaPath != "" && FileExists(metaPath) {
-						_ = os.Remove(metaPath)
-					}
-					if chunkManager == nil || !chunkManager.IsRecomposed() {
-						triggerAsyncTargetCleanup(chunkManager, GlobalStorage, key, "[Coord]")
-					}
-					log.Printf("[Coord] Manually cancelled hydration and removed partial cache files: %s", key)
-				}
-			} else {
-				GlobalRegistry.Lock.Unlock()
-			}
+		cleaned, _ := cleanupIncompleteState(state, incompleteCleanupOpts{
+			Key:                  key,
+			PartPath:             partPath,
+			MetaPath:             metaPath,
+			ChunkManager:         chunkManager,
+			AbandonOrigin:        abandonOrigin,
+			AbandonMeta:          abandonMeta,
+			RecordAbandon:        !alreadyCommitted,
+			PurgeIdleSessions:    !alreadyCommitted,
+			TriggerTargetCleanup: true,
+			RequireRegistryMatch: true,
+			LogPrefix:            "[Coord]",
+		})
+		if cleaned {
+			log.Printf("[Coord] Manually cancelled hydration and removed partial cache files: %s", key)
 		}
 	} else {
 		log.Printf("[Coord] Manually cancelled hydration for %s (%d active clients remain)", key, clientsCount)
@@ -364,6 +347,21 @@ func (w *Worker) StatusString(stallTimeout time.Duration) string {
 		return "downloading"
 	default:
 		return "connecting"
+	}
+}
+
+func waitForSlotBeforeRespawn(state *FileCacheState, prevWorker *Worker, ctx context.Context) {
+	if state == nil || prevWorker == nil {
+		return
+	}
+	if view := SnapshotUpstreamCapacity(state.URL); view.Known && view.MaxSlots > 0 {
+		effectiveAvail := view.Available
+		if !view.FromDispatcharr {
+			effectiveAvail--
+		}
+		if effectiveAvail <= 0 {
+			WaitForWorkerDone(prevWorker, ctx, arbiterPreemptWaitTime)
+		}
 	}
 }
 
@@ -508,35 +506,23 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			if shouldSuspendToYield && pm != nil {
 				pm.YieldState(state, "Coordinator exited before completion; suspended for retry")
 			} else if shouldCleanUpIncomplete {
-				shouldDeleteReg := false
-				GlobalRegistry.Lock.RLock()
-				if existingState, exists := GlobalRegistry.Files[state.Key]; exists && (existingState == state || existingState == nil) {
-					shouldDeleteReg = true
+				cleaned, purgedCount := cleanupIncompleteState(state, incompleteCleanupOpts{
+					Key:                  state.Key,
+					PartPath:             state.PartPath,
+					MetaPath:             state.MetaPath,
+					ChunkManager:         cmToClose,
+					AbandonOrigin:        abandonOrigin,
+					AbandonMeta:          abandonMeta,
+					RecordAbandon:        true,
+					PurgeIdleSessions:    true,
+					TriggerTargetCleanup: true,
+					RequireRegistryMatch: true,
+					LogPrefix:            "[Coord]",
+				})
+				if purgedCount > 0 && GlobalLogBroker != nil {
+					go GlobalLogBroker.BroadcastStateUpdate()
 				}
-				GlobalRegistry.Lock.RUnlock()
-
-				if shouldDeleteReg && state.cleanupDone.CompareAndSwap(false, true) {
-					state.recordAbandonOnce(abandonOrigin, state.abandonedBytes(), abandonMeta)
-					releaseAccountedCacheBytes(state)
-					_ = os.Remove(state.PartPath)
-					if state.MetaPath != "" {
-						_ = os.Remove(state.MetaPath)
-					}
-					triggerAsyncTargetCleanup(cmToClose, GlobalStorage, state.Key, "[Coord]")
-
-					var purgedPlaybackEnds []*playbackEndEvent
-					GlobalRegistry.Lock.Lock()
-					if cur, exists := GlobalRegistry.Files[state.Key]; exists && (cur == state || cur == nil) {
-						delete(GlobalRegistry.Files, state.Key)
-						purgedPlaybackEnds = GlobalRegistry.purgeIdleSessionsForKeyLocked(state.Key)
-					}
-					GlobalRegistry.Lock.Unlock()
-					for _, pe := range purgedPlaybackEnds {
-						recordPlaybackEndEvent(pe)
-					}
-					if len(purgedPlaybackEnds) > 0 && GlobalLogBroker != nil {
-						go GlobalLogBroker.BroadcastStateUpdate()
-					}
+				if cleaned {
 					log.Printf("[Coord] Removed incomplete cache file from registry and disk: %s", state.Key)
 				}
 			}
@@ -1043,15 +1029,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 						}
 						state.Lock.Unlock()
 
-						if view := SnapshotUpstreamCapacity(state.URL); view.Known && view.MaxSlots > 0 {
-							effectiveAvail := view.Available
-							if !view.FromDispatcharr {
-								effectiveAvail--
-							}
-							if effectiveAvail <= 0 {
-								WaitForWorkerDone(primaryStalled, parentCtx, arbiterPreemptWaitTime)
-							}
-						}
+						waitForSlotBeforeRespawn(state, primaryStalled, parentCtx)
 
 						state.Lock.Lock()
 						active := state.WriterActive
@@ -1235,15 +1213,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 					}
 					state.Lock.Unlock()
 
-					if view := SnapshotUpstreamCapacity(state.URL); view.Known && view.MaxSlots > 0 {
-						effectiveAvail := view.Available
-						if !view.FromDispatcharr {
-							effectiveAvail--
-						}
-						if effectiveAvail <= 0 {
-							WaitForWorkerDone(workerToPreempt, parentCtx, arbiterPreemptWaitTime)
-						}
-					}
+					waitForSlotBeforeRespawn(state, workerToPreempt, parentCtx)
 					if sb < state.GetRingFloorOffset() {
 						state.LowerRingFloorOffset(sb)
 					}
@@ -1347,15 +1317,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 					}
 				}
 
-				if view := SnapshotUpstreamCapacity(state.URL); view.Known && view.MaxSlots > 0 {
-					effectiveAvail := view.Available
-					if !view.FromDispatcharr {
-						effectiveAvail--
-					}
-					if effectiveAvail <= 0 {
-						WaitForWorkerDone(act.worker, parentCtx, arbiterPreemptWaitTime)
-					}
-				}
+				waitForSlotBeforeRespawn(state, act.worker, parentCtx)
 
 				state.Lock.Lock()
 				active := state.WriterActive

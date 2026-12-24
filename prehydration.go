@@ -78,6 +78,24 @@ type PrehydrationManager struct {
 	bgWg                              sync.WaitGroup
 }
 
+func (pm *PrehydrationManager) snapshotCapacityState() (*ProviderCapacityReport, int) {
+	if pm == nil {
+		return nil, 0
+	}
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+	return pm.latestCapacity, pm.prehydrationsStartedSinceLastPoll
+}
+
+func (pm *PrehydrationManager) activePrehydrationCount() int {
+	if pm == nil {
+		return 0
+	}
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+	return len(pm.activePrehydrations)
+}
+
 var GlobalPrehydrationManager *PrehydrationManager
 var prehydrationOnce sync.Once
 
@@ -594,12 +612,8 @@ func (pm *PrehydrationManager) checkYieldConditions() {
 	GlobalRegistry.Lock.RUnlock()
 
 	hasActiveVODPlayback := false
-	type graceHeldCandidate struct {
-		fs        *FileCacheState
-		holdUntil time.Time
-	}
 	var prehydratingFiles []*FileCacheState
-	var graceHeldFiles []graceHeldCandidate
+	var graceHeldFiles []graceCandidate
 	for _, fs := range files {
 		fs.Lock.Lock()
 		if len(fs.Clients) > 0 {
@@ -607,7 +621,7 @@ func (pm *PrehydrationManager) checkYieldConditions() {
 		} else if fs.IsPrehydrating && len(fs.Clients) == 0 && !fs.IsYielding && !fs.IsCommitting && fs.WriterActive {
 			prehydratingFiles = append(prehydratingFiles, fs)
 		} else if !fs.IsPrehydrating && !fs.IsProbe && len(fs.Clients) == 0 && !fs.IsYielding && !fs.IsCommitting && fs.WriterActive && !fs.LiveHoldUntil.IsZero() {
-			graceHeldFiles = append(graceHeldFiles, graceHeldCandidate{fs: fs, holdUntil: fs.LiveHoldUntil})
+			graceHeldFiles = append(graceHeldFiles, graceCandidate{fs: fs, holdUntil: fs.LiveHoldUntil})
 		}
 		fs.Lock.Unlock()
 	}
@@ -625,27 +639,7 @@ func (pm *PrehydrationManager) checkYieldConditions() {
 
 	// Yield Prioritization:
 	// Tier 1: Regular active prehydrations (oldest progress first, then lowest completion %)
-	sort.Slice(prehydratingFiles, func(i, j int) bool {
-		progI := atomic.LoadInt64(&prehydratingFiles[i].LastProgressTimeNano)
-		progJ := atomic.LoadInt64(&prehydratingFiles[j].LastProgressTimeNano)
-
-		diff := progI - progJ
-		if diff < -int64(3*time.Second) {
-			return true // i has older progress -> yields first
-		}
-		if diff > int64(3*time.Second) {
-			return false // j has older progress -> yields first
-		}
-
-		var pctI, pctJ float64
-		if prehydratingFiles[i].TotalSize > 0 {
-			pctI = float64(prehydratingFiles[i].RangeSet.TotalBytes()) / float64(prehydratingFiles[i].TotalSize)
-		}
-		if prehydratingFiles[j].TotalSize > 0 {
-			pctJ = float64(prehydratingFiles[j].RangeSet.TotalBytes()) / float64(prehydratingFiles[j].TotalSize)
-		}
-		return pctI < pctJ
-	})
+	sortPreemptionP4Candidates(prehydratingFiles)
 
 	neededToYield := reservation - available
 	yieldedCount := 0
@@ -662,12 +656,7 @@ func (pm *PrehydrationManager) checkYieldConditions() {
 	// Tier 2 fallback: If provider slots are still tight after yielding regular prehydrations,
 	// yield 0-socket grace-held live hydrations (earliest-expiring / oldest-idle first).
 	if yieldedCount < neededToYield && len(graceHeldFiles) > 0 {
-		sort.Slice(graceHeldFiles, func(i, j int) bool {
-			if !graceHeldFiles[i].holdUntil.Equal(graceHeldFiles[j].holdUntil) {
-				return graceHeldFiles[i].holdUntil.Before(graceHeldFiles[j].holdUntil)
-			}
-			return graceHeldFiles[i].fs.Key < graceHeldFiles[j].fs.Key
-		})
+		sortPreemptionP3Candidates(graceHeldFiles)
 		for _, cand := range graceHeldFiles {
 			if yieldedCount >= neededToYield {
 				break
@@ -928,30 +917,18 @@ func (pm *PrehydrationManager) AbandonStalledState(state *FileCacheState, reason
 		FadviseDontNeed(fileToClose.Fd(), 0, 0)
 		_ = fileToClose.Close()
 	}
-	if state.cleanupDone.CompareAndSwap(false, true) {
-		state.recordAbandonOnce(abandonOrigin, state.abandonedBytes(), abandonMeta)
-		if partPath != "" {
-			_ = os.Remove(partPath)
-		}
-		if metaPath != "" {
-			_ = os.Remove(metaPath)
-		}
-		releaseAccountedCacheBytes(state)
-		triggerAsyncTargetCleanup(cmToClose, GlobalStorage, key, "[Prehydration]")
-	}
-
-	if GlobalRegistry != nil {
-		var purgedPlaybackEnds []*playbackEndEvent
-		GlobalRegistry.Lock.Lock()
-		if cur, exists := GlobalRegistry.Files[key]; exists && (cur == state || cur == nil) {
-			delete(GlobalRegistry.Files, key)
-			purgedPlaybackEnds = GlobalRegistry.purgeIdleSessionsForKeyLocked(key)
-		}
-		GlobalRegistry.Lock.Unlock()
-		for _, pe := range purgedPlaybackEnds {
-			recordPlaybackEndEvent(pe)
-		}
-	}
+	cleanupIncompleteState(state, incompleteCleanupOpts{
+		Key:                  key,
+		PartPath:             partPath,
+		MetaPath:             metaPath,
+		ChunkManager:         cmToClose,
+		AbandonOrigin:        abandonOrigin,
+		AbandonMeta:          abandonMeta,
+		RecordAbandon:        true,
+		PurgeIdleSessions:    true,
+		TriggerTargetCleanup: true,
+		LogPrefix:            "[Prehydration]",
+	})
 
 	if pm != nil {
 		pm.mu.Lock()

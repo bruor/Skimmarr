@@ -296,8 +296,11 @@ func RevalidateWithMeta(key string, url string, playerHeader http.Header, prefet
 	return true, &meta, nil
 }
 
+var atomicMetaWriteSeq atomic.Uint64
+
 func writeMetaFileAtomic(metaPath string, data []byte) error {
-	tmpPath := fmt.Sprintf("%s.tmp.%d", metaPath, time.Now().UnixNano())
+	seq := atomicMetaWriteSeq.Add(1)
+	tmpPath := fmt.Sprintf("%s.tmp.%d.%d", metaPath, time.Now().UnixNano(), seq)
 	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
 		return os.WriteFile(metaPath, data, 0644)
 	}

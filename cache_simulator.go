@@ -705,13 +705,9 @@ func runHybridSimulation(events []CacheEvent, policy string, l1CapBytes, s3CapBy
 	if l1WeightsOverride != nil {
 		l1Weights = *l1WeightsOverride
 	} else if s3WeightsOverride != nil {
-		if s3WeightsOverride.L1SizeSharePenaltyWeight != 0 ||
-			s3WeightsOverride.L1MovieAdmissionPenalty != 0 ||
-			s3WeightsOverride.L1AdmissionMargin != 0 {
-			l1Weights.L1SizeSharePenaltyWeight = s3WeightsOverride.L1SizeSharePenaltyWeight
-			l1Weights.L1MovieAdmissionPenalty = s3WeightsOverride.L1MovieAdmissionPenalty
-			l1Weights.L1AdmissionMargin = s3WeightsOverride.L1AdmissionMargin
-		}
+		l1Weights.L1SizeSharePenaltyWeight = s3WeightsOverride.L1SizeSharePenaltyWeight
+		l1Weights.L1MovieAdmissionPenalty = s3WeightsOverride.L1MovieAdmissionPenalty
+		l1Weights.L1AdmissionMargin = s3WeightsOverride.L1AdmissionMargin
 	}
 	s3Weights := DefaultS3ScoringWeights()
 	if s3WeightsOverride != nil {
@@ -1137,39 +1133,49 @@ func runHybridSimulation(events []CacheEvent, policy string, l1CapBytes, s3CapBy
 	return out
 }
 
-// SimulateFromEventLog streams cache_events.jsonl.1 then cache_events.jsonl chronologically
-// and compares baseline LRU against the requested policy/weights/capacity parameters.
-func SimulateFromEventLog(stateDir string, req SimulateRequest) (SimulateResponse, error) {
-	now := time.Now().UTC()
-	tier := normalizeSimulatorTier(req.Tier)
-	policy := strings.ToLower(strings.TrimSpace(req.Policy))
-	if policy != "lru" && policy != "scored" {
-		policy = "scored"
-	}
-
+// defaultSimulatorWeights returns the base ScoringWeights for a simulator tier,
+// seeding hybrid L1 admission/size-share fields from DefaultL1ScoringWeights.
+func defaultSimulatorWeights(tier string) ScoringWeights {
 	ctx := EvictCtxL1Evict
 	if tier == "s3" || tier == "hybrid" {
 		ctx = EvictCtxS3Evict
 	}
-	weights := DefaultScoringWeightsForContext(ctx)
-	if req.Weights != nil {
-		weights = *req.Weights
-	} else if tier == "hybrid" {
+	w := DefaultScoringWeightsForContext(ctx)
+	if tier == "hybrid" {
 		l1Def := DefaultL1ScoringWeights()
-		weights.L1SizeSharePenaltyWeight = l1Def.L1SizeSharePenaltyWeight
-		weights.L1MovieAdmissionPenalty = l1Def.L1MovieAdmissionPenalty
-		weights.L1AdmissionMargin = l1Def.L1AdmissionMargin
+		w.L1SizeSharePenaltyWeight = l1Def.L1SizeSharePenaltyWeight
+		w.L1MovieAdmissionPenalty = l1Def.L1MovieAdmissionPenalty
+		w.L1AdmissionMargin = l1Def.L1AdmissionMargin
 	}
+	return w
+}
 
+// parseSimulatorWeightsJSON parses optional partial JSON scoring weight overrides
+// on top of the tier's defaults.
+func parseSimulatorWeightsJSON(raw json.RawMessage, tier string) (*ScoringWeights, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil, nil
+	}
+	wCopy := defaultSimulatorWeights(tier)
+	if err := json.Unmarshal([]byte(trimmed), &wCopy); err != nil {
+		return nil, err
+	}
+	return &wCopy, nil
+}
+
+// loadSimulatorEvents reads rotated (.1) and current cache_events.jsonl and returns
+// the chronologically loaded events, primary path, and total trace span in hours.
+func loadSimulatorEvents(stateDir string) ([]CacheEvent, string, float64, error) {
 	var eventLogPath string
 	var events []CacheEvent
 	if stateDir != "" {
 		eventLogPath = filepath.Join(stateDir, "cache_events.jsonl")
 		if err := readCacheEventFile(eventLogPath+".1", &events); err != nil {
-			return SimulateResponse{}, err
+			return nil, eventLogPath, 0, err
 		}
 		if err := readCacheEventFile(eventLogPath, &events); err != nil {
-			return SimulateResponse{}, err
+			return nil, eventLogPath, 0, err
 		}
 	}
 
@@ -1189,6 +1195,28 @@ func SimulateFromEventLog(stateDir string, req SimulateRequest) (SimulateRespons
 	if minTS > 0 && maxTS > minTS {
 		spanHours = float64(maxTS-minTS) / 3600.0
 	}
+	return events, eventLogPath, spanHours, nil
+}
+
+// SimulateFromEventLog streams cache_events.jsonl.1 then cache_events.jsonl chronologically
+// and compares baseline LRU against the requested policy/weights/capacity parameters.
+func SimulateFromEventLog(stateDir string, req SimulateRequest) (SimulateResponse, error) {
+	now := time.Now().UTC()
+	tier := normalizeSimulatorTier(req.Tier)
+	policy := strings.ToLower(strings.TrimSpace(req.Policy))
+	if policy != "lru" && policy != "scored" {
+		policy = "scored"
+	}
+
+	weights := defaultSimulatorWeights(tier)
+	if req.Weights != nil {
+		weights = *req.Weights
+	}
+
+	events, eventLogPath, spanHours, err := loadSimulatorEvents(stateDir)
+	if err != nil {
+		return SimulateResponse{}, err
+	}
 
 	effCap := inferSimulationCapacity(events, tier, req.CapacityBytes)
 	var effS3Cap int64
@@ -1203,8 +1231,12 @@ func SimulateFromEventLog(stateDir string, req SimulateRequest) (SimulateRespons
 		baseline = runHybridSimulation(events, "lru", effCap, effS3Cap, maxIdleSecs, nil, nil)
 		simulated = runHybridSimulation(events, policy, effCap, effS3Cap, maxIdleSecs, nil, req.Weights)
 	} else {
-		baseline = runPolicySimulation(events, tier, "lru", effCap, maxIdleSecs, ctx, &weights)
-		simulated = runPolicySimulation(events, tier, policy, effCap, maxIdleSecs, ctx, &weights)
+		evictCtx := EvictCtxL1Evict
+		if tier == "s3" {
+			evictCtx = EvictCtxS3Evict
+		}
+		baseline = runPolicySimulation(events, tier, "lru", effCap, maxIdleSecs, evictCtx, &weights)
+		simulated = runPolicySimulation(events, tier, policy, effCap, maxIdleSecs, evictCtx, &weights)
 	}
 
 	resp := SimulateResponse{
@@ -1364,32 +1396,9 @@ func SimulateCapacitySweep(stateDir string, req SimulateSweepRequest) (SimulateS
 		tier = inferDefaultSweepTier()
 	}
 
-	var events []CacheEvent
-	if stateDir != "" {
-		eventLogPath := filepath.Join(stateDir, "cache_events.jsonl")
-		if err := readCacheEventFile(eventLogPath+".1", &events); err != nil {
-			return SimulateSweepResponse{}, err
-		}
-		if err := readCacheEventFile(eventLogPath, &events); err != nil {
-			return SimulateSweepResponse{}, err
-		}
-	}
-
-	var spanHours float64
-	var minTS, maxTS int64
-	for i, ev := range events {
-		if ev.TS <= 0 {
-			continue
-		}
-		if i == 0 || minTS == 0 || ev.TS < minTS {
-			minTS = ev.TS
-		}
-		if ev.TS > maxTS {
-			maxTS = ev.TS
-		}
-	}
-	if minTS > 0 && maxTS > minTS {
-		spanHours = float64(maxTS-minTS) / 3600.0
+	events, _, spanHours, err := loadSimulatorEvents(stateDir)
+	if err != nil {
+		return SimulateSweepResponse{}, err
 	}
 
 	var maxIdleSecs int64

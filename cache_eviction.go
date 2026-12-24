@@ -420,29 +420,16 @@ func (r *CacheRegistry) tryAdmitHybridL1Locked(totalSize int64, key, targetURL, 
 			if !ok || (curEntry.Tier != IndexTierBoth && curEntry.Tier != IndexTierS3) {
 				continue
 			}
-			var removed bool
-			var delErr error
-			if tieredStorage != nil && tieredStorage.Local() != nil {
-				removed, delErr = tieredStorage.DeleteLocalIfPresent(context.Background(), cand.Name)
-			} else {
-				removed, delErr = removeLocalCacheFile(cand.Path)
-			}
+			removed, delErr := unlinkBackedL1Asset(
+				context.Background(), tieredStorage, nil, r, idx,
+				cand.Name, cand.Path, cand.Size, cand.LastAccessed, "l1_reclaim",
+			)
 			if delErr != nil {
 				log.Printf("[Admission] Failed instant Tier=both reclaim of %s: %v", cand.Name, delErr)
 				continue
 			}
 			if !removed {
 				continue
-			}
-			r.UpdateSize(-cand.Size)
-			idx.MarkAddedToTier(cand.Name, IndexTierS3)
-			idx.MarkRemovedFromTier(cand.Name, IndexTierDisk)
-			idx.RecordDemotionDiskToS3(1, cand.Size)
-			idx.MarkDemoted(cand.Name)
-			if ca := getCacheAnalytics(); ca != nil {
-				demEntry := *curEntry
-				demEntry.Tier = IndexTierS3
-				ca.RecordDemotion(demEntry, IndexTierDisk, IndexTierS3, "l1_reclaim")
 			}
 			if reclaimedKeys == nil {
 				reclaimedKeys = make(map[string]bool)
@@ -614,29 +601,16 @@ func (r *CacheRegistry) ReclaimL1ForTmpPressure(neededBytes int64, urgent bool) 
 					if !ok || (curEntry.Tier != IndexTierBoth && curEntry.Tier != IndexTierS3) {
 						continue
 					}
-					var removed bool
-					var delErr error
-					if tieredStorage != nil && tieredStorage.Local() != nil {
-						removed, delErr = tieredStorage.DeleteLocalIfPresent(context.Background(), cand.Name)
-					} else {
-						removed, delErr = removeLocalCacheFile(cand.Path)
-					}
+					removed, delErr := unlinkBackedL1Asset(
+						context.Background(), tieredStorage, nil, r, idx,
+						cand.Name, cand.Path, cand.Size, cand.LastAccessed, "tmp_pressure_reclaim",
+					)
 					if delErr != nil {
 						log.Printf("[TMPReclaim] Failed instant Tier=both reclaim of %s: %v", cand.Name, delErr)
 						continue
 					}
 					if !removed {
 						continue
-					}
-					r.UpdateSize(-cand.Size)
-					idx.MarkAddedToTier(cand.Name, IndexTierS3)
-					idx.MarkRemovedFromTier(cand.Name, IndexTierDisk)
-					idx.RecordDemotionDiskToS3(1, cand.Size)
-					idx.MarkDemoted(cand.Name)
-					if ca := getCacheAnalytics(); ca != nil {
-						demEntry := *curEntry
-						demEntry.Tier = IndexTierS3
-						ca.RecordDemotion(demEntry, IndexTierDisk, IndexTierS3, "tmp_pressure_reclaim")
 					}
 					reclaimed += cand.Size
 					reclaimedCount++

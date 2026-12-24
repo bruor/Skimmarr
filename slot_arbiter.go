@@ -99,10 +99,7 @@ func snapshotUpstreamCapacityFromPM(targetURL string, pm *PrehydrationManager) C
 	var report *ProviderCapacityReport
 	var startedSincePoll int
 	if pm != nil {
-		pm.mu.RLock()
-		report = pm.latestCapacity
-		startedSincePoll = pm.prehydrationsStartedSinceLastPoll
-		pm.mu.RUnlock()
+		report, startedSincePoll = pm.snapshotCapacityState()
 	}
 
 	if report != nil && report.Status == "ok" {
@@ -182,6 +179,16 @@ func snapshotUpstreamCapacityFromPM(targetURL string, pm *PrehydrationManager) C
 	}
 }
 
+func hasPrehydrationSlotHeadroom(view CapacityView) bool {
+	if !view.Known || view.MaxSlots == 0 {
+		return true
+	}
+	if view.Reservation == 0 && view.LiveClients > 0 && view.Available <= 1 {
+		return false
+	}
+	return view.Available >= view.Reservation+1
+}
+
 // CanAcquireUpstreamSlot evaluates whether work at `priority` may open an upstream connection.
 func CanAcquireUpstreamSlot(priority SlotPriority, targetURL string) bool {
 	return canAcquireUpstreamSlotWithPM(priority, targetURL, GlobalPrehydrationManager)
@@ -201,20 +208,11 @@ func canAcquireUpstreamSlotWithPM(priority SlotPriority, targetURL string, pm *P
 	case SlotPriorityPrehydration:
 		if !view.Known {
 			if pm != nil {
-				pm.mu.RLock()
-				activeCount := len(pm.activePrehydrations)
-				pm.mu.RUnlock()
-				return activeCount == 0
+				return pm.activePrehydrationCount() == 0
 			}
 			return true
 		}
-		if view.MaxSlots == 0 {
-			return true
-		}
-		if view.Reservation == 0 && view.LiveClients > 0 && view.Available <= 1 {
-			return false
-		}
-		return view.Available >= view.Reservation+1
+		return hasPrehydrationSlotHeadroom(view)
 	case SlotPriorityLiveGrace:
 		if !view.Known || view.MaxSlots == 0 {
 			return true
@@ -234,14 +232,7 @@ func CanContinuePrehydrationSlot(targetURL string) bool {
 }
 
 func canContinuePrehydrationSlotWithPM(targetURL string, pm *PrehydrationManager) bool {
-	view := snapshotUpstreamCapacityFromPM(targetURL, pm)
-	if !view.Known || view.MaxSlots == 0 {
-		return true
-	}
-	if view.Reservation == 0 && view.LiveClients > 0 && view.Available <= 1 {
-		return false
-	}
-	return view.Available >= view.Reservation+1
+	return hasPrehydrationSlotHeadroom(snapshotUpstreamCapacityFromPM(targetURL, pm))
 }
 
 // EffectiveLiveSessionGrace caps LIVE_SESSION_GRACE to a short reconnect window when capacity is tight.
@@ -342,6 +333,48 @@ func snapshotWorkerDoneChs(fs *FileCacheState) []chan struct{} {
 	return chs
 }
 
+type graceCandidate struct {
+	fs        *FileCacheState
+	holdUntil time.Time
+}
+
+// sortPreemptionP4Candidates orders background prehydrations oldest-progress first
+// (3s bucket), then lowest completion %, then canonical key.
+func sortPreemptionP4Candidates(candidates []*FileCacheState) {
+	sort.Slice(candidates, func(i, j int) bool {
+		progI := atomic.LoadInt64(&candidates[i].LastProgressTimeNano)
+		progJ := atomic.LoadInt64(&candidates[j].LastProgressTimeNano)
+		diff := progI - progJ
+		if diff < -int64(3*time.Second) {
+			return true
+		}
+		if diff > int64(3*time.Second) {
+			return false
+		}
+		var pctI, pctJ float64
+		if candidates[i].TotalSize > 0 {
+			pctI = float64(candidates[i].RangeSet.TotalBytes()) / float64(candidates[i].TotalSize)
+		}
+		if candidates[j].TotalSize > 0 {
+			pctJ = float64(candidates[j].RangeSet.TotalBytes()) / float64(candidates[j].TotalSize)
+		}
+		if pctI != pctJ {
+			return pctI < pctJ
+		}
+		return candidates[i].Key < candidates[j].Key
+	})
+}
+
+// sortPreemptionP3Candidates orders 0-socket grace-held files earliest-expiring first, then by key.
+func sortPreemptionP3Candidates(candidates []graceCandidate) {
+	sort.Slice(candidates, func(i, j int) bool {
+		if !candidates[i].holdUntil.Equal(candidates[j].holdUntil) {
+			return candidates[i].holdUntil.Before(candidates[j].holdUntil)
+		}
+		return candidates[i].fs.Key < candidates[j].fs.Key
+	})
+}
+
 // PreemptLowerPrioritySlot yields the lowest-priority active holder strictly below `requester`
 // and waits for its upstream socket(s) to close cleanly before returning true.
 func PreemptLowerPrioritySlot(ctx context.Context, requester SlotPriority, excludeKey string, reason string) bool {
@@ -358,10 +391,6 @@ func PreemptLowerPrioritySlot(ctx context.Context, requester SlotPriority, exclu
 	}
 	GlobalRegistry.Lock.RUnlock()
 
-	type graceCandidate struct {
-		fs        *FileCacheState
-		holdUntil time.Time
-	}
 	type boostCandidate struct {
 		fs            *FileCacheState
 		clientOffsets []int64
@@ -404,28 +433,7 @@ func PreemptLowerPrioritySlot(ctx context.Context, requester SlotPriority, exclu
 
 	// Tier 1: Yield P4 background prehydration (oldest progress, then lowest completion %)
 	if len(p4Candidates) > 0 && requester < SlotPriorityPrehydration {
-		sort.Slice(p4Candidates, func(i, j int) bool {
-			progI := atomic.LoadInt64(&p4Candidates[i].LastProgressTimeNano)
-			progJ := atomic.LoadInt64(&p4Candidates[j].LastProgressTimeNano)
-			diff := progI - progJ
-			if diff < -int64(3*time.Second) {
-				return true
-			}
-			if diff > int64(3*time.Second) {
-				return false
-			}
-			var pctI, pctJ float64
-			if p4Candidates[i].TotalSize > 0 {
-				pctI = float64(p4Candidates[i].RangeSet.TotalBytes()) / float64(p4Candidates[i].TotalSize)
-			}
-			if p4Candidates[j].TotalSize > 0 {
-				pctJ = float64(p4Candidates[j].RangeSet.TotalBytes()) / float64(p4Candidates[j].TotalSize)
-			}
-			if pctI != pctJ {
-				return pctI < pctJ
-			}
-			return p4Candidates[i].Key < p4Candidates[j].Key
-		})
+		sortPreemptionP4Candidates(p4Candidates)
 		victim := p4Candidates[0]
 		doneChs := snapshotWorkerDoneChs(victim)
 		log.Printf("[Arbiter] Preempting P4 prehydration %s (%s)", victim.Key, reason)
@@ -436,12 +444,7 @@ func PreemptLowerPrioritySlot(ctx context.Context, requester SlotPriority, exclu
 
 	// Tier 2: Yield P3 live session grace hold (earliest-expiring first)
 	if len(p3Candidates) > 0 && requester < SlotPriorityLiveGrace {
-		sort.Slice(p3Candidates, func(i, j int) bool {
-			if !p3Candidates[i].holdUntil.Equal(p3Candidates[j].holdUntil) {
-				return p3Candidates[i].holdUntil.Before(p3Candidates[j].holdUntil)
-			}
-			return p3Candidates[i].fs.Key < p3Candidates[j].fs.Key
-		})
+		sortPreemptionP3Candidates(p3Candidates)
 		victim := p3Candidates[0].fs
 		doneChs := snapshotWorkerDoneChs(victim)
 		log.Printf("[Arbiter] Preempting P3 grace hold %s (%s)", victim.Key, reason)

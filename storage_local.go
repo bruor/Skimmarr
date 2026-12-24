@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 )
@@ -307,11 +306,7 @@ func (b *LocalStorageBackend) List(ctx context.Context) ([]StorageObjectInfo, er
 			continue
 		}
 		name := entry.Name()
-		if strings.HasPrefix(name, "s3_index.json") || strings.HasPrefix(name, "cache_index.json") {
-			continue
-		}
-		ext := filepath.Ext(name)
-		if ext == ".json" || ext == ".part" || ext == ".staging" {
+		if isAuxiliaryCacheFile(name) {
 			continue
 		}
 		info, err := entry.Info()

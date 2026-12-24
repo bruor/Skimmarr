@@ -1080,25 +1080,12 @@ func handleAPICacheSimulate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if trimmedWeights := strings.TrimSpace(string(rawReq.Weights)); trimmedWeights != "" && trimmedWeights != "null" {
-		normTier := normalizeSimulatorTier(req.Tier)
-		ctx := EvictCtxL1Evict
-		if normTier == "s3" || normTier == "hybrid" {
-			ctx = EvictCtxS3Evict
-		}
-		wCopy := DefaultScoringWeightsForContext(ctx)
-		if normTier == "hybrid" {
-			l1Def := DefaultL1ScoringWeights()
-			wCopy.L1SizeSharePenaltyWeight = l1Def.L1SizeSharePenaltyWeight
-			wCopy.L1MovieAdmissionPenalty = l1Def.L1MovieAdmissionPenalty
-			wCopy.L1AdmissionMargin = l1Def.L1AdmissionMargin
-		}
-		if err := json.Unmarshal([]byte(trimmedWeights), &wCopy); err != nil {
-			http.Error(w, "Invalid scoring weights in simulation request: "+err.Error(), http.StatusBadRequest)
-			return
-		}
-		req.Weights = &wCopy
+	parsedWeights, err := parseSimulatorWeightsJSON(rawReq.Weights, normalizeSimulatorTier(req.Tier))
+	if err != nil {
+		http.Error(w, "Invalid scoring weights in simulation request: "+err.Error(), http.StatusBadRequest)
+		return
 	}
+	req.Weights = parsedWeights
 
 	stateDir := ""
 	if GlobalConfig != nil {
@@ -1176,28 +1163,16 @@ func handleAPICacheSimulateSweep(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if trimmedWeights := strings.TrimSpace(string(rawReq.Weights)); trimmedWeights != "" && trimmedWeights != "null" {
-		effTier := strings.ToLower(strings.TrimSpace(req.Tier))
-		if effTier != "hybrid" && effTier != "disk" && effTier != "s3" {
-			effTier = inferDefaultSweepTier()
-		}
-		ctx := EvictCtxL1Evict
-		if effTier == "s3" || effTier == "hybrid" {
-			ctx = EvictCtxS3Evict
-		}
-		wCopy := DefaultScoringWeightsForContext(ctx)
-		if effTier == "hybrid" {
-			l1Def := DefaultL1ScoringWeights()
-			wCopy.L1SizeSharePenaltyWeight = l1Def.L1SizeSharePenaltyWeight
-			wCopy.L1MovieAdmissionPenalty = l1Def.L1MovieAdmissionPenalty
-			wCopy.L1AdmissionMargin = l1Def.L1AdmissionMargin
-		}
-		if err := json.Unmarshal([]byte(trimmedWeights), &wCopy); err != nil {
-			http.Error(w, "Invalid scoring weights in sweep request: "+err.Error(), http.StatusBadRequest)
-			return
-		}
-		req.Weights = &wCopy
+	effTier := strings.ToLower(strings.TrimSpace(req.Tier))
+	if effTier != "hybrid" && effTier != "disk" && effTier != "s3" {
+		effTier = inferDefaultSweepTier()
 	}
+	parsedWeights, err := parseSimulatorWeightsJSON(rawReq.Weights, effTier)
+	if err != nil {
+		http.Error(w, "Invalid scoring weights in sweep request: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	req.Weights = parsedWeights
 
 	stateDir := ""
 	if GlobalConfig != nil {

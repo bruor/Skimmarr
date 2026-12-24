@@ -616,7 +616,7 @@ func (b *S3StorageBackend) Open(ctx context.Context, key string) (StorageReadSee
 }
 
 // OpenWithMeta opens an S3 reader without issuing a HeadObject call when meta.TotalSize is already known,
-// routing PendingRecompose assets through s3ChunkReadSeeker so Cache HITs serve from chunks/<key>/.
+// routing PendingRecompose assets through openChunked so Cache HITs serve from chunks/<key>/.
 func (b *S3StorageBackend) OpenWithMeta(ctx context.Context, key string, meta *FileMeta, _ StorageTier) (StorageReadSeeker, error) {
 	if meta != nil && meta.TotalSize > 0 {
 		return b.openForKey(ctx, key, meta.TotalSize), nil
@@ -637,7 +637,7 @@ func (b *S3StorageBackend) openForKey(ctx context.Context, key string, totalSize
 	return b.openKnownSize(ctx, key, totalSize)
 }
 
-func (b *S3StorageBackend) openKnownSize(ctx context.Context, key string, totalSize int64) StorageReadSeeker {
+func (b *S3StorageBackend) newReadSeeker(ctx context.Context, key string, totalSize, chunkSize int64, opener s3RangeOpener) StorageReadSeeker {
 	baseCtx := ctx
 	if baseCtx == nil {
 		baseCtx = context.Background()
@@ -653,10 +653,7 @@ func (b *S3StorageBackend) openKnownSize(ctx context.Context, key string, totalS
 		}
 	}
 
-	opener := func(opCtx context.Context, off, length int64) (io.ReadCloser, error) {
-		return b.openMonolithicRangeRaw(opCtx, key, off, length)
-	}
-	buf := b.readBuffers.Acquire(readerCtx, key, totalSize, 0, info, opener)
+	buf := b.readBuffers.Acquire(readerCtx, key, totalSize, chunkSize, info, opener)
 
 	return &s3ReadSeeker{
 		backend:   b,
@@ -669,37 +666,14 @@ func (b *S3StorageBackend) openKnownSize(ctx context.Context, key string, totalS
 	}
 }
 
-type s3ChunkReadSeeker struct {
-	backend   *S3StorageBackend
-	key       string
-	totalSize int64
-	chunkSize int64
-	offset    int64
-	limitEnd  int64
-	ctx       context.Context
-	cancel    context.CancelFunc
-	buf       *s3SlidingBuffer
-
-	mu     sync.Mutex
-	closed bool
+func (b *S3StorageBackend) openKnownSize(ctx context.Context, key string, totalSize int64) StorageReadSeeker {
+	opener := func(opCtx context.Context, off, length int64) (io.ReadCloser, error) {
+		return b.openMonolithicRangeRaw(opCtx, key, off, length)
+	}
+	return b.newReadSeeker(ctx, key, totalSize, 0, opener)
 }
 
 func (b *S3StorageBackend) openChunked(ctx context.Context, key string, totalSize, chunkSize int64) StorageReadSeeker {
-	baseCtx := ctx
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
-	readerCtx, cancel := context.WithCancel(baseCtx)
-
-	info, _ := s3ReadClientInfoFromContext(baseCtx)
-	var limitEnd int64
-	if info.HasBoundedRange && info.RangeEnd >= info.RangeStart {
-		limitEnd = info.RangeEnd + 1
-		if totalSize > 0 && limitEnd > totalSize {
-			limitEnd = totalSize
-		}
-	}
-
 	var useMonolithic atomic.Bool
 	opener := func(opCtx context.Context, off, length int64) (io.ReadCloser, error) {
 		if !useMonolithic.Load() && chunkSize > 0 {
@@ -717,133 +691,7 @@ func (b *S3StorageBackend) openChunked(ctx context.Context, key string, totalSiz
 		}
 		return b.openMonolithicRangeRaw(opCtx, key, off, length)
 	}
-
-	buf := b.readBuffers.Acquire(readerCtx, key, totalSize, chunkSize, info, opener)
-
-	return &s3ChunkReadSeeker{
-		backend:   b,
-		key:       key,
-		totalSize: totalSize,
-		chunkSize: chunkSize,
-		limitEnd:  limitEnd,
-		ctx:       readerCtx,
-		cancel:    cancel,
-		buf:       buf,
-	}
-}
-
-func (r *s3ChunkReadSeeker) Size() int64 {
-	return r.totalSize
-}
-
-func (r *s3ChunkReadSeeker) Tier() StorageTier {
-	return TierS3
-}
-
-func (r *s3ChunkReadSeeker) Close() error {
-	if r.cancel != nil {
-		r.cancel()
-	}
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
-		return nil
-	}
-	r.closed = true
-	buf := r.buf
-	r.buf = nil
-	r.mu.Unlock()
-	if buf != nil && r.backend != nil && r.backend.readBuffers != nil {
-		r.backend.readBuffers.Release(buf)
-	}
-	return nil
-}
-
-func (r *s3ChunkReadSeeker) Seek(offset int64, whence int) (int64, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	var newOffset int64
-	switch whence {
-	case io.SeekStart:
-		newOffset = offset
-	case io.SeekCurrent:
-		newOffset = r.offset + offset
-	case io.SeekEnd:
-		newOffset = r.totalSize + offset
-	default:
-		return 0, errors.New("invalid whence")
-	}
-
-	if newOffset < 0 {
-		return 0, errors.New("negative offset")
-	}
-	r.offset = newOffset
-	return r.offset, nil
-}
-
-func (r *s3ChunkReadSeeker) contextErr() error {
-	if r.ctx != nil {
-		return r.ctx.Err()
-	}
-	return nil
-}
-
-func (r *s3ChunkReadSeeker) Read(p []byte) (int, error) {
-	if err := r.contextErr(); err != nil {
-		return 0, err
-	}
-
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
-		return 0, io.ErrClosedPipe
-	}
-	off := r.offset
-	limitEnd := r.limitEnd
-	buf := r.buf
-	r.mu.Unlock()
-
-	if off >= r.totalSize {
-		return 0, io.EOF
-	}
-	if buf == nil {
-		return 0, io.ErrClosedPipe
-	}
-
-	n, err := buf.ReadSomeAt(r.ctx, p, off, limitEnd)
-	if n > 0 {
-		r.mu.Lock()
-		r.offset = off + int64(n)
-		r.mu.Unlock()
-	}
-	return n, err
-}
-
-func (r *s3ChunkReadSeeker) ReadAt(p []byte, off int64) (int, error) {
-	if err := r.contextErr(); err != nil {
-		return 0, err
-	}
-	if off < 0 {
-		return 0, errors.New("negative offset")
-	}
-	if off >= r.totalSize {
-		return 0, io.EOF
-	}
-
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
-		return 0, io.ErrClosedPipe
-	}
-	limitEnd := r.limitEnd
-	buf := r.buf
-	r.mu.Unlock()
-
-	if buf == nil {
-		return 0, io.ErrClosedPipe
-	}
-	return buf.ReadFullAt(r.ctx, p, off, limitEnd)
+	return b.newReadSeeker(ctx, key, totalSize, chunkSize, opener)
 }
 
 func (b *S3StorageBackend) openMonolithicRangeRaw(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {

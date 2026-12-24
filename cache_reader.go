@@ -41,6 +41,8 @@ type CacheReader struct {
 	chainTouchedOnce sync.Once
 	graduatedOnce    sync.Once
 	graduated        atomic.Bool
+	materialized     atomic.Bool
+	promotedOnce     sync.Once
 }
 
 func NewCacheReader(ctx context.Context, state *FileCacheState, req *http.Request) *CacheReader {
@@ -336,17 +338,27 @@ func (r *CacheReader) recordRead(off int64, n int) {
 				GlobalRegistry.MarkConnectionGraduated(r.clientID)
 			}
 		})
-		if r.state != nil && !r.state.IsDiskMaterialized() && !r.state.RangeSet.IsComplete(r.state.TotalSize) {
-			cm := r.state.GetChunkManager()
-			if cm == nil || !cm.IsRecomposed() {
-				if GlobalRegistry != nil && r.state.TotalSize > 0 && r.state.GetTargetTier() == TierDisk {
-					GlobalRegistry.PreEvict(r.state.TotalSize)
+		if r.state != nil && !r.materialized.Load() {
+			if r.state.IsDiskMaterialized() || r.state.RangeSet.IsComplete(r.state.TotalSize) {
+				r.materialized.Store(true)
+			} else {
+				cm := r.state.GetChunkManager()
+				if cm != nil && cm.IsRecomposed() {
+					r.materialized.Store(true)
+				} else {
+					if GlobalRegistry != nil && r.state.TotalSize > 0 && r.state.GetTargetTier() == TierDisk {
+						GlobalRegistry.PreEvict(r.state.TotalSize)
+					}
+					if err := r.state.MaterializeDiskFile(); err == nil || r.state.IsDiskMaterialized() {
+						r.materialized.Store(true)
+					}
 				}
-				_ = r.state.MaterializeDiskFile()
 			}
 		}
 		if r.state != nil {
-			r.state.PromoteToLivePlayback(false)
+			r.promotedOnce.Do(func() {
+				r.state.PromoteToLivePlayback(false)
+			})
 			r.chainTouchedOnce.Do(func() {
 				r.state.Lock.Lock()
 				fileURL := r.state.URL
@@ -531,27 +543,17 @@ func (r *CacheReader) Close() error {
 				FadviseDontNeed(fileToClose.Fd(), 0, 0)
 				_ = fileToClose.Close()
 			}
-			if r.state.cleanupDone.CompareAndSwap(false, true) {
-				if isCancelled && !alreadyCommitted {
-					r.state.recordAbandonOnce(abandonOrigin, r.state.abandonedBytes(), abandonMeta)
-				}
-				_ = os.Remove(r.state.PartPath)
-				if r.state.MetaPath != "" {
-					_ = os.Remove(r.state.MetaPath)
-				}
-				releaseAccountedCacheBytes(r.state)
-				if GlobalRegistry != nil {
-					var purgedPlaybackEnds []*playbackEndEvent
-					GlobalRegistry.Lock.Lock()
-					if existingState, exists := GlobalRegistry.Files[r.state.Key]; exists && existingState == r.state {
-						delete(GlobalRegistry.Files, r.state.Key)
-						purgedPlaybackEnds = GlobalRegistry.purgeIdleSessionsForKeyLocked(r.state.Key)
-					}
-					GlobalRegistry.Lock.Unlock()
-					for _, pe := range purgedPlaybackEnds {
-						recordPlaybackEndEvent(pe)
-					}
-				}
+			cleaned, _ := cleanupIncompleteState(r.state, incompleteCleanupOpts{
+				Key:               r.state.Key,
+				PartPath:          r.state.PartPath,
+				MetaPath:          r.state.MetaPath,
+				AbandonOrigin:     abandonOrigin,
+				AbandonMeta:       abandonMeta,
+				RecordAbandon:     isCancelled && !alreadyCommitted,
+				PurgeIdleSessions: true,
+				LogPrefix:         "[Reader]",
+			})
+			if cleaned {
 				if GlobalLogBroker != nil {
 					go GlobalLogBroker.BroadcastStateUpdate()
 				}
@@ -570,37 +572,19 @@ func (r *CacheReader) Close() error {
 			_ = fileToClose.Close()
 		}
 		if shouldCleanUpIncomplete {
-			canClean := true
-			var purgedPlaybackEnds []*playbackEndEvent
-			if GlobalRegistry != nil {
-				GlobalRegistry.Lock.Lock()
-				if existingState, exists := GlobalRegistry.Files[r.state.Key]; exists {
-					if existingState == r.state || existingState == nil {
-						delete(GlobalRegistry.Files, r.state.Key)
-						if !alreadyCommitted {
-							purgedPlaybackEnds = GlobalRegistry.purgeIdleSessionsForKeyLocked(r.state.Key)
-						}
-					} else {
-						canClean = false
-					}
-				}
-				GlobalRegistry.Lock.Unlock()
-			}
-			for _, pe := range purgedPlaybackEnds {
-				recordPlaybackEndEvent(pe)
-			}
-			if canClean && r.state.cleanupDone.CompareAndSwap(false, true) {
-				if !alreadyCommitted {
-					r.state.recordAbandonOnce(abandonOrigin, r.state.abandonedBytes(), abandonMeta)
-				}
-				_ = os.Remove(r.state.PartPath)
-				if r.state.MetaPath != "" {
-					_ = os.Remove(r.state.MetaPath)
-				}
-				releaseAccountedCacheBytes(r.state)
-				if cleanupCM == nil || !cleanupCM.IsRecomposed() {
-					triggerAsyncTargetCleanup(cleanupCM, GlobalStorage, r.state.Key, "[Reader]")
-				}
+			cleaned, _ := cleanupIncompleteState(r.state, incompleteCleanupOpts{
+				Key:                  r.state.Key,
+				PartPath:             r.state.PartPath,
+				MetaPath:             r.state.MetaPath,
+				ChunkManager:         cleanupCM,
+				AbandonOrigin:        abandonOrigin,
+				AbandonMeta:          abandonMeta,
+				RecordAbandon:        !alreadyCommitted,
+				PurgeIdleSessions:    !alreadyCommitted,
+				TriggerTargetCleanup: true,
+				LogPrefix:            "[Reader]",
+			})
+			if cleaned {
 				log.Printf("[Reader] Removed incomplete cache file on last client exit: %s", r.state.Key)
 			}
 			if GlobalLogBroker != nil {
@@ -1036,6 +1020,7 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 	var needRingRetry bool
 	var needFlushRetry bool
 	var startChunk int
+	var startUploaded bool
 	var anyUploaded bool
 	if fromPart && r.state != nil {
 		r.state.partIOMu.RLock()
@@ -1054,11 +1039,26 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 		for c := startChunk; c <= endChunk; c++ {
 			if cm.IsChunkUploaded(c) {
 				anyUploaded = true
+				if c == startChunk {
+					startUploaded = true
+				}
 				break
 			}
 		}
+		if anyUploaded && !startUploaded {
+			// Later chunk in this read span was uploaded and may be hole-punched;
+			// clamp n to the still-local startChunk so we return valid bytes and let
+			// the next ReadAt serve startChunk+1 through Step 2 / Step 2b.
+			maxLocal := int((int64(startChunk+1) * chunkSize) - off)
+			if maxLocal < n {
+				n = maxLocal
+			}
+			if n <= 0 {
+				startUploaded = true
+			}
+		}
 	}
-	if !needRingRetry && !anyUploaded && fromPart && n > 0 && r.state != nil && r.state.DiskRangeSet != nil {
+	if !needRingRetry && !startUploaded && fromPart && n > 0 && r.state != nil && r.state.DiskRangeSet != nil {
 		diskTracked := r.state.DiskRangeSet.TotalBytes() > 0 || (cm != nil && cm.IsRingBufferMode())
 		if diskTracked && !r.state.DiskRangeSet.HasAvailable(off, int64(n)) {
 			needFlushRetry = true
@@ -1068,6 +1068,15 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 		r.state.partIOMu.RUnlock()
 	}
 	if needRingRetry {
+		return readAttemptResult{retry: true}
+	}
+	if startUploaded {
+		// startChunk was uploaded and hole-punched while we raced to read .part.
+		// Retry through Step 2 (S3 sliding chunk buffer) / Step 2b (NAS staging) instead
+		// of reading zeroes or bypassing s3SlidingBuffer.
+		if tier == TierDisk && !IsNASHealthy() && cm != nil {
+			cm.InvalidateUploadedChunk(startChunk)
+		}
 		return readAttemptResult{retry: true}
 	}
 	if needFlushRetry {
@@ -1082,65 +1091,6 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 	readSource := "disk"
 	if fromPart && (cm != nil || tier != TierDisk) {
 		readSource = "tmp"
-	}
-	if cm != nil && fromPart && cm.ChunkSize() > 0 && anyUploaded {
-		chunkSize := cm.ChunkSize()
-		chunkStart := int64(startChunk) * chunkSize
-		offsetInChunk := off - chunkStart
-		readLen := toRead
-		if rem := chunkSize - offsetInChunk; readLen > rem {
-			readLen = rem
-		}
-		if rc, cerr := cm.ReadCommittedChunk(r.ctx, startChunk, offsetInChunk, readLen); cerr == nil {
-			readN, rerr := io.ReadFull(rc, p[:readLen])
-			_ = rc.Close()
-			if (rerr == nil || rerr == io.EOF || rerr == io.ErrUnexpectedEOF) && readN > 0 {
-				n, err = readN, nil
-				if tier == TierS3 {
-					readSource = "s3"
-				} else {
-					readSource = "disk"
-				}
-			} else if rerr != nil {
-				if r.ctx.Err() == nil {
-					if tier == TierS3 {
-						RecordS3Failure(rerr)
-					} else {
-						RecordNASFailure(rerr)
-					}
-					cm.InvalidateUploadedChunk(startChunk)
-					return readAttemptResult{retry: true}
-				}
-				n, err = 0, rerr
-			}
-		} else if r.state.GetTargetTier() == TierS3 {
-			if s3Reader, s3Err := r.getS3Reader(); s3Err == nil {
-				n, err = s3Reader.ReadAt(p[:readLen], off)
-				if n > 0 {
-					r.activateMonolithicS3()
-					servedInCache = true
-					readSource = "s3"
-				} else if !r.s3MonolithicActive.Load() && (cm == nil || !cm.IsRecomposed()) {
-					r.closeS3Reader()
-				}
-			} else if r.ctx.Err() == nil {
-				RecordS3Failure(cerr)
-				RecordS3Failure(s3Err)
-				cm.InvalidateUploadedChunk(startChunk)
-				return readAttemptResult{retry: true}
-			} else {
-				n, err = 0, cerr
-			}
-		} else if f2, stillFromPart, fErr := r.getFileWithOrigin(); fErr == nil && !stillFromPart {
-			n, err = f2.ReadAt(p[:readLen], off)
-			readSource = "disk"
-		} else if r.ctx.Err() == nil {
-			RecordNASFailure(cerr)
-			cm.InvalidateUploadedChunk(startChunk)
-			return readAttemptResult{retry: true}
-		} else {
-			n, err = 0, cerr
-		}
 	}
 	if n > 0 {
 		curReadEnd := off + int64(n)

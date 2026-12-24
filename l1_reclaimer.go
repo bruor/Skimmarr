@@ -56,6 +56,67 @@ type l1ReclaimResult struct {
 	HasHardShortfall    bool
 }
 
+// unlinkBackedL1Asset atomically removes an inactive local L1 file that is already
+// safely backed on S3 (Tier=="both"), updating TotalCacheSize, CacheIndex, and CacheAnalytics.
+// Returns (removed=true, nil) when this caller performed the unlink, (false, nil) when
+// the file was already removed concurrently, or (false, err) on unlink error.
+func unlinkBackedL1Asset(
+	ctx context.Context,
+	tieredStorage *TieredStorageBackend,
+	localStorage *LocalStorageBackend,
+	reg *CacheRegistry,
+	idx *CacheIndex,
+	key string,
+	path string,
+	size int64,
+	lastAccessed time.Time,
+	analyticsReason string,
+) (bool, error) {
+	var removed bool
+	var delErr error
+	dir := filepath.Dir(path)
+	if tieredStorage != nil && resolveLocalBackendForDir(tieredStorage, dir) != nil {
+		removed, delErr = tieredStorage.DeleteLocalIfPresent(ctx, key)
+	} else if localStorage != nil && resolveLocalBackendForDir(localStorage, dir) != nil {
+		removed, delErr = localStorage.DeleteIfPresent(ctx, key)
+	} else {
+		removed, delErr = removeLocalCacheFile(path)
+	}
+	if delErr != nil || !removed {
+		return removed, delErr
+	}
+
+	if reg != nil {
+		reg.UpdateSize(-size)
+	}
+
+	if idx != nil {
+		var entrySnap CacheIndexEntry
+		if ent, ok := idx.Get(key); ok && ent != nil {
+			entrySnap = cloneIndexEntry(ent)
+		} else {
+			entrySnap = CacheIndexEntry{
+				Key:          key,
+				Size:         size,
+				Tier:         IndexTierDisk,
+				CreatedAt:    lastAccessed.Unix(),
+				LastAccessed: lastAccessed.Unix(),
+			}
+		}
+		idx.MarkAddedToTier(key, IndexTierS3)
+		idx.MarkRemovedFromTier(key, IndexTierDisk)
+		idx.RecordDemotionDiskToS3(1, size)
+		idx.MarkDemoted(key)
+		if ca := getCacheAnalytics(); ca != nil {
+			demCopy := entrySnap
+			demCopy.Tier = IndexTierS3
+			ca.RecordDemotion(demCopy, IndexTierDisk, IndexTierS3, analyticsReason)
+		}
+	}
+
+	return true, nil
+}
+
 func resolveLocalBackendForDir(storage StorageBackend, cacheDir string) *LocalStorageBackend {
 	var lb *LocalStorageBackend
 	switch b := storage.(type) {
@@ -455,12 +516,19 @@ func reclaimLocalL1(ctx context.Context, opts l1ReclaimOptions, allCands []l1Can
 		// Atomic local unlink gated so concurrent removers never double-decrement TotalCacheSize or metrics.
 		var removed bool
 		var delErr error
-		if tieredStorage != nil && resolveLocalBackendForDir(tieredStorage, filepath.Dir(cand.Path)) != nil {
-			removed, delErr = tieredStorage.DeleteLocalIfPresent(ctx, cand.Key)
-		} else if localStorage != nil && resolveLocalBackendForDir(localStorage, filepath.Dir(cand.Path)) != nil {
-			removed, delErr = localStorage.DeleteIfPresent(ctx, cand.Key)
+		if backedOnS3 {
+			removed, delErr = unlinkBackedL1Asset(
+				ctx, tieredStorage, localStorage, opts.Registry, opts.Index,
+				cand.Key, cand.Path, cand.Size, cand.LastAccessed, analyticsReason,
+			)
 		} else {
-			removed, delErr = removeLocalCacheFile(cand.Path)
+			if tieredStorage != nil && resolveLocalBackendForDir(tieredStorage, filepath.Dir(cand.Path)) != nil {
+				removed, delErr = tieredStorage.DeleteLocalIfPresent(ctx, cand.Key)
+			} else if localStorage != nil && resolveLocalBackendForDir(localStorage, filepath.Dir(cand.Path)) != nil {
+				removed, delErr = localStorage.DeleteIfPresent(ctx, cand.Key)
+			} else {
+				removed, delErr = removeLocalCacheFile(cand.Path)
+			}
 		}
 		if delErr != nil {
 			log.Printf("%s Failed to remove local L1 file %s: %v", logPrefix, cand.Key, delErr)
@@ -476,48 +544,38 @@ func reclaimLocalL1(ctx context.Context, opts l1ReclaimOptions, allCands []l1Can
 			continue
 		}
 
-		if opts.Registry != nil {
-			opts.Registry.UpdateSize(-cand.Size)
-		}
-
-		if opts.Index != nil {
-			var entrySnap CacheIndexEntry
-			if ent, ok := opts.Index.Get(cand.Key); ok && ent != nil {
-				entrySnap = cloneIndexEntry(ent)
-			} else {
-				entrySnap = CacheIndexEntry{
-					Key:          cand.Key,
-					Size:         cand.Size,
-					Tier:         IndexTierDisk,
-					CreatedAt:    cand.LastAccessed.Unix(),
-					LastAccessed: cand.LastAccessed.Unix(),
-				}
+		if !backedOnS3 {
+			if opts.Registry != nil {
+				opts.Registry.UpdateSize(-cand.Size)
 			}
-			if backedOnS3 {
-				opts.Index.MarkAddedToTier(cand.Key, IndexTierS3)
-				opts.Index.MarkRemovedFromTier(cand.Key, IndexTierDisk)
-				opts.Index.RecordDemotionDiskToS3(1, cand.Size)
-				opts.Index.MarkDemoted(cand.Key)
-				if ca := getCacheAnalytics(); ca != nil {
-					demCopy := entrySnap
-					demCopy.Tier = IndexTierS3
-					ca.RecordDemotion(demCopy, IndexTierDisk, IndexTierS3, analyticsReason)
+
+			if opts.Index != nil {
+				var entrySnap CacheIndexEntry
+				if ent, ok := opts.Index.Get(cand.Key); ok && ent != nil {
+					entrySnap = cloneIndexEntry(ent)
+				} else {
+					entrySnap = CacheIndexEntry{
+						Key:          cand.Key,
+						Size:         cand.Size,
+						Tier:         IndexTierDisk,
+						CreatedAt:    cand.LastAccessed.Unix(),
+						LastAccessed: cand.LastAccessed.Unix(),
+					}
 				}
-			} else {
 				opts.Index.MarkRemovedFromTier(cand.Key, IndexTierDisk)
 				opts.Index.RecordCapacityEviction(1, cand.Size)
 				if ca := getCacheAnalytics(); ca != nil {
 					ca.RecordEviction(entrySnap, "l1_capacity", shadowPcts[cand.Key])
 				}
+			} else if ca := getCacheAnalytics(); ca != nil {
+				ca.RecordEviction(CacheIndexEntry{
+					Key:          cand.Key,
+					Size:         cand.Size,
+					Tier:         IndexTierDisk,
+					CreatedAt:    cand.LastAccessed.Unix(),
+					LastAccessed: cand.LastAccessed.Unix(),
+				}, "l1_capacity", shadowPcts[cand.Key])
 			}
-		} else if ca := getCacheAnalytics(); ca != nil && !backedOnS3 {
-			ca.RecordEviction(CacheIndexEntry{
-				Key:          cand.Key,
-				Size:         cand.Size,
-				Tier:         IndexTierDisk,
-				CreatedAt:    cand.LastAccessed.Unix(),
-				LastAccessed: cand.LastAccessed.Unix(),
-			}, "l1_capacity", shadowPcts[cand.Key])
 		}
 
 		localTotalBytes -= cand.Size
