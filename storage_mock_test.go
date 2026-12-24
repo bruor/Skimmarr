@@ -24,10 +24,11 @@ type MockS3Server struct {
 	objects      map[string][]byte                 // "bucket/key" -> content
 	metadata     map[string]map[string]string      // "bucket/key" -> metadata headers
 	modTimes     map[string]time.Time              // "bucket/key" -> last modified time
-	uploads      map[string]map[int][]byte         // uploadId -> (partNumber -> content)
-	uploadMetas  map[string]map[string]string      // uploadId -> metadata headers
-	uploadKeys   map[string]string                 // uploadId -> "bucket/key"
-	uploadSeq    uint64
+	uploads         map[string]map[int][]byte         // uploadId -> (partNumber -> content)
+	uploadMetas     map[string]map[string]string      // uploadId -> metadata headers
+	uploadKeys      map[string]string                 // uploadId -> "bucket/key"
+	uploadInitiated map[string]time.Time              // uploadId -> initiated time
+	uploadSeq       uint64
 	FailureCodes map[string]int                    // key/endpoint -> HTTP status code to simulate
 	RequestHook  func(r *http.Request) int         // optional hook run before locking m.mu; return >0 for HTTP status
 	RawHook      func(w http.ResponseWriter, r *http.Request) bool // optional raw hook; return true if response handled
@@ -40,10 +41,11 @@ func NewMockS3Server(bucket string) *MockS3Server {
 		objects:      make(map[string][]byte),
 		metadata:     make(map[string]map[string]string),
 		modTimes:     make(map[string]time.Time),
-		uploads:      make(map[string]map[int][]byte),
-		uploadMetas:  make(map[string]map[string]string),
-		uploadKeys:   make(map[string]string),
-		FailureCodes: make(map[string]int),
+		uploads:         make(map[string]map[int][]byte),
+		uploadMetas:     make(map[string]map[string]string),
+		uploadKeys:      make(map[string]string),
+		uploadInitiated: make(map[string]time.Time),
+		FailureCodes:    make(map[string]int),
 	}
 	m.buckets[bucket] = true
 
@@ -135,6 +137,102 @@ func (m *MockS3Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 
 	case http.MethodGet:
+		if query.Has("uploads") {
+			prefix := query.Get("prefix")
+			maxUploads := 1000
+			if muStr := query.Get("max-uploads"); muStr != "" {
+				if parsed, err := strconv.Atoi(muStr); err == nil && parsed > 0 {
+					maxUploads = parsed
+				}
+			}
+			keyMarker := query.Get("key-marker")
+			uploadIDMarker := query.Get("upload-id-marker")
+			bucketPrefix := bucket + "/"
+
+			type mpuItem struct {
+				key       string
+				uploadID  string
+				initiated time.Time
+			}
+			var matched []mpuItem
+			for uid, fk := range m.uploadKeys {
+				if !strings.HasPrefix(fk, bucketPrefix) {
+					continue
+				}
+				objKey := strings.TrimPrefix(fk, bucketPrefix)
+				if prefix != "" && !strings.HasPrefix(objKey, prefix) {
+					continue
+				}
+				if keyMarker != "" && (objKey < keyMarker || (objKey == keyMarker && uid <= uploadIDMarker)) {
+					continue
+				}
+				initAt := m.uploadInitiated[uid]
+				if initAt.IsZero() {
+					initAt = time.Now().UTC()
+				}
+				matched = append(matched, mpuItem{key: objKey, uploadID: uid, initiated: initAt})
+			}
+			sort.Slice(matched, func(i, j int) bool {
+				if matched[i].key != matched[j].key {
+					return matched[i].key < matched[j].key
+				}
+				return matched[i].uploadID < matched[j].uploadID
+			})
+
+			isTruncated := false
+			nextKeyMarker := ""
+			nextUploadIDMarker := ""
+			if len(matched) > maxUploads {
+				isTruncated = true
+				matched = matched[:maxUploads]
+				last := matched[len(matched)-1]
+				nextKeyMarker = last.key
+				nextUploadIDMarker = last.uploadID
+			}
+
+			type xmlUpload struct {
+				Key       string `xml:"Key"`
+				UploadId  string `xml:"UploadId"`
+				Initiated string `xml:"Initiated"`
+			}
+			type listMultipartUploadsResult struct {
+				XMLName            xml.Name    `xml:"ListMultipartUploadsResult"`
+				Xmlns              string      `xml:"xmlns,attr"`
+				Bucket             string      `xml:"Bucket"`
+				Prefix             string      `xml:"Prefix"`
+				KeyMarker          string      `xml:"KeyMarker,omitempty"`
+				UploadIdMarker     string      `xml:"UploadIdMarker,omitempty"`
+				NextKeyMarker      string      `xml:"NextKeyMarker,omitempty"`
+				NextUploadIdMarker string      `xml:"NextUploadIdMarker,omitempty"`
+				MaxUploads         int         `xml:"MaxUploads"`
+				IsTruncated        bool        `xml:"IsTruncated"`
+				Uploads            []xmlUpload `xml:"Upload"`
+			}
+
+			res := listMultipartUploadsResult{
+				Xmlns:              "http://s3.amazonaws.com/doc/2006-03-01/",
+				Bucket:             bucket,
+				Prefix:             prefix,
+				KeyMarker:          keyMarker,
+				UploadIdMarker:     uploadIDMarker,
+				NextKeyMarker:      nextKeyMarker,
+				NextUploadIdMarker: nextUploadIDMarker,
+				MaxUploads:         maxUploads,
+				IsTruncated:        isTruncated,
+			}
+			for _, it := range matched {
+				res.Uploads = append(res.Uploads, xmlUpload{
+					Key:       it.key,
+					UploadId:  it.uploadID,
+					Initiated: it.initiated.UTC().Format(time.RFC3339),
+				})
+			}
+
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusOK)
+			_ = xml.NewEncoder(w).Encode(res)
+			return
+		}
 		if query.Get("list-type") == "2" {
 			prefix := query.Get("prefix")
 			maxKeys := 1000
@@ -372,6 +470,7 @@ func (m *MockS3Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 			uploadID := fmt.Sprintf("mock-upload-%d-%d", m.uploadSeq, time.Now().UnixNano())
 			m.uploads[uploadID] = make(map[int][]byte)
 			m.uploadKeys[uploadID] = fullKey
+			m.uploadInitiated[uploadID] = time.Now().UTC()
 
 			meta := make(map[string]string)
 			for h, vals := range r.Header {
@@ -445,6 +544,7 @@ func (m *MockS3Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 			delete(m.uploads, uploadID)
 			delete(m.uploadKeys, uploadID)
 			delete(m.uploadMetas, uploadID)
+			delete(m.uploadInitiated, uploadID)
 
 			eTag := fmt.Sprintf("\"%x\"", md5.Sum(combined))
 			type CompleteMultipartUploadResult struct {
@@ -508,6 +608,7 @@ func (m *MockS3Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 			delete(m.uploads, uploadID)
 			delete(m.uploadKeys, uploadID)
 			delete(m.uploadMetas, uploadID)
+			delete(m.uploadInitiated, uploadID)
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -538,6 +639,23 @@ func (m *MockS3Server) SetObjectModTime(bucket, key string, t time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.modTimes[bucket+"/"+key] = t.UTC()
+}
+
+func (m *MockS3Server) SetUploadInitiated(uploadID string, t time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.uploadInitiated[uploadID] = t.UTC()
+}
+
+func (m *MockS3Server) CreateOrphanedUpload(bucket, key string, initiated time.Time) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.uploadSeq++
+	uploadID := fmt.Sprintf("mock-orphan-%d-%d", m.uploadSeq, time.Now().UnixNano())
+	m.uploads[uploadID] = make(map[int][]byte)
+	m.uploadKeys[uploadID] = bucket + "/" + key
+	m.uploadInitiated[uploadID] = initiated.UTC()
+	return uploadID
 }
 
 func (m *MockS3Server) SetRequestHook(hook func(r *http.Request) int) {

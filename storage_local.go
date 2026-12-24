@@ -243,15 +243,31 @@ func (b *LocalStorageBackend) CommitLocalFile(ctx context.Context, key string, l
 	return nil
 }
 
-func (b *LocalStorageBackend) Delete(ctx context.Context, key string) error {
+func removeLocalCacheFile(mediaPath string) (removed bool, err error) {
+	if err = os.Remove(mediaPath); err != nil {
+		if os.IsNotExist(err) {
+			_ = os.Remove(mediaPath + ".json")
+			return false, nil
+		}
+		return false, err
+	}
+	_ = os.Remove(mediaPath + ".json")
+	return true, nil
+}
+
+// DeleteIfPresent atomically unlinks key from cacheDir and reports whether this caller removed the media file.
+func (b *LocalStorageBackend) DeleteIfPresent(ctx context.Context, key string) (bool, error) {
 	b.mu.RLock()
 	cacheDir := b.cacheDir
 	b.mu.RUnlock()
 
 	filePath := filepath.Join(cacheDir, key)
-	_ = os.Remove(filePath)
-	_ = os.Remove(filePath + ".json")
-	return nil
+	return removeLocalCacheFile(filePath)
+}
+
+func (b *LocalStorageBackend) Delete(ctx context.Context, key string) error {
+	_, err := b.DeleteIfPresent(ctx, key)
+	return err
 }
 
 func (b *LocalStorageBackend) UpdateMetadata(ctx context.Context, key string, meta FileMeta) error {

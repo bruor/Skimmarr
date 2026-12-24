@@ -810,6 +810,7 @@ func collectDashboardSnapshot() dashboardSnapshot {
 	var tmpUsedBytes int64
 	var tmpObjects int
 	var inFlightDiskBytes int64
+	var inFlightDiskUnaccountedBytes int64
 	var unsyncedDL, unsyncedSV, unsyncedSVDisk, unsyncedSVS3 int64
 	stallTimeout := 10 * time.Second
 	if GlobalConfig != nil {
@@ -867,6 +868,9 @@ func collectDashboardSnapshot() dashboardSnapshot {
 			}
 			if fileState.targetTierLocked() == TierDisk && fileState.Path != "" {
 				inFlightDiskBytes += diskBytes
+				if unaccounted := diskBytes - atomic.LoadInt64(&fileState.AccountedCacheBytes); unaccounted > 0 {
+					inFlightDiskUnaccountedBytes += unaccounted
+				}
 			} else {
 				tmpUsedBytes += diskBytes
 				tmpObjects++
@@ -1363,9 +1367,10 @@ func collectDashboardSnapshot() dashboardSnapshot {
 		cacheUsedBytes = GlobalRegistry.GetTotalSize()
 	}
 	if cacheUsedBytes == 0 && diskIdxBytes > 0 {
-		cacheUsedBytes = diskIdxBytes
+		cacheUsedBytes = diskIdxBytes + inFlightDiskBytes
+	} else {
+		cacheUsedBytes += inFlightDiskUnaccountedBytes
 	}
-	cacheUsedBytes += inFlightDiskBytes
 	s3Cfg := GlobalConfig.GetS3Config()
 
 	hybridLifecyclePrestage := cacheEnabled && s3Enabled

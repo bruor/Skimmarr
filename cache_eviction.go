@@ -455,15 +455,18 @@ func (r *CacheRegistry) tryAdmitHybridL1Locked(totalSize int64, key, targetURL, 
 			if !ok || (curEntry.Tier != IndexTierBoth && curEntry.Tier != IndexTierS3) {
 				continue
 			}
+			var removed bool
 			var delErr error
 			if tieredStorage != nil && tieredStorage.Local() != nil {
-				delErr = tieredStorage.DeleteLocal(context.Background(), cand.Name)
+				removed, delErr = tieredStorage.DeleteLocalIfPresent(context.Background(), cand.Name)
 			} else {
-				delErr = os.Remove(cand.Path)
-				_ = os.Remove(cand.Path + ".json")
+				removed, delErr = removeLocalCacheFile(cand.Path)
 			}
-			if delErr != nil && !os.IsNotExist(delErr) {
+			if delErr != nil {
 				log.Printf("[Admission] Failed instant Tier=both reclaim of %s: %v", cand.Name, delErr)
+				continue
+			}
+			if !removed {
 				continue
 			}
 			r.UpdateSize(-cand.Size)
@@ -547,16 +550,20 @@ func isAuxiliaryCacheFile(name string) bool {
 }
 
 func (r *CacheRegistry) UpdateSize(delta int64) {
-	for {
-		cur := atomic.LoadInt64(&r.TotalCacheSize)
-		next := cur + delta
-		if next < 0 {
-			next = 0
-		}
-		if atomic.CompareAndSwapInt64(&r.TotalCacheSize, cur, next) {
-			return
-		}
+	if r == nil {
+		return
 	}
+	r.sizeMu.Lock()
+	cur := atomic.LoadInt64(&r.TotalCacheSize)
+	next := cur + delta
+	if next < 0 {
+		next = 0
+	}
+	atomic.StoreInt64(&r.TotalCacheSize, next)
+	if delta < 0 {
+		r.diskMutationGen.Add(1)
+	}
+	r.sizeMu.Unlock()
 }
 
 func (r *CacheRegistry) GetTotalCacheSize() int64 {
@@ -667,6 +674,23 @@ func (r *CacheRegistry) PreEvict(incomingSizeBytes int64) {
 			float64(bytesToFree)/(1024*1024), float64(availableFreeable)/(1024*1024))
 	}
 
+	// In hybrid mode with an active HybridDemoter owned by this registry, route hard deficits
+	// through the single L1 engine (which preempts Phase 2 pre-staging and falls back to local eviction if S3 is down).
+	if GlobalConfig != nil && GlobalConfig.EffectiveStorageBackend() == "hybrid" {
+		if demoter := getGlobalHybridDemoter(); demoter != nil && demoter.registry == r {
+			r.Lock.Lock()
+			r.pendingEvict = false
+			r.Evicting = false
+			r.Lock.Unlock()
+			log.Printf("[Evictor] Delegating %.2f MB hard L1 deficit to HybridDemoter (incoming=%.2f MB, unwrittenActive=%.2f MB)",
+				float64(bytesToFree)/(1024*1024),
+				float64(incomingSizeBytes)/(1024*1024),
+				float64(unwrittenActiveBytes)/(1024*1024))
+			demoter.RequestHardDeficit(bytesToFree)
+			return
+		}
+	}
+
 	log.Printf("[Evictor] Fast pre-flight check passed. Spawning background evictor for incoming file (%.2f MB, active unwritten: %.2f MB). Cache size: %.2f GB (limit: %.2f GB), Free Disk Space: %.2f GB (min: %.2f GB). Need to free %.2f MB.",
 		float64(incomingSizeBytes)/(1024*1024),
 		float64(unwrittenActiveBytes)/(1024*1024),
@@ -697,248 +721,36 @@ func (r *CacheRegistry) evictInactiveFiles(bytesToFree int64) {
 		return
 	}
 
-	// Collect completed files in cache directory
-	entries, err := os.ReadDir(cacheDir)
+	var demoter *HybridDemoter
+	if d := getGlobalHybridDemoter(); d != nil && d.registry == r {
+		demoter = d
+		demoter.passMu.Lock()
+		defer demoter.passMu.Unlock()
+	}
+
+	idx := getGlobalCacheIndex()
+	ctx := context.Background()
+	allCands, localTotalBytes, effectiveCap, hasCap, err := scanL1Candidates(ctx, GlobalStorage, cacheDir, idx, r, GlobalConfig, false)
 	if err != nil {
 		log.Printf("[Evictor] Error reading cache directory: %v", err)
 		return
 	}
 
-	idx := getGlobalCacheIndex()
+	res, _ := reclaimLocalL1(ctx, l1ReclaimOptions{
+		Storage:         GlobalStorage,
+		Index:           idx,
+		Registry:        r,
+		Config:          GlobalConfig,
+		Demoter:         demoter,
+		EvictContext:    EvictCtxL1Evict,
+		Urgency:         l1ReclaimHardDeficit,
+		BytesToFree:     bytesToFree,
+		LogPrefix:       "[Evictor]",
+		AnalyticsReason: "l1_reclaim",
+	}, allCands, localTotalBytes, effectiveCap, hasCap)
 
-	type fileInfo struct {
-		Name        string
-		Path        string
-		Size        int64
-		AccessTime  time.Time
-		AlreadyOnS3 bool
-	}
-
-	var files []fileInfo
-	var evCands []EvictionCandidate
-	candByFile := make(map[string]fileInfo)
-
-	for _, entry := range entries {
-		if entry.IsDir() || isAuxiliaryCacheFile(entry.Name()) {
-			continue
-		}
-		path := filepath.Join(cacheDir, entry.Name())
-		info, err := entry.Info()
-		if err != nil {
-			continue
-		}
-
-		var lastAccess time.Time
-		var alreadyOnS3 bool
-		var idxEnt CacheIndexEntry
-		hasIdxEnt := false
-		if idx != nil {
-			if indexEntry, ok := idx.Get(entry.Name()); ok && indexEntry != nil {
-				idxEnt = *indexEntry
-				hasIdxEnt = true
-				alreadyOnS3 = indexEntry.Tier == IndexTierBoth || indexEntry.Tier == IndexTierS3
-				if indexEntry.LastAccessed > 0 {
-					lastAccess = time.Unix(indexEntry.LastAccessed, 0)
-				}
-			}
-		}
-
-		// Fall back to sidecar metadata JSON LastValidated, then filesystem ModTime.
-		if lastAccess.IsZero() {
-			metaPath := path + ".json"
-			if metaBytes, merr := os.ReadFile(metaPath); merr == nil {
-				var meta FileMeta
-				if json.Unmarshal(metaBytes, &meta) == nil && meta.LastValidated > 0 {
-					lastAccess = time.Unix(meta.LastValidated, 0)
-				}
-			}
-		}
-		if lastAccess.IsZero() {
-			lastAccess = info.ModTime()
-		}
-
-		fi := fileInfo{
-			Name:        entry.Name(),
-			Path:        path,
-			Size:        info.Size(),
-			AccessTime:  lastAccess,
-			AlreadyOnS3: alreadyOnS3,
-		}
-		files = append(files, fi)
-		candByFile[fi.Name] = fi
-
-		var ec EvictionCandidate
-		if hasIdxEnt {
-			ec = NewEvictionCandidateFromIndex(idxEnt, alreadyOnS3)
-			ec.Size = fi.Size
-		} else {
-			ec = EvictionCandidate{
-				Key:         fi.Name,
-				Size:        fi.Size,
-				Tier:        IndexTierDisk,
-				AlreadyOnS3: alreadyOnS3,
-				CreatedAt:   fi.AccessTime.Unix(),
-			}
-		}
-		ec.LastAccessed = fi.AccessTime.Unix()
-		ec.LastAccessedNano = fi.AccessTime.UnixNano()
-		evCands = append(evCands, ec)
-	}
-
-	// Rank eviction candidates using the active eviction policy ("scored" v2 default, or "lru").
-	nowUTC := time.Now().UTC()
-	var totalLocalBytes int64
-	for _, fi := range files {
-		totalLocalBytes += fi.Size
-	}
-	fsSpace, fsErr := queryDiskFreeSpace(cacheDir)
-	minDiskFree := EffectiveCacheMinDiskFreeBytes(GlobalConfig, GetStorageTopology())
-	if effCap, hasCap := computeEffectiveL1CapBytes(GlobalConfig.GetCacheMaxBytes(), minDiskFree, totalLocalBytes, fsSpace, fsErr == nil); hasCap && effCap > 0 {
-		for i := range evCands {
-			evCands[i].L1CapBytes = effCap
-		}
-	}
-	if idx != nil {
-		EnrichCandidatesWithScoringContext(evCands, idx.SnapshotScoringContext(), DefaultL1ScoringWeights().TrailingAheadWindowHours, nowUTC)
-	}
-	ranked := RankCandidates(EvictCtxL1Evict, evCands, activeEvictionPolicy(GlobalConfig), nil, nowUTC)
-	if len(ranked) == len(files) {
-		reordered := make([]fileInfo, 0, len(ranked))
-		for _, sc := range ranked {
-			if orig, ok := candByFile[sc.Key]; ok {
-				reordered = append(reordered, orig)
-			}
-		}
-		if len(reordered) == len(files) {
-			files = reordered
-		}
-	}
-	shadowPcts := ComputeShadowPercentiles(EvictCtxL1Evict, evCands, nil, nowUTC)
-
-	ctx := context.Background()
-	tieredStorage, _ := GlobalStorage.(*TieredStorageBackend)
-
-	var freedBytes int64
-	evictedCount := 0
-
-	for _, file := range files {
-		if freedBytes >= bytesToFree {
-			break
-		}
-
-		// Prevent evicting files that are actively being downloaded or streamed (including disk cache HITs)
-		baseKey := strings.TrimSuffix(file.Name, ".part")
-		if r.IsKeyInUse(baseKey) {
-			continue // skip active files
-		}
-
-		// In hybrid mode, attempt to preserve un-backed L1 assets by uploading to S3 before deleting locally.
-		// If S3 is unreachable (or circuit already open) during emergency PreEvict, log and STILL remove local file to prevent disk deadlock.
-		backedOnS3 := file.AlreadyOnS3
-		if !file.AlreadyOnS3 && tieredStorage != nil && tieredStorage.S3() != nil && IsS3Healthy() {
-			if _, existsInS3, s3Err := tieredStorage.S3().Stat(ctx, baseKey); s3Err == nil && existsInS3 {
-				backedOnS3 = true
-				if idx != nil {
-					idx.MarkAddedToTier(baseKey, IndexTierS3)
-				}
-			} else {
-				var uploadMeta FileMeta
-				metaLoaded := false
-				if tieredStorage.Local() != nil {
-					if m, exists, serr := tieredStorage.Local().Stat(ctx, baseKey); serr == nil && exists && m != nil {
-						uploadMeta = *m
-						metaLoaded = true
-					}
-				}
-				if !metaLoaded {
-					if metaBytes, merr := os.ReadFile(file.Path + ".json"); merr == nil {
-						if json.Unmarshal(metaBytes, &uploadMeta) == nil {
-							metaLoaded = true
-						}
-					}
-				}
-				if !metaLoaded {
-					uploadMeta = FileMeta{TotalSize: file.Size, Completed: true}
-				}
-
-				opCtx, opCancel := context.WithTimeout(ctx, 10*time.Minute)
-				uploadErr := tieredStorage.S3().UploadFromFile(opCtx, baseKey, file.Path, uploadMeta)
-				opCancel()
-				if uploadErr != nil {
-					log.Printf("[Evictor] Warning: S3 demotion failed for %s during emergency PreEvict (%v); evicting local copy anyway to reclaim disk space", baseKey, uploadErr)
-				} else {
-					backedOnS3 = true
-					if idx != nil {
-						if _, exists := idx.Get(baseKey); !exists {
-							idx.RecordCommitForTier(baseKey, uploadMeta, IndexTierBoth)
-						} else {
-							idx.MarkAddedToTier(baseKey, IndexTierS3)
-						}
-					}
-				}
-			}
-
-			// Re-check active usage in case a client opened the file while S3 upload was running.
-			if r.IsKeyInUse(baseKey) {
-				continue
-			}
-		}
-
-		// Delete video and metadata JSON
-		_ = os.Remove(file.Path)
-		_ = os.Remove(file.Path + ".json")
-
-		r.UpdateSize(-file.Size)
-		if idx != nil {
-			var evictedEntry CacheIndexEntry
-			if ent, hasEntry := idx.Get(baseKey); hasEntry && ent != nil {
-				evictedEntry = cloneIndexEntry(ent)
-			} else {
-				evictedEntry = CacheIndexEntry{
-					Key:          baseKey,
-					Size:         file.Size,
-					Tier:         IndexTierDisk,
-					CreatedAt:    file.AccessTime.Unix(),
-					LastAccessed: file.AccessTime.Unix(),
-				}
-			}
-			idx.MarkRemovedFromTier(baseKey, IndexTierDisk)
-			if backedOnS3 {
-				idx.RecordDemotionDiskToS3(1, file.Size)
-				idx.MarkDemoted(baseKey)
-				if ca := getCacheAnalytics(); ca != nil {
-					demCopy := evictedEntry
-					demCopy.Tier = IndexTierS3
-					ca.RecordDemotion(demCopy, IndexTierDisk, IndexTierS3, "l1_reclaim")
-				}
-			} else {
-				idx.RecordCapacityEviction(1, file.Size)
-				if ca := getCacheAnalytics(); ca != nil {
-					ca.RecordEviction(evictedEntry, "l1_capacity", shadowPcts[baseKey])
-				}
-			}
-		} else if ca := getCacheAnalytics(); ca != nil && !backedOnS3 {
-			ca.RecordEviction(CacheIndexEntry{
-				Key:          baseKey,
-				Size:         file.Size,
-				Tier:         IndexTierDisk,
-				CreatedAt:    file.AccessTime.Unix(),
-				LastAccessed: file.AccessTime.Unix(),
-			}, "l1_capacity", shadowPcts[baseKey])
-		}
-
-		freedBytes += file.Size
-		evictedCount++
-
-		log.Printf("[Evictor] Evicted cache file: %s (Size: %.2f MB, Last Access: %s)",
-			file.Name, float64(file.Size)/(1024*1024), file.AccessTime.Format(time.RFC3339))
-	}
-
-	if evictedCount > 0 && idx != nil {
-		_ = idx.Flush()
-	}
 	log.Printf("[Evictor] Eviction complete. Evicted %d objects, freed %.2f MB. New Cache Size: %.2f GB",
-		evictedCount, float64(freedBytes)/(1024*1024), float64(r.getTotalSize())/(1024*1024*1024))
+		res.RemovedCount, float64(res.FreedBytes)/(1024*1024), float64(r.getTotalSize())/(1024*1024*1024))
 }
 
 func (r *CacheRegistry) GetTotalSize() int64 {

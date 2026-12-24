@@ -1873,6 +1873,12 @@ func (idx *CacheIndex) BothStats() (bothCount int, bothBytes int64) {
 
 // Reconcile synchronizes the unified index against local disk, S3, or tiered storage.
 func (idx *CacheIndex) Reconcile(ctx context.Context, storage StorageBackend) error {
+	return idx.ReconcileWithRegistry(ctx, storage, nil)
+}
+
+// ReconcileWithRegistry synchronizes the unified index against storage and, when registry is non-nil,
+// reconciles committed local disk bytes into registry.TotalCacheSize if no concurrent mutation occurred.
+func (idx *CacheIndex) ReconcileWithRegistry(ctx context.Context, storage StorageBackend, registry *CacheRegistry) error {
 	if idx == nil || storage == nil {
 		return nil
 	}
@@ -1897,12 +1903,25 @@ func (idx *CacheIndex) Reconcile(ctx context.Context, storage StorageBackend) er
 		var localObjs, s3Objs []StorageObjectInfo
 		var err error
 		if b.Local() != nil {
+			var genBefore uint64
+			if registry != nil {
+				genBefore = registry.DiskMutationGen()
+			}
 			localObjs, err = b.Local().List(ctx)
 			if err != nil {
 				RecordNASFailure(err)
 				return err
 			}
 			RecordNASSuccess()
+			if registry != nil {
+				var committedLocalBytes int64
+				committedKeys := make(map[string]bool, len(localObjs))
+				for _, obj := range localObjs {
+					committedLocalBytes += obj.Size
+					committedKeys[obj.Key] = true
+				}
+				registry.ReconcileCommittedDiskSizeIfUnchanged(genBefore, committedLocalBytes, committedKeys)
+			}
 		}
 		if b.S3() != nil {
 			s3Objs, err = b.S3().List(ctx)
@@ -1943,12 +1962,25 @@ func (idx *CacheIndex) Reconcile(ctx context.Context, storage StorageBackend) er
 		if !IsNASHealthy() {
 			return ErrStorageCircuitOpen
 		}
+		var genBefore uint64
+		if registry != nil {
+			genBefore = registry.DiskMutationGen()
+		}
 		objs, err := b.List(ctx)
 		if err != nil {
 			RecordNASFailure(err)
 			return err
 		}
 		RecordNASSuccess()
+		if registry != nil {
+			var committedLocalBytes int64
+			committedKeys := make(map[string]bool, len(objs))
+			for _, obj := range objs {
+				committedLocalBytes += obj.Size
+				committedKeys[obj.Key] = true
+			}
+			registry.ReconcileCommittedDiskSizeIfUnchanged(genBefore, committedLocalBytes, committedKeys)
+		}
 		for _, obj := range objs {
 			var lm *FileMeta
 			if m, _, ok, serr := b.StatWithTier(ctx, obj.Key); serr == nil && ok {
@@ -2106,7 +2138,7 @@ func (idx *CacheIndex) SweepExpired(ctx context.Context, storage StorageBackend,
 		return 0, 0
 	}
 
-	if err := idx.Reconcile(ctx, storage); err != nil {
+	if err := idx.ReconcileWithRegistry(ctx, storage, registry); err != nil {
 		log.Printf("[IdleEvictor] Skipping sweep: reconcile failed: %v", err)
 		return 0, 0
 	}
@@ -2167,13 +2199,31 @@ func (idx *CacheIndex) SweepExpired(ctx context.Context, storage StorageBackend,
 			continue
 		}
 
-		if err := storage.Delete(ctx, cand.Key); err != nil {
-			log.Printf("[IdleEvictor] Failed to delete %s (%s): %v", cand.Key, curTier, err)
-			continue
+		var localRemoved bool
+		var delErr error
+		switch b := storage.(type) {
+		case *TieredStorageBackend:
+			localRemoved, delErr = b.DeleteLocalIfPresent(ctx, cand.Key)
+			if localRemoved && registry != nil && cand.Size > 0 {
+				registry.UpdateSize(-cand.Size)
+			}
+			if delErr == nil {
+				delErr = b.DeleteS3(ctx, cand.Key)
+			}
+		case *LocalStorageBackend:
+			localRemoved, delErr = b.DeleteIfPresent(ctx, cand.Key)
+			if localRemoved && registry != nil && cand.Size > 0 {
+				registry.UpdateSize(-cand.Size)
+			}
+		default:
+			delErr = storage.Delete(ctx, cand.Key)
+			if delErr == nil && registry != nil && cand.Size > 0 && (curTier == IndexTierDisk || curTier == IndexTierBoth || storage.Type() == "disk") {
+				registry.UpdateSize(-cand.Size)
+			}
 		}
-
-		if registry != nil && cand.Size > 0 && (curTier == IndexTierDisk || curTier == IndexTierBoth || storage.Type() == "disk") {
-			registry.UpdateSize(-cand.Size)
+		if delErr != nil {
+			log.Printf("[IdleEvictor] Failed to delete %s (%s): %v", cand.Key, curTier, delErr)
+			continue
 		}
 
 		idx.mu.Lock()
@@ -2229,7 +2279,7 @@ func (idx *CacheIndex) SweepS3OverCapacity(ctx context.Context, storage StorageB
 	}
 
 	if !skipReconcile {
-		if err := idx.Reconcile(ctx, storage); err != nil {
+		if err := idx.ReconcileWithRegistry(ctx, storage, registry); err != nil {
 			log.Printf("[S3SizeEvictor] Skipping sweep: reconcile failed: %v", err)
 			return 0, 0
 		}
@@ -2523,7 +2573,7 @@ func (idx *S3AccessIndex) StartBackgroundLoops(storage StorageBackend, registry 
 					log.Printf("[S3Index] Stale chunk sweep failed: %v", err)
 				}
 			} else if deleted > 0 {
-				log.Printf("[S3Index] Swept %d stale staging chunks (>24h old)", deleted)
+				log.Printf("[S3Index] Swept %d stale S3 staging item(s) (>24h old)", deleted)
 			}
 		}
 	}
@@ -2539,7 +2589,7 @@ func (idx *S3AccessIndex) StartBackgroundLoops(storage StorageBackend, registry 
 		if maxIdle > 0 {
 			idx.SweepExpired(ctx, storage, registry, maxIdle)
 			reconciled = true
-		} else if err := idx.Reconcile(ctx, storage); err != nil && loopCtx.Err() == nil {
+		} else if err := idx.ReconcileWithRegistry(ctx, storage, registry); err != nil && loopCtx.Err() == nil {
 			log.Printf("[S3Index] Initial reconcile failed: %v", err)
 		} else {
 			reconciled = true

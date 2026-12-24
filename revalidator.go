@@ -316,20 +316,32 @@ func evictCachedFile(path, metaPath string) {
 		size = info.Size()
 	}
 
+	var localRemoved bool
 	if GlobalStorage != nil {
-		_ = GlobalStorage.Delete(context.Background(), key)
+		switch b := GlobalStorage.(type) {
+		case *TieredStorageBackend:
+			localRemoved, _ = b.DeleteLocalIfPresent(context.Background(), key)
+			_ = b.DeleteS3(context.Background(), key)
+		case *LocalStorageBackend:
+			localRemoved, _ = b.DeleteIfPresent(context.Background(), key)
+		default:
+			_ = GlobalStorage.Delete(context.Background(), key)
+		}
+	}
+	if !localRemoved {
+		if removed, err := removeLocalCacheFile(path); err == nil && removed {
+			localRemoved = true
+		}
+	}
+	if metaPath != "" {
+		_ = os.Remove(metaPath)
 	}
 	if idx := getGlobalCacheIndex(); idx != nil {
 		idx.Delete(key)
 	}
 
-	if size > 0 && GlobalRegistry != nil {
+	if localRemoved && size > 0 && GlobalRegistry != nil {
 		GlobalRegistry.UpdateSize(-size)
-	}
-
-	_ = os.Remove(path)
-	if metaPath != "" {
-		_ = os.Remove(metaPath)
 	}
 }
 

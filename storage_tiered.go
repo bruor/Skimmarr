@@ -225,6 +225,14 @@ func (b *TieredStorageBackend) DeleteLocal(ctx context.Context, key string) erro
 	return b.local.Delete(ctx, key)
 }
 
+// DeleteLocalIfPresent atomically unlinks key from the local L1 backend and reports whether this caller removed it.
+func (b *TieredStorageBackend) DeleteLocalIfPresent(ctx context.Context, key string) (bool, error) {
+	if b.local == nil {
+		return false, nil
+	}
+	return b.local.DeleteIfPresent(ctx, key)
+}
+
 func (b *TieredStorageBackend) DeleteS3(ctx context.Context, key string) error {
 	if b.s3 == nil {
 		return nil

@@ -321,8 +321,32 @@ func isS3NotFoundError(err error) bool {
 	}
 	var nfe *types.NoSuchKey
 	var notFound *types.NotFound
-	return errors.As(err, &nfe) || errors.As(err, &notFound) ||
-		strings.Contains(err.Error(), "404") || strings.Contains(err.Error(), "NotFound")
+	var noSuchUpload *types.NoSuchUpload
+	return errors.As(err, &nfe) || errors.As(err, &notFound) || errors.As(err, &noSuchUpload) ||
+		strings.Contains(err.Error(), "404") || strings.Contains(err.Error(), "NotFound") ||
+		strings.Contains(err.Error(), "NoSuchUpload")
+}
+
+func isS3NotImplementedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr interface{ ErrorCode() string }
+	if errors.As(err, &apiErr) {
+		code := strings.ToLower(apiErr.ErrorCode())
+		if code == "notimplemented" || code == "methodnotallowed" {
+			return true
+		}
+	}
+	var httpErr interface{ HTTPStatusCode() int }
+	if errors.As(err, &httpErr) {
+		st := httpErr.HTTPStatusCode()
+		if st == http.StatusNotImplemented || st == http.StatusMethodNotAllowed {
+			return true
+		}
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "NotImplemented") || strings.Contains(msg, "StatusCode: 501") || strings.Contains(msg, "StatusCode: 405")
 }
 
 func recordS3Outcome(err error) error {
@@ -1642,11 +1666,97 @@ func (b *S3StorageBackend) SweepStaleChunks(ctx context.Context, maxAge time.Dur
 			}
 		}
 	}
-	if len(toDelete) == 0 {
-		return 0, nil
+	var deleted int
+	var chunkErr error
+	if len(toDelete) > 0 {
+		deleted, chunkErr = b.deleteKeyBatch(ctx, toDelete)
 	}
-	deleted, err := b.deleteKeyBatch(ctx, toDelete)
-	return deleted, err
+	aborted, mpuErr := b.sweepStaleMultipartUploads(ctx, maxAge)
+	if chunkErr != nil {
+		return deleted + aborted, chunkErr
+	}
+	return deleted + aborted, mpuErr
+}
+
+func (b *S3StorageBackend) sweepStaleMultipartUploads(ctx context.Context, maxAge time.Duration) (int, error) {
+	if !IsS3Healthy() {
+		return 0, ErrStorageCircuitOpen
+	}
+	if maxAge <= 0 {
+		maxAge = 24 * time.Hour
+	}
+
+	const prefix = "vod/"
+	paginator := s3.NewListMultipartUploadsPaginator(b.controlClient, &s3.ListMultipartUploadsInput{
+		Bucket: aws.String(b.bucket),
+		Prefix: aws.String(prefix),
+	})
+
+	now := time.Now()
+	aborted := 0
+	var firstErr error
+	for paginator.HasMorePages() {
+		pageCtx, pageCancel := withBoundedTimeout(ctx, b.controlTimeout())
+		page, err := paginator.NextPage(pageCtx)
+		pageCancel()
+		if err != nil {
+			if isS3NotImplementedError(err) {
+				log.Printf("[S3] Skipping stale multipart upload sweep (provider returned unsupported): %v", err)
+				return aborted, nil
+			}
+			if ctx.Err() == nil {
+				RecordS3Failure(err)
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			return aborted, firstErr
+		}
+
+		for _, u := range page.Uploads {
+			fullKey := aws.ToString(u.Key)
+			uploadID := aws.ToString(u.UploadId)
+			assetKey := strings.TrimPrefix(fullKey, prefix)
+			if assetKey == "" || uploadID == "" || u.Initiated == nil {
+				continue
+			}
+			if now.Sub(aws.ToTime(u.Initiated)) < maxAge {
+				continue
+			}
+			if GlobalRegistry != nil && GlobalRegistry.IsKeyInUse(assetKey) {
+				continue
+			}
+			if demoter := getGlobalHybridDemoter(); demoter != nil && demoter.HasActiveTransfer(assetKey) {
+				continue
+			}
+
+			abortCtx, abortCancel := withBoundedTimeout(ctx, b.controlTimeout())
+			_, abortErr := b.controlClient.AbortMultipartUpload(abortCtx, &s3.AbortMultipartUploadInput{
+				Bucket:   aws.String(b.bucket),
+				Key:      aws.String(fullKey),
+				UploadId: aws.String(uploadID),
+			})
+			abortCancel()
+			if abortErr != nil {
+				if isS3NotFoundError(abortErr) {
+					continue
+				}
+				if ctx.Err() == nil {
+					RecordS3Failure(abortErr)
+				}
+				if firstErr == nil {
+					firstErr = abortErr
+				}
+				continue
+			}
+			aborted++
+		}
+	}
+
+	if aborted > 0 {
+		log.Printf("[S3] Aborted %d stale incomplete multipart upload(s) (>%s old)", aborted, maxAge)
+	}
+	return aborted, firstErr
 }
 
 // UpdateMetadata records updated S3 metadata locally in memory and host-local CacheIndex,

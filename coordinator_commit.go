@@ -19,14 +19,19 @@ func WaitForPendingCommits() {
 }
 
 func recordDownloadedBytes(state *FileCacheState, n int64) {
-	if state == nil || n <= 0 {
+	recordDownloadedBytesWithUnique(state, n, n)
+}
+
+func recordDownloadedBytesWithUnique(state *FileCacheState, wireBytes, uniqueMediaBytes int64) {
+	if state == nil {
 		return
 	}
-	atomic.AddInt64(&state.BytesDownloadedSec, n)
-	atomic.AddInt64(&state.TotalBytesDownloaded, n)
-	if state.GetTargetTier() == TierDisk && GlobalRegistry != nil {
-		atomic.AddInt64(&state.AccountedCacheBytes, n)
-		GlobalRegistry.UpdateSize(n)
+	if wireBytes > 0 {
+		atomic.AddInt64(&state.BytesDownloadedSec, wireBytes)
+		atomic.AddInt64(&state.TotalBytesDownloaded, wireBytes)
+	}
+	if uniqueMediaBytes > 0 && state.GetTargetTier() == TierDisk && GlobalRegistry != nil {
+		GlobalRegistry.AddAccountedDownloadBytes(state, uniqueMediaBytes)
 	}
 }
 
@@ -34,10 +39,16 @@ func releaseAccountedCacheBytes(state *FileCacheState) {
 	if state == nil || GlobalRegistry == nil {
 		return
 	}
-	accounted := atomic.SwapInt64(&state.AccountedCacheBytes, 0)
-	if accounted > 0 {
-		GlobalRegistry.UpdateSize(-accounted)
+	GlobalRegistry.ReleaseAccountedDownloadBytes(state)
+}
+
+func committedDiskFileSize(path string, fallback int64) int64 {
+	if path != "" {
+		if info, err := os.Stat(path); err == nil && info.Size() > 0 {
+			return info.Size()
+		}
 	}
+	return fallback
 }
 
 const asyncChunkCleanupTimeout = 3 * time.Minute
@@ -306,6 +317,9 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 				recomposeTimeout = rt
 			}
 		}
+		if GlobalRegistry != nil {
+			GlobalRegistry.BeginDiskCommit()
+		}
 		recomposeCtx, cancelRecompose := context.WithTimeout(context.Background(), recomposeTimeout)
 		commitErr := cm.WaitAndRecompose(recomposeCtx)
 		cancelRecompose()
@@ -335,11 +349,19 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 		}
 
 		if GlobalRegistry != nil {
+			var committedSize int64
+			if commitErr == nil {
+				committedSize = committedDiskFileSize(state.Path, meta.TotalSize)
+			}
 			GlobalRegistry.Lock.Lock()
+			if commitErr == nil {
+				GlobalRegistry.SettleAccountedDownloadBytes(state, committedSize, false)
+			}
 			if cur, exists := GlobalRegistry.Files[state.Key]; exists && cur == state {
 				delete(GlobalRegistry.Files, state.Key)
 			}
 			GlobalRegistry.Lock.Unlock()
+			GlobalRegistry.EndDiskCommit()
 		}
 
 		if commitErr == nil {
@@ -350,6 +372,9 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 
 	renameOK := false
 	if !FileExists(state.Path) {
+		if GlobalRegistry != nil {
+			GlobalRegistry.BeginDiskCommit()
+		}
 		err := moveFileCrossFS(state.PartPath, state.Path)
 		if err == nil {
 			renameOK = true
@@ -368,11 +393,14 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 			state.SetUpstreamStatus("Completed")
 
 			if GlobalRegistry != nil {
+				committedSize := committedDiskFileSize(state.Path, meta.TotalSize)
 				GlobalRegistry.Lock.Lock()
+				GlobalRegistry.SettleAccountedDownloadBytes(state, committedSize, false)
 				if cur, exists := GlobalRegistry.Files[state.Key]; exists && cur == state {
 					delete(GlobalRegistry.Files, state.Key)
 				}
 				GlobalRegistry.Lock.Unlock()
+				GlobalRegistry.EndDiskCommit()
 			}
 
 			recordLocalCommitToIndexAndDemoter(state, meta)
@@ -382,6 +410,9 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 			}
 			log.Printf("%s Cached file finalized and committed to disk: %s", logPrefix, state.Key)
 		} else {
+			if GlobalRegistry != nil {
+				GlobalRegistry.EndDiskCommit()
+			}
 			log.Printf("%s Commit rename failed (deferring finalization): %v", logPrefix, err)
 			if !earlyPrehydrateRelease {
 				return
@@ -402,6 +433,7 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 		state.SetUpstreamStatus("Completed")
 		if GlobalRegistry != nil {
 			GlobalRegistry.Lock.Lock()
+			GlobalRegistry.SettleAccountedDownloadBytes(state, 0, true)
 			if cur, exists := GlobalRegistry.Files[state.Key]; exists && cur == state {
 				delete(GlobalRegistry.Files, state.Key)
 			}

@@ -647,7 +647,7 @@ func runDownloadWorker(
 				atomic.StoreInt64(&w.lastPayloadByteNano, nowNano)
 				atomic.StoreInt32(&w.state, workerStateDownloading)
 
-				recordDownloadedBytes(state, chunkLen)
+				recordDownloadedBytesWithUnique(state, chunkLen, newMediaBytes)
 
 				readElapsed := time.Since(readStartTime).Seconds()
 				if readElapsed > 0 {

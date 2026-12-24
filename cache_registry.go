@@ -39,6 +39,9 @@ type CacheRegistry struct {
 	FailedProbes         map[string]failedProbeEntry
 	probeLRU             []string
 	TotalCacheSize       int64
+	sizeMu               sync.Mutex // strict leaf lock guarding TotalCacheSize & AccountedCacheBytes updates
+	diskMutationGen      atomic.Uint64
+	activeDiskCommits    atomic.Int32
 	MaxObservedSpeed     int64
 	Evicting             bool
 	pendingEvict         bool
@@ -309,6 +312,7 @@ func (r *CacheRegistry) RegisterProbeBuffer(key string) {
 		if cancel != nil {
 			cancel()
 		}
+		releaseAccountedCacheBytes(state)
 		_ = os.Remove(partPath)
 		_ = os.Remove(metaPath)
 		log.Printf("[Probe] Evicted oldest probe buffer %s (capacity %d exceeded)", evictKeys[i], maxProbes)
@@ -657,7 +661,10 @@ func (r *CacheRegistry) ScanCacheDirOnRecovery() {
 	}
 	r.Lock.Lock()
 	totalSize := r.scanCacheDirLocked(cfg.GetCacheDir())
+	r.sizeMu.Lock()
 	atomic.StoreInt64(&r.TotalCacheSize, totalSize)
+	r.diskMutationGen.Add(1)
+	r.sizeMu.Unlock()
 	r.Lock.Unlock()
 	log.Printf("[Registry] Deferred CACHE_DIR scan complete after NAS recovery. Cache Size: %.2f GB",
 		float64(totalSize)/(1024*1024*1024))
@@ -716,7 +723,142 @@ func (r *CacheRegistry) LoadExistingCache() {
 		}
 	}
 
+	r.sizeMu.Lock()
 	atomic.StoreInt64(&r.TotalCacheSize, totalSize)
+	r.diskMutationGen.Add(1)
+	r.sizeMu.Unlock()
 	log.Printf("[Registry] Scan complete. Initial Cache Size: %.2f GB (UsesCacheDir=%v)",
 		float64(totalSize)/(1024*1024*1024), usesCacheDir)
+}
+
+// DiskMutationGen returns the monotonic generation counter bumped on local committed-disk mutations.
+func (r *CacheRegistry) DiskMutationGen() uint64 {
+	if r == nil {
+		return 0
+	}
+	return r.diskMutationGen.Load()
+}
+
+// RecordDiskMutation marks that a local committed cache file may have been added or removed.
+func (r *CacheRegistry) RecordDiskMutation() {
+	if r == nil {
+		return
+	}
+	r.diskMutationGen.Add(1)
+}
+
+// BeginDiskCommit marks the start of a local TierDisk commit so concurrent scans skip reconciliation.
+func (r *CacheRegistry) BeginDiskCommit() {
+	if r == nil {
+		return
+	}
+	r.activeDiskCommits.Add(1)
+	r.diskMutationGen.Add(1)
+}
+
+// EndDiskCommit marks the completion of a local TierDisk commit.
+func (r *CacheRegistry) EndDiskCommit() {
+	if r == nil {
+		return
+	}
+	r.diskMutationGen.Add(1)
+	r.activeDiskCommits.Add(-1)
+}
+
+// AddAccountedDownloadBytes atomically accounts unique newly downloaded TierDisk bytes
+// on both state.AccountedCacheBytes and r.TotalCacheSize.
+func (r *CacheRegistry) AddAccountedDownloadBytes(state *FileCacheState, uniqueBytes int64) {
+	if r == nil || state == nil || uniqueBytes <= 0 {
+		return
+	}
+	r.sizeMu.Lock()
+	atomic.AddInt64(&state.AccountedCacheBytes, uniqueBytes)
+	cur := atomic.LoadInt64(&r.TotalCacheSize)
+	atomic.StoreInt64(&r.TotalCacheSize, cur+uniqueBytes)
+	r.sizeMu.Unlock()
+}
+
+// ReleaseAccountedDownloadBytes removes any in-flight TierDisk bytes accounted for state from r.TotalCacheSize.
+func (r *CacheRegistry) ReleaseAccountedDownloadBytes(state *FileCacheState) {
+	if r == nil || state == nil {
+		return
+	}
+	r.sizeMu.Lock()
+	acc := atomic.SwapInt64(&state.AccountedCacheBytes, 0)
+	if acc > 0 {
+		cur := atomic.LoadInt64(&r.TotalCacheSize)
+		next := cur - acc
+		if next < 0 {
+			next = 0
+		}
+		atomic.StoreInt64(&r.TotalCacheSize, next)
+	}
+	r.sizeMu.Unlock()
+}
+
+// SettleAccountedDownloadBytes reconciles state's in-flight AccountedCacheBytes against the
+// final committed disk file size (or releases them if the target file already existed).
+func (r *CacheRegistry) SettleAccountedDownloadBytes(state *FileCacheState, committedSize int64, alreadyExisted bool) {
+	if r == nil || state == nil {
+		return
+	}
+	r.sizeMu.Lock()
+	acc := atomic.SwapInt64(&state.AccountedCacheBytes, 0)
+	cur := atomic.LoadInt64(&r.TotalCacheSize)
+	next := cur
+	if alreadyExisted {
+		if acc > 0 {
+			next = cur - acc
+		}
+	} else if committedSize > 0 {
+		next = cur + (committedSize - acc)
+	}
+	if next < 0 {
+		next = 0
+	}
+	atomic.StoreInt64(&r.TotalCacheSize, next)
+	r.diskMutationGen.Add(1)
+	r.sizeMu.Unlock()
+}
+
+// ReconcileCommittedDiskSizeIfUnchanged updates r.TotalCacheSize to committedBytes plus any
+// active in-flight AccountedCacheBytes whose keys are not already in committedKeys, provided
+// no disk commit is in flight and diskMutationGen has not changed since genBefore.
+func (r *CacheRegistry) ReconcileCommittedDiskSizeIfUnchanged(genBefore uint64, committedBytes int64, committedKeys map[string]bool) bool {
+	if r == nil || committedBytes < 0 {
+		return false
+	}
+	r.Lock.RLock()
+	r.sizeMu.Lock()
+	if r.activeDiskCommits.Load() > 0 || r.diskMutationGen.Load() != genBefore {
+		r.sizeMu.Unlock()
+		r.Lock.RUnlock()
+		return false
+	}
+	var inFlightAccounted int64
+	for k, f := range r.Files {
+		if f == nil || committedKeys[k] {
+			continue
+		}
+		if acc := atomic.LoadInt64(&f.AccountedCacheBytes); acc > 0 {
+			inFlightAccounted += acc
+		}
+	}
+	target := committedBytes + inFlightAccounted
+	prev := atomic.SwapInt64(&r.TotalCacheSize, target)
+	r.sizeMu.Unlock()
+	r.Lock.RUnlock()
+
+	diff := target - prev
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff >= 1024*1024 {
+		log.Printf("[Registry] Reconciled TotalCacheSize drift: %.2f GB -> %.2f GB (committed=%.2f GB, inFlight=%.2f MB)",
+			float64(prev)/(1024*1024*1024),
+			float64(target)/(1024*1024*1024),
+			float64(committedBytes)/(1024*1024*1024),
+			float64(inFlightAccounted)/(1024*1024))
+	}
+	return true
 }

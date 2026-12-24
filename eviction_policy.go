@@ -80,6 +80,12 @@ func currentEffectiveL1CapBytes() int64 {
 	if GlobalRegistry != nil {
 		used = GlobalRegistry.GetTotalSize()
 	}
+	if used == 0 {
+		if idx := getGlobalCacheIndex(); idx != nil {
+			_, diskIdxBytes, _, _, _ := idx.StatsByTier()
+			used = diskIdxBytes
+		}
+	}
 	free := atomic.LoadUint64(&GlobalDiskFreeBytes)
 	hasFree := free > 0
 	minFree := EffectiveCacheMinDiskFreeBytes(GlobalConfig, GetStorageTopology())
