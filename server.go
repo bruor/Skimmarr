@@ -155,6 +155,9 @@ func requireAdminAuth(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (a *App) newServerMux() *http.ServeMux {
+	if a == nil {
+		a = globalAppView()
+	}
 	mux := http.NewServeMux()
 
 	// Media streams proxy routes

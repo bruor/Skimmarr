@@ -114,6 +114,7 @@ type StorageHealthMonitor struct {
 	cfg           *Config
 	storage       StorageBackend
 	depsMu        sync.RWMutex
+	depsWired     bool
 	registry      *CacheRegistry
 	prehydration  *PrehydrationManager
 	hybridDemoter *HybridDemoter
@@ -134,6 +135,7 @@ func (m *StorageHealthMonitor) SetRuntimeDeps(
 		return
 	}
 	m.depsMu.Lock()
+	m.depsWired = true
 	m.registry = reg
 	m.prehydration = pm
 	m.hybridDemoter = demoter
@@ -210,6 +212,7 @@ func NewStorageHealthMonitor(cfg *Config, storage StorageBackend) *StorageHealth
 
 func (m *StorageHealthMonitor) runtimeDeps() (*CacheRegistry, *PrehydrationManager, *HybridDemoter, *CacheIndex, *LogBroker) {
 	m.depsMu.RLock()
+	wired := m.depsWired
 	reg := m.registry
 	pm := m.prehydration
 	demoter := m.hybridDemoter
@@ -217,6 +220,9 @@ func (m *StorageHealthMonitor) runtimeDeps() (*CacheRegistry, *PrehydrationManag
 	broker := m.logBroker
 	m.depsMu.RUnlock()
 
+	if wired {
+		return reg, pm, demoter, idx, broker
+	}
 	if reg == nil {
 		reg = GlobalRegistry
 	}
@@ -233,6 +239,37 @@ func (m *StorageHealthMonitor) runtimeDeps() (*CacheRegistry, *PrehydrationManag
 		broker = GlobalLogBroker
 	}
 	return reg, pm, demoter, idx, broker
+}
+
+func (m *StorageHealthMonitor) hasHealthyPersistentTier() bool {
+	mode := ""
+	if m.storage != nil {
+		mode = m.storage.Type()
+	} else if m.cfg != nil {
+		mode = m.cfg.EffectiveStorageBackend()
+	}
+	switch mode {
+	case "tmp":
+		return false
+	case "disk":
+		if m.cfg != nil && !m.cfg.UsesCacheDir() {
+			return false
+		}
+		return m.IsNASHealthy()
+	case "s3":
+		return m.IsS3Healthy()
+	case "hybrid":
+		nasOK := m.IsNASHealthy()
+		if m.cfg != nil && !m.cfg.UsesCacheDir() {
+			nasOK = false
+		}
+		return nasOK || m.IsS3Healthy()
+	default:
+		if m.cfg != nil && !m.cfg.UsesCacheDir() {
+			return false
+		}
+		return m.IsNASHealthy()
+	}
 }
 
 func (m *StorageHealthMonitor) notifyRecovery(tier string) {
@@ -264,7 +301,7 @@ func (m *StorageHealthMonitor) notifyRecovery(tier string) {
 
 func (m *StorageHealthMonitor) onOutageTripped() {
 	reg, pm, _, _, broker := m.runtimeDeps()
-	if !HasHealthyPersistentTier(m.cfg, m.storage) {
+	if !m.hasHealthyPersistentTier() {
 		if pm != nil {
 			pm.PauseForStorageOutageWith(m.cfg, m.storage, reg)
 		}

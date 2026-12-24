@@ -205,10 +205,6 @@ func effectiveSessionIdleTTLFor(cfg *Config) time.Duration {
 	return sessionIdleTTL
 }
 
-func effectiveSessionIdleTTL() time.Duration {
-	return effectiveSessionIdleTTLFor(GlobalConfig)
-}
-
 func (r *CacheRegistry) sweepExpiredSessionsLocked(now time.Time) []expiredSessionRecord {
 	if r == nil || r.Sessions == nil {
 		return nil

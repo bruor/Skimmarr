@@ -73,7 +73,7 @@ func TestAppIsolatedHandlersDashboardAndShutdown(t *testing.T) {
 
 	// Point package globals to completely separate / nil values so any unintended
 	// global fallback inside App-wired handlers or dashboard snapshot is exposed.
-	GlobalConfig = &Config{AdminToken: "global-wrong-token", StorageBackend: "tmp"}
+	GlobalConfig = &Config{AdminToken: "global-wrong-token", StorageBackend: "tmp", EvictionPolicy: "lru"}
 	GlobalRegistry = &CacheRegistry{
 		Files:    make(map[string]*FileCacheState),
 		Sessions: make(map[string]*ClientSession),
@@ -191,6 +191,16 @@ func TestAppIsolatedHandlersDashboardAndShutdown(t *testing.T) {
 	handler.ServeHTTP(recAn, reqAn)
 	if recAn.Code != http.StatusOK {
 		t.Fatalf("expected 200 from /api/cache/analytics, got %d", recAn.Code)
+	}
+	var anResp CacheAnalyticsResponse
+	if err := json.Unmarshal(recAn.Body.Bytes(), &anResp); err != nil {
+		t.Fatalf("decode /api/cache/analytics: %v", err)
+	}
+	if anResp.RuntimeConfig == nil || anResp.RuntimeConfig.EvictionPolicy != "scored" {
+		t.Fatalf("expected runtime_config.eviction_policy=scored from app.Config, got %+v", anResp.RuntimeConfig)
+	}
+	if anResp.EvictionQueues == nil || anResp.EvictionQueues.LivePolicy != "scored" {
+		t.Fatalf("expected eviction_queues.live_policy=scored from app.Config (not GlobalConfig=lru), got %+v", anResp.EvictionQueues)
 	}
 
 	// 5. Reset endpoints operate on app's telemetry/analytics stores cleanly

@@ -70,22 +70,46 @@ func cleanupIncompleteState(state *FileCacheState, opts incompleteCleanupOpts) (
 		key = state.Key
 	}
 
+	// Verify ownership BEFORE unlinking while keeping state in GlobalRegistry.Files
+	// so a concurrent reconnect for the same key cannot recreate and share PartPath/MetaPath
+	// until after our old partial files have been removed.
 	canClean := true
-	var purgedPlaybackEnds []*playbackEndEvent
 	if GlobalRegistry != nil {
-		GlobalRegistry.Lock.Lock()
+		GlobalRegistry.Lock.RLock()
 		existingState, exists := GlobalRegistry.Files[key]
 		if exists {
-			if existingState == state || existingState == nil {
-				delete(GlobalRegistry.Files, key)
-				if opts.PurgeIdleSessions {
-					purgedPlaybackEnds = GlobalRegistry.purgeIdleSessionsForKeyLocked(key)
-				}
-			} else {
+			if existingState != state && existingState != nil {
 				canClean = false
 			}
 		} else if opts.RequireRegistryMatch {
 			canClean = false
+		}
+		GlobalRegistry.Lock.RUnlock()
+	}
+
+	if canClean && state.cleanupDone.CompareAndSwap(false, true) {
+		cleaned = true
+		if opts.RecordAbandon {
+			state.recordAbandonOnce(opts.AbandonOrigin, state.abandonedBytes(), opts.AbandonMeta)
+		}
+		releaseAccountedCacheBytes(state)
+		if opts.PartPath != "" {
+			_ = os.Remove(opts.PartPath)
+		}
+		if opts.MetaPath != "" {
+			_ = os.Remove(opts.MetaPath)
+		}
+	}
+
+	var purgedPlaybackEnds []*playbackEndEvent
+	if GlobalRegistry != nil {
+		GlobalRegistry.Lock.Lock()
+		existingState, exists := GlobalRegistry.Files[key]
+		if exists && (existingState == state || existingState == nil) {
+			delete(GlobalRegistry.Files, key)
+			if opts.PurgeIdleSessions {
+				purgedPlaybackEnds = GlobalRegistry.purgeIdleSessionsForKeyLocked(key)
+			}
 		}
 		GlobalRegistry.Lock.Unlock()
 	}
@@ -95,24 +119,10 @@ func cleanupIncompleteState(state *FileCacheState, opts incompleteCleanupOpts) (
 	}
 	purgedSessions = len(purgedPlaybackEnds)
 
-	if !canClean || !state.cleanupDone.CompareAndSwap(false, true) {
-		return false, purgedSessions
-	}
-
-	if opts.RecordAbandon {
-		state.recordAbandonOnce(opts.AbandonOrigin, state.abandonedBytes(), opts.AbandonMeta)
-	}
-	releaseAccountedCacheBytes(state)
-	if opts.PartPath != "" {
-		_ = os.Remove(opts.PartPath)
-	}
-	if opts.MetaPath != "" {
-		_ = os.Remove(opts.MetaPath)
-	}
-	if opts.TriggerTargetCleanup && (opts.ChunkManager == nil || !opts.ChunkManager.IsRecomposed()) {
+	if cleaned && opts.TriggerTargetCleanup && (opts.ChunkManager == nil || !opts.ChunkManager.IsRecomposed()) {
 		triggerAsyncTargetCleanup(opts.ChunkManager, GlobalStorage, key, opts.LogPrefix)
 	}
-	return true, purgedSessions
+	return cleaned, purgedSessions
 }
 
 func committedDiskFileSize(path string, fallback int64) int64 {

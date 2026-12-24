@@ -1052,6 +1052,7 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 			maxLocal := int((int64(startChunk+1) * chunkSize) - off)
 			if maxLocal < n {
 				n = maxLocal
+				err = nil
 			}
 			if n <= 0 {
 				startUploaded = true
@@ -1074,8 +1075,20 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 		// startChunk was uploaded and hole-punched while we raced to read .part.
 		// Retry through Step 2 (S3 sliding chunk buffer) / Step 2b (NAS staging) instead
 		// of reading zeroes or bypassing s3SlidingBuffer.
-		if tier == TierDisk && !IsNASHealthy() && cm != nil {
-			cm.InvalidateUploadedChunk(startChunk)
+		if tier == TierDisk && cm != nil {
+			recomposed := cm.IsRecomposed()
+			finalExists := finalCachePathExists(r.state.Path)
+			if recomposed && !finalExists {
+				return readAttemptResult{err: os.ErrNotExist}
+			}
+			if !IsNASHealthy() || recomposed || finalExists {
+				// Step 2b will not serve startChunk on retry (or getFileWithOrigin already
+				// failed to switch off .part): break any possible tight retry loop.
+				if IsNASHealthy() && !recomposed && r.ctx.Err() == nil {
+					RecordNASFailure(errors.New("nas staged chunk fallback unavailable"))
+				}
+				cm.InvalidateUploadedChunk(startChunk)
+			}
 		}
 		return readAttemptResult{retry: true}
 	}

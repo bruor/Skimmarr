@@ -9,6 +9,10 @@ import (
 )
 
 func previewQueueForContext(idx *CacheIndex, tierFilter string, ctx EvictionContext, limit int, now time.Time) *EvictionPreviewBlock {
+	return previewQueueForContextFor(idx, GlobalConfig, tierFilter, ctx, limit, now)
+}
+
+func previewQueueForContextFor(idx *CacheIndex, cfg *Config, tierFilter string, ctx EvictionContext, limit int, now time.Time) *EvictionPreviewBlock {
 	if idx == nil {
 		return nil
 	}
@@ -41,7 +45,7 @@ func previewQueueForContext(idx *CacheIndex, tierFilter string, ctx EvictionCont
 	EnrichCandidatesWithScoringContext(cands, idx.SnapshotScoringContext(), weights.TrailingAheadWindowHours, now)
 
 	block := &EvictionPreviewBlock{
-		LivePolicy:    activeEvictionPolicy(GlobalConfig),
+		LivePolicy:    activeEvictionPolicy(cfg),
 		Context:       string(ctx),
 		TotalPool:     len(cands),
 		Limit:         limit,
@@ -148,27 +152,35 @@ func previewQueueForContext(idx *CacheIndex, tierFilter string, ctx EvictionCont
 // PreviewEvictionQueue generates the side-by-side upcoming eviction comparison (live LRU vs Scored)
 // surfaced by GET /api/cache/analytics.
 func PreviewEvictionQueue(idx *CacheIndex, tierFilter string, limit int, now time.Time) *EvictionPreviewBlock {
+	return PreviewEvictionQueueFor(idx, GlobalConfig, tierFilter, limit, now)
+}
+
+func PreviewEvictionQueueFor(idx *CacheIndex, cfg *Config, tierFilter string, limit int, now time.Time) *EvictionPreviewBlock {
 	tier := normalizeTierFilter(tierFilter)
 	ctx := EvictCtxL1Evict
-	if tier == "s3" || (tier == "all" && GlobalConfig != nil && strings.EqualFold(GlobalConfig.GetStorageBackend(), "s3")) {
+	if tier == "s3" || (tier == "all" && cfg != nil && strings.EqualFold(cfg.GetStorageBackend(), "s3")) {
 		ctx = EvictCtxS3Evict
 	}
-	return previewQueueForContext(idx, tier, ctx, limit, now)
+	return previewQueueForContextFor(idx, cfg, tier, ctx, limit, now)
 }
 
 // PreviewTieredQueues returns separate L1 Disk and L2 S3 eviction queues, each scored with its own real context.
 func PreviewTieredQueues(idx *CacheIndex, limit int, now time.Time) *TieredEvictionQueues {
+	return PreviewTieredQueuesFor(idx, GlobalConfig, limit, now)
+}
+
+func PreviewTieredQueuesFor(idx *CacheIndex, cfg *Config, limit int, now time.Time) *TieredEvictionQueues {
 	if idx == nil {
 		return nil
 	}
 	l1Ctx := EvictCtxL1Evict
-	if GlobalConfig != nil && strings.EqualFold(GlobalConfig.GetStorageBackend(), "hybrid") {
+	if cfg != nil && strings.EqualFold(cfg.GetStorageBackend(), "hybrid") {
 		l1Ctx = EvictCtxL1Demote
 	}
 	return &TieredEvictionQueues{
-		LivePolicy: activeEvictionPolicy(GlobalConfig),
-		Disk:       previewQueueForContext(idx, "disk", l1Ctx, limit, now),
-		S3:         previewQueueForContext(idx, "s3", EvictCtxS3Evict, limit, now),
+		LivePolicy: activeEvictionPolicy(cfg),
+		Disk:       previewQueueForContextFor(idx, cfg, "disk", l1Ctx, limit, now),
+		S3:         previewQueueForContextFor(idx, cfg, "s3", EvictCtxS3Evict, limit, now),
 	}
 }
 
@@ -542,16 +554,22 @@ func (ca *CacheAnalytics) BuildAnalyticsResponseWithRuntime(idx *CacheIndex, cfg
 	resp.RecentRemisses = append([]AnalyticsRemissRecord(nil), ca.state.RecentRemisses...)
 	ca.mu.Unlock()
 
-	nowUTC := ca.nowFn().UTC()
-	resp.EvictionQueues = PreviewTieredQueues(idx, queueLimit, nowUTC)
-	isHybridBackend := cfg != nil && strings.EqualFold(cfg.GetStorageBackend(), "hybrid")
+	resp.EvictionQueues = PreviewTieredQueuesFor(idx, cfg, queueLimit, now)
+	effBackend := ""
+	if cfg != nil {
+		effBackend = strings.ToLower(strings.TrimSpace(cfg.GetStorageBackend()))
+	}
 	switch {
 	case tier == "s3" && resp.EvictionQueues != nil:
 		resp.EvictionPreview = resp.EvictionQueues.S3
-	case tier == "disk" && resp.EvictionQueues != nil && !isHybridBackend:
+	case tier == "disk" && resp.EvictionQueues != nil && effBackend != "hybrid":
+		resp.EvictionPreview = resp.EvictionQueues.Disk
+	case tier == "all" && resp.EvictionQueues != nil && effBackend == "s3" && resp.EvictionQueues.Disk != nil && resp.EvictionQueues.Disk.TotalPool == 0:
+		resp.EvictionPreview = resp.EvictionQueues.S3
+	case tier == "all" && resp.EvictionQueues != nil && (effBackend == "" || effBackend == "disk") && resp.EvictionQueues.S3 != nil && resp.EvictionQueues.S3.TotalPool == 0:
 		resp.EvictionPreview = resp.EvictionQueues.Disk
 	default:
-		resp.EvictionPreview = PreviewEvictionQueue(idx, tier, queueLimit, nowUTC)
+		resp.EvictionPreview = PreviewEvictionQueueFor(idx, cfg, tier, queueLimit, now)
 	}
 	resp.RuntimeConfig = buildAnalyticsRuntimeInfoFor(cfg, idx)
 

@@ -192,7 +192,7 @@ func (a *App) Shutdown(commitTimeout time.Duration) {
 			log.Printf("[Main] Warning: failed to flush cache index during shutdown: %v", err)
 		}
 	}
-	if GlobalS3Index != nil && GlobalS3Index != a.CacheIndex {
+	if a.CacheIndex == GlobalCacheIndex && GlobalS3Index != nil && GlobalS3Index != a.CacheIndex {
 		GlobalS3Index.Stop()
 		if err := GlobalS3Index.Flush(); err != nil {
 			log.Printf("[Main] Warning: failed to flush S3 index during shutdown: %v", err)

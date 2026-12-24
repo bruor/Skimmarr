@@ -59,7 +59,6 @@ func (b *LocalStorageBackend) StatWithTier(ctx context.Context, key string) (*Fi
 	info, err := os.Stat(filePath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			RecordNASSuccess()
 			return nil, "", false, nil
 		}
 		RecordNASFailure(err)

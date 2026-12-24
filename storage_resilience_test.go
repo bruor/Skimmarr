@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -473,21 +474,61 @@ func TestInitRegistryStartsHealthMonitorBeforeLoadExistingCacheWithoutHangingBoo
 }
 
 func TestS3UploadFromFileLocalOpenErrorDoesNotTripS3Circuit(t *testing.T) {
-	hm := NewStorageHealthMonitor(nil, nil)
-	prevHM := getGlobalStorageHealth()
-	setGlobalStorageHealth(hm)
-	defer func() {
-		hm.Stop()
-		setGlobalStorageHealth(prevHM)
-	}()
+	saveAndRestoreRuntimeGlobals(t)
 
 	s3b := &S3StorageBackend{bucket: "test-bucket"}
-	missingPath := filepath.Join(t.TempDir(), "does-not-exist.mkv")
-	err := s3b.UploadFromFileWithProgress(context.Background(), "k.mkv", missingPath, FileMeta{}, nil)
-	if !os.IsNotExist(err) {
-		t.Fatalf("expected os.ErrNotExist from missing local file, got %v", err)
+	hm := NewStorageHealthMonitor(&Config{StorageBackend: "s3"}, s3b)
+	setGlobalStorageHealth(hm)
+	defer hm.Stop()
+
+	// Trigger a non-NotExist local filesystem error (cannot upload a directory via os.Open/Stat or unreadable path).
+	// Passing a subdirectory to a file path that fails open with EACCES/ENOTDIR avoids health.Monitor's os.IsNotExist ignore.
+	notDirFile := filepath.Join(t.TempDir(), "regular-file")
+	if err := os.WriteFile(notDirFile, []byte("x"), 0644); err != nil {
+		t.Fatalf("write regular file: %v", err)
+	}
+	impossiblePath := filepath.Join(notDirFile, "child.mkv") // ENOTDIR (not os.ErrNotExist)
+	err := s3b.UploadFromFileWithProgress(context.Background(), "k.mkv", impossiblePath, FileMeta{}, nil)
+	if err == nil || os.IsNotExist(err) {
+		t.Fatalf("expected non-NotExist local error (ENOTDIR), got %v", err)
 	}
 	if !hm.IsS3Healthy() {
-		t.Fatalf("local os.Open error during S3 upload must NOT trip S3 circuit breaker")
+		t.Fatalf("local filesystem error (%v) during S3 upload must NOT trip S3 circuit breaker", err)
+	}
+
+	// Negative control: confirm S3 monitoring IS enabled and a real S3 failure flips IsS3Healthy() to false.
+	RecordS3Failure(errors.New("503 service unavailable"))
+	if hm.IsS3Healthy() {
+		t.Fatalf("expected S3 circuit breaker to open on real S3 failure")
+	}
+}
+
+func TestLocalStorageStatNotExistDoesNotCloseOpenNASCircuit(t *testing.T) {
+	saveAndRestoreRuntimeGlobals(t)
+
+	cacheDir := t.TempDir()
+	tmpDir := t.TempDir()
+	local := NewLocalStorageBackend(cacheDir, tmpDir)
+	hm := NewStorageHealthMonitor(&Config{
+		StorageBackend: "disk",
+		CacheDir:       cacheDir,
+		TmpDir:         tmpDir,
+	}, local)
+	setGlobalStorageHealth(hm)
+	defer hm.Stop()
+
+	// Open the NAS circuit breaker (simulating an unmounted or failed NAS share).
+	hm.RecordNASFailure(errors.New("ESTALE stale file handle"))
+	if hm.IsNASHealthy() {
+		t.Fatalf("expected NAS circuit breaker to be open")
+	}
+
+	// A Stat miss (ENOENT) on a missing file must NOT falsely close the open NAS circuit breaker.
+	_, _, exists, err := local.StatWithTier(context.Background(), "missing.mkv")
+	if err != nil || exists {
+		t.Fatalf("expected clean miss (exists=false, err=nil), got exists=%v err=%v", exists, err)
+	}
+	if hm.IsNASHealthy() {
+		t.Fatalf("ENOENT from LocalStorageBackend.StatWithTier must NOT close an open NAS circuit breaker")
 	}
 }

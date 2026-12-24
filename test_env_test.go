@@ -39,7 +39,8 @@ func saveAndRestoreRuntimeGlobals(t *testing.T) {
 	oldLogOut := log.Writer()
 
 	t.Cleanup(func() {
-		WaitForPendingCommits()
+		// Stop active workers/pollers before draining pending commits and stopping stores
+		// (matching App.Shutdown ordering).
 		if h := getGlobalStorageHealth(); h != nil && h != oldHealth {
 			h.Stop()
 		}
@@ -49,14 +50,15 @@ func saveAndRestoreRuntimeGlobals(t *testing.T) {
 		if GlobalPrehydrationManager != nil && GlobalPrehydrationManager != oldPM {
 			GlobalPrehydrationManager.Stop()
 		}
+		if GlobalRegistry != nil && GlobalRegistry != oldReg {
+			GlobalRegistry.Stop()
+		}
+		WaitForPendingCommits()
 		if GlobalCacheIndex != nil && GlobalCacheIndex != oldCacheIdx {
 			GlobalCacheIndex.Stop()
 		}
 		if GlobalS3Index != nil && GlobalS3Index != oldS3Idx && GlobalS3Index != GlobalCacheIndex {
 			GlobalS3Index.Stop()
-		}
-		if GlobalRegistry != nil && GlobalRegistry != oldReg {
-			GlobalRegistry.Stop()
 		}
 		if cur := getCacheAnalytics(); cur != nil && cur != oldAnalytics {
 			setGlobalCacheAnalytics(oldAnalytics)
@@ -78,6 +80,9 @@ func saveAndRestoreRuntimeGlobals(t *testing.T) {
 		globalDeadZoneTelemetryMu.Unlock()
 		if curDeadZone != nil && curDeadZone != oldDeadZone {
 			curDeadZone.Stop()
+		}
+		if GlobalLogBroker != nil && GlobalLogBroker != oldBroker {
+			GlobalLogBroker.Stop()
 		}
 
 		GlobalConfig = oldCfg

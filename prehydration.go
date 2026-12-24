@@ -1059,6 +1059,13 @@ func (pm *PrehydrationManager) ResumeState(state *FileCacheState) {
 			}
 			_ = state.MaterializeDiskFile()
 		}
+		// Re-check whether a live client promoted or canceled this state while we were materializing.
+		state.Lock.Lock()
+		stillPrehydrating := state.IsPrehydrating && !state.IsYielding && !state.RangeSet.IsComplete(state.TotalSize)
+		state.Lock.Unlock()
+		if !stillPrehydrating {
+			return
+		}
 	}
 
 	pm.mu.Lock()
@@ -1528,6 +1535,13 @@ func (pm *PrehydrationManager) executePrehydration(task *PrehydrationTask) {
 		GlobalRegistry.Lock.Unlock()
 		state.Lock.Lock()
 		if state.IsYielding {
+			if len(state.NextURLs) == 0 && len(task.NextURLs) > 0 {
+				state.NextURLs = append([]string(nil), task.NextURLs...)
+				state.NextMetaHints = append([]VODMetadata(nil), task.NextMetaHints...)
+			}
+			if HasAnyMetadata(task.MetaHint) {
+				state.MetaHint = MergeVODMetadata(state.MetaHint, task.MetaHint)
+			}
 			state.Lock.Unlock()
 			pm.ResumeState(state)
 			return
