@@ -1,3 +1,6 @@
+from collections.abc import Mapping
+from datetime import date, datetime
+from decimal import Decimal
 import importlib
 import sys
 import uuid
@@ -313,8 +316,8 @@ def _resolve_client_ip(request) -> str:
         get_client_ip_fn = getattr(dispatcharr_utils, "get_client_ip", None)
         if callable(get_client_ip_fn):
             resolved = get_client_ip_fn(request)
-            if resolved and not type(resolved).__name__.startswith("MagicMock"):
-                return str(resolved).strip()
+            if isinstance(resolved, str) and resolved.strip():
+                return resolved.strip()
     except Exception:
         pass
 
@@ -329,17 +332,17 @@ def _resolve_client_ip(request) -> str:
         return real_ip.strip()
 
     meta = getattr(request, "META", None)
-    if meta is not None and not type(meta).__name__.startswith("MagicMock") and hasattr(meta, "get"):
+    if isinstance(meta, Mapping):
         remote = meta.get("REMOTE_ADDR", "")
-        if remote and not type(remote).__name__.startswith("MagicMock"):
-            return str(remote).strip()
+        if isinstance(remote, str) and remote.strip():
+            return remote.strip()
 
     return ""
 
 
 def _decode_redis_str(val) -> str:
-    """Decode a Redis string/bytes value cleanly, returning '' for None or MagicMock."""
-    if val is None or type(val).__name__.startswith("MagicMock"):
+    """Decode a Redis string/bytes/scalar value cleanly, returning '' for None or non-scalar values."""
+    if val is None or isinstance(val, bool) or not isinstance(val, (str, bytes, int, float)):
         return ""
     if isinstance(val, bytes):
         val = val.decode("utf-8", errors="replace")
@@ -363,7 +366,7 @@ def _is_timeshift_pool_busy(redis_client, sess_id: str) -> bool:
     try:
         if hasattr(redis_client, "hkeys"):
             raw_fields = redis_client.hkeys(pool_key)
-            if raw_fields is not None and not type(raw_fields).__name__.startswith("MagicMock"):
+            if isinstance(raw_fields, (list, tuple, set, frozenset)):
                 fields = [_decode_redis_str(f) for f in raw_fields]
                 if any(f.startswith("hold:") for f in fields):
                     return True
@@ -510,7 +513,7 @@ def _is_vod_connection_active(redis_client, key) -> bool:
         raw_active = redis_client.hget(key, "active_streams")
     except Exception:
         return True
-    if raw_active is None or type(raw_active).__name__.startswith("MagicMock"):
+    if raw_active is None or isinstance(raw_active, bool) or not isinstance(raw_active, (str, bytes, int, float)):
         return True
     if isinstance(raw_active, bytes):
         raw_active = raw_active.decode("utf-8", errors="replace")
@@ -538,29 +541,27 @@ _CONTENT_RANGE_RE = re.compile(r"^\s*bytes\s+(\d+)-(\d+)/(\d+|\*)\s*$", re.IGNOR
 
 
 def _get_header_ci(headers, name: str) -> str:
-    """Safely look up an HTTP header case-insensitively, ignoring MagicMock values."""
-    if not headers or type(headers).__name__.startswith("MagicMock"):
+    """Safely look up an HTTP header case-insensitively from a mapping."""
+    if not isinstance(headers, Mapping):
         return ""
-    if hasattr(headers, "get"):
-        val = headers.get(name)
-        if val is not None and not type(val).__name__.startswith("MagicMock"):
-            return str(val).strip()
-        val_low = headers.get(name.lower())
-        if val_low is not None and not type(val_low).__name__.startswith("MagicMock"):
-            return str(val_low).strip()
-    if hasattr(headers, "items"):
-        try:
-            target = name.lower()
-            for k, v in headers.items():
-                if (
-                    isinstance(k, str)
-                    and k.lower() == target
-                    and v is not None
-                    and not type(v).__name__.startswith("MagicMock")
-                ):
-                    return str(v).strip()
-        except Exception:
-            pass
+    val = headers.get(name)
+    if isinstance(val, (str, bytes, int, float)) and not isinstance(val, bool):
+        return _decode_redis_str(val)
+    val_low = headers.get(name.lower())
+    if isinstance(val_low, (str, bytes, int, float)) and not isinstance(val_low, bool):
+        return _decode_redis_str(val_low)
+    try:
+        target = name.lower()
+        for k, v in headers.items():
+            if (
+                isinstance(k, str)
+                and k.lower() == target
+                and isinstance(v, (str, bytes, int, float))
+                and not isinstance(v, bool)
+            ):
+                return _decode_redis_str(v)
+    except Exception:
+        pass
     return ""
 
 
@@ -606,6 +607,50 @@ def _write_redis_hash(redis_client, key: str, mapping: dict, ttl: int = 60) -> N
         redis_client.expire(key, ttl)
 
 
+def _poll_and_refresh_vod_redis(
+    redis_client,
+    conn_key: str,
+    stop_keys: tuple,
+    ttl: int,
+    now_wall: float,
+    current_bytes_sent: int,
+    start_byte: int,
+    total_size: int,
+    stop_log_message: str,
+    stream_log_level: str,
+) -> bool:
+    """Check VOD stop keys and refresh Redis stream progress/TTL.
+
+    Returns True when a stop key requested termination.
+    """
+    try:
+        if hasattr(redis_client, "exists") and any(redis_client.exists(sk) for sk in stop_keys):
+            _skimmarr_log(
+                "minimal",
+                logging.INFO,
+                stop_log_message,
+                configured_level=stream_log_level,
+            )
+            return True
+        progress_update = {
+            "last_activity": str(now_wall),
+            "bytes_sent": str(current_bytes_sent),
+            "last_position_update": str(now_wall),
+        }
+        if total_size > 0:
+            current_byte = min(start_byte + current_bytes_sent, total_size)
+            pct = min(100.0, (current_byte / total_size) * 100.0)
+            progress_update["total_content_size"] = str(total_size)
+            progress_update["last_seek_byte"] = str(current_byte)
+            progress_update["last_seek_percentage"] = f"{pct:.2f}"
+            progress_update["last_seek_timestamp"] = str(now_wall)
+        _write_redis_hash(redis_client, conn_key, progress_update, ttl=ttl)
+        _trigger_vod_stats_update()
+    except Exception:
+        pass
+    return False
+
+
 def _clear_url_caches():
     try:
         from django.urls import clear_url_caches
@@ -616,12 +661,12 @@ def _clear_url_caches():
 
 def _resolve_server_group_id(account):
     gid = getattr(account, "server_group_id", None)
-    if gid is not None and not isinstance(gid, bool) and not type(gid).__name__.startswith("MagicMock"):
+    if isinstance(gid, (int, str)) and not isinstance(gid, bool):
         return gid
     grp = getattr(account, "server_group", None)
-    if grp is not None and not type(grp).__name__.startswith("MagicMock"):
+    if grp is not None:
         gid = getattr(grp, "id", None)
-        if gid is not None and not isinstance(gid, bool) and not type(gid).__name__.startswith("MagicMock"):
+        if isinstance(gid, (int, str)) and not isinstance(gid, bool):
             return gid
     return None
 
@@ -696,9 +741,7 @@ def get_provider_capacity(content_type: str = None, content_id: str = None) -> d
 
         def is_acc_locked(a):
             val = getattr(a, "locked", False)
-            if type(val).__name__.startswith("MagicMock"):
-                return False
-            return bool(val)
+            return bool(val) if isinstance(val, (bool, int)) else False
 
         # Exclude Dispatcharr's internal locked custom account (used for custom local channels)
         active_accounts = [
@@ -854,7 +897,7 @@ def get_provider_capacity(content_type: str = None, content_id: str = None) -> d
                             fp = get_profile_credential_fingerprint(prof)
                         except Exception:
                             fp = None
-                        if isinstance(fp, str) and fp and not type(fp).__name__.startswith("MagicMock"):
+                        if isinstance(fp, str) and fp:
                             pool_key = (group_id, fp)
                             if pool_key not in pool_count_cache:
                                 cached_pool_active = 0
@@ -1011,49 +1054,45 @@ def _valid_uuid_subset(raw_ids: list) -> list:
     return valid
 
 
+_SCALAR_META_TYPES = (str, bytes, int, float, bool, datetime, date, uuid.UUID, Decimal)
+
+
 def _clean_meta_attr(obj, attr: str):
     if obj is None:
         return None
     val = getattr(obj, attr, None)
-    if val is None or type(val).__name__.startswith("MagicMock"):
+    if val is None or not isinstance(val, _SCALAR_META_TYPES):
         return None
     return val
 
 
 def _extract_unix_ts(dt_val) -> int:
-    if dt_val is None or type(dt_val).__name__.startswith("MagicMock"):
-        return 0
-    if hasattr(dt_val, "timestamp"):
+    if isinstance(dt_val, datetime):
         try:
             ts = int(dt_val.timestamp())
             return ts if ts > 0 else 0
         except Exception:
             return 0
-    if isinstance(dt_val, (int, float)) and dt_val > 0:
+    if isinstance(dt_val, (int, float)) and not isinstance(dt_val, bool) and dt_val > 0:
         return int(dt_val)
     return 0
 
 
 def _extract_air_date_and_year(air_date_val):
-    if air_date_val is None or type(air_date_val).__name__.startswith("MagicMock"):
+    if air_date_val is None:
         return "", 0
     iso = ""
     yr = 0
-    if hasattr(air_date_val, "isoformat"):
+    if isinstance(air_date_val, (datetime, date)):
         try:
             iso = str(air_date_val.isoformat())[:10]
         except Exception:
             iso = ""
+        yr = int(air_date_val.year)
     elif isinstance(air_date_val, str):
         iso = air_date_val.strip()[:10]
-    raw_yr = getattr(air_date_val, "year", None)
-    if raw_yr is not None and not type(raw_yr).__name__.startswith("MagicMock"):
-        try:
-            yr = int(raw_yr)
-        except (TypeError, ValueError):
-            yr = 0
-    elif len(iso) >= 4 and iso[:4].isdigit():
-        yr = int(iso[:4])
+        if len(iso) >= 4 and iso[:4].isdigit():
+            yr = int(iso[:4])
     return iso, yr
 
 
@@ -1093,7 +1132,7 @@ def _serialize_movie_metadata(m) -> dict | None:
 
 def _serialize_episode_metadata(ep) -> dict | None:
     ep_name = str(_clean_meta_attr(ep, "name") or "").strip()
-    series = _clean_meta_attr(ep, "series")
+    series = getattr(ep, "series", None)
     series_name = str(_clean_meta_attr(series, "name") or "").strip() if series is not None else ""
     s_num = _clean_meta_attr(ep, "season_number")
     e_num = _clean_meta_attr(ep, "episode_number")
@@ -1256,12 +1295,14 @@ def get_vod_metadata(items: list) -> dict:
             if entry is not None:
                 resolved[f"episode:{ep_uuid}"] = entry
 
-    if xc_movie_ids:
-        matched_xc_movies = set()
-        if M3UMovieRelation is not None:
+    def _resolve_xc_vod_relations(
+        xc_ids, prefix, rel_model, rel_select, rel_attr, fallback_model, fallback_select, serializer
+    ):
+        matched_ids = set()
+        if rel_model is not None:
             rels = []
             try:
-                qs = M3UMovieRelation.objects.select_related("movie").filter(stream_id__in=xc_movie_ids)
+                qs = rel_model.objects.select_related(*rel_select).filter(stream_id__in=xc_ids)
                 if hasattr(qs, "order_by"):
                     try:
                         qs = qs.order_by("-m3u_account__priority", "id")
@@ -1272,83 +1313,53 @@ def get_vod_metadata(items: list) -> dict:
                 rels = []
             for rel in rels:
                 sid = str(_clean_meta_attr(rel, "stream_id") or "").strip().lower()
-                item_key = f"xc_movie:{sid}"
+                item_key = f"{prefix}:{sid}"
                 if not sid or item_key in resolved:
                     continue
-                mov = _clean_meta_attr(rel, "movie")
-                if mov is None:
+                target = getattr(rel, rel_attr, None)
+                if target is None:
                     continue
-                entry = _serialize_movie_metadata(mov)
+                entry = serializer(target)
                 if entry is not None:
                     resolved[item_key] = entry
-                    matched_xc_movies.add(sid)
+                    matched_ids.add(sid)
 
-        if Movie is not None:
-            unmatched_pks = []
-            for sid in xc_movie_ids:
-                if sid not in matched_xc_movies and sid.isdigit():
-                    unmatched_pks.append(int(sid))
+        if fallback_model is not None:
+            unmatched_pks = [int(sid) for sid in xc_ids if sid not in matched_ids and sid.isdigit()]
             if unmatched_pks:
                 try:
-                    for m in list(Movie.objects.filter(id__in=unmatched_pks)):
-                        pk_val = _clean_meta_attr(m, "id")
+                    mgr = fallback_model.objects
+                    if fallback_select:
+                        mgr = mgr.select_related(*fallback_select)
+                    for obj in list(mgr.filter(id__in=unmatched_pks)):
+                        pk_val = _clean_meta_attr(obj, "id")
                         if pk_val is None:
                             continue
-                        item_key = f"xc_movie:{str(pk_val).lower()}"
+                        item_key = f"{prefix}:{str(pk_val).lower()}"
                         if item_key in resolved:
                             continue
-                        entry = _serialize_movie_metadata(m)
+                        entry = serializer(obj)
                         if entry is not None:
                             resolved[item_key] = entry
                 except Exception:
                     pass
+
+    if xc_movie_ids:
+        _resolve_xc_vod_relations(
+            xc_movie_ids, "xc_movie", M3UMovieRelation, ("movie",), "movie", Movie, (), _serialize_movie_metadata
+        )
 
     if xc_episode_ids:
-        matched_xc_eps = set()
-        if M3UEpisodeRelation is not None:
-            rels = []
-            try:
-                qs = M3UEpisodeRelation.objects.select_related("episode", "episode__series").filter(stream_id__in=xc_episode_ids)
-                if hasattr(qs, "order_by"):
-                    try:
-                        qs = qs.order_by("-m3u_account__priority", "id")
-                    except Exception:
-                        pass
-                rels = list(qs)
-            except Exception:
-                rels = []
-            for rel in rels:
-                sid = str(_clean_meta_attr(rel, "stream_id") or "").strip().lower()
-                item_key = f"xc_episode:{sid}"
-                if not sid or item_key in resolved:
-                    continue
-                ep = _clean_meta_attr(rel, "episode")
-                if ep is None:
-                    continue
-                entry = _serialize_episode_metadata(ep)
-                if entry is not None:
-                    resolved[item_key] = entry
-                    matched_xc_eps.add(sid)
-
-        if Episode is not None:
-            unmatched_pks = []
-            for sid in xc_episode_ids:
-                if sid not in matched_xc_eps and sid.isdigit():
-                    unmatched_pks.append(int(sid))
-            if unmatched_pks:
-                try:
-                    for ep in list(Episode.objects.select_related("series").filter(id__in=unmatched_pks)):
-                        pk_val = _clean_meta_attr(ep, "id")
-                        if pk_val is None:
-                            continue
-                        item_key = f"xc_episode:{str(pk_val).lower()}"
-                        if item_key in resolved:
-                            continue
-                        entry = _serialize_episode_metadata(ep)
-                        if entry is not None:
-                            resolved[item_key] = entry
-                except Exception:
-                    pass
+        _resolve_xc_vod_relations(
+            xc_episode_ids,
+            "xc_episode",
+            M3UEpisodeRelation,
+            ("episode", "episode__series"),
+            "episode",
+            Episode,
+            ("series",),
+            _serialize_episode_metadata,
+        )
 
     return {"status": "ok", "items": resolved}
 
@@ -1979,40 +1990,19 @@ def _handle_stateless_vod_request(
                 if worker_conn_created and redis_client is not None:
                     if now_m - last_refresh >= STATELESS_VOD_WORKER_REFRESH_INTERVAL:
                         last_refresh = now_m
-                        try:
-                            if hasattr(redis_client, "exists") and any(
-                                redis_client.exists(sk) for sk in worker_stop_keys
-                            ):
-                                _skimmarr_log(
-                                    "minimal",
-                                    logging.INFO,
-                                    f"Terminating stateless VOD worker {worker_session_id} per stop key.",
-                                    configured_level=stream_log_level,
-                                )
-                                break
-                            now_wall = time.time()
-                            current_bytes_sent = bytes_streamed + len(chunk)
-                            progress_update = {
-                                "last_activity": str(now_wall),
-                                "bytes_sent": str(current_bytes_sent),
-                                "last_position_update": str(now_wall),
-                            }
-                            if total_size > 0:
-                                current_byte = min(start_byte + current_bytes_sent, total_size)
-                                pct = min(100.0, (current_byte / total_size) * 100.0)
-                                progress_update["total_content_size"] = str(total_size)
-                                progress_update["last_seek_byte"] = str(current_byte)
-                                progress_update["last_seek_percentage"] = f"{pct:.2f}"
-                                progress_update["last_seek_timestamp"] = str(now_wall)
-                            _write_redis_hash(
-                                redis_client,
-                                worker_conn_key,
-                                progress_update,
-                                ttl=STATELESS_VOD_WORKER_TTL,
-                            )
-                            _trigger_vod_stats_update()
-                        except Exception:
-                            pass
+                        if _poll_and_refresh_vod_redis(
+                            redis_client,
+                            worker_conn_key,
+                            worker_stop_keys,
+                            STATELESS_VOD_WORKER_TTL,
+                            time.time(),
+                            bytes_streamed + len(chunk),
+                            start_byte,
+                            total_size,
+                            f"Terminating stateless VOD worker {worker_session_id} per stop key.",
+                            stream_log_level,
+                        ):
+                            break
                 elif marker_created and redis_client is not None and hasattr(redis_client, "setex"):
                     if now_m - last_refresh >= 15.0:
                         last_refresh = now_m
@@ -2062,7 +2052,7 @@ def _handle_stateless_vod_request(
 
 class Plugin:
     name = "Skimmarr"
-    version = "1.4.2"
+    version = "1.4.3"
     description = "Intercepts Xtream Codes (XC) VOD playback requests and proxies players through Skimmarr using canonical Dispatcharr playback URLs."
     author = "bruor"
     help_url = "https://github.com/bruor/Skimmarr"
@@ -2323,27 +2313,20 @@ class Plugin:
                                 break
                 if user is None:
                     if hasattr(request, "user") and request.user is not None:
-                        # If Django request, verify authenticated user or not MagicMock
-                        u = request.user
-                        if not isinstance(u, type(None)):
-                            user = u
+                        user = request.user
                     elif hasattr(request, "_request") and hasattr(request._request, "user"):
                         user = request._request.user
 
                 username = None
                 if user is not None:
-                    raw_name = None
-                    if hasattr(user, "username"):
-                        raw_name = getattr(user, "username", None)
-                    elif isinstance(user, dict):
-                        raw_name = user.get("username")
-                    if raw_name is not None and not type(raw_name).__name__.startswith("MagicMock"):
-                        username = str(raw_name)
+                    raw_name = user.get("username") if isinstance(user, Mapping) else getattr(user, "username", None)
+                    if isinstance(raw_name, str) and raw_name:
+                        username = raw_name
 
                 user_id = None
                 if user is not None:
-                    raw_id = getattr(user, "id", None) if not isinstance(user, dict) else user.get("id")
-                    if raw_id is not None and not type(raw_id).__name__.startswith("MagicMock"):
+                    raw_id = user.get("id") if isinstance(user, Mapping) else getattr(user, "id", None)
+                    if isinstance(raw_id, (int, str, uuid.UUID)) and not isinstance(raw_id, bool):
                         user_id = raw_id
 
                 next_urls = []
@@ -2390,22 +2373,18 @@ class Plugin:
                 try:
                     # Resolve or mint session_id
                     session_id = None
-                    if hasattr(request, "GET") and not type(request.GET).__name__.startswith("MagicMock"):
-                        if hasattr(request.GET, "get"):
-                            raw_sess = request.GET.get("session_id")
-                            if raw_sess and not type(raw_sess).__name__.startswith("MagicMock"):
-                                session_id = str(raw_sess)
+                    req_get = getattr(request, "GET", None)
+                    if isinstance(req_get, Mapping):
+                        raw_sess = req_get.get("session_id")
+                        if isinstance(raw_sess, (str, int)) and not isinstance(raw_sess, bool) and str(raw_sess):
+                            session_id = str(raw_sess)
                     if not session_id and kwargs.get("session_id"):
                         raw_sess = kwargs.get("session_id")
-                        if raw_sess and not type(raw_sess).__name__.startswith("MagicMock"):
+                        if isinstance(raw_sess, (str, int)) and not isinstance(raw_sess, bool) and str(raw_sess):
                             session_id = str(raw_sess)
                     if not session_id and len(args) >= 1 and args[0]:
                         raw_sess = args[0]
-                        if (
-                            isinstance(raw_sess, (str, int))
-                            and not isinstance(raw_sess, bool)
-                            and not type(raw_sess).__name__.startswith("MagicMock")
-                        ):
+                        if isinstance(raw_sess, (str, int)) and not isinstance(raw_sess, bool) and str(raw_sess):
                             session_id = str(raw_sess)
                     if not session_id:
                         session_id = f"vod_{int(time.time() * 1000)}_{random.randint(1000, 9999)}"
@@ -2414,7 +2393,7 @@ class Plugin:
                     raw_limit = getattr(user, "stream_limit", 0) if user else 0
                     stream_limit = (
                         int(raw_limit)
-                        if (isinstance(raw_limit, (int, float)) and not type(raw_limit).__name__.startswith("MagicMock"))
+                        if isinstance(raw_limit, (int, float)) and not isinstance(raw_limit, bool)
                         else 0
                     )
                     if stream_limit > 0:
@@ -2509,10 +2488,7 @@ class Plugin:
                             response = HttpResponse(b"", status=resp_status)
                             response.status_code = resp_status
                             response["X-Accel-Buffering"] = "no"
-                            for hdr in ("Content-Type", "Content-Range", "Content-Length", "Accept-Ranges", "ETag", "Last-Modified"):
-                                val = _get_header_ci(resp_headers, hdr)
-                                if val:
-                                    response[hdr] = val
+                            _copy_stateless_headers(resp_headers, response, include_content_length=True)
                             response["Cache-Control"] = "no-cache"
                         finally:
                             try:
@@ -2615,33 +2591,20 @@ class Plugin:
                                 now = time.time()
                                 if redis_client is not None and user_id is not None and now - last_refresh > 5:
                                     last_refresh = now
-                                    try:
-                                        if hasattr(redis_client, "exists") and any(redis_client.exists(sk) for sk in stop_keys):
-                                            terminated_by_stop_key = True
-                                            _skimmarr_log(
-                                                "minimal",
-                                                logging.INFO,
-                                                f"Terminating VOD stream for {session_id} per stop key.",
-                                                configured_level=stream_log_level,
-                                            )
-                                            break
-                                        current_bytes_sent = bytes_streamed + len(chunk)
-                                        progress_update = {
-                                            "last_activity": str(now),
-                                            "bytes_sent": str(current_bytes_sent),
-                                            "last_position_update": str(now),
-                                        }
-                                        if total_size > 0:
-                                            current_byte = min(start_byte + current_bytes_sent, total_size)
-                                            pct = min(100.0, (current_byte / total_size) * 100.0)
-                                            progress_update["total_content_size"] = str(total_size)
-                                            progress_update["last_seek_byte"] = str(current_byte)
-                                            progress_update["last_seek_percentage"] = f"{pct:.2f}"
-                                            progress_update["last_seek_timestamp"] = str(now)
-                                        _write_redis_hash(redis_client, conn_key, progress_update, ttl=60)
-                                        _trigger_vod_stats_update()
-                                    except Exception:
-                                        pass
+                                    if _poll_and_refresh_vod_redis(
+                                        redis_client,
+                                        conn_key,
+                                        stop_keys,
+                                        60,
+                                        now,
+                                        bytes_streamed + len(chunk),
+                                        start_byte,
+                                        total_size,
+                                        f"Terminating VOD stream for {session_id} per stop key.",
+                                        stream_log_level,
+                                    ):
+                                        terminated_by_stop_key = True
+                                        break
                                 bytes_streamed += len(chunk)
                                 yield chunk
                         finally:
@@ -2678,9 +2641,7 @@ class Plugin:
                     response.status_code = upstream_resp.status_code
                     response["X-Accel-Buffering"] = "no"
 
-                    for hdr in ("Content-Type", "Content-Range", "Content-Length", "Accept-Ranges", "ETag", "Last-Modified"):
-                        if hdr in upstream_resp.headers:
-                            response[hdr] = upstream_resp.headers[hdr]
+                    _copy_stateless_headers(resp_headers, response, include_content_length=True)
 
                     response["Cache-Control"] = "no-cache"
                     close_old_connections()
@@ -2996,7 +2957,7 @@ class Plugin:
                 with urllib.request.urlopen(req, timeout=5) as resp:
                     code = resp.getcode()
             except urllib.error.HTTPError as e:
-                # Skimmarr root returns 404/400 when no route matches /, which proves HTTP reachability
+                # An HTTP response (e.g. 401/404) still proves HTTP reachability to Skimmarr
                 code = e.code
             except Exception as e:
                 _skimmarr_log(

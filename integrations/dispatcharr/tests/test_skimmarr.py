@@ -626,7 +626,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
         """Verify status_check action returns diagnostic info for proxy-only mode."""
         result = self.plugin.run("status_check", {}, {})
         self.assertEqual(result["status"], "ok")
-        self.assertEqual(result["version"], "1.4.2")
+        self.assertEqual(result["version"], "1.4.3")
         self.assertTrue(result["is_hooked"])
         self.assertTrue(result["is_enabled"])
         self.assertEqual(result["mode"], "proxy")
@@ -1135,7 +1135,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
         self.assertEqual(manifest.get("manifest_version"), 2)
         self.assertEqual(manifest.get("name"), "Skimmarr")
         self.assertEqual(manifest.get("name"), self.plugin.name)
-        self.assertEqual(manifest.get("version"), "1.4.2")
+        self.assertEqual(manifest.get("version"), "1.4.3")
         self.assertEqual(manifest.get("version"), self.plugin.version)
         self.assertEqual(manifest.get("help_url"), self.plugin.help_url)
         caps = set(manifest.get("capabilities", []))
@@ -2680,7 +2680,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
             res = self.plugin.run("status_check")
             self.assertTrue(res["vod_proxy_urls_hooked"])
             self.assertTrue(res["routes_installed"])
-            self.assertEqual(res["version"], "1.4.2")
+            self.assertEqual(res["version"], "1.4.3")
 
             # stop() restores vod_proxy.urls callbacks and removes injected routes
             self.plugin.stop()
