@@ -76,6 +76,22 @@ type PrehydrationManager struct {
 	notifyCh                          chan struct{}
 	pollCh                            chan struct{}
 	bgWg                              sync.WaitGroup
+	app                               atomic.Pointer[App]
+}
+
+// BindApp wires this PrehydrationManager to an owning App runtime.
+func (pm *PrehydrationManager) BindApp(app *App) {
+	if pm == nil {
+		return
+	}
+	pm.app.Store(app)
+}
+
+func (pm *PrehydrationManager) runtimeApp() *App {
+	if pm == nil {
+		return nil
+	}
+	return pm.app.Load()
 }
 
 func (pm *PrehydrationManager) snapshotCapacityState() (*ProviderCapacityReport, int) {
@@ -99,24 +115,34 @@ func (pm *PrehydrationManager) activePrehydrationCount() int {
 var GlobalPrehydrationManager *PrehydrationManager
 var prehydrationOnce sync.Once
 
+// NewPrehydrationManager constructs and starts an independent PrehydrationManager
+// optionally bound to app.
+func NewPrehydrationManager(app *App) *PrehydrationManager {
+	pm := &PrehydrationManager{
+		activePrehydrations: make(map[string]bool),
+		tierContentionUntil: make(map[string]time.Time),
+		stopCh:              make(chan struct{}),
+		notifyCh:            make(chan struct{}, 10),
+		pollCh:              make(chan struct{}, 1),
+	}
+	if app != nil {
+		pm.app.Store(app)
+	}
+	pm.bgWg.Add(2)
+	go func() {
+		defer pm.bgWg.Done()
+		pm.pollLoop()
+	}()
+	go func() {
+		defer pm.bgWg.Done()
+		pm.schedulerLoop()
+	}()
+	return pm
+}
+
 func InitPrehydrationManager() {
 	prehydrationOnce.Do(func() {
-		GlobalPrehydrationManager = &PrehydrationManager{
-			activePrehydrations: make(map[string]bool),
-			tierContentionUntil: make(map[string]time.Time),
-			stopCh:              make(chan struct{}),
-			notifyCh:            make(chan struct{}, 10),
-			pollCh:              make(chan struct{}, 1),
-		}
-		GlobalPrehydrationManager.bgWg.Add(2)
-		go func() {
-			defer GlobalPrehydrationManager.bgWg.Done()
-			GlobalPrehydrationManager.pollLoop()
-		}()
-		go func() {
-			defer GlobalPrehydrationManager.bgWg.Done()
-			GlobalPrehydrationManager.schedulerLoop()
-		}()
+		GlobalPrehydrationManager = NewPrehydrationManager(nil)
 	})
 }
 
@@ -187,7 +213,8 @@ func (pm *PrehydrationManager) AutoDiscoverDispatcharrURL(targetURL string) {
 	if pm == nil || targetURL == "" {
 		return
 	}
-	if GlobalConfig != nil && strings.TrimSpace(GlobalConfig.GetDispatcharrURL()) != "" {
+	app := pm.runtimeApp()
+	if cfg := app.runtimeConfig(); cfg != nil && strings.TrimSpace(cfg.GetDispatcharrURL()) != "" {
 		return
 	}
 	u, err := url.Parse(targetURL)
@@ -208,8 +235,8 @@ func (pm *PrehydrationManager) AutoDiscoverDispatcharrURL(targetURL string) {
 	}
 	pm.mu.Unlock()
 	if newlyDiscovered {
-		if idx := getGlobalCacheIndex(); idx != nil {
-			storage := GlobalStorage
+		if idx := app.runtimeCacheIndex(); idx != nil {
+			storage := app.runtimeStorage()
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				defer cancel()
@@ -220,8 +247,8 @@ func (pm *PrehydrationManager) AutoDiscoverDispatcharrURL(targetURL string) {
 }
 
 func (pm *PrehydrationManager) getEffectiveDispatcharrURL() string {
-	if GlobalConfig != nil {
-		explicit := strings.TrimRight(strings.TrimSpace(GlobalConfig.GetDispatcharrURL()), "/")
+	if cfg := pm.runtimeApp().runtimeConfig(); cfg != nil {
+		explicit := strings.TrimRight(strings.TrimSpace(cfg.GetDispatcharrURL()), "/")
 		if explicit != "" {
 			return explicit
 		}
@@ -248,7 +275,11 @@ func (pm *PrehydrationManager) pollCapacityOnce() {
 		return
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	client := http.DefaultClient
+	if app := pm.runtimeApp(); app != nil && app.HTTPClient != nil && app.HTTPClient.Transport != nil {
+		client = &http.Client{Transport: app.HTTPClient.Transport}
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		pm.mu.Lock()
 		pm.latestCapacity = &ProviderCapacityReport{
@@ -300,9 +331,7 @@ func (pm *PrehydrationManager) pollCapacityOnce() {
 	// Check if active prehydrations need to yield due to live streams taking reserved slots
 	pm.checkYieldConditions()
 
-	if GlobalLogBroker != nil {
-		go GlobalLogBroker.BroadcastStateUpdate()
-	}
+	pm.runtimeApp().notifyStateUpdate()
 }
 
 func (pm *PrehydrationManager) pollLoop() {
@@ -314,8 +343,8 @@ func (pm *PrehydrationManager) pollLoop() {
 
 	for {
 		interval := 5 * time.Second
-		if GlobalConfig != nil {
-			interval = GlobalConfig.GetDispatcharrPollInterval()
+		if cfg := pm.runtimeApp().runtimeConfig(); cfg != nil {
+			interval = cfg.GetDispatcharrPollInterval()
 		}
 
 		select {
@@ -352,12 +381,20 @@ func (pm *PrehydrationManager) NotifyStorageRecovered() {
 
 // PauseForStorageOutage yields any active background prehydrations when no persistent tier is healthy.
 func (pm *PrehydrationManager) PauseForStorageOutage() {
-	pm.PauseForStorageOutageWith(GlobalConfig, GlobalStorage, GlobalRegistry)
+	app := pm.runtimeApp()
+	pm.PauseForStorageOutageWith(app.runtimeConfig(), app.runtimeStorage(), app.runtimeRegistry())
 }
 
 // PauseForStorageOutageWith yields active background prehydrations using caller-captured references.
 func (pm *PrehydrationManager) PauseForStorageOutageWith(cfg *Config, storage StorageBackend, reg *CacheRegistry) {
-	if pm == nil || HasHealthyPersistentTier(cfg, storage) {
+	if pm == nil {
+		return
+	}
+	if app := pm.runtimeApp(); app != nil {
+		if app.hasHealthyPersistentTierWith(cfg, storage) {
+			return
+		}
+	} else if HasHealthyPersistentTier(cfg, storage) {
 		return
 	}
 	pm.mu.RLock()
@@ -443,9 +480,10 @@ func (pm *PrehydrationManager) YieldForTierContention(targetName, reason string)
 		return 0
 	}
 	norm := normalizeContentionTier(targetName)
+	app := pm.runtimeApp()
 	backoff := 30 * time.Second
-	if GlobalConfig != nil {
-		backoff = GlobalConfig.GetPrehydrateYieldBackoff()
+	if cfg := app.runtimeConfig(); cfg != nil {
+		backoff = cfg.GetPrehydrateYieldBackoff()
 	}
 
 	pm.mu.Lock()
@@ -455,7 +493,7 @@ func (pm *PrehydrationManager) YieldForTierContention(targetName, reason string)
 	pm.tierContentionUntil[norm] = time.Now().Add(backoff)
 	pm.mu.Unlock()
 
-	reg := GlobalRegistry
+	reg := app.runtimeRegistry()
 	if reg == nil {
 		return 0
 	}
@@ -502,17 +540,19 @@ func (pm *PrehydrationManager) YieldForTierContention(targetName, reason string)
 // Requires effective available streams >= PREHYDRATE_CAPACITY_RESERVATION + 1 so that after claiming 1 slot,
 // at least PREHYDRATE_CAPACITY_RESERVATION slots remain free for live viewers.
 func (pm *PrehydrationManager) CanStartPrehydration(targetURL string) bool {
-	if GlobalConfig != nil && !GlobalConfig.GetEnableEpisodePrehydration() {
+	app := pm.runtimeApp()
+	cfg := app.runtimeConfig()
+	if cfg != nil && !cfg.GetEnableEpisodePrehydration() {
 		return false
 	}
-	if !HasHealthyPersistentTier(GlobalConfig, GlobalStorage) {
+	if !app.hasHealthyPersistentTier() {
 		return false
 	}
 	if pm.IsTierUnderContention("") {
 		return false
 	}
-	if GlobalConfig != nil {
-		switch GlobalConfig.EffectiveStorageBackend() {
+	if cfg != nil {
+		switch cfg.EffectiveStorageBackend() {
 		case "s3":
 			if pm.IsTierUnderContention("s3") {
 				return false
@@ -561,9 +601,9 @@ func (pm *PrehydrationManager) ShouldYieldPrehydration(targetURL string) bool {
 		hasActivePlayback = true
 	}
 
-	if !hasActivePlayback && GlobalRegistry != nil {
-		GlobalRegistry.Lock.RLock()
-		for _, fs := range GlobalRegistry.Files {
+	if reg := pm.runtimeApp().runtimeRegistry(); !hasActivePlayback && reg != nil {
+		reg.Lock.RLock()
+		for _, fs := range reg.Files {
 			fs.Lock.Lock()
 			if len(fs.Clients) > 0 {
 				hasActivePlayback = true
@@ -573,7 +613,7 @@ func (pm *PrehydrationManager) ShouldYieldPrehydration(targetURL string) bool {
 				break
 			}
 		}
-		GlobalRegistry.Lock.RUnlock()
+		reg.Lock.RUnlock()
 	}
 
 	return hasActivePlayback
@@ -606,12 +646,16 @@ func (pm *PrehydrationManager) checkYieldConditions() {
 	}
 
 	// Capacity tight: check for active playback sessions (Live TV or active VOD clients)
-	GlobalRegistry.Lock.RLock()
-	files := make([]*FileCacheState, 0, len(GlobalRegistry.Files))
-	for _, fs := range GlobalRegistry.Files {
+	reg := pm.runtimeApp().runtimeRegistry()
+	if reg == nil {
+		return
+	}
+	reg.Lock.RLock()
+	files := make([]*FileCacheState, 0, len(reg.Files))
+	for _, fs := range reg.Files {
 		files = append(files, fs)
 	}
-	GlobalRegistry.Lock.RUnlock()
+	reg.Lock.RUnlock()
 
 	hasActiveVODPlayback := false
 	var prehydratingFiles []*FileCacheState
@@ -674,16 +718,18 @@ func (pm *PrehydrationManager) checkYieldConditions() {
 // checkExpiredLiveHolds inspects 0-socket live hydrations whose LIVE_SESSION_GRACE timer has expired
 // and downshifts them into regular prehydration mode.
 func (pm *PrehydrationManager) checkExpiredLiveHolds() {
-	if pm == nil || GlobalRegistry == nil {
+	app := pm.runtimeApp()
+	reg := app.runtimeRegistry()
+	if pm == nil || reg == nil {
 		return
 	}
 
-	GlobalRegistry.Lock.RLock()
-	files := make([]*FileCacheState, 0, len(GlobalRegistry.Files))
-	for _, fs := range GlobalRegistry.Files {
+	reg.Lock.RLock()
+	files := make([]*FileCacheState, 0, len(reg.Files))
+	for _, fs := range reg.Files {
 		files = append(files, fs)
 	}
-	GlobalRegistry.Lock.RUnlock()
+	reg.Lock.RUnlock()
 
 	now := time.Now()
 	for _, fs := range files {
@@ -702,7 +748,9 @@ func (pm *PrehydrationManager) checkExpiredLiveHolds() {
 		fs.Lock.Unlock()
 
 		if expired {
-			getGraceTelemetry().RecordLiveHydrationExpired()
+			if gt := app.runtimeGraceTelemetry(); gt != nil {
+				gt.RecordLiveHydrationExpired()
+			}
 			log.Printf("[Prehydration] Live session grace expired for %s. Downshifting to prehydration mode.", key)
 			pm.OnDownshift(fs)
 		}
@@ -717,16 +765,21 @@ func (pm *PrehydrationManager) checkExpiredLiveHolds() {
 //    enqueue it for prehydration, and clear state.NextURLs so bingewatching continues!
 // Idle probe buffers ("Probed (Idle)") use an independent 5m eviction timeout (probeIdleEvictionTimeout).
 func (pm *PrehydrationManager) checkZeroProgressSuspension() {
-	GlobalRegistry.Lock.RLock()
-	files := make([]*FileCacheState, 0, len(GlobalRegistry.Files))
-	for _, fs := range GlobalRegistry.Files {
+	app := pm.runtimeApp()
+	reg := app.runtimeRegistry()
+	if reg == nil {
+		return
+	}
+	reg.Lock.RLock()
+	files := make([]*FileCacheState, 0, len(reg.Files))
+	for _, fs := range reg.Files {
 		files = append(files, fs)
 	}
-	GlobalRegistry.Lock.RUnlock()
+	reg.Lock.RUnlock()
 
 	timeout := zeroProgressSuspensionTimeout
-	if timeout == defaultStallAbandonTimeout && GlobalConfig != nil {
-		timeout = GlobalConfig.GetStallAbandonTimeout()
+	if cfg := app.runtimeConfig(); timeout == defaultStallAbandonTimeout && cfg != nil {
+		timeout = cfg.GetStallAbandonTimeout()
 	}
 	probeTimeout := probeIdleEvictionTimeout
 	nowNano := time.Now().UnixNano()
@@ -774,18 +827,16 @@ func (pm *PrehydrationManager) checkZeroProgressSuspension() {
 			_ = os.Remove(partPath)
 			_ = os.Remove(metaPath)
 
-			if GlobalRegistry != nil {
-				GlobalRegistry.UnregisterProbeBuffer(key)
-				GlobalRegistry.Lock.Lock()
-				if existingState, exists := GlobalRegistry.Files[key]; exists && existingState == fs {
-					delete(GlobalRegistry.Files, key)
+			if reg != nil {
+				reg.UnregisterProbeBuffer(key)
+				reg.Lock.Lock()
+				if existingState, exists := reg.Files[key]; exists && existingState == fs {
+					delete(reg.Files, key)
 				}
-				GlobalRegistry.Lock.Unlock()
+				reg.Lock.Unlock()
 			}
 
-			if GlobalLogBroker != nil {
-				go GlobalLogBroker.BroadcastStateUpdate()
-			}
+			app.notifyStateUpdate()
 			continue
 		}
 
@@ -902,8 +953,14 @@ func (pm *PrehydrationManager) AbandonStalledState(state *FileCacheState, reason
 	}
 	state.Lock.Unlock()
 
+	app := pm.runtimeApp()
+	if app == nil {
+		app = state.runtimeApp()
+	}
 	if gapCount > 0 {
-		getDeadZoneTelemetry().RecordGapAbandoned(targetURL, gapCount)
+		if dt := app.runtimeDeadZoneTelemetry(); dt != nil {
+			dt.RecordGapAbandoned(targetURL, gapCount)
+		}
 	}
 
 	if cancel != nil {
@@ -945,9 +1002,7 @@ func (pm *PrehydrationManager) AbandonStalledState(state *FileCacheState, reason
 
 	log.Printf("[Prehydration] Abandoned stalled asset %s (%s); purged .part and staged target chunks.", key, reason)
 
-	if GlobalLogBroker != nil {
-		go GlobalLogBroker.BroadcastStateUpdate()
-	}
+	app.notifyStateUpdate()
 }
 
 // YieldState safely suspends an active prehydration, closing its upstream connection while keeping .part data.
@@ -966,9 +1021,10 @@ func (pm *PrehydrationManager) YieldState(state *FileCacheState, reason string) 
 	wasInHold := !state.LiveHoldUntil.IsZero()
 	state.LiveHoldUntil = time.Time{}
 	state.LiveHoldStartedAt = time.Time{}
+	app := pm.runtimeApp()
 	backoff := 30 * time.Second
-	if GlobalConfig != nil {
-		backoff = GlobalConfig.GetPrehydrateYieldBackoff()
+	if cfg := app.runtimeConfig(); cfg != nil {
+		backoff = cfg.GetPrehydrateYieldBackoff()
 	}
 
 	// Progressive backoff for rapid channel surfing:
@@ -991,7 +1047,9 @@ func (pm *PrehydrationManager) YieldState(state *FileCacheState, reason string) 
 	state.Lock.Unlock()
 
 	if wasInHold {
-		getGraceTelemetry().RecordLiveHydrationPreempted()
+		if gt := app.runtimeGraceTelemetry(); gt != nil {
+			gt.RecordLiveHydrationPreempted()
+		}
 	}
 
 	state.SetUpstreamStatus("Yielding")
@@ -1013,9 +1071,7 @@ func (pm *PrehydrationManager) YieldState(state *FileCacheState, reason string) 
 	log.Printf("[Prehydration] File %s transitioned to Yielding (cooldown %s until %s, attempt #%d, %s). Upstream socket closed; .part blocks preserved.",
 		state.Key, actualBackoff, state.YieldCooldownUntil.Format(time.RFC3339), state.YieldCount, reason)
 
-	if GlobalLogBroker != nil {
-		go GlobalLogBroker.BroadcastStateUpdate()
-	}
+	app.notifyStateUpdate()
 }
 
 // ResumeState resumes a prehydration that was previously in Yielding state
@@ -1049,13 +1105,15 @@ func (pm *PrehydrationManager) ResumeState(state *FileCacheState) {
 	atomic.StoreInt64(&state.LastProgressTimeNano, time.Now().UnixNano())
 	state.Lock.Unlock()
 
+	app := pm.runtimeApp()
+	reg := app.runtimeRegistry()
 	if wasProbe {
-		if GlobalRegistry != nil {
-			GlobalRegistry.UnregisterProbeBuffer(key)
+		if reg != nil {
+			reg.UnregisterProbeBuffer(key)
 		}
 		if !isDiskMat && (cm == nil || !cm.IsRecomposed()) {
-			if GlobalRegistry != nil && totalSize > 0 && tier == TierDisk {
-				GlobalRegistry.PreEvict(totalSize)
+			if reg != nil && totalSize > 0 && tier == TierDisk {
+				reg.PreEvict(totalSize)
 			}
 			_ = state.MaterializeDiskFile()
 		}
@@ -1078,7 +1136,9 @@ func (pm *PrehydrationManager) ResumeState(state *FileCacheState) {
 		cm.ResumeUploads()
 	}
 	header := make(http.Header)
-	header.Set("User-Agent", GlobalConfig.GetUpstreamUserAgent())
+	if cfg := app.runtimeConfig(); cfg != nil {
+		header.Set("User-Agent", cfg.GetUpstreamUserAgent())
+	}
 	StartCoordinator(state, header)
 }
 
@@ -1141,15 +1201,15 @@ func (pm *PrehydrationManager) OnPlayerPlayback(targetURL string, nextURLs []str
 	}
 	pm.mu.Unlock()
 
-	if len(nextURLs) > 0 && GlobalRegistry != nil {
-		GlobalRegistry.Lock.RLock()
-		files := make([]*FileCacheState, 0, len(GlobalRegistry.Files))
-		for _, fs := range GlobalRegistry.Files {
+	if reg := pm.runtimeApp().runtimeRegistry(); len(nextURLs) > 0 && reg != nil {
+		reg.Lock.RLock()
+		files := make([]*FileCacheState, 0, len(reg.Files))
+		for _, fs := range reg.Files {
 			if fs.URL != targetURL && fs.Key != cacheFileName && !(key != "" && strings.HasPrefix(fs.Key, key+".")) {
 				files = append(files, fs)
 			}
 		}
-		GlobalRegistry.Lock.RUnlock()
+		reg.Lock.RUnlock()
 
 		for _, fs := range files {
 			fs.Lock.Lock()
@@ -1183,12 +1243,13 @@ func (pm *PrehydrationManager) OnCacheHitWithMeta(currentURL string, nextURLs []
 	if pm == nil || len(nextURLs) == 0 {
 		return
 	}
-	if GlobalConfig != nil && GlobalConfig.EffectiveStorageBackend() == "tmp" {
+	app := pm.runtimeApp()
+	if cfg := app.runtimeConfig(); cfg != nil && cfg.EffectiveStorageBackend() == "tmp" {
 		return
 	}
 	pm.OnPlayerPlayback(currentURL, nextURLs)
 	pm.AutoDiscoverDispatcharrURL(currentURL)
-	if idx := getGlobalCacheIndex(); idx != nil {
+	if idx := app.runtimeCacheIndex(); idx != nil {
 		idx.TouchChain(nextURLs)
 	}
 	var headMeta VODMetadata
@@ -1242,13 +1303,15 @@ func (pm *PrehydrationManager) OnDownshift(state *FileCacheState) {
 	if pm == nil || state == nil {
 		return
 	}
-	if state.GetTargetTier() == TierTmp || (GlobalConfig != nil && GlobalConfig.EffectiveStorageBackend() == "tmp") || !HasHealthyPersistentTier(GlobalConfig, GlobalStorage) {
+	app := pm.runtimeApp()
+	cfg := app.runtimeConfig()
+	if state.GetTargetTier() == TierTmp || (cfg != nil && cfg.EffectiveStorageBackend() == "tmp") || !app.hasHealthyPersistentTier() {
 		return
 	}
 
 	if !state.IsDiskMaterialized() {
-		if GlobalRegistry != nil && state.TotalSize > 0 && state.GetTargetTier() == TierDisk {
-			GlobalRegistry.PreEvict(state.TotalSize)
+		if reg := app.runtimeRegistry(); reg != nil && state.TotalSize > 0 && state.GetTargetTier() == TierDisk {
+			reg.PreEvict(state.TotalSize)
 		}
 		_ = state.MaterializeDiskFile()
 	}
@@ -1276,19 +1339,23 @@ func (pm *PrehydrationManager) OnDownshift(state *FileCacheState) {
 
 // isAssetCached checks whether a completed copy already exists in the configured storage backend (local disk or S3).
 func isAssetCached(ctx context.Context, cacheFileName, cacheFilePath string) bool {
-	if GlobalStorage != nil {
-		mode := GlobalStorage.Type()
-		if (mode == "disk" && !IsNASHealthy()) || (mode == "s3" && !IsS3Healthy()) || (mode == "hybrid" && !IsNASHealthy() && !IsS3Healthy()) {
+	return isAssetCachedFor(nil, ctx, cacheFileName, cacheFilePath)
+}
+
+func isAssetCachedFor(app *App, ctx context.Context, cacheFileName, cacheFilePath string) bool {
+	if storage := app.runtimeStorage(); storage != nil {
+		mode := storage.Type()
+		if (mode == "disk" && !app.isNASHealthy()) || (mode == "s3" && !app.isS3Healthy()) || (mode == "hybrid" && !app.isNASHealthy() && !app.isS3Healthy()) {
 			return false
 		}
-		_, exists, err := GlobalStorage.Stat(ctx, cacheFileName)
+		_, exists, err := storage.Stat(ctx, cacheFileName)
 		if err != nil {
 			log.Printf("[Prehydration] Storage Stat error for %s: %v", cacheFileName, err)
 			return false
 		}
 		return exists
 	}
-	if !IsNASHealthy() {
+	if !app.isNASHealthy() {
 		return false
 	}
 	return FileExists(cacheFilePath)
@@ -1304,46 +1371,48 @@ func (pm *PrehydrationManager) EnqueueWithMeta(targetURL string, nextURLs []stri
 	if pm == nil || targetURL == "" {
 		return
 	}
-	if GlobalConfig != nil && GlobalConfig.EffectiveStorageBackend() == "tmp" {
+	app := pm.runtimeApp()
+	cfg := app.runtimeConfig()
+	if cfg != nil && cfg.EffectiveStorageBackend() == "tmp" {
 		return
 	}
 
 	key, ext := getCacheKeyAndExt(targetURL)
 	cacheFileName := key + ext
 	cacheFilePath := ""
-	if GlobalConfig == nil || GlobalConfig.UsesCacheDir() {
-		cacheFilePath = filepath.Join(GlobalConfig.GetCacheDir(), cacheFileName)
+	if cfg == nil || cfg.UsesCacheDir() {
+		cacheFilePath = filepath.Join(cfg.GetCacheDir(), cacheFileName)
 	}
 
-	if GlobalVODMetadataCache != nil {
+	if vm := app.runtimeVODMetadata(); vm != nil {
 		if HasAnyMetadata(metaHint) {
-			GlobalVODMetadataCache.SetByCacheKey(cacheFileName, metaHint)
-		} else if cached, ok := GlobalVODMetadataCache.LookupByKeyOrURL(cacheFileName, targetURL); ok {
+			vm.SetByCacheKey(cacheFileName, metaHint)
+		} else if cached, ok := vm.LookupByKeyOrURL(cacheFileName, targetURL); ok {
 			metaHint = cached
 		}
 		for i, nu := range nextURLs {
 			if i < len(nextMetaHints) && HasAnyMetadata(nextMetaHints[i]) {
 				nk, ne := getCacheKeyAndExt(nu)
-				GlobalVODMetadataCache.SetByCacheKey(nk+ne, nextMetaHints[i])
+				vm.SetByCacheKey(nk+ne, nextMetaHints[i])
 			}
 		}
 	}
 
 	// If already completed in storage (local disk or S3), chain immediately to the next one!
-	if isAssetCached(context.Background(), cacheFileName, cacheFilePath) {
+	if isAssetCachedFor(app, context.Background(), cacheFileName, cacheFilePath) {
 		log.Printf("[Prehydration] Episode %s is already cached (Cache HIT). Chaining to next in sequence.", redactUpstreamURL(targetURL))
-		if idx := getGlobalCacheIndex(); idx != nil {
+		if idx := app.runtimeCacheIndex(); idx != nil {
 			if HasAnyMetadata(metaHint) {
 				idx.ApplyMetadata(cacheFileName, metaHint, HasRichMetadata(metaHint))
 			}
-			if !idx.TouchIfPresent(cacheFileName) && GlobalStorage != nil {
-				if tsb, ok := GlobalStorage.(TieredStatBackend); ok {
+			if storage := app.runtimeStorage(); !idx.TouchIfPresent(cacheFileName) && storage != nil {
+				if tsb, ok := storage.(TieredStatBackend); ok {
 					if sm, tier, exists, err := tsb.StatWithTier(context.Background(), cacheFileName); err == nil && exists && sm != nil {
 						idx.RecordAccessForTier(cacheFileName, targetURL, sm.TotalSize, string(tier))
 					}
-				} else if sm, exists, err := GlobalStorage.Stat(context.Background(), cacheFileName); err == nil && exists && sm != nil {
+				} else if sm, exists, err := storage.Stat(context.Background(), cacheFileName); err == nil && exists && sm != nil {
 					backendTier := IndexTierDisk
-					if GlobalStorage.Type() == "s3" {
+					if storage.Type() == "s3" {
 						backendTier = IndexTierS3
 					}
 					idx.RecordAccessForTier(cacheFileName, targetURL, sm.TotalSize, backendTier)
@@ -1424,12 +1493,16 @@ func (pm *PrehydrationManager) processNextTask() {
 	pm.checkZeroProgressSuspension()
 
 	// 1. First, check if any yielded states are ready to resume
-	GlobalRegistry.Lock.RLock()
-	files := make([]*FileCacheState, 0, len(GlobalRegistry.Files))
-	for _, fs := range GlobalRegistry.Files {
+	reg := pm.runtimeApp().runtimeRegistry()
+	if reg == nil {
+		return
+	}
+	reg.Lock.RLock()
+	files := make([]*FileCacheState, 0, len(reg.Files))
+	for _, fs := range reg.Files {
 		files = append(files, fs)
 	}
-	GlobalRegistry.Lock.RUnlock()
+	reg.Lock.RUnlock()
 
 	var yieldedCandidates []*FileCacheState
 	for _, fs := range files {
@@ -1503,18 +1576,24 @@ func (pm *PrehydrationManager) processNextTask() {
 }
 
 func (pm *PrehydrationManager) executePrehydration(task *PrehydrationTask) {
-	if GlobalConfig != nil && GlobalConfig.EffectiveStorageBackend() == "tmp" {
+	app := pm.runtimeApp()
+	cfg := app.runtimeConfig()
+	reg := app.runtimeRegistry()
+	if cfg != nil && cfg.EffectiveStorageBackend() == "tmp" {
+		return
+	}
+	if reg == nil {
 		return
 	}
 	targetURL := task.TargetURL
 	key, ext := getCacheKeyAndExt(targetURL)
 	cacheFileName := key + ext
 	cacheFilePath := ""
-	if GlobalConfig == nil || GlobalConfig.UsesCacheDir() {
-		cacheFilePath = filepath.Join(GlobalConfig.GetCacheDir(), cacheFileName)
+	if cfg == nil || cfg.UsesCacheDir() {
+		cacheFilePath = filepath.Join(cfg.GetCacheDir(), cacheFileName)
 	}
 
-	if isAssetCached(context.Background(), cacheFileName, cacheFilePath) {
+	if isAssetCachedFor(app, context.Background(), cacheFileName, cacheFilePath) {
 		if len(task.NextURLs) > 0 {
 			var headMeta VODMetadata
 			var tailMeta []VODMetadata
@@ -1529,10 +1608,10 @@ func (pm *PrehydrationManager) executePrehydration(task *PrehydrationTask) {
 		return
 	}
 
-	GlobalRegistry.Lock.Lock()
-	state, exists := GlobalRegistry.Files[cacheFileName]
+	reg.Lock.Lock()
+	state, exists := reg.Files[cacheFileName]
 	if exists {
-		GlobalRegistry.Lock.Unlock()
+		reg.Lock.Unlock()
 		state.Lock.Lock()
 		if state.IsYielding {
 			if len(state.NextURLs) == 0 && len(task.NextURLs) > 0 {
@@ -1549,7 +1628,7 @@ func (pm *PrehydrationManager) executePrehydration(task *PrehydrationTask) {
 		state.Lock.Unlock()
 		return
 	}
-	GlobalRegistry.Lock.Unlock()
+	reg.Lock.Unlock()
 
 	// Tentatively record prehydration slot to protect provider capacity during probe
 	pm.mu.Lock()
@@ -1558,10 +1637,12 @@ func (pm *PrehydrationManager) executePrehydration(task *PrehydrationTask) {
 
 	// Probe upstream for headers (governed by transport response header timeout)
 	header := make(http.Header)
-	header.Set("User-Agent", GlobalConfig.GetUpstreamUserAgent())
+	if cfg != nil {
+		header.Set("User-Agent", cfg.GetUpstreamUserAgent())
+	}
 
 	log.Printf("[Prehydration] Probing upstream for upcoming episode: %s", redactUpstreamURL(targetURL))
-	probeRes, err := probeUpstreamDetailed(context.Background(), targetURL, header, nil)
+	probeRes, err := probeUpstreamDetailedForApp(app, context.Background(), targetURL, header, nil)
 	totalSize, contentType, etag, lastMod := probeRes.TotalSize, probeRes.ContentType, probeRes.ETag, probeRes.LastModified
 	if err != nil || totalSize <= 0 {
 		pm.mu.Lock()
@@ -1571,12 +1652,12 @@ func (pm *PrehydrationManager) executePrehydration(task *PrehydrationTask) {
 		pm.mu.Unlock()
 
 		log.Printf("[Prehydration] Probe error for %s (size=%d, err=%v). Deferring without registering hydration card or blocking live clients.", redactUpstreamURL(targetURL), totalSize, err)
-		// Do NOT record FailedProbe tombstone and do NOT register a TotalSize=0 card in GlobalRegistry.Files.
+		// Do NOT record FailedProbe tombstone and do NOT register a TotalSize=0 card in registry Files.
 		// Re-queue transient probe failures with backoff so they retry quietly when capacity/upstream recovers.
 		if !isPermanentProbeError(err) && task.ProbeAttempts < 5 {
 			backoff := 30 * time.Second
-			if GlobalConfig != nil {
-				backoff = GlobalConfig.GetPrehydrateYieldBackoff()
+			if cfg != nil {
+				backoff = cfg.GetPrehydrateYieldBackoff()
 			}
 			task.ProbeAttempts++
 			task.NotBefore = time.Now().Add(backoff)
@@ -1600,13 +1681,13 @@ func (pm *PrehydrationManager) executePrehydration(task *PrehydrationTask) {
 		contentType = getMimeTypeByExt(ext)
 	}
 
-	partPath := filepath.Join(GlobalConfig.GetTmpDir(), cacheFileName+".part")
+	partPath := filepath.Join(cfg.GetTmpDir(), cacheFileName+".part")
 	metaPath := ""
-	if GlobalConfig == nil || GlobalConfig.UsesCacheDir() {
+	if cfg == nil || cfg.UsesCacheDir() {
 		metaPath = cacheFilePath + ".json"
 	}
 
-	state = NewFileCacheStateWithMeta(cacheFileName, targetURL, cacheFilePath, partPath, metaPath, contentType, etag, lastMod, totalSize, "prehydrate", task.MetaHint)
+	state = NewFileCacheStateForApp(app, cacheFileName, targetURL, cacheFilePath, partPath, metaPath, contentType, etag, lastMod, totalSize, "prehydrate", task.MetaHint)
 	if probeRes.IsStatelessProxy {
 		state.MarkStatelessDispatcharrProxy()
 	}
@@ -1619,13 +1700,13 @@ func (pm *PrehydrationManager) executePrehydration(task *PrehydrationTask) {
 		log.Printf("[Prehydration] Skipping prehydration for %s: routed to ephemeral TierTmp", cacheFileName)
 		return
 	}
-	if state.GetTargetTier() == TierDisk && GlobalRegistry != nil {
-		GlobalRegistry.PreEvict(totalSize)
+	if state.GetTargetTier() == TierDisk && reg != nil {
+		reg.PreEvict(totalSize)
 	}
 
-	GlobalRegistry.Lock.Lock()
-	if existing, exists := GlobalRegistry.Files[cacheFileName]; exists && existing != nil {
-		GlobalRegistry.Lock.Unlock()
+	reg.Lock.Lock()
+	if existing, exists := reg.Files[cacheFileName]; exists && existing != nil {
+		reg.Lock.Unlock()
 		pm.mu.Lock()
 		if pm.prehydrationsStartedSinceLastPoll > 0 {
 			pm.prehydrationsStartedSinceLastPoll--
@@ -1641,8 +1722,8 @@ func (pm *PrehydrationManager) executePrehydration(task *PrehydrationTask) {
 	if HasAnyMetadata(task.MetaHint) {
 		state.MetaHint = MergeVODMetadata(state.MetaHint, task.MetaHint)
 	}
-	GlobalRegistry.Files[cacheFileName] = state
-	GlobalRegistry.Lock.Unlock()
+	reg.Files[cacheFileName] = state
+	reg.Lock.Unlock()
 
 	pm.mu.Lock()
 	pm.activePrehydrations[cacheFileName] = true

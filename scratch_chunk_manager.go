@@ -42,13 +42,17 @@ func (t *S3ChunkTarget) IsSequential() bool { return false }
 
 func (t *S3ChunkTarget) Concurrency() int {
 	conc := 4
-	if GlobalConfig != nil {
-		if sc := GlobalConfig.GetS3Config().UploadConcurrency; sc > 0 {
-			conc = sc
+	var app *App
+	if s3b := extractS3Backend(t.storage); s3b != nil {
+		app = s3b.runtimeApp()
+		if s3b.UploadConcurrency() > 0 {
+			return clampConcurrency(s3b.UploadConcurrency(), 4)
 		}
 	}
-	if s3b, ok := t.storage.(*S3StorageBackend); ok && s3b.UploadConcurrency() > 0 {
-		conc = s3b.UploadConcurrency()
+	if cfg := app.runtimeConfig(); cfg != nil {
+		if sc := cfg.GetS3Config().UploadConcurrency; sc > 0 {
+			conc = sc
+		}
 	}
 	return clampConcurrency(conc, 4)
 }
@@ -204,9 +208,9 @@ func NewScratchChunkManagerWithTarget(state *FileCacheState, target ChunkTarget,
 
 	maxInFlight := int64(512 * 1024 * 1024)    // 512MB default (TMP_FILE_MAX_BYTES)
 	minFreeDisk := int64(2 * 1024 * 1024 * 1024) // 2GB default (TMP_MIN_DISK_FREE_BYTES)
-	if GlobalConfig != nil {
-		maxInFlight = GlobalConfig.GetTmpFileMaxBytes()
-		minFreeDisk = EffectiveTmpMinDiskFreeBytes(GlobalConfig, GetStorageTopology())
+	if cfg := state.runtimeApp().runtimeConfig(); cfg != nil {
+		maxInFlight = cfg.GetTmpFileMaxBytes()
+		minFreeDisk = EffectiveTmpMinDiskFreeBytes(cfg, GetStorageTopology())
 	}
 
 	uploadConc := 4
@@ -254,12 +258,12 @@ func NewRingBufferScratchChunkManager(state *FileCacheState) *ScratchChunkManage
 	maxInFlight := int64(512 * 1024 * 1024)
 	minFreeDisk := int64(2 * 1024 * 1024 * 1024)
 	chunkSize := int64(16 * 1024 * 1024)
-	if GlobalConfig != nil {
-		if tmpMax := GlobalConfig.GetTmpFileMaxBytes(); tmpMax > 0 {
+	if cfg := state.runtimeApp().runtimeConfig(); cfg != nil {
+		if tmpMax := cfg.GetTmpFileMaxBytes(); tmpMax > 0 {
 			maxInFlight = tmpMax
 		}
-		minFreeDisk = EffectiveTmpMinDiskFreeBytes(GlobalConfig, GetStorageTopology())
-		if sc := GlobalConfig.GetS3Config().ChunkSize; sc > 0 && sc < chunkSize {
+		minFreeDisk = EffectiveTmpMinDiskFreeBytes(cfg, GetStorageTopology())
+		if sc := cfg.GetS3Config().ChunkSize; sc > 0 && sc < chunkSize {
 			chunkSize = sc
 		}
 	}
@@ -419,13 +423,20 @@ func (m *ScratchChunkManager) WaitScratchBudget(ctx context.Context) error {
 	return m.WaitScratchBudgetForOffset(ctx, -1, false)
 }
 
+func (m *ScratchChunkManager) runtimeApp() *App {
+	if m == nil || m.state == nil {
+		return nil
+	}
+	return m.state.runtimeApp()
+}
+
 func (m *ScratchChunkManager) isDiskFreeOK() bool {
 	if m == nil {
 		return true
 	}
 	minFree := m.minFreeDiskBytes
-	if minFree == m.defaultMinFreeDiskBytes && GlobalConfig != nil {
-		minFree = EffectiveTmpMinDiskFreeBytes(GlobalConfig, GetStorageTopology())
+	if cfg := m.runtimeApp().runtimeConfig(); minFree == m.defaultMinFreeDiskBytes && cfg != nil {
+		minFree = EffectiveTmpMinDiskFreeBytes(cfg, GetStorageTopology())
 	}
 	diskPath := ""
 	if m.state != nil {
@@ -442,7 +453,13 @@ func (m *ScratchChunkManager) isDiskFreeOK() bool {
 }
 
 func (m *ScratchChunkManager) maybeReclaimSharedL1ForTmp(urgent bool) bool {
-	if m == nil || GlobalRegistry == nil || GlobalConfig == nil || !IsNASHealthy() {
+	if m == nil {
+		return false
+	}
+	app := m.runtimeApp()
+	reg := app.runtimeRegistry()
+	cfg := app.runtimeConfig()
+	if reg == nil || cfg == nil || !app.isNASHealthy() {
 		return false
 	}
 	topo := GetStorageTopology()
@@ -456,12 +473,12 @@ func (m *ScratchChunkManager) maybeReclaimSharedL1ForTmp(urgent bool) bool {
 	if dir := filepath.Dir(diskPath); dir != "" && dir != "." {
 		diskPath = dir
 	} else {
-		diskPath = GlobalConfig.GetTmpDir()
+		diskPath = cfg.GetTmpDir()
 	}
 	if diskPath == "" {
 		return false
 	}
-	l1Floor := EffectiveCacheMinDiskFreeBytes(GlobalConfig, topo)
+	l1Floor := EffectiveCacheMinDiskFreeBytes(cfg, topo)
 	if l1Floor <= 0 {
 		return false
 	}
@@ -469,7 +486,7 @@ func (m *ScratchChunkManager) maybeReclaimSharedL1ForTmp(urgent bool) bool {
 	if err != nil || diskFree >= uint64(l1Floor) {
 		return false
 	}
-	return GlobalRegistry.ReclaimL1ForTmpPressure(int64(uint64(l1Floor)-diskFree), urgent) > 0
+	return reg.ReclaimL1ForTmpPressure(int64(uint64(l1Floor)-diskFree), urgent) > 0
 }
 
 func (m *ScratchChunkManager) canBypassSoftBudget(offset int64, isHealing bool, inFlight int64) bool {
@@ -577,7 +594,7 @@ func (m *ScratchChunkManager) HasScratchBudgetForOffset(offset int64, isHealing 
 		return false
 	}
 	if inFlight < m.maxInFlightBytes || m.canBypassSoftBudget(offset, isHealing, inFlight) {
-		if GlobalRegistry != nil && GlobalRegistry.CanProbeTmpPressure() {
+		if reg := m.runtimeApp().runtimeRegistry(); reg != nil && reg.CanProbeTmpPressure() {
 			m.maybeReclaimSharedL1ForTmp(false)
 		}
 		return true
@@ -613,7 +630,7 @@ func (m *ScratchChunkManager) WaitScratchBudgetForOffset(ctx context.Context, of
 		budgetOK := inFlight < m.maxInFlightBytes || m.canBypassSoftBudget(offset, isHealing, inFlight)
 
 		if budgetOK && diskOK {
-			if GlobalRegistry != nil && GlobalRegistry.CanProbeTmpPressure() {
+			if reg := m.runtimeApp().runtimeRegistry(); reg != nil && reg.CanProbeTmpPressure() {
 				m.maybeReclaimSharedL1ForTmp(false)
 			}
 			return nil
@@ -670,12 +687,12 @@ func (m *ScratchChunkManager) WaitScratchBudgetForOffset(ctx context.Context, of
 			lowBufferOrDisk := (!diskOK && m.state.HasActiveClients()) || (hasUnfinishedReader && minReadAhead < lowReadAhead) || hasStarving
 			if !yieldedForContention && blockAge >= yieldDelay && lowBufferOrDisk {
 				yieldedForContention = true
-				if GlobalPrehydrationManager != nil {
+				if pm := m.runtimeApp().runtimePrehydration(); pm != nil {
 					contendedTier := m.target.Name()
 					if !diskOK {
 						contendedTier = ""
 					}
-					GlobalPrehydrationManager.YieldForTierContention(contendedTier, fmt.Sprintf("Live playback %s upload contention", m.target.Name()))
+					pm.YieldForTierContention(contendedTier, fmt.Sprintf("Live playback %s upload contention", m.target.Name()))
 				}
 			}
 
@@ -999,10 +1016,11 @@ func (m *ScratchChunkManager) uploadWorker(chunkIndex int) {
 			m.mu.Unlock()
 			return
 		}
+		app := m.runtimeApp()
 		if targetName == "s3" {
-			RecordS3Failure(uploadErr)
+			app.recordS3Failure(uploadErr)
 		} else if targetName == "nas" {
-			RecordNASFailure(uploadErr)
+			app.recordNASFailure(uploadErr)
 		}
 		if m.state != nil && m.state.HasActiveClients() {
 			log.Printf("[ScratchChunkManager] PushChunk (%s) failed for %s chunk %d (%v); degrading active stream to TMP_DIR ring buffer",
@@ -1044,10 +1062,11 @@ func (m *ScratchChunkManager) uploadWorker(chunkIndex int) {
 	completedCount := len(m.uploaded)
 	m.mu.Unlock()
 
+	app := m.runtimeApp()
 	if targetName == "s3" {
-		RecordS3Success()
+		app.recordS3Success()
 	} else if targetName == "nas" {
-		RecordNASSuccess()
+		app.recordNASSuccess()
 	}
 
 	// 1. Deallocate physical disk blocks (Linux hole punching)
@@ -1164,8 +1183,9 @@ func (m *ScratchChunkManager) enterRingBufferMode(err error) {
 	m.SignalBudget()
 
 	if target != nil {
+		app := m.runtimeApp()
 		targetName := target.Name()
-		skipCleanup := (targetName == "s3" && !IsS3Healthy()) || (targetName == "nas" && !IsNASHealthy())
+		skipCleanup := (targetName == "s3" && !app.isS3Healthy()) || (targetName == "nas" && !app.isNASHealthy())
 		if !skipCleanup {
 			go func() {
 				delCtx, cancel := context.WithTimeout(context.Background(), asyncChunkCleanupTimeout)
@@ -1479,11 +1499,12 @@ func (m *ScratchChunkManager) AttemptRecompose() {
 	go func() {
 		defer m.recomposeWg.Done()
 
+		app := m.runtimeApp()
 		if m.state.GetTailMetaOffset() == 0 {
 			if off := sniffStateTailMetaOffset(m.state, nil); off > 0 {
 				m.state.SetTailMetaOffset(off)
-				if GlobalRegistry != nil {
-					GlobalRegistry.SetKeyTailMetaOffset(m.state.Key, off)
+				if reg := app.runtimeRegistry(); reg != nil {
+					reg.SetKeyTailMetaOffset(m.state.Key, off)
 				}
 			}
 		}
@@ -1508,7 +1529,7 @@ func (m *ScratchChunkManager) AttemptRecompose() {
 		} else {
 			log.Printf("[ScratchChunkManager] All %d chunks pushed to %s. Starting final commit for %s...", m.totalParts, targetName, m.key)
 			if targetName == "s3" && m.AllChunksUploaded() {
-				if idx := getGlobalCacheIndex(); idx != nil {
+				if idx := app.runtimeCacheIndex(); idx != nil {
 					idx.RecordPendingRecompose(m.key, meta, m.chunkSize, m.totalParts, false)
 				}
 			}

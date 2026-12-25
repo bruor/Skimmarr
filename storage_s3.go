@@ -54,6 +54,35 @@ type S3StorageBackend struct {
 	readBuffers               *s3ReadBufferManager
 	mu                        sync.RWMutex
 	metaCache                 map[string]FileMeta
+	app                       atomic.Pointer[App]
+}
+
+// BindApp wires this S3StorageBackend and its read buffer manager to app.
+func (b *S3StorageBackend) BindApp(app *App) {
+	if b == nil {
+		return
+	}
+	b.app.Store(app)
+	if b.readBuffers != nil {
+		b.readBuffers.BindApp(app)
+	}
+}
+
+func (b *S3StorageBackend) runtimeApp() *App {
+	if b == nil {
+		return nil
+	}
+	return b.app.Load()
+}
+
+func (b *S3StorageBackend) recordOutcome(err error) error {
+	app := b.runtimeApp()
+	if err != nil {
+		app.recordS3Failure(err)
+		return err
+	}
+	app.recordS3Success()
+	return nil
 }
 
 func newS3Transport(maxIdle, maxIdlePerHost, readBufSize, writeBufSize int, respHdrTimeout time.Duration) *http.Transport {
@@ -348,15 +377,6 @@ func isS3NotImplementedError(err error) bool {
 	return strings.Contains(msg, "NotImplemented") || strings.Contains(msg, "StatusCode: 501") || strings.Contains(msg, "StatusCode: 405")
 }
 
-func recordS3Outcome(err error) error {
-	if err != nil {
-		RecordS3Failure(err)
-		return err
-	}
-	RecordS3Success()
-	return nil
-}
-
 // Ping executes a lightweight ListObjectsV2 check to verify S3 reachability and update circuit state.
 func (b *S3StorageBackend) Ping(ctx context.Context) error {
 	if b == nil || b.controlClient == nil {
@@ -369,11 +389,12 @@ func (b *S3StorageBackend) Ping(ctx context.Context) error {
 		Prefix:  aws.String("vod/"),
 		MaxKeys: aws.Int32(1),
 	})
-	return recordS3Outcome(err)
+	return b.recordOutcome(err)
 }
 
 // HasMonolithic checks whether the sealed monolithic vod/<key> object exists in S3.
 func (b *S3StorageBackend) HasMonolithic(ctx context.Context, key string) (bool, error) {
+	app := b.runtimeApp()
 	targetKey := b.monolithicKey(key)
 	callCtx, cancel := withBoundedTimeout(ctx, b.controlTimeout())
 	defer cancel()
@@ -383,17 +404,18 @@ func (b *S3StorageBackend) HasMonolithic(ctx context.Context, key string) (bool,
 	})
 	if err != nil {
 		if isS3NotFoundError(err) {
-			RecordS3Success()
+			app.recordS3Success()
 			return false, nil
 		}
-		RecordS3Failure(err)
+		app.recordS3Failure(err)
 		return false, err
 	}
-	RecordS3Success()
+	app.recordS3Success()
 	return true, nil
 }
 
 func (b *S3StorageBackend) StatWithTier(ctx context.Context, key string) (*FileMeta, StorageTier, bool, error) {
+	app := b.runtimeApp()
 	targetKey := b.monolithicKey(key)
 	callCtx, cancel := withBoundedTimeout(ctx, b.controlTimeout())
 	defer cancel()
@@ -403,8 +425,8 @@ func (b *S3StorageBackend) StatWithTier(ctx context.Context, key string) (*FileM
 	})
 	if err != nil {
 		if isS3NotFoundError(err) {
-			RecordS3Success()
-			if idx := getGlobalCacheIndex(); idx != nil {
+			app.recordS3Success()
+			if idx := app.runtimeCacheIndex(); idx != nil {
 				if entry, ok := idx.Get(key); ok && entry.PendingRecompose && entry.ChunkSize > 0 && entry.TotalParts > 0 && entry.Size > 0 {
 					hasChunk0, herr := b.HasChunk(ctx, key, 0)
 					if herr != nil {
@@ -427,10 +449,10 @@ func (b *S3StorageBackend) StatWithTier(ctx context.Context, key string) (*FileM
 			}
 			return nil, "", false, nil
 		}
-		RecordS3Failure(err)
+		app.recordS3Failure(err)
 		return nil, "", false, err
 	}
-	RecordS3Success()
+	app.recordS3Success()
 
 	meta := b.mapToMeta(resp.Metadata)
 	if meta.TotalSize == 0 && resp.ContentLength != nil {
@@ -454,7 +476,7 @@ func (b *S3StorageBackend) StatWithTier(ctx context.Context, key string) (*FileM
 	}
 	b.mu.RUnlock()
 
-	if idx := getGlobalCacheIndex(); idx != nil {
+	if idx := app.runtimeCacheIndex(); idx != nil {
 		if entry, ok := idx.Get(key); ok {
 			if entry.LastValidated > meta.LastValidated {
 				meta.LastValidated = entry.LastValidated
@@ -625,7 +647,7 @@ func (b *S3StorageBackend) OpenWithMeta(ctx context.Context, key string, meta *F
 }
 
 func (b *S3StorageBackend) openForKey(ctx context.Context, key string, totalSize int64) StorageReadSeeker {
-	if idx := getGlobalCacheIndex(); idx != nil {
+	if idx := b.runtimeApp().runtimeCacheIndex(); idx != nil {
 		if entry, ok := idx.Get(key); ok && entry.PendingRecompose && entry.ChunkSize > 0 && entry.TotalParts > 0 {
 			size := totalSize
 			if size <= 0 {
@@ -741,13 +763,14 @@ func (b *S3StorageBackend) openChunkRangeRaw(ctx context.Context, key string, ch
 func (b *S3StorageBackend) OpenRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
 	rc, err := b.openMonolithicRangeRaw(ctx, key, offset, length)
 	if err != nil {
-		return nil, recordS3Outcome(err)
+		return nil, b.recordOutcome(err)
 	}
-	RecordS3Success()
+	b.runtimeApp().recordS3Success()
 	return rc, nil
 }
 
 func (b *S3StorageBackend) HasChunk(ctx context.Context, key string, chunkIndex int) (bool, error) {
+	app := b.runtimeApp()
 	chunkKey := b.chunkKey(key, chunkIndex)
 	callCtx, cancel := withBoundedTimeout(ctx, b.controlTimeout())
 	defer cancel()
@@ -757,22 +780,22 @@ func (b *S3StorageBackend) HasChunk(ctx context.Context, key string, chunkIndex 
 	})
 	if err != nil {
 		if isS3NotFoundError(err) {
-			RecordS3Success()
+			app.recordS3Success()
 			return false, nil
 		}
-		RecordS3Failure(err)
+		app.recordS3Failure(err)
 		return false, err
 	}
-	RecordS3Success()
+	app.recordS3Success()
 	return true, nil
 }
 
 func (b *S3StorageBackend) OpenChunkRange(ctx context.Context, key string, chunkIndex int, offset, length int64) (io.ReadCloser, error) {
 	rc, err := b.openChunkRangeRaw(ctx, key, chunkIndex, offset, length)
 	if err != nil {
-		return nil, recordS3Outcome(err)
+		return nil, b.recordOutcome(err)
 	}
-	RecordS3Success()
+	b.runtimeApp().recordS3Success()
 	return rc, nil
 }
 
@@ -833,7 +856,7 @@ func (b *S3StorageBackend) UploadChunk(ctx context.Context, key string, chunkInd
 		Body:          body,
 		ContentLength: aws.Int64(size),
 	})
-	return recordS3Outcome(err)
+	return b.recordOutcome(err)
 }
 
 func (b *S3StorageBackend) Recompose(ctx context.Context, key string, totalParts int, meta FileMeta) error {
@@ -852,7 +875,7 @@ func (b *S3StorageBackend) RecomposeWithProgress(ctx context.Context, key string
 	if totalParts <= 0 {
 		return errors.New("cannot recompose with 0 parts")
 	}
-	return recordS3Outcome(b.recomposeWithProgressInner(ctx, key, totalParts, meta, onProgress))
+	return b.recordOutcome(b.recomposeWithProgressInner(ctx, key, totalParts, meta, onProgress))
 }
 
 func (b *S3StorageBackend) recomposeWithProgressInner(ctx context.Context, key string, totalParts int, meta FileMeta, onProgress CommitProgressFunc) error {
@@ -1100,7 +1123,7 @@ func (b *S3StorageBackend) UploadFromFileWithProgress(ctx context.Context, key s
 		return err
 	}
 
-	return recordS3Outcome(b.uploadFileWithProgressInner(ctx, key, f, stat.Size(), meta, onProgress))
+	return b.recordOutcome(b.uploadFileWithProgressInner(ctx, key, f, stat.Size(), meta, onProgress))
 }
 
 func (b *S3StorageBackend) uploadFileWithProgressInner(ctx context.Context, key string, f *os.File, fileSize int64, meta FileMeta, onProgress CommitProgressFunc) error {
@@ -1426,7 +1449,8 @@ func (b *S3StorageBackend) DeleteChunks(ctx context.Context, key string) error {
 	if key == "" {
 		return nil
 	}
-	if !IsS3Healthy() {
+	app := b.runtimeApp()
+	if !app.isS3Healthy() {
 		return ErrStorageCircuitOpen
 	}
 	prefix := fmt.Sprintf("chunks/%s/", key)
@@ -1442,7 +1466,7 @@ func (b *S3StorageBackend) DeleteChunks(ctx context.Context, key string) error {
 		pageCancel()
 		if err != nil {
 			if ctx.Err() == nil {
-				return recordS3Outcome(err)
+				return b.recordOutcome(err)
 			}
 			return err
 		}
@@ -1458,7 +1482,7 @@ func (b *S3StorageBackend) DeleteChunks(ctx context.Context, key string) error {
 	deleted, err := b.deleteKeyBatch(ctx, toDelete)
 	if err != nil {
 		if ctx.Err() == nil {
-			_ = recordS3Outcome(err)
+			_ = b.recordOutcome(err)
 		}
 		log.Printf("[S3] DeleteChunks failed for %s (deleted %d/%d staged chunk(s)): %v", key, deleted, len(toDelete), err)
 		return err
@@ -1472,7 +1496,8 @@ func (b *S3StorageBackend) SweepStaleChunks(ctx context.Context, maxAge time.Dur
 	if maxAge <= 0 {
 		maxAge = 24 * time.Hour
 	}
-	if !IsS3Healthy() {
+	app := b.runtimeApp()
+	if !app.isS3Healthy() {
 		return 0, ErrStorageCircuitOpen
 	}
 
@@ -1499,10 +1524,10 @@ func (b *S3StorageBackend) SweepStaleChunks(ctx context.Context, maxAge time.Dur
 			rel := strings.TrimPrefix(fullKey, prefix)
 			if idx := strings.LastIndex(rel, "/chunk_"); idx > 0 {
 				assetKey := rel[:idx]
-				if GlobalRegistry != nil && GlobalRegistry.IsKeyInUse(assetKey) {
+				if reg := app.runtimeRegistry(); reg != nil && reg.IsKeyInUse(assetKey) {
 					continue
 				}
-				if cacheIdx := getGlobalCacheIndex(); cacheIdx != nil && cacheIdx.IsPendingRecompose(assetKey) {
+				if cacheIdx := app.runtimeCacheIndex(); cacheIdx != nil && cacheIdx.IsPendingRecompose(assetKey) {
 					continue
 				}
 			}
@@ -1524,7 +1549,8 @@ func (b *S3StorageBackend) SweepStaleChunks(ctx context.Context, maxAge time.Dur
 }
 
 func (b *S3StorageBackend) sweepStaleMultipartUploads(ctx context.Context, maxAge time.Duration) (int, error) {
-	if !IsS3Healthy() {
+	app := b.runtimeApp()
+	if !app.isS3Healthy() {
 		return 0, ErrStorageCircuitOpen
 	}
 	if maxAge <= 0 {
@@ -1550,7 +1576,7 @@ func (b *S3StorageBackend) sweepStaleMultipartUploads(ctx context.Context, maxAg
 				return aborted, nil
 			}
 			if ctx.Err() == nil {
-				RecordS3Failure(err)
+				app.recordS3Failure(err)
 			}
 			if firstErr == nil {
 				firstErr = err
@@ -1568,10 +1594,10 @@ func (b *S3StorageBackend) sweepStaleMultipartUploads(ctx context.Context, maxAg
 			if now.Sub(aws.ToTime(u.Initiated)) < maxAge {
 				continue
 			}
-			if GlobalRegistry != nil && GlobalRegistry.IsKeyInUse(assetKey) {
+			if reg := app.runtimeRegistry(); reg != nil && reg.IsKeyInUse(assetKey) {
 				continue
 			}
-			if demoter := getGlobalHybridDemoter(); demoter != nil && demoter.HasActiveTransfer(assetKey) {
+			if demoter := app.runtimeHybridDemoter(); demoter != nil && demoter.HasActiveTransfer(assetKey) {
 				continue
 			}
 
@@ -1587,7 +1613,7 @@ func (b *S3StorageBackend) sweepStaleMultipartUploads(ctx context.Context, maxAg
 					continue
 				}
 				if ctx.Err() == nil {
-					RecordS3Failure(abortErr)
+					app.recordS3Failure(abortErr)
 				}
 				if firstErr == nil {
 					firstErr = abortErr
@@ -1614,7 +1640,7 @@ func (b *S3StorageBackend) UpdateMetadata(ctx context.Context, key string, meta 
 	b.metaCache[key] = meta
 	b.mu.Unlock()
 
-	if idx := getGlobalCacheIndex(); idx != nil {
+	if idx := b.runtimeApp().runtimeCacheIndex(); idx != nil {
 		idx.RecordValidation(key, meta, IndexTierS3)
 	}
 	return nil

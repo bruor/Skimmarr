@@ -49,7 +49,7 @@ type missProbeFlight struct {
 
 var (
 	missProbeFlightMu sync.Mutex
-	missProbeFlights  = make(map[string]*missProbeFlight)
+	missProbeFlights  = make(map[appFlightKey]*missProbeFlight)
 )
 
 func parseHeaderIP(raw string) net.IP {
@@ -161,8 +161,8 @@ func (a *App) newServerMux() *http.ServeMux {
 	mux := http.NewServeMux()
 
 	// Media streams proxy routes
-	mux.HandleFunc("/u/", handleMediaStream)
-	mux.HandleFunc("/stream", handleMediaStream)
+	mux.HandleFunc("/u/", a.handleMediaStream)
+	mux.HandleFunc("/stream", a.handleMediaStream)
 
 	// Admin / Dashboard static route
 	mux.HandleFunc("/", handleDashboardUI)
@@ -349,6 +349,10 @@ func ShutdownComponents(commitTimeout time.Duration) {
 }
 
 func handleMediaStream(w http.ResponseWriter, r *http.Request) {
+	(*App)(nil).handleMediaStream(w, r)
+}
+
+func (a *App) handleMediaStream(w http.ResponseWriter, r *http.Request) {
 	username := r.URL.Query().Get("user")
 	if username == "" {
 		username = r.URL.Query().Get("username")
@@ -388,8 +392,16 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if GlobalPrehydrationManager != nil {
-		GlobalPrehydrationManager.AutoDiscoverDispatcharrURL(targetURL)
+	cfg := a.runtimeConfig()
+	reg := a.runtimeRegistry()
+	storage := a.runtimeStorage()
+	pm := a.runtimePrehydration()
+	vm := a.runtimeVODMetadata()
+	cacheIdx := a.runtimeCacheIndex()
+	demoter := a.runtimeHybridDemoter()
+
+	if pm != nil {
+		pm.AutoDiscoverDispatcharrURL(targetURL)
 	}
 
 	// 2. Validate Allowed Hosts & URL scheme
@@ -398,7 +410,7 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid target URL format", http.StatusBadRequest)
 		return
 	}
-	if !isAllowedUpstreamURL(parsedTarget) {
+	if !isAllowedUpstreamURLForConfig(cfg, parsedTarget) {
 		log.Printf("[Server] Blocked request to unauthorized host: %s", parsedTarget.Host)
 		http.Error(w, "Forbidden Host", http.StatusForbidden)
 		return
@@ -408,8 +420,8 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 	key, ext := getCacheKeyAndExt(targetURL)
 	cacheFileName := key + ext
 	cacheFilePath := ""
-	if GlobalConfig == nil || GlobalConfig.UsesCacheDir() {
-		cacheFilePath = filepath.Join(GlobalConfig.GetCacheDir(), cacheFileName)
+	if cfg == nil || cfg.UsesCacheDir() {
+		cacheFilePath = filepath.Join(cfg.GetCacheDir(), cacheFileName)
 	}
 
 	metaHint, nextEps := ParseRequestMetadataHints(r.URL.Query())
@@ -431,27 +443,27 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 			}
 			nm := BuildNextEpisodeMetadata(metaHint, coord)
 			nextMetaHints[i] = nm
-			if HasAnyMetadata(nm) && GlobalVODMetadataCache != nil {
+			if HasAnyMetadata(nm) && vm != nil {
 				nk, nextExt := getCacheKeyAndExt(nu)
-				GlobalVODMetadataCache.SetByCacheKey(nk+nextExt, nm)
+				vm.SetByCacheKey(nk+nextExt, nm)
 			}
 		}
 	}
-	if HasAnyMetadata(metaHint) && GlobalVODMetadataCache != nil {
-		GlobalVODMetadataCache.SetByCacheKey(cacheFileName, metaHint)
+	if HasAnyMetadata(metaHint) && vm != nil {
+		vm.SetByCacheKey(cacheFileName, metaHint)
 	}
 
 	// 3. Cache HIT Path with Revalidation
 	var cacheHit bool
 	var cacheMeta *FileMeta
 	var hitTier StorageTier
-	if GlobalStorage != nil {
-		storageMode := GlobalStorage.Type()
-		skipStat := (storageMode == "disk" && !IsNASHealthy()) ||
-			(storageMode == "s3" && !IsS3Healthy()) ||
-			(storageMode == "hybrid" && !IsNASHealthy() && !IsS3Healthy())
+	if storage != nil {
+		storageMode := storage.Type()
+		skipStat := (storageMode == "disk" && !a.isNASHealthy()) ||
+			(storageMode == "s3" && !a.isS3Healthy()) ||
+			(storageMode == "hybrid" && !a.isNASHealthy() && !a.isS3Healthy())
 		if !skipStat {
-			if tsb, ok := GlobalStorage.(TieredStatBackend); ok {
+			if tsb, ok := storage.(TieredStatBackend); ok {
 				if meta, tier, exists, err := tsb.StatWithTier(r.Context(), cacheFileName); err != nil {
 					log.Printf("[Server] Storage Stat error for %s: %v (falling back to hydration check)", cacheFileName, err)
 				} else if exists {
@@ -459,25 +471,23 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 					cacheMeta = meta
 					hitTier = tier
 				}
-			} else if meta, exists, err := GlobalStorage.Stat(r.Context(), cacheFileName); err != nil {
+			} else if meta, exists, err := storage.Stat(r.Context(), cacheFileName); err != nil {
 				log.Printf("[Server] Storage Stat error for %s: %v (falling back to hydration check)", cacheFileName, err)
 			} else if exists {
 				cacheHit = true
 				cacheMeta = meta
 			}
 		}
-	} else if cacheFilePath != "" && IsNASHealthy() && FileExists(cacheFilePath) {
+	} else if cacheFilePath != "" && a.isNASHealthy() && FileExists(cacheFilePath) {
 		cacheHit = true
 		hitTier = TierDisk
 	}
 
 	if cacheHit {
-		if HasAnyMetadata(metaHint) {
-			if idx := getGlobalCacheIndex(); idx != nil {
-				idx.ApplyMetadata(cacheFileName, metaHint, HasRichMetadata(metaHint))
-			}
+		if HasAnyMetadata(metaHint) && cacheIdx != nil {
+			cacheIdx.ApplyMetadata(cacheFileName, metaHint, HasRichMetadata(metaHint))
 		}
-		valid, updatedMeta, err := RevalidateWithMeta(cacheFileName, targetURL, r.Header, cacheMeta, hitTier)
+		valid, updatedMeta, err := revalidateWithMetaForApp(a, cacheFileName, targetURL, r.Header, cacheMeta, hitTier)
 		if updatedMeta != nil {
 			cacheMeta = updatedMeta
 		}
@@ -500,11 +510,11 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 				HasBoundedRange: hasBounded,
 				IsProbe:         isProbeReq,
 			})
-			if GlobalStorage != nil {
-				if omb, ok := GlobalStorage.(OpenWithMetaBackend); ok {
+			if storage != nil {
+				if omb, ok := storage.(OpenWithMetaBackend); ok {
 					reader, err = omb.OpenWithMeta(readCtx, cacheFileName, cacheMeta, hitTier)
 				} else {
-					reader, err = GlobalStorage.Open(readCtx, cacheFileName)
+					reader, err = storage.Open(readCtx, cacheFileName)
 				}
 			} else {
 				f, ferr := os.Open(cacheFilePath)
@@ -536,13 +546,13 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 				}
 
 				minThreshold := int64(5 * 1024 * 1024)
-				if GlobalConfig != nil {
-					minThreshold = GlobalConfig.GetMinReadThresholdBytes()
+				if cfg != nil {
+					minThreshold = cfg.GetMinReadThresholdBytes()
 				}
 				skipSessionReg := r.Method == http.MethodHead || (hasBounded && (rangeEnd-rangeStart+1) <= s3ProbeMaxBytes && totalSize > s3ProbeMaxBytes)
 
 				fallbackTier := hitTier
-				if fallbackTier == "" && GlobalStorage != nil && GlobalStorage.Type() == "s3" {
+				if fallbackTier == "" && storage != nil && storage.Type() == "s3" {
 					fallbackTier = TierS3
 				}
 				cacheSource := string(resolveReaderTier(reader, fallbackTier))
@@ -553,7 +563,7 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 				if cacheMeta != nil {
 					tailMetaOffset = cacheMeta.TailMetaOffset
 				}
-				if !skipSessionReg {
+				if !skipSessionReg && reg != nil {
 					conn := &ClientConnection{
 						ID:             connID,
 						Key:            cacheFileName,
@@ -572,9 +582,9 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 						PendingProbe:   totalSize > minThreshold,
 						TailMetaOffset: tailMetaOffset,
 					}
-					GlobalRegistry.RegisterConnection(connID, conn)
+					reg.RegisterConnection(connID, conn)
 					defer func() {
-						GlobalRegistry.UnregisterConnectionWithProbe(connID, totalSize > minThreshold && !hitGraduated.Load())
+						reg.UnregisterConnectionWithProbe(connID, totalSize > minThreshold && !hitGraduated.Load())
 					}()
 				}
 
@@ -586,38 +596,36 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 				tracker := &trackingReader{
 					reader: reader,
 					onRead: func(off int64, n int) {
-						if !skipSessionReg {
-							GlobalRegistry.UpdateConnectionOffset(connID, off+int64(n))
+						if !skipSessionReg && reg != nil {
+							reg.UpdateConnectionOffset(connID, off+int64(n))
 							if r.Method != http.MethodHead && n > 0 {
-								GlobalRegistry.AddConnectionBytesServed(connID, int64(n))
+								reg.AddConnectionBytesServed(connID, int64(n))
 							}
 						}
 						if r.Method != http.MethodHead && n > 0 {
-							if idx := getGlobalCacheIndex(); idx != nil {
-								idx.RecordCacheHitServeBytes(cacheFileName, cacheSource, int64(n))
+							if cacheIdx != nil {
+								cacheIdx.RecordCacheHitServeBytes(cacheFileName, cacheSource, int64(n))
 							}
 							newRead := atomic.AddInt64(&hitTotalRead, int64(n))
 							if newRead >= minThreshold || (fileSize > 0 && newRead >= fileSize) {
 								hitGraduated.Store(true)
 								hitGraduateOnce.Do(func() {
-									if !skipSessionReg {
-										GlobalRegistry.MarkConnectionGraduated(connID)
+									if !skipSessionReg && reg != nil {
+										reg.MarkConnectionGraduated(connID)
 									}
-									if cacheSource == string(TierDisk) {
-										if demoter := getGlobalHybridDemoter(); demoter != nil {
-											demoter.TriggerLifecycleScan()
-										}
+									if cacheSource == string(TierDisk) && demoter != nil {
+										demoter.TriggerLifecycleScan()
 									}
 								})
 								hitPrehydrateOnce.Do(func() {
-									if idx := getGlobalCacheIndex(); idx != nil {
-										idx.RecordAccessForTier(cacheFileName, targetURL, fileSize, cacheSource)
+									if cacheIdx != nil {
+										cacheIdx.RecordAccessForTier(cacheFileName, targetURL, fileSize, cacheSource)
 										if len(nextURLs) > 0 {
-											idx.TouchChain(nextURLs)
+											cacheIdx.TouchChain(nextURLs)
 										}
 									}
-									if GlobalPrehydrationManager != nil && len(nextURLs) > 0 {
-										GlobalPrehydrationManager.OnCacheHitWithMeta(targetURL, nextURLs, nextMetaHints)
+									if pm != nil && len(nextURLs) > 0 {
+										pm.OnCacheHitWithMeta(targetURL, nextURLs, nextMetaHints)
 									}
 								})
 							}
@@ -633,7 +641,7 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 					copied := *cacheMeta
 					effectiveMeta = &copied
 				}
-				if hitTier != TierS3 && cacheSource != string(TierS3) && cacheFilePath != "" && (GlobalConfig == nil || GlobalConfig.UsesCacheDir()) {
+				if hitTier != TierS3 && cacheSource != string(TierS3) && cacheFilePath != "" && (cfg == nil || cfg.UsesCacheDir()) {
 					if effectiveMeta == nil || effectiveMeta.ContentType == "" || effectiveMeta.ETag == "" || (effectiveMeta.LastModified == "" && effectiveMeta.LastValidated <= 0) {
 						metaPath := cacheFilePath + ".json"
 						if metaBytes, err := os.ReadFile(metaPath); err == nil {
@@ -677,13 +685,17 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 4. Cache MISS / Hydration Path
-	GlobalRegistry.Lock.Lock()
-	state, active := GlobalRegistry.Files[cacheFileName]
+	if reg == nil {
+		http.Error(w, "Cache registry unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	reg.Lock.Lock()
+	state, active := reg.Files[cacheFileName]
 	if !active {
-		GlobalRegistry.Lock.Unlock()
+		reg.Lock.Unlock()
 
-		cooldown := GlobalConfig.GetProbeFailureCooldown()
-		if cachedStatus, failed := GlobalRegistry.CheckAndRefreshFailedProbe(cacheFileName, cooldown); failed {
+		cooldown := cfg.GetProbeFailureCooldown()
+		if cachedStatus, failed := reg.CheckAndRefreshFailedProbe(cacheFileName, cooldown); failed {
 			log.Printf("[Server] Cache MISS for %s bypassed (active probe failure cooldown, HTTP %d)", key, cachedStatus)
 			http.Error(w, fmt.Sprintf("%s (Cached Upstream Failure)", http.StatusText(cachedStatus)), cachedStatus)
 			return
@@ -694,8 +706,9 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 
 		// Coalesce concurrent Cache MISS probes for the same key so overlapping retries/seeks
 		// share one upstream probe and individual client disconnects do not abort or tombstone it.
+		flightKey := normalizeAppFlightKey(a, cacheFileName)
 		missProbeFlightMu.Lock()
-		flight, joined := missProbeFlights[cacheFileName]
+		flight, joined := missProbeFlights[flightKey]
 		if joined {
 			flight.waiters++
 			missProbeFlightMu.Unlock()
@@ -707,15 +720,15 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 				cancel:  cancelProbe,
 				waiters: 1,
 			}
-			missProbeFlights[cacheFileName] = flight
+			missProbeFlights[flightKey] = flight
 			probeHeaders := r.Header.Clone()
 			missProbeFlightMu.Unlock()
 
 			go func(f *missProbeFlight) {
 				defer func() {
 					missProbeFlightMu.Lock()
-					if missProbeFlights[cacheFileName] == f {
-						delete(missProbeFlights, cacheFileName)
+					if missProbeFlights[flightKey] == f {
+						delete(missProbeFlights, flightKey)
 					}
 					missProbeFlightMu.Unlock()
 					close(f.done)
@@ -724,12 +737,12 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 
 				// Probe the upstream CDN to fetch total size, Content-Type, ETag, and Last-Modified headers
 				log.Printf("[Server] Cache MISS for %s. Probing upstream CDN for metadata...", key)
-				PrepareForLiveUpstreamRequest(probeCtx, targetURL, cacheFileName)
-				probeRes, perr := probeUpstreamDetailed(probeCtx, targetURL, probeHeaders, nil)
+				PrepareForLiveUpstreamRequestForApp(a, probeCtx, targetURL, cacheFileName)
+				probeRes, perr := probeUpstreamDetailedForApp(a, probeCtx, targetURL, probeHeaders, nil)
 				if perr != nil && isCapacityBackpressureError(perr) {
-					if PreemptLowerPrioritySlot(probeCtx, SlotPriorityLivePrimary, cacheFileName, "Preempted after live probe backpressure") {
+					if PreemptLowerPrioritySlotForApp(a, probeCtx, SlotPriorityLivePrimary, cacheFileName, "Preempted after live probe backpressure") {
 						log.Printf("[Server] Retrying upstream probe for %s after preempting lower-priority slot", key)
-						probeRes, perr = probeUpstreamDetailed(probeCtx, targetURL, probeHeaders, nil)
+						probeRes, perr = probeUpstreamDetailedForApp(a, probeCtx, targetURL, probeHeaders, nil)
 					}
 				}
 				if perr != nil {
@@ -744,7 +757,7 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 					log.Printf("[Server] Upstream probe failed for %s (HTTP %d): %v", key, statusCode, perr)
 					if cooldown > 0 {
 						log.Printf("[Server] Recording refreshable probe failure cooldown for %s (HTTP %d, Window: %s)", key, statusCode, cooldown)
-						GlobalRegistry.RecordFailedProbe(cacheFileName, statusCode, cooldown)
+						reg.RecordFailedProbe(cacheFileName, statusCode, cooldown)
 					}
 					return
 				}
@@ -762,8 +775,8 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 			missProbeFlightMu.Lock()
 			flight.waiters--
 			shouldCancel := flight.waiters == 0
-			if shouldCancel && missProbeFlights[cacheFileName] == flight {
-				delete(missProbeFlights, cacheFileName)
+			if shouldCancel && missProbeFlights[flightKey] == flight {
+				delete(missProbeFlights, flightKey)
 			}
 			missProbeFlightMu.Unlock()
 			if shouldCancel {
@@ -810,13 +823,13 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 		}
 
 		metaPath := ""
-		if GlobalConfig == nil || GlobalConfig.UsesCacheDir() {
+		if cfg == nil || cfg.UsesCacheDir() {
 			metaPath = cacheFilePath + ".json"
 		}
-		partPath := filepath.Join(GlobalConfig.GetTmpDir(), cacheFileName+".part")
+		partPath := filepath.Join(cfg.GetTmpDir(), cacheFileName+".part")
 
-		// Construct candidate outside GlobalRegistry.Lock because NewFileCacheStateWithMeta calls AdmitToHybridL1WithContext / CanAdmitToDiskL1.
-		candidate := NewFileCacheStateWithMeta(cacheFileName, targetURL, cacheFilePath, partPath, metaPath, probeContentType, etag, lastMod, totalSize, "live", metaHint)
+		// Construct candidate outside reg.Lock because NewFileCacheStateForApp calls AdmitToHybridL1WithContext / CanAdmitToDiskL1.
+		candidate := NewFileCacheStateForApp(a, cacheFileName, targetURL, cacheFilePath, partPath, metaPath, probeContentType, etag, lastMod, totalSize, "live", metaHint)
 		if flight.isStatelessProxy {
 			candidate.MarkStatelessDispatcharrProxy()
 		}
@@ -824,11 +837,11 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 		candidate.NextMetaHints = nextMetaHints
 
 		// Double-check if another concurrent request created FileCacheState during probe or admission check
-		GlobalRegistry.Lock.Lock()
-		existingState, exists := GlobalRegistry.Files[cacheFileName]
+		reg.Lock.Lock()
+		existingState, exists := reg.Files[cacheFileName]
 		if exists {
 			state = existingState
-			GlobalRegistry.Lock.Unlock()
+			reg.Lock.Unlock()
 			if candidate.ChunkManager != nil {
 				candidate.ChunkManager.Close()
 			}
@@ -836,12 +849,15 @@ func handleMediaStream(w http.ResponseWriter, r *http.Request) {
 				candidate.LiveBuffer.Clear()
 			}
 		} else {
+			if reg.Files == nil {
+				reg.Files = make(map[string]*FileCacheState)
+			}
 			state = candidate
-			GlobalRegistry.Files[cacheFileName] = state
-			GlobalRegistry.Lock.Unlock()
+			reg.Files[cacheFileName] = state
+			reg.Lock.Unlock()
 		}
 	} else {
-		GlobalRegistry.Lock.Unlock()
+		reg.Lock.Unlock()
 		if r.Method == http.MethodHead {
 			w.Header().Set("X-Cache", "MISS")
 			w.Header().Set("Accept-Ranges", "bytes")
@@ -929,15 +945,23 @@ func (a *App) handleDebugState(w http.ResponseWriter, r *http.Request) {
 		s3Live = s3b.readBuffers.StatsSnapshot()
 	}
 	gt := a.GraceTelemetry
-	if gt == nil {
+	if gt == nil && (a == nil || a.isGlobalView) {
 		gt = getGraceTelemetry()
 	}
 	dt := a.DeadZoneTelemetry
-	if dt == nil {
+	if dt == nil && (a == nil || a.isGlobalView) {
 		dt = getDeadZoneTelemetry()
 	}
-	data["grace_telemetry"] = gt.Snapshot(s3Live)
-	data["dead_zone_telemetry"] = dt.Snapshot()
+	if gt != nil {
+		data["grace_telemetry"] = gt.Snapshot(s3Live)
+	} else {
+		data["grace_telemetry"] = GraceTelemetrySnapshot{}
+	}
+	if dt != nil {
+		data["dead_zone_telemetry"] = dt.Snapshot()
+	} else {
+		data["dead_zone_telemetry"] = DeadZoneTelemetrySnapshot{}
+	}
 	if a.CacheAnalytics != nil {
 		data["cache_analytics_summary"] = a.CacheAnalytics.SummarySnapshot()
 	}
@@ -992,7 +1016,7 @@ func (a *App) handleAPICacheBackfillMetadata(w http.ResponseWriter, r *http.Requ
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	rep := idx.BackfillMetadata(ctx, a.Storage, force)
+	rep := idx.backfillMetadataWithCache(ctx, a.Storage, a.VODMetadata, force)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(rep)
 }
@@ -1077,7 +1101,7 @@ func (a *App) handleAPICacheSimulate(w http.ResponseWriter, r *http.Request) {
 	if a.Config != nil {
 		stateDir = a.Config.GetStateDir()
 	}
-	resp, err := SimulateFromEventLog(stateDir, req)
+	resp, err := SimulateFromEventLogFor(a.Config, stateDir, req)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("Failed to run cache simulation: %v", err), http.StatusInternalServerError)
 		return
@@ -1155,7 +1179,7 @@ func (a *App) handleAPICacheSimulateSweep(w http.ResponseWriter, r *http.Request
 
 	effTier := strings.ToLower(strings.TrimSpace(req.Tier))
 	if effTier != "hybrid" && effTier != "disk" && effTier != "s3" {
-		effTier = inferDefaultSweepTier()
+		effTier = inferDefaultSweepTierFor(a.Config)
 	}
 	parsedWeights, err := parseSimulatorWeightsJSON(rawReq.Weights, effTier)
 	if err != nil {
@@ -1168,7 +1192,7 @@ func (a *App) handleAPICacheSimulateSweep(w http.ResponseWriter, r *http.Request
 	if a.Config != nil {
 		stateDir = a.Config.GetStateDir()
 	}
-	resp, err := SimulateCapacitySweep(stateDir, req)
+	resp, err := SimulateCapacitySweepFor(a.Config, stateDir, req)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("Failed to run capacity sweep: %v", err), http.StatusInternalServerError)
 		return

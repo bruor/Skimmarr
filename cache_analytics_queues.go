@@ -25,7 +25,21 @@ func previewQueueForContextFor(idx *CacheIndex, cfg *Config, tierFilter string, 
 	entries := idx.SnapshotEntries()
 	l1CapBytes := int64(0)
 	if ctx != EvictCtxS3Evict {
-		l1CapBytes = currentEffectiveL1CapBytes()
+		if idxApp := idx.runtimeApp(); idxApp != nil {
+			if cfg != nil && cfg != idxApp.Config {
+				l1CapBytes = currentEffectiveL1CapBytesFor(&App{Config: cfg, Registry: idxApp.Registry, CacheIndex: idx})
+			} else {
+				l1CapBytes = currentEffectiveL1CapBytesFor(idxApp)
+			}
+		} else if cfg != nil {
+			if cfg == GlobalConfig {
+				l1CapBytes = currentEffectiveL1CapBytesFor(&App{Config: cfg, Registry: GlobalRegistry, CacheIndex: idx, isGlobalView: true})
+			} else {
+				l1CapBytes = currentEffectiveL1CapBytesFor(&App{Config: cfg, CacheIndex: idx})
+			}
+		} else {
+			l1CapBytes = currentEffectiveL1CapBytes()
+		}
 	}
 	cands := make([]EvictionCandidate, 0, len(entries))
 	for _, e := range entries {

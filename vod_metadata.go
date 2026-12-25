@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -65,6 +66,22 @@ type VODMetadataCache struct {
 	endpointUnavailableUntil time.Time
 	httpClient               *http.Client
 	baseURLOverride          string
+	app                      atomic.Pointer[App]
+}
+
+// BindApp wires this VODMetadataCache to an owning App runtime.
+func (c *VODMetadataCache) BindApp(app *App) {
+	if c == nil {
+		return
+	}
+	c.app.Store(app)
+}
+
+func (c *VODMetadataCache) runtimeApp() *App {
+	if c == nil {
+		return nil
+	}
+	return c.app.Load()
 }
 
 var GlobalVODMetadataCache = NewVODMetadataCache()
@@ -647,14 +664,15 @@ func (c *VODMetadataCache) resolveBaseURL(urls []string) string {
 	if c != nil && c.baseURLOverride != "" {
 		return strings.TrimRight(c.baseURLOverride, "/")
 	}
-	// Check GlobalConfig directly first so startup backfill before InitPrehydrationManager still resolves DISPATCHARR_URL.
-	if GlobalConfig != nil {
-		if explicit := strings.TrimRight(strings.TrimSpace(GlobalConfig.GetDispatcharrURL()), "/"); explicit != "" {
+	// Check runtime config directly first so startup backfill before prehydration startup still resolves DISPATCHARR_URL.
+	app := c.runtimeApp()
+	if cfg := app.runtimeConfig(); cfg != nil {
+		if explicit := strings.TrimRight(strings.TrimSpace(cfg.GetDispatcharrURL()), "/"); explicit != "" {
 			return explicit
 		}
 	}
-	if GlobalPrehydrationManager != nil {
-		if base := GlobalPrehydrationManager.getEffectiveDispatcharrURL(); base != "" {
+	if pm := app.runtimePrehydration(); pm != nil {
+		if base := pm.getEffectiveDispatcharrURL(); base != "" {
 			return strings.TrimRight(base, "/")
 		}
 	}
@@ -746,8 +764,8 @@ func (c *VODMetadataCache) EnqueueMissing(urls []string) {
 				resolvedAny = true
 			}
 		}
-		if resolvedAny && GlobalLogBroker != nil {
-			go GlobalLogBroker.BroadcastStateUpdate()
+		if resolvedAny {
+			c.runtimeApp().notifyStateUpdate()
 		}
 	}()
 }
@@ -830,7 +848,7 @@ func (c *VODMetadataCache) clearInFlight(batch []string) {
 func (c *VODMetadataCache) fetchBatch(baseURL string, batch []string) bool {
 	resolved := c.fetchBatchItems(baseURL, batch)
 	if len(resolved) > 0 {
-		if idx := getGlobalCacheIndex(); idx != nil {
+		if idx := c.runtimeApp().runtimeCacheIndex(); idx != nil {
 			idx.ApplyMetadataByDispatcharrItems(resolved)
 		}
 		return true

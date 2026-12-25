@@ -226,6 +226,10 @@ var sensitiveUpstreamQueryParams = map[string]struct{}{
 }
 
 func isAllowedUpstreamURL(u *url.URL) bool {
+	return isAllowedUpstreamURLForConfig(GlobalConfig, u)
+}
+
+func isAllowedUpstreamURLForConfig(cfg *Config, u *url.URL) bool {
 	if u == nil {
 		return false
 	}
@@ -233,7 +237,7 @@ func isAllowedUpstreamURL(u *url.URL) bool {
 	if scheme != "http" && scheme != "https" {
 		return false
 	}
-	allowedHosts := GlobalConfig.GetAllowedHosts()
+	allowedHosts := cfg.GetAllowedHosts()
 	if len(allowedHosts) == 0 {
 		return true
 	}
@@ -376,11 +380,15 @@ func redactUpstreamURLs(urls []string) []string {
 }
 
 func upstreamCheckRedirect(req *http.Request, via []*http.Request) error {
+	return upstreamCheckRedirectForConfig(GlobalConfig, req, via)
+}
+
+func upstreamCheckRedirectForConfig(cfg *Config, req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
 		return errors.New("stopped after 10 redirects")
 	}
 
-	if !isAllowedUpstreamURL(req.URL) {
+	if !isAllowedUpstreamURLForConfig(cfg, req.URL) {
 		host := ""
 		if req.URL != nil {
 			host = req.URL.Host
@@ -421,10 +429,9 @@ func upstreamCheckRedirect(req *http.Request, via []*http.Request) error {
 
 var UpstreamHTTPClient *http.Client
 
-func InitHTTPClient() {
-	// Create custom transport with sensible dial timeouts and TLS configs.
-	// Cookies are NOT stored in a shared process-wide jar; redirect cookies are
-	// propagated per-request inside upstreamCheckRedirect to prevent cross-user leakage.
+// NewHTTPClientForConfig constructs an isolated upstream HTTP client configured
+// with cfg's TLS verification and ALLOWED_HOSTS redirect policy.
+func NewHTTPClientForConfig(cfg *Config) *http.Client {
 	transport := &http.Transport{
 		DialContext: (&net.Dialer{
 			Timeout:   10 * time.Second,
@@ -438,16 +445,27 @@ func InitHTTPClient() {
 		ReadBufferSize:        512 * 1024, // 512KB read buffer for high-bandwidth 1Gbps+ streams
 		// Disable TLS certificate verification if configured (default true for legacy IPTV compatibility)
 		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: GlobalConfig.GetUpstreamTLSInsecureSkipVerify(),
+			InsecureSkipVerify: cfg.GetUpstreamTLSInsecureSkipVerify(),
 		},
 	}
 
-	UpstreamHTTPClient = &http.Client{
-		Transport:     transport,
-		Jar:           nil,
-		Timeout:       0, // Unlimited timeout for long-lived streams (handled by Transport timeouts)
-		CheckRedirect: upstreamCheckRedirect,
+	return &http.Client{
+		Transport: transport,
+		Jar:       nil,
+		Timeout:   0, // Unlimited timeout for long-lived streams (handled by Transport timeouts)
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return upstreamCheckRedirectForConfig(cfg, req, via)
+		},
 	}
+}
+
+func InitHTTPClient() {
+	// Cookies are NOT stored in a shared process-wide jar; redirect cookies are
+	// propagated per-request inside upstreamCheckRedirect to prevent cross-user leakage.
+	client := NewHTTPClientForConfig(GlobalConfig)
+	// Preserve legacy GlobalConfig dynamic lookup for tests that mutate GlobalConfig after InitHTTPClient.
+	client.CheckRedirect = upstreamCheckRedirect
+	UpstreamHTTPClient = client
 }
 
 // readWithIdleTimeout reads from r while enforcing a per-read idle timeout via
@@ -539,6 +557,10 @@ func isThrottledUA(ua string) bool {
 }
 
 func CopySafeHeaders(src, dst http.Header) {
+	CopySafeHeadersForConfig(GlobalConfig, src, dst)
+}
+
+func CopySafeHeadersForConfig(cfg *Config, src, dst http.Header) {
 	if dst == nil {
 		return
 	}
@@ -554,8 +576,8 @@ func CopySafeHeaders(src, dst http.Header) {
 		}
 	}
 
-	mode := GlobalConfig.GetUpstreamUserAgentMode()
-	fallbackUA := GlobalConfig.GetUpstreamUserAgent()
+	mode := cfg.GetUpstreamUserAgentMode()
+	fallbackUA := cfg.GetUpstreamUserAgent()
 
 	switch mode {
 	case "force":

@@ -261,6 +261,7 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 }
 
 func fetchSpanStreaming(
+	app *App,
 	fetchCtx context.Context,
 	span *s3BufSpan,
 	opener s3RangeOpener,
@@ -317,7 +318,7 @@ func fetchSpanStreaming(
 			lastErr = err
 			if isNonRetryableS3ReadErr(err) {
 				if recordHealth && shouldRecordS3ReadHealthFailure(err) {
-					RecordS3Failure(err)
+					app.recordS3Failure(err)
 				}
 				span.finish(err)
 				return false
@@ -354,7 +355,7 @@ func fetchSpanStreaming(
 			n, rerr := rc.Read(tmp[:toRead])
 			if n > 0 {
 				if !gotBytesThisAttempt && recordHealth {
-					RecordS3Success()
+					app.recordS3Success()
 				}
 				gotBytesThisAttempt = true
 				progressed = true
@@ -390,7 +391,7 @@ func fetchSpanStreaming(
 
 		if readErr == nil && (filled >= spanCap || (allowShortEOF && filled > 0)) {
 			if recordHealth && !gotBytesThisAttempt {
-				RecordS3Success()
+				app.recordS3Success()
 			}
 			span.finish(nil)
 			return true
@@ -402,7 +403,7 @@ func fetchSpanStreaming(
 		lastErr = readErr
 		if isNonRetryableS3ReadErr(readErr) {
 			if recordHealth && shouldRecordS3ReadHealthFailure(readErr) {
-				RecordS3Failure(readErr)
+				app.recordS3Failure(readErr)
 			}
 			span.finish(readErr)
 			return false
@@ -430,7 +431,7 @@ func fetchSpanStreaming(
 		}
 	}
 	if recordHealth && shouldRecordS3ReadHealthFailure(lastErr) {
-		RecordS3Failure(lastErr)
+		app.recordS3Failure(lastErr)
 	}
 	span.finish(lastErr)
 	return false
@@ -912,7 +913,11 @@ func (b *s3SlidingBuffer) prefetchLoop(runCtx context.Context, wg *sync.WaitGrou
 		allowShortEOF := b.totalSize <= 0
 		b.mu.Unlock()
 
-		success := fetchSpanStreaming(fetchCtx, span, opener, idleTimeout, recordHealth, allowShortEOF)
+		var app *App
+		if b.manager != nil {
+			app = b.manager.runtimeApp()
+		}
+		success := fetchSpanStreaming(app, fetchCtx, span, opener, idleTimeout, recordHealth, allowShortEOF)
 		fetchCancel()
 
 		b.mu.Lock()
@@ -1116,6 +1121,22 @@ type s3ReadBufferManager struct {
 	idleTimeout      time.Duration
 	graceTTLOverride time.Duration
 	minThresholdOver int64
+	app              atomic.Pointer[App]
+}
+
+// BindApp wires this s3ReadBufferManager to an owning App runtime.
+func (m *s3ReadBufferManager) BindApp(app *App) {
+	if m == nil {
+		return
+	}
+	m.app.Store(app)
+}
+
+func (m *s3ReadBufferManager) runtimeApp() *App {
+	if m == nil {
+		return nil
+	}
+	return m.app.Load()
 }
 
 func newS3ReadBufferManager(cfg S3Config, idleTimeout time.Duration) *s3ReadBufferManager {
@@ -1138,8 +1159,8 @@ func (m *s3ReadBufferManager) graceTTL() time.Duration {
 		return m.graceTTLOverride
 	}
 	ttl := 120 * time.Second
-	if GlobalConfig != nil {
-		if g := GlobalConfig.GetLiveSessionGrace(); g > 0 {
+	if cfg := m.runtimeApp().runtimeConfig(); cfg != nil {
+		if g := cfg.GetLiveSessionGrace(); g > 0 {
 			ttl = g
 		}
 	}
@@ -1150,8 +1171,8 @@ func (m *s3ReadBufferManager) minGraceBytes() int64 {
 	if m != nil && m.minThresholdOver > 0 {
 		return m.minThresholdOver
 	}
-	if GlobalConfig != nil {
-		return GlobalConfig.GetMinReadThresholdBytes()
+	if cfg := m.runtimeApp().runtimeConfig(); cfg != nil {
+		return cfg.GetMinReadThresholdBytes()
 	}
 	return 5 * 1024 * 1024
 }
@@ -1206,7 +1227,9 @@ func (m *s3ReadBufferManager) sweepExpiredLocked(now time.Time) {
 				h.closed = true
 				h.clearSpansLocked()
 				h.mu.Unlock()
-				getGraceTelemetry().RecordS3Expired(ua)
+				if gt := m.runtimeApp().runtimeGraceTelemetry(); gt != nil {
+					gt.RecordS3Expired(ua)
+				}
 				continue
 			}
 			h.mu.Unlock()
@@ -1234,7 +1257,9 @@ func (m *s3ReadBufferManager) expireHead(b *s3SlidingBuffer) {
 		b.mu.Unlock()
 		m.removeHeadLocked(b)
 		m.mu.Unlock()
-		getGraceTelemetry().RecordS3Expired(ua)
+		if gt := m.runtimeApp().runtimeGraceTelemetry(); gt != nil {
+			gt.RecordS3Expired(ua)
+		}
 		return
 	}
 	b.mu.Unlock()
@@ -1289,7 +1314,9 @@ func (m *s3ReadBufferManager) enforceGlobalCapLocked() {
 		oldestIdle.clearSpansLocked()
 		oldestIdle.mu.Unlock()
 		m.removeHeadLocked(oldestIdle)
-		getGraceTelemetry().RecordS3EvictedCap(ua)
+		if gt := m.runtimeApp().runtimeGraceTelemetry(); gt != nil {
+			gt.RecordS3EvictedCap(ua)
+		}
 		curTotal = m.totalUniqueBytesLocked()
 	}
 
@@ -1431,7 +1458,9 @@ func (m *s3ReadBufferManager) Acquire(
 		matched.mu.Unlock()
 		m.mu.Unlock()
 		if !prevIdleSince.IsZero() {
-			getGraceTelemetry().RecordS3Reattach(ua, time.Since(prevIdleSince), bestCovers)
+			if gt := m.runtimeApp().runtimeGraceTelemetry(); gt != nil {
+				gt.RecordS3Reattach(ua, time.Since(prevIdleSince), bestCovers)
+			}
 		}
 		return matched
 	}
@@ -1573,7 +1602,9 @@ func (m *s3ReadBufferManager) Release(b *s3SlidingBuffer) {
 	m.mu.Unlock()
 
 	if enteredGrace {
-		getGraceTelemetry().RecordS3HoldStarted(graceUA)
+		if gt := m.runtimeApp().runtimeGraceTelemetry(); gt != nil {
+			gt.RecordS3HoldStarted(graceUA)
+		}
 	}
 
 	if wg != nil {

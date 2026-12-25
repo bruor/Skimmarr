@@ -168,6 +168,22 @@ type FileCacheState struct {
 	// (above Lock, WorkersLock, RangeSet, DiskRangeSet, LiveBuffer, cm.mu, and GlobalRegistry.Lock),
 	// and never held across network I/O or blocking waits.
 	partIOMu sync.RWMutex
+	app      atomic.Pointer[App]
+}
+
+// BindApp wires this FileCacheState to an owning App runtime.
+func (s *FileCacheState) BindApp(app *App) {
+	if s == nil {
+		return
+	}
+	s.app.Store(app)
+}
+
+func (s *FileCacheState) runtimeApp() *App {
+	if s == nil {
+		return nil
+	}
+	return s.app.Load()
 }
 
 const (
@@ -203,8 +219,12 @@ func (s *FileCacheState) SetTailMetaOffset(off int64) {
 }
 
 func minReadThresholdBytes() int64 {
-	if GlobalConfig != nil {
-		return GlobalConfig.GetMinReadThresholdBytes()
+	return minReadThresholdBytesFor(GlobalConfig)
+}
+
+func minReadThresholdBytesFor(cfg *Config) int64 {
+	if cfg != nil {
+		return cfg.GetMinReadThresholdBytes()
 	}
 	return 5 * 1024 * 1024
 }
@@ -277,6 +297,10 @@ func effectiveConnTailMeta(conn *ClientConnection, session *ClientSession) int64
 }
 
 func isTailProbeConn(conn *ClientConnection, session *ClientSession, currentOffset int64) bool {
+	return isTailProbeConnFor(GlobalConfig, conn, session, currentOffset)
+}
+
+func isTailProbeConnFor(cfg *Config, conn *ClientConnection, session *ClientSession, currentOffset int64) bool {
 	if conn == nil {
 		return false
 	}
@@ -287,7 +311,7 @@ func isTailProbeConn(conn *ClientConnection, session *ClientSession, currentOffs
 	if session != nil && isInTailZone(session.MaxOffset, conn.TotalSize, tailMeta) {
 		return false
 	}
-	return (currentOffset - conn.StartOffset) < minReadThresholdBytes()
+	return (currentOffset - conn.StartOffset) < minReadThresholdBytesFor(cfg)
 }
 
 // NewFileCacheState constructs a FileCacheState and evaluates L1 disk admission via GlobalRegistry.
@@ -300,9 +324,19 @@ func NewFileCacheState(key, targetURL, cacheFilePath, partPath, metaPath, conten
 // so hybrid L1 admission scoring can evaluate size-share, movie/series, and binge-chain signals at t=0.
 // Callers must NOT hold GlobalRegistry.Lock when calling this function.
 func NewFileCacheStateWithMeta(key, targetURL, cacheFilePath, partPath, metaPath, contentType, etag, lastMod string, totalSize int64, origin string, meta VODMetadata) *FileCacheState {
+	return NewFileCacheStateForApp(nil, key, targetURL, cacheFilePath, partPath, metaPath, contentType, etag, lastMod, totalSize, origin, meta)
+}
+
+// NewFileCacheStateForApp constructs a FileCacheState wired to app (or package globals when app is nil).
+// Callers must NOT hold registry.Lock when calling this function.
+func NewFileCacheStateForApp(app *App, key, targetURL, cacheFilePath, partPath, metaPath, contentType, etag, lastMod string, totalSize int64, origin string, meta VODMetadata) *FileCacheState {
+	cfg := app.runtimeConfig()
+	storage := app.runtimeStorage()
+	reg := app.runtimeRegistry()
+
 	bufSize := int64(64 * 1024 * 1024)
-	if GlobalConfig != nil {
-		bufSize = GlobalConfig.GetWritebackBufferSize()
+	if cfg != nil {
+		bufSize = cfg.GetWritebackBufferSize()
 	}
 
 	originSource := origin
@@ -337,21 +371,24 @@ func NewFileCacheStateWithMeta(key, targetURL, cacheFilePath, partPath, metaPath
 		LastProgressTimeNano:      time.Now().UnixNano(),
 		Gaps:                      NewGapTracker(),
 	}
+	if app != nil {
+		s.app.Store(app)
+	}
 	targetTier := TierDisk
 	useScratch := false
 
 	mode := "disk"
-	if GlobalStorage != nil && (GlobalStorage.Type() == "s3" || GlobalStorage.Type() == "hybrid") {
-		mode = GlobalStorage.Type()
-	} else if GlobalConfig != nil {
-		mode = GlobalConfig.EffectiveStorageBackend()
-	} else if GlobalStorage != nil && GlobalStorage.Type() == "tmp" {
+	if storage != nil && (storage.Type() == "s3" || storage.Type() == "hybrid") {
+		mode = storage.Type()
+	} else if cfg != nil {
+		mode = cfg.EffectiveStorageBackend()
+	} else if storage != nil && storage.Type() == "tmp" {
 		mode = "tmp"
 	}
 
 	switch mode {
 	case "s3":
-		if !IsS3Healthy() {
+		if !app.isS3Healthy() {
 			targetTier = TierTmp
 			useScratch = true
 			s.ChunkManager = NewRingBufferScratchChunkManager(s)
@@ -359,7 +396,7 @@ func NewFileCacheStateWithMeta(key, targetURL, cacheFilePath, partPath, metaPath
 		} else {
 			targetTier = TierS3
 			useScratch = true
-			s3Target, chunkSize := resolveS3TargetBackend()
+			s3Target, chunkSize := resolveS3TargetBackendFor(app)
 			s.ChunkManager = NewScratchChunkManager(s, s3Target, chunkSize)
 		}
 	case "tmp":
@@ -367,9 +404,9 @@ func NewFileCacheStateWithMeta(key, targetURL, cacheFilePath, partPath, metaPath
 		useScratch = true
 		s.ChunkManager = NewRingBufferScratchChunkManager(s)
 	case "hybrid":
-		nasOK := IsNASHealthy() && (GlobalConfig == nil || GlobalConfig.UsesCacheDir())
-		s3OK := IsS3Healthy()
-		s3Target, chunkSize := resolveS3TargetBackend()
+		nasOK := app.isNASHealthy() && (cfg == nil || cfg.UsesCacheDir())
+		s3OK := app.isS3Healthy()
+		s3Target, chunkSize := resolveS3TargetBackendFor(app)
 		if s3Target == nil {
 			s3OK = false
 		}
@@ -387,8 +424,8 @@ func NewFileCacheStateWithMeta(key, targetURL, cacheFilePath, partPath, metaPath
 		case nasOK && !s3OK:
 			admit := true
 			reason := ""
-			if GlobalRegistry != nil {
-				admit, reason = GlobalRegistry.CanAdmitToDiskL1(totalSize)
+			if reg != nil {
+				admit, reason = reg.CanAdmitToDiskL1(totalSize)
 			}
 			if admit {
 				targetTier = TierDisk
@@ -405,8 +442,8 @@ func NewFileCacheStateWithMeta(key, targetURL, cacheFilePath, partPath, metaPath
 		default:
 			admit := true
 			reason := ""
-			if GlobalRegistry != nil {
-				admit, reason = GlobalRegistry.AdmitToHybridL1WithContext(totalSize, key, targetURL, origin, meta)
+			if reg != nil {
+				admit, reason = reg.AdmitToHybridL1WithContext(totalSize, key, targetURL, origin, meta)
 			}
 			if admit {
 				targetTier = TierDisk
@@ -428,8 +465,8 @@ func NewFileCacheStateWithMeta(key, targetURL, cacheFilePath, partPath, metaPath
 	default:
 		admit := true
 		reason := ""
-		if GlobalRegistry != nil {
-			admit, reason = GlobalRegistry.CanAdmitToDiskL1(totalSize)
+		if reg != nil {
+			admit, reason = reg.CanAdmitToDiskL1(totalSize)
 		}
 		if !admit {
 			targetTier = TierTmp
@@ -583,7 +620,7 @@ func (s *FileCacheState) recordAbandonOnce(origin string, bytes int64, meta VODM
 	if !s.abandonRecorded.CompareAndSwap(false, true) {
 		return
 	}
-	if ca := getCacheAnalytics(); ca != nil {
+	if ca := s.runtimeApp().runtimeCacheAnalytics(); ca != nil {
 		ca.RecordAbandon(s.Key, origin, bytes, meta)
 	}
 }
@@ -638,7 +675,7 @@ func (s *FileCacheState) HasActiveClients() bool {
 	if hasClients {
 		return true
 	}
-	if reg := GlobalRegistry; reg != nil && key != "" {
+	if reg := s.runtimeApp().runtimeRegistry(); reg != nil && key != "" {
 		reg.Lock.RLock()
 		for _, conn := range reg.Connections {
 			if conn != nil && conn.Key == key {
@@ -682,7 +719,7 @@ func (s *FileCacheState) GetReaderOffsetBounds() (minOff int64, maxOff int64, pr
 	}
 	s.Lock.Unlock()
 
-	if reg := GlobalRegistry; reg != nil && key != "" {
+	if reg := s.runtimeApp().runtimeRegistry(); reg != nil && key != "" {
 		reg.Lock.RLock()
 		for _, conn := range reg.Connections {
 			if conn != nil && conn.Key == key {
@@ -763,41 +800,50 @@ func (s *FileCacheState) MinReaderReadAhead() (int64, bool) {
 }
 
 func resolveS3TargetBackend() (StorageBackend, int64) {
-	s3Target := GlobalStorage
-	if tb, ok := GlobalStorage.(*TieredStorageBackend); ok && tb.S3() != nil {
+	return resolveS3TargetBackendFor(nil)
+}
+
+func resolveS3TargetBackendFor(app *App) (StorageBackend, int64) {
+	storage := app.runtimeStorage()
+	cfg := app.runtimeConfig()
+	s3Target := storage
+	if tb, ok := storage.(*TieredStorageBackend); ok && tb.S3() != nil {
 		s3Target = tb.S3()
 	}
 	chunkSize := int64(64 * 1024 * 1024)
 	if s3b, ok := s3Target.(*S3StorageBackend); ok && s3b.ChunkSize() > 0 {
 		chunkSize = s3b.ChunkSize()
-	} else if GlobalConfig != nil {
-		chunkSize = GlobalConfig.GetS3Config().ChunkSize
+	} else if cfg != nil {
+		chunkSize = cfg.GetS3Config().ChunkSize
 	}
 	return s3Target, chunkSize
 }
 
 func (s *FileCacheState) configureNASStagingTarget() {
+	app := s.runtimeApp()
+	cfg := app.runtimeConfig()
 	topo := GetStorageTopology()
 	cacheDir := ""
-	if GlobalConfig != nil {
-		cacheDir = GlobalConfig.GetCacheDir()
+	if cfg != nil {
+		cacheDir = cfg.GetCacheDir()
 	}
 	if topo == nil || !topo.CrossFSStaging || cacheDir == "" {
 		return
 	}
 	s.UseScratchManager = true
 	chunkSize := int64(16 * 1024 * 1024)
-	if GlobalConfig != nil {
-		if s3cs := GlobalConfig.GetS3Config().ChunkSize; s3cs > 0 && s3cs < chunkSize {
+	if cfg != nil {
+		if s3cs := cfg.GetS3Config().ChunkSize; s3cs > 0 && s3cs < chunkSize {
 			chunkSize = s3cs
 		}
-		if maxTmp := GlobalConfig.GetTmpFileMaxBytes(); maxTmp > 0 && chunkSize > maxTmp/2 {
+		if maxTmp := cfg.GetTmpFileMaxBytes(); maxTmp > 0 && chunkSize > maxTmp/2 {
 			if half := maxTmp / 2; half > 0 {
 				chunkSize = half
 			}
 		}
 	}
 	nasTarget := NewNASStagingTarget(cacheDir, s.Key, topo.SequentialNASStage)
+	nasTarget.BindApp(app)
 	s.ChunkManager = NewScratchChunkManagerWithTarget(s, nasTarget, chunkSize)
 	log.Printf("[Admission] Admitted %s (%d bytes) to TierDisk with cross-FS NAS staging (sequential=%v, punchHole=%v)",
 		s.Key, s.TotalSize, topo.SequentialNASStage, topo.TmpPunchHoleSupported)
@@ -813,8 +859,8 @@ func (s *FileCacheState) targetTierLocked() StorageTier {
 		}
 		return TierS3
 	}
-	if GlobalStorage != nil {
-		switch GlobalStorage.Type() {
+	if storage := s.runtimeApp().runtimeStorage(); storage != nil {
+		switch storage.Type() {
 		case "s3":
 			return TierS3
 		case "tmp":
@@ -1053,9 +1099,7 @@ func (s *FileCacheState) SetUpstreamStatus(status string) {
 	if s.UpstreamStatus == "Committing" || s.UpstreamStatus == "Completed" || s.UpstreamStatus == "Cancelled" {
 		if status == "Committing" || status == "Completed" || status == "Cancelled" {
 			s.UpstreamStatus = status
-			if GlobalLogBroker != nil {
-				go GlobalLogBroker.BroadcastStateUpdate()
-			}
+			s.runtimeApp().notifyStateUpdate()
 		}
 		return
 	}
@@ -1070,9 +1114,7 @@ func (s *FileCacheState) SetUpstreamStatus(status string) {
 
 	if s.UpstreamStatus != targetStatus {
 		s.UpstreamStatus = targetStatus
-		if GlobalLogBroker != nil {
-			go GlobalLogBroker.BroadcastStateUpdate()
-		}
+		s.runtimeApp().notifyStateUpdate()
 	}
 }
 
@@ -1096,13 +1138,14 @@ func (s *FileCacheState) PromoteToLivePlayback(materialize bool) bool {
 	s.LiveHoldUntil = time.Time{}
 	s.LiveHoldStartedAt = time.Time{}
 
+	app := s.runtimeApp()
 	if !wasPrehydrating && !wasProbe {
 		s.Lock.Unlock()
 		if hadHold {
-			getGraceTelemetry().RecordLiveHydrationReconnect(holdReconnectGap)
-			if GlobalLogBroker != nil {
-				go GlobalLogBroker.BroadcastStateUpdate()
+			if gt := app.runtimeGraceTelemetry(); gt != nil {
+				gt.RecordLiveHydrationReconnect(holdReconnectGap)
 			}
+			app.notifyStateUpdate()
 		}
 		return false
 	}
@@ -1128,22 +1171,25 @@ func (s *FileCacheState) PromoteToLivePlayback(materialize bool) bool {
 	}
 
 	if hadHold {
-		getGraceTelemetry().RecordLiveHydrationReconnect(holdReconnectGap)
+		if grace := app.runtimeGraceTelemetry(); grace != nil {
+			grace.RecordLiveHydrationReconnect(holdReconnectGap)
+		}
 	}
 
-	if wasProbe && GlobalRegistry != nil {
-		GlobalRegistry.UnregisterProbeBuffer(key)
+	reg := app.runtimeRegistry()
+	if wasProbe && reg != nil {
+		reg.UnregisterProbeBuffer(key)
 	}
 	if materialize && !isDiskMat && !s.RangeSet.IsComplete(totalSize) && (cm == nil || !cm.IsRecomposed()) {
-		if GlobalRegistry != nil && totalSize > 0 && tier == TierDisk {
-			GlobalRegistry.PreEvict(totalSize)
+		if reg != nil && totalSize > 0 && tier == TierDisk {
+			reg.PreEvict(totalSize)
 		}
 		_ = s.MaterializeDiskFile()
 	}
 
 	log.Printf("[Server] Priority Upgrade: File %s upgraded from prehydration/yielding to Live Playback!", key)
-	if GlobalPrehydrationManager != nil {
-		GlobalPrehydrationManager.OnPriorityUpgrade(key)
+	if pm := app.runtimePrehydration(); pm != nil {
+		pm.OnPriorityUpgrade(key)
 	}
 	if wasYielding && cm != nil {
 		cm.ResumeUploads()
@@ -1156,8 +1202,8 @@ func (s *FileCacheState) PromoteToLivePlayback(materialize bool) bool {
 		s.SetUpstreamStatus("Downloading")
 	}
 
-	if prevStatus == "Downloading" && GlobalLogBroker != nil {
-		go GlobalLogBroker.BroadcastStateUpdate()
+	if prevStatus == "Downloading" {
+		app.notifyStateUpdate()
 	}
 	return true
 }
@@ -1200,11 +1246,10 @@ func (s *FileCacheState) RecordConnStart(connID string) {
 	s.pruneRecentConnectionsLocked(now)
 	s.Lock.Unlock()
 
-	if GlobalLogBroker != nil {
-		go GlobalLogBroker.BroadcastStateUpdate()
-	}
-	if GlobalPrehydrationManager != nil {
-		GlobalPrehydrationManager.TriggerCapacityPoll()
+	app := s.runtimeApp()
+	app.notifyStateUpdate()
+	if pm := app.runtimePrehydration(); pm != nil {
+		pm.TriggerCapacityPoll()
 	}
 }
 
@@ -1219,11 +1264,10 @@ func (s *FileCacheState) RecordConnEnd(connID string) {
 	}
 	s.Lock.Unlock()
 
-	if GlobalLogBroker != nil {
-		go GlobalLogBroker.BroadcastStateUpdate()
-	}
-	if GlobalPrehydrationManager != nil {
-		GlobalPrehydrationManager.TriggerCapacityPoll()
+	app := s.runtimeApp()
+	app.notifyStateUpdate()
+	if pm := app.runtimePrehydration(); pm != nil {
+		pm.TriggerCapacityPoll()
 	}
 }
 
@@ -1286,7 +1330,9 @@ func (s *FileCacheState) MaterializeDiskFile() error {
 	}
 
 	// Save initial sparse metadata atomically only for healthy persistent TierDisk entries.
-	if s.targetTierLocked() == TierDisk && IsNASHealthy() && metaPath != "" && (GlobalConfig == nil || GlobalConfig.UsesCacheDir()) {
+	app := s.runtimeApp()
+	cfg := app.runtimeConfig()
+	if s.targetTierLocked() == TierDisk && app.isNASHealthy() && metaPath != "" && (cfg == nil || cfg.UsesCacheDir()) {
 		meta := FileMeta{
 			URL:            url,
 			TotalSize:      totalSize,

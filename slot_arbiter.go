@@ -62,22 +62,27 @@ func maybeLogCapacityReservationWarning(view CapacityView) {
 }
 
 func countActiveLocalUpstreamSlots() int {
-	active := int(GlobalInFlightProbes.Load())
+	return countActiveLocalUpstreamSlotsForApp(nil)
+}
+
+func countActiveLocalUpstreamSlotsForApp(app *App) int {
+	active := int(app.inFlightProbesCount())
 	if active < 0 {
 		active = 0
 	}
-	if GlobalRegistry == nil {
+	reg := app.runtimeRegistry()
+	if reg == nil {
 		return active
 	}
 
-	GlobalRegistry.Lock.RLock()
-	files := make([]*FileCacheState, 0, len(GlobalRegistry.Files))
-	for _, fs := range GlobalRegistry.Files {
+	reg.Lock.RLock()
+	files := make([]*FileCacheState, 0, len(reg.Files))
+	for _, fs := range reg.Files {
 		if fs != nil {
 			files = append(files, fs)
 		}
 	}
-	GlobalRegistry.Lock.RUnlock()
+	reg.Lock.RUnlock()
 
 	for _, fs := range files {
 		fs.WorkersLock.Lock()
@@ -90,11 +95,23 @@ func countActiveLocalUpstreamSlots() int {
 // SnapshotUpstreamCapacity builds a unified view of upstream capacity from Dispatcharr
 // (when available), standalone MAX_UPSTREAM_CONNECTIONS, or blind optimistic mode.
 func SnapshotUpstreamCapacity(targetURL string) CapacityView {
-	return snapshotUpstreamCapacityFromPM(targetURL, GlobalPrehydrationManager)
+	return SnapshotUpstreamCapacityForApp(nil, targetURL)
+}
+
+func SnapshotUpstreamCapacityForApp(app *App, targetURL string) CapacityView {
+	return snapshotUpstreamCapacityForAppWithPM(app, targetURL, app.runtimePrehydration())
 }
 
 func snapshotUpstreamCapacityFromPM(targetURL string, pm *PrehydrationManager) CapacityView {
-	activeLocal := countActiveLocalUpstreamSlots()
+	return snapshotUpstreamCapacityForAppWithPM(pm.runtimeApp(), targetURL, pm)
+}
+
+func snapshotUpstreamCapacityForAppWithPM(app *App, targetURL string, pm *PrehydrationManager) CapacityView {
+	if app == nil && pm != nil {
+		app = pm.runtimeApp()
+	}
+	cfg := app.runtimeConfig()
+	activeLocal := countActiveLocalUpstreamSlotsForApp(app)
 
 	var report *ProviderCapacityReport
 	var startedSincePoll int
@@ -104,8 +121,8 @@ func snapshotUpstreamCapacityFromPM(targetURL string, pm *PrehydrationManager) C
 
 	if report != nil && report.Status == "ok" {
 		res := 1
-		if GlobalConfig != nil {
-			res = GlobalConfig.GetEffectivePrehydrateCapacityReservation(true)
+		if cfg != nil {
+			res = cfg.GetEffectivePrehydrateCapacityReservation(true)
 		}
 		if report.TotalMaxStreams >= 999 || report.TotalMaxStreams <= 0 {
 			avail := report.TotalAvailableStreams
@@ -145,16 +162,16 @@ func snapshotUpstreamCapacityFromPM(targetURL string, pm *PrehydrationManager) C
 		return view
 	}
 
-	hasDispatcharrCfg := GlobalConfig != nil && strings.TrimSpace(GlobalConfig.GetDispatcharrURL()) != ""
+	hasDispatcharrCfg := cfg != nil && strings.TrimSpace(cfg.GetDispatcharrURL()) != ""
 	res := 0
-	if GlobalConfig != nil {
-		res = GlobalConfig.GetEffectivePrehydrateCapacityReservation(hasDispatcharrCfg)
+	if cfg != nil {
+		res = cfg.GetEffectivePrehydrateCapacityReservation(hasDispatcharrCfg)
 	} else if hasDispatcharrCfg {
 		res = 1
 	}
 
-	if GlobalConfig != nil && GlobalConfig.GetMaxUpstreamConnections() > 0 {
-		maxSlots := GlobalConfig.GetMaxUpstreamConnections()
+	if cfg != nil && cfg.GetMaxUpstreamConnections() > 0 {
+		maxSlots := cfg.GetMaxUpstreamConnections()
 		avail := maxSlots - activeLocal
 		if avail < 0 {
 			avail = 0
@@ -191,11 +208,19 @@ func hasPrehydrationSlotHeadroom(view CapacityView) bool {
 
 // CanAcquireUpstreamSlot evaluates whether work at `priority` may open an upstream connection.
 func CanAcquireUpstreamSlot(priority SlotPriority, targetURL string) bool {
-	return canAcquireUpstreamSlotWithPM(priority, targetURL, GlobalPrehydrationManager)
+	return CanAcquireUpstreamSlotForApp(nil, priority, targetURL)
+}
+
+func CanAcquireUpstreamSlotForApp(app *App, priority SlotPriority, targetURL string) bool {
+	return canAcquireUpstreamSlotForAppWithPM(app, priority, targetURL, app.runtimePrehydration())
 }
 
 func canAcquireUpstreamSlotWithPM(priority SlotPriority, targetURL string, pm *PrehydrationManager) bool {
-	view := snapshotUpstreamCapacityFromPM(targetURL, pm)
+	return canAcquireUpstreamSlotForAppWithPM(pm.runtimeApp(), priority, targetURL, pm)
+}
+
+func canAcquireUpstreamSlotForAppWithPM(app *App, priority SlotPriority, targetURL string, pm *PrehydrationManager) bool {
+	view := snapshotUpstreamCapacityForAppWithPM(app, targetURL, pm)
 
 	switch priority {
 	case SlotPriorityLivePrimary:
@@ -228,19 +253,31 @@ func canAcquireUpstreamSlotWithPM(priority SlotPriority, targetURL string, pm *P
 // Unlike CanAcquireUpstreamSlot(SlotPriorityPrehydration, ...), unknown uncapped standalone
 // mode remains allowed even while the prehydration itself is in activePrehydrations.
 func CanContinuePrehydrationSlot(targetURL string) bool {
-	return canContinuePrehydrationSlotWithPM(targetURL, GlobalPrehydrationManager)
+	return CanContinuePrehydrationSlotForApp(nil, targetURL)
+}
+
+func CanContinuePrehydrationSlotForApp(app *App, targetURL string) bool {
+	return canContinuePrehydrationSlotForAppWithPM(app, targetURL, app.runtimePrehydration())
 }
 
 func canContinuePrehydrationSlotWithPM(targetURL string, pm *PrehydrationManager) bool {
-	return hasPrehydrationSlotHeadroom(snapshotUpstreamCapacityFromPM(targetURL, pm))
+	return canContinuePrehydrationSlotForAppWithPM(pm.runtimeApp(), targetURL, pm)
+}
+
+func canContinuePrehydrationSlotForAppWithPM(app *App, targetURL string, pm *PrehydrationManager) bool {
+	return hasPrehydrationSlotHeadroom(snapshotUpstreamCapacityForAppWithPM(app, targetURL, pm))
 }
 
 // EffectiveLiveSessionGrace caps LIVE_SESSION_GRACE to a short reconnect window when capacity is tight.
 func EffectiveLiveSessionGrace(targetURL string, configuredGrace time.Duration) time.Duration {
+	return EffectiveLiveSessionGraceForApp(nil, targetURL, configuredGrace)
+}
+
+func EffectiveLiveSessionGraceForApp(app *App, targetURL string, configuredGrace time.Duration) time.Duration {
 	if configuredGrace <= 0 {
 		return 0
 	}
-	view := SnapshotUpstreamCapacity(targetURL)
+	view := SnapshotUpstreamCapacityForApp(app, targetURL)
 	if view.Known && view.MaxSlots > 0 && view.Available < view.Reservation {
 		if configuredGrace > 3*time.Second {
 			return 3 * time.Second
@@ -290,10 +327,17 @@ func waitForWorkerDones(ctx context.Context, doneChs []chan struct{}, timeout ti
 }
 
 func yieldFileForArbiter(fs *FileCacheState, reason string) {
+	yieldFileForArbiterForApp(nil, fs, reason)
+}
+
+func yieldFileForArbiterForApp(app *App, fs *FileCacheState, reason string) {
 	if fs == nil {
 		return
 	}
-	if pm := GlobalPrehydrationManager; pm != nil {
+	if app == nil {
+		app = fs.runtimeApp()
+	}
+	if pm := app.runtimePrehydration(); pm != nil {
 		pm.YieldState(fs, reason)
 		return
 	}
@@ -307,7 +351,9 @@ func yieldFileForArbiter(fs *FileCacheState, reason string) {
 	fs.WriterActive = false
 	fs.Lock.Unlock()
 	if wasInHold {
-		getGraceTelemetry().RecordLiveHydrationPreempted()
+		if gt := app.runtimeGraceTelemetry(); gt != nil {
+			gt.RecordLiveHydrationPreempted()
+		}
 	}
 	fs.SetUpstreamStatus("Yielding")
 	if cancel != nil {
@@ -378,18 +424,23 @@ func sortPreemptionP3Candidates(candidates []graceCandidate) {
 // PreemptLowerPrioritySlot yields the lowest-priority active holder strictly below `requester`
 // and waits for its upstream socket(s) to close cleanly before returning true.
 func PreemptLowerPrioritySlot(ctx context.Context, requester SlotPriority, excludeKey string, reason string) bool {
-	if requester >= SlotPriorityPrehydration || GlobalRegistry == nil {
+	return PreemptLowerPrioritySlotForApp(nil, ctx, requester, excludeKey, reason)
+}
+
+func PreemptLowerPrioritySlotForApp(app *App, ctx context.Context, requester SlotPriority, excludeKey string, reason string) bool {
+	reg := app.runtimeRegistry()
+	if requester >= SlotPriorityPrehydration || reg == nil {
 		return false
 	}
 
-	GlobalRegistry.Lock.RLock()
-	files := make([]*FileCacheState, 0, len(GlobalRegistry.Files))
-	for _, fs := range GlobalRegistry.Files {
+	reg.Lock.RLock()
+	files := make([]*FileCacheState, 0, len(reg.Files))
+	for _, fs := range reg.Files {
 		if fs != nil {
 			files = append(files, fs)
 		}
 	}
-	GlobalRegistry.Lock.RUnlock()
+	reg.Lock.RUnlock()
 
 	type boostCandidate struct {
 		fs            *FileCacheState
@@ -437,7 +488,7 @@ func PreemptLowerPrioritySlot(ctx context.Context, requester SlotPriority, exclu
 		victim := p4Candidates[0]
 		doneChs := snapshotWorkerDoneChs(victim)
 		log.Printf("[Arbiter] Preempting P4 prehydration %s (%s)", victim.Key, reason)
-		yieldFileForArbiter(victim, reason)
+		yieldFileForArbiterForApp(app, victim, reason)
 		waitForWorkerDones(ctx, doneChs, arbiterPreemptWaitTime)
 		return true
 	}
@@ -448,7 +499,7 @@ func PreemptLowerPrioritySlot(ctx context.Context, requester SlotPriority, exclu
 		victim := p3Candidates[0].fs
 		doneChs := snapshotWorkerDoneChs(victim)
 		log.Printf("[Arbiter] Preempting P3 grace hold %s (%s)", victim.Key, reason)
-		yieldFileForArbiter(victim, reason)
+		yieldFileForArbiterForApp(app, victim, reason)
 		waitForWorkerDones(ctx, doneChs, arbiterPreemptWaitTime)
 		return true
 	}
@@ -509,9 +560,13 @@ func PreemptLowerPrioritySlot(ctx context.Context, requester SlotPriority, exclu
 // PrepareForLiveUpstreamRequest clears lower-priority background/boost work before an incoming
 // live P1 VOD request probes or connects when known capacity headroom is exhausted.
 func PrepareForLiveUpstreamRequest(ctx context.Context, targetURL string, excludeKey string) bool {
-	view := SnapshotUpstreamCapacity(targetURL)
+	return PrepareForLiveUpstreamRequestForApp(nil, ctx, targetURL, excludeKey)
+}
+
+func PrepareForLiveUpstreamRequestForApp(app *App, ctx context.Context, targetURL string, excludeKey string) bool {
+	view := SnapshotUpstreamCapacityForApp(app, targetURL)
 	if view.Known && view.MaxSlots > 0 && view.Available < 1 {
-		return PreemptLowerPrioritySlot(ctx, SlotPriorityLivePrimary, excludeKey, "Preempted for incoming live VOD playback")
+		return PreemptLowerPrioritySlotForApp(app, ctx, SlotPriorityLivePrimary, excludeKey, "Preempted for incoming live VOD playback")
 	}
 	return false
 }

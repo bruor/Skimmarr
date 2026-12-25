@@ -1367,7 +1367,7 @@ func (a *App) collectDashboardSnapshot() dashboardSnapshot {
 		}
 	}
 
-	inFlightHeaderProbes := int(GlobalInFlightProbes.Load())
+	inFlightHeaderProbes := int(a.inFlightProbesCount())
 	activeVODProbes += inFlightHeaderProbes
 	activeVODUpstream += inFlightHeaderProbes
 
@@ -1446,20 +1446,29 @@ func (a *App) collectDashboardSnapshot() dashboardSnapshot {
 	}
 	cacheIsRemote := cacheEnabled && isRemoteFSType(cacheFSType)
 
+	var tmpFreeBytes, diskFreeBytes uint64
+	if reg != nil {
+		tmpFreeBytes = reg.TmpDiskFreeBytes()
+		diskFreeBytes = reg.DiskFreeBytes()
+	} else {
+		tmpFreeBytes = atomic.LoadUint64(&GlobalTmpDiskFreeBytes)
+		diskFreeBytes = atomic.LoadUint64(&GlobalDiskFreeBytes)
+	}
+
 	storageInfo := dashboardStorageInfo{
 		EffectiveBackend:        effBackend,
 		TmpDir:                  tmpDir,
 		TmpUsedBytes:            tmpUsedBytes,
 		TmpObjects:              tmpObjects,
 		TmpFileMaxBytes:         cfg.GetTmpFileMaxBytes(),
-		TmpFreeBytes:            atomic.LoadUint64(&GlobalTmpDiskFreeBytes),
+		TmpFreeBytes:            tmpFreeBytes,
 		TmpMinFreeBytes:         EffectiveTmpMinDiskFreeBytes(cfg, topo),
 		CacheEnabled:            cacheEnabled,
 		CacheDir:                cacheDir,
 		CacheUsedBytes:          cacheUsedBytes,
 		CacheObjects:            diskObjects,
 		CacheMaxBytes:           cfg.GetCacheMaxBytes(),
-		CacheFreeBytes:          atomic.LoadUint64(&GlobalDiskFreeBytes),
+		CacheFreeBytes:          diskFreeBytes,
 		CacheMinFreeBytes:       EffectiveCacheMinDiskFreeBytes(cfg, topo),
 		CacheHealthy:            healthSnap.NASHealthy,
 		S3Enabled:               s3Enabled,
@@ -1504,7 +1513,7 @@ func (a *App) collectDashboardSnapshot() dashboardSnapshot {
 		TotalCacheSize:          totalCacheSize,
 		MaxCacheSize:            cfg.GetCacheMaxBytes(),
 		MaxObservedSpeed:        maxObservedSpeed,
-		DiskFreeBytes:           atomic.LoadUint64(&GlobalDiskFreeBytes),
+		DiskFreeBytes:           diskFreeBytes,
 		MinDiskFreeBytes:        cfg.GetCacheMinDiskFreeBytes(),
 		Storage:                 storageInfo,
 		ActiveFiles:             activeFiles,

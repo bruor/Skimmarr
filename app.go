@@ -5,6 +5,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"sync/atomic"
 	"time"
 )
 
@@ -25,6 +26,259 @@ type App struct {
 	DeadZoneTelemetry *DeadZoneTelemetry
 	CacheAnalytics    *CacheAnalytics
 	VODMetadata       *VODMetadataCache
+
+	inFlightProbes atomic.Int32
+	isGlobalView   bool
+}
+
+type appBindable interface {
+	BindApp(*App)
+}
+
+// BindSubsystems wires a into every non-nil runtime subsystem owned by a so
+// internal paths resolve dependencies from a rather than package globals.
+func (a *App) BindSubsystems() {
+	if a == nil {
+		return
+	}
+	if a.Registry != nil {
+		a.Registry.BindApp(a)
+	}
+	if a.Prehydration != nil {
+		a.Prehydration.BindApp(a)
+	}
+	if a.CacheIndex != nil {
+		a.CacheIndex.BindApp(a)
+	}
+	if a.HybridDemoter != nil {
+		a.HybridDemoter.BindApp(a)
+	}
+	if a.VODMetadata != nil {
+		a.VODMetadata.BindApp(a)
+	}
+	if a.GraceTelemetry != nil {
+		a.GraceTelemetry.BindApp(a)
+	}
+	if a.Storage != nil {
+		if b, ok := a.Storage.(appBindable); ok {
+			b.BindApp(a)
+		}
+	}
+	if a.LogBroker != nil {
+		a.LogBroker.SetStatePayloadBuilder(a.buildStatePayload)
+		a.LogBroker.SetActivityCheck(func() bool {
+			if a.Registry != nil && a.Registry.HasActiveActivity() {
+				return true
+			}
+			return a.HybridDemoter != nil && a.HybridDemoter.HasActiveTransfers()
+		})
+	}
+	if a.StorageHealth != nil {
+		a.StorageHealth.SetRuntimeDeps(
+			a.Registry,
+			a.Prehydration,
+			a.HybridDemoter,
+			a.CacheIndex,
+			a.LogBroker,
+		)
+	}
+}
+
+func (a *App) runtimeConfig() *Config {
+	if a != nil {
+		return a.Config
+	}
+	return GlobalConfig
+}
+
+func (a *App) runtimeHTTPClient() *http.Client {
+	if a != nil && a.HTTPClient != nil {
+		return a.HTTPClient
+	}
+	if UpstreamHTTPClient != nil {
+		return UpstreamHTTPClient
+	}
+	return http.DefaultClient
+}
+
+func (a *App) runtimeStorage() StorageBackend {
+	if a != nil {
+		return a.Storage
+	}
+	return GlobalStorage
+}
+
+func (a *App) runtimeRegistry() *CacheRegistry {
+	if a != nil {
+		return a.Registry
+	}
+	return GlobalRegistry
+}
+
+func (a *App) runtimeCacheIndex() *CacheIndex {
+	if a != nil {
+		return a.CacheIndex
+	}
+	return getGlobalCacheIndex()
+}
+
+func (a *App) runtimePrehydration() *PrehydrationManager {
+	if a != nil {
+		return a.Prehydration
+	}
+	return GlobalPrehydrationManager
+}
+
+func (a *App) runtimeHybridDemoter() *HybridDemoter {
+	if a != nil {
+		return a.HybridDemoter
+	}
+	return getGlobalHybridDemoter()
+}
+
+func (a *App) runtimeStorageHealth() *StorageHealthMonitor {
+	if a != nil {
+		return a.StorageHealth
+	}
+	return getGlobalStorageHealth()
+}
+
+func (a *App) runtimeLogBroker() *LogBroker {
+	if a != nil {
+		return a.LogBroker
+	}
+	return GlobalLogBroker
+}
+
+func (a *App) runtimeVODMetadata() *VODMetadataCache {
+	if a != nil {
+		return a.VODMetadata
+	}
+	return GlobalVODMetadataCache
+}
+
+func (a *App) runtimeGraceTelemetry() *GraceTelemetry {
+	if a != nil {
+		return a.GraceTelemetry
+	}
+	return getGraceTelemetry()
+}
+
+func (a *App) runtimeDeadZoneTelemetry() *DeadZoneTelemetry {
+	if a != nil {
+		return a.DeadZoneTelemetry
+	}
+	return getDeadZoneTelemetry()
+}
+
+func (a *App) runtimeCacheAnalytics() *CacheAnalytics {
+	if a != nil {
+		return a.CacheAnalytics
+	}
+	return getCacheAnalytics()
+}
+
+func (a *App) addInFlightProbe(delta int32) {
+	if a != nil && !a.isGlobalView {
+		a.inFlightProbes.Add(delta)
+		return
+	}
+	GlobalInFlightProbes.Add(delta)
+}
+
+func (a *App) inFlightProbesCount() int32 {
+	if a != nil && !a.isGlobalView {
+		return a.inFlightProbes.Load()
+	}
+	return GlobalInFlightProbes.Load()
+}
+
+func (a *App) isNASHealthy() bool {
+	if m := a.runtimeStorageHealth(); m != nil {
+		return m.IsNASHealthy()
+	}
+	return true
+}
+
+func (a *App) isS3Healthy() bool {
+	if m := a.runtimeStorageHealth(); m != nil {
+		return m.IsS3Healthy()
+	}
+	return true
+}
+
+func (a *App) recordNASFailure(err error) {
+	if m := a.runtimeStorageHealth(); m != nil {
+		m.RecordNASFailure(err)
+	}
+}
+
+func (a *App) recordNASSuccess() {
+	if m := a.runtimeStorageHealth(); m != nil {
+		m.RecordNASSuccess()
+	}
+}
+
+func (a *App) recordS3Failure(err error) {
+	if m := a.runtimeStorageHealth(); m != nil {
+		m.RecordS3Failure(err)
+	}
+}
+
+func (a *App) recordS3Success() {
+	if m := a.runtimeStorageHealth(); m != nil {
+		m.RecordS3Success()
+	}
+}
+
+func (a *App) hasHealthyPersistentTier() bool {
+	return a.hasHealthyPersistentTierWith(a.runtimeConfig(), a.runtimeStorage())
+}
+
+func (a *App) hasHealthyPersistentTierWith(cfg *Config, storage StorageBackend) bool {
+	mode := ""
+	if storage != nil {
+		mode = storage.Type()
+	} else if cfg != nil {
+		mode = cfg.EffectiveStorageBackend()
+	}
+	switch mode {
+	case "tmp":
+		return false
+	case "disk":
+		if cfg != nil && !cfg.UsesCacheDir() {
+			return false
+		}
+		return a.isNASHealthy()
+	case "s3":
+		return a.isS3Healthy()
+	case "hybrid":
+		nasOK := a.isNASHealthy() && (cfg == nil || cfg.UsesCacheDir())
+		return nasOK || a.isS3Healthy()
+	default:
+		if cfg != nil && !cfg.UsesCacheDir() {
+			return false
+		}
+		return a.isNASHealthy()
+	}
+}
+
+type appFlightKey struct {
+	app *App
+	key string
+}
+
+func normalizeAppFlightKey(app *App, key string) appFlightKey {
+	if app != nil && app.isGlobalView {
+		app = nil
+	}
+	return appFlightKey{app: app, key: key}
+}
+
+func (a *App) notifyStateUpdate() {
+	if lb := a.runtimeLogBroker(); lb != nil {
+		go lb.BroadcastStateUpdate()
+	}
 }
 
 // globalAppView returns an App view backed by the current package-level runtime
@@ -52,6 +306,7 @@ func globalAppView() *App {
 		DeadZoneTelemetry: dt,
 		CacheAnalytics:    getCacheAnalytics(),
 		VODMetadata:       GlobalVODMetadataCache,
+		isGlobalView:      true,
 	}
 }
 
@@ -95,24 +350,7 @@ func InitApp() (*App, error) {
 		VODMetadata:       GlobalVODMetadataCache,
 	}
 
-	if app.LogBroker != nil {
-		app.LogBroker.SetStatePayloadBuilder(app.buildStatePayload)
-		app.LogBroker.SetActivityCheck(func() bool {
-			if app.Registry != nil && app.Registry.HasActiveActivity() {
-				return true
-			}
-			return app.HybridDemoter != nil && app.HybridDemoter.HasActiveTransfers()
-		})
-	}
-	if app.StorageHealth != nil {
-		app.StorageHealth.SetRuntimeDeps(
-			app.Registry,
-			app.Prehydration,
-			app.HybridDemoter,
-			app.CacheIndex,
-			app.LogBroker,
-		)
-	}
+	app.BindSubsystems()
 
 	return app, nil
 }
@@ -192,7 +430,8 @@ func (a *App) Shutdown(commitTimeout time.Duration) {
 			log.Printf("[Main] Warning: failed to flush cache index during shutdown: %v", err)
 		}
 	}
-	if a.CacheIndex == GlobalCacheIndex && GlobalS3Index != nil && GlobalS3Index != a.CacheIndex {
+	if (a.isGlobalView || (a.CacheIndex != nil && a.CacheIndex == GlobalCacheIndex)) &&
+		GlobalS3Index != nil && GlobalS3Index != a.CacheIndex {
 		GlobalS3Index.Stop()
 		if err := GlobalS3Index.Flush(); err != nil {
 			log.Printf("[Main] Warning: failed to flush S3 index during shutdown: %v", err)

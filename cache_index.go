@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"skimmarr/internal/eviction"
@@ -417,6 +418,22 @@ type CacheIndex struct {
 	sizeEvictTrigger  chan struct{}
 	recomposeInFlight map[string]bool
 	wg                sync.WaitGroup
+	app               atomic.Pointer[App]
+}
+
+// BindApp wires this CacheIndex to an owning App runtime.
+func (idx *CacheIndex) BindApp(app *App) {
+	if idx == nil {
+		return
+	}
+	idx.app.Store(app)
+}
+
+func (idx *CacheIndex) runtimeApp() *App {
+	if idx == nil {
+		return nil
+	}
+	return idx.app.Load()
 }
 
 // S3AccessIndex preserves backwards-compatible naming for legacy callers/tests.
@@ -635,8 +652,8 @@ func (idx *CacheIndex) RecordCommitWithContext(key string, meta FileMeta, tier, 
 	if idx == nil || key == "" {
 		return
 	}
-	if GlobalVODMetadataCache != nil {
-		if cached, ok := GlobalVODMetadataCache.LookupByKeyOrURL(key, meta.URL); ok {
+	if vm := idx.runtimeApp().runtimeVODMetadata(); vm != nil {
+		if cached, ok := vm.LookupByKeyOrURL(key, meta.URL); ok {
 			vodMeta = MergeVODMetadata(vodMeta, cached)
 		}
 	}
@@ -957,8 +974,8 @@ func (idx *CacheIndex) RecordPlaybackSessionDetailed(key, targetURL string, size
 	if idx == nil || key == "" {
 		return res
 	}
-	if GlobalVODMetadataCache != nil {
-		if cached, ok := GlobalVODMetadataCache.LookupByKeyOrURL(key, targetURL); ok {
+	if vm := idx.runtimeApp().runtimeVODMetadata(); vm != nil {
+		if cached, ok := vm.LookupByKeyOrURL(key, targetURL); ok {
 			vodMeta = MergeVODMetadata(vodMeta, cached)
 		}
 	}
@@ -1295,7 +1312,7 @@ func (idx *CacheIndex) RecordTransferBytesForTier(key, tier string, downloadedDe
 		}
 	}
 	idx.mu.Unlock()
-	if ca := getCacheAnalytics(); ca != nil && (dlDelta > 0 || sdDelta > 0 || ssDelta > 0) {
+	if ca := idx.runtimeApp().runtimeCacheAnalytics(); ca != nil && (dlDelta > 0 || sdDelta > 0 || ssDelta > 0) {
 		ca.RecordTransferDelta(dlDelta, sdDelta, ssDelta)
 	}
 }
@@ -1327,7 +1344,7 @@ func (idx *CacheIndex) RecordCacheHitServeBytes(key, tier string, servedDelta in
 		}
 	}
 	idx.mu.Unlock()
-	if ca := getCacheAnalytics(); ca != nil && (sdDelta > 0 || ssDelta > 0) {
+	if ca := idx.runtimeApp().runtimeCacheAnalytics(); ca != nil && (sdDelta > 0 || ssDelta > 0) {
 		ca.RecordTransferDelta(0, sdDelta, ssDelta)
 	}
 }

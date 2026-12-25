@@ -99,8 +99,11 @@ func NewCacheReader(ctx context.Context, state *FileCacheState, req *http.Reques
 	tailMetaOffset := state.GetTailMetaOffset()
 	state.Lock.Unlock()
 
+	app := state.runtimeApp()
 	if hadLiveHold {
-		getGraceTelemetry().RecordLiveHydrationReconnect(liveHoldGap)
+		if gt := app.runtimeGraceTelemetry(); gt != nil {
+			gt.RecordLiveHydrationReconnect(liveHoldGap)
+		}
 	}
 
 	cacheSource := ""
@@ -129,7 +132,10 @@ func NewCacheReader(ctx context.Context, state *FileCacheState, req *http.Reques
 		PendingProbe:   pendingProbe,
 		TailMetaOffset: tailMetaOffset,
 	}
-	GlobalRegistry.RegisterConnection(clientID, conn)
+	reg := app.runtimeRegistry()
+	if reg != nil {
+		reg.RegisterConnection(clientID, conn)
+	}
 
 	r := &CacheReader{
 		state:             state,
@@ -141,24 +147,36 @@ func NewCacheReader(ctx context.Context, state *FileCacheState, req *http.Reques
 		username:          username,
 	}
 
-	if !isCompleted && !state.IsDiskMaterialized() && GlobalRegistry != nil {
-		GlobalRegistry.RecordProbeActivity()
+	if !isCompleted && !state.IsDiskMaterialized() && reg != nil {
+		reg.RecordProbeActivity()
 	}
 
 	log.Printf("[Reader] Registered client %s (%s, UA: %s) for media %s", clientID, remoteAddr, userAgent, key)
 	return r
 }
 
+func (r *CacheReader) runtimeApp() *App {
+	if r == nil || r.state == nil {
+		return nil
+	}
+	return r.state.runtimeApp()
+}
+
 func finalCachePathExists(path string) bool {
-	return path != "" && IsNASHealthy() && FileExists(path)
+	return finalCachePathExistsFor(nil, path)
+}
+
+func finalCachePathExistsFor(app *App, path string) bool {
+	return path != "" && app.isNASHealthy() && FileExists(path)
 }
 
 func (r *CacheReader) getFileWithOrigin() (*os.File, bool, error) {
 	r.fileMu.Lock()
 	defer r.fileMu.Unlock()
 
+	app := r.runtimeApp()
 	tier := r.state.GetTargetTier()
-	canUseFinal := tier == TierDisk && finalCachePathExists(r.state.Path)
+	canUseFinal := tier == TierDisk && finalCachePathExistsFor(app, r.state.Path)
 	if r.file != nil {
 		if r.fileFromPart && canUseFinal {
 			if f, err := os.Open(r.state.Path); err == nil {
@@ -190,7 +208,7 @@ func (r *CacheReader) getFileWithOrigin() (*os.File, bool, error) {
 		return r.file, true, nil
 	}
 
-	if tier == TierDisk && r.state.Path != "" && IsNASHealthy() {
+	if tier == TierDisk && r.state.Path != "" && app.isNASHealthy() {
 		f, err = os.Open(r.state.Path)
 		if err == nil {
 			r.file = f
@@ -231,8 +249,9 @@ func (r *CacheReader) getOrInitS3ChunkBuf(cm *ScratchChunkManager, startOff int6
 	key := r.state.Key
 	r.state.Lock.Unlock()
 
+	storage := r.runtimeApp().runtimeStorage()
 	var mgr *s3ReadBufferManager
-	if s3b := extractS3Backend(GlobalStorage); s3b != nil {
+	if s3b := extractS3Backend(storage); s3b != nil {
 		mgr = s3b.readBuffers
 	}
 	opener := func(opCtx context.Context, off, length int64) (io.ReadCloser, error) {
@@ -241,7 +260,7 @@ func (r *CacheReader) getOrInitS3ChunkBuf(cm *ScratchChunkManager, startOff int6
 			return nil, errS3SpanUnavailable
 		}
 		offInChunk := off - int64(cIdx)*chunkSize
-		return openS3ChunkRangeRaw(opCtx, GlobalStorage, key, cIdx, offInChunk, length)
+		return openS3ChunkRangeRaw(opCtx, storage, key, cIdx, offInChunk, length)
 	}
 	cb := mgr.Acquire(r.ctx, key, totalSize, chunkSize, S3ReadClientInfo{
 		ClientIP:   r.clientIP,
@@ -259,7 +278,8 @@ func (r *CacheReader) getS3Reader() (StorageReadSeeker, error) {
 	if r.s3Reader != nil {
 		return r.s3Reader, nil
 	}
-	if GlobalStorage == nil {
+	storage := r.runtimeApp().runtimeStorage()
+	if storage == nil {
 		return nil, errors.New("storage backend not initialized")
 	}
 	var curOff int64
@@ -273,10 +293,10 @@ func (r *CacheReader) getS3Reader() (StorageReadSeeker, error) {
 	readCtx := r.clientReadContext(curOff)
 	var s3r StorageReadSeeker
 	var err error
-	if omb, ok := GlobalStorage.(OpenWithMetaBackend); ok && r.state != nil && r.state.TotalSize > 0 {
+	if omb, ok := storage.(OpenWithMetaBackend); ok && r.state != nil && r.state.TotalSize > 0 {
 		s3r, err = omb.OpenWithMeta(readCtx, r.state.Key, &FileMeta{TotalSize: r.state.TotalSize}, TierS3)
 	} else {
-		s3r, err = GlobalStorage.Open(readCtx, r.state.Key)
+		s3r, err = storage.Open(readCtx, r.state.Key)
 	}
 	if err != nil {
 		return nil, err
@@ -323,9 +343,13 @@ func (r *CacheReader) recordRead(off int64, n int) {
 		}
 	}
 
+	app := r.runtimeApp()
+	cfg := app.runtimeConfig()
+	reg := app.runtimeRegistry()
+
 	minThreshold := int64(5 * 1024 * 1024)
-	if GlobalConfig != nil {
-		minThreshold = GlobalConfig.GetMinReadThresholdBytes()
+	if cfg != nil {
+		minThreshold = cfg.GetMinReadThresholdBytes()
 	}
 
 	totalRead := atomic.LoadInt64(&r.totalBytesRead)
@@ -334,8 +358,8 @@ func (r *CacheReader) recordRead(off int64, n int) {
 	if totalRead >= minThreshold || (off >= minThreshold && !isTailSeek) || isWholeFile {
 		r.graduatedOnce.Do(func() {
 			r.graduated.Store(true)
-			if GlobalRegistry != nil {
-				GlobalRegistry.MarkConnectionGraduated(r.clientID)
+			if reg != nil {
+				reg.MarkConnectionGraduated(r.clientID)
 			}
 		})
 		if r.state != nil && !r.materialized.Load() {
@@ -346,8 +370,8 @@ func (r *CacheReader) recordRead(off int64, n int) {
 				if cm != nil && cm.IsRecomposed() {
 					r.materialized.Store(true)
 				} else {
-					if GlobalRegistry != nil && r.state.TotalSize > 0 && r.state.GetTargetTier() == TierDisk {
-						GlobalRegistry.PreEvict(r.state.TotalSize)
+					if reg != nil && r.state.TotalSize > 0 && r.state.GetTargetTier() == TierDisk {
+						reg.PreEvict(r.state.TotalSize)
 					}
 					if err := r.state.MaterializeDiskFile(); err == nil || r.state.IsDiskMaterialized() {
 						r.materialized.Store(true)
@@ -364,16 +388,16 @@ func (r *CacheReader) recordRead(off int64, n int) {
 				fileURL := r.state.URL
 				next := append([]string(nil), r.state.NextURLs...)
 				r.state.Lock.Unlock()
-				if idx := getGlobalCacheIndex(); idx != nil && len(next) > 0 {
+				if idx := app.runtimeCacheIndex(); idx != nil && len(next) > 0 {
 					idx.TouchChain(next)
 				}
-				if GlobalPrehydrationManager != nil {
-					GlobalPrehydrationManager.OnPlayerPlayback(fileURL, next)
+				if pm := app.runtimePrehydration(); pm != nil {
+					pm.OnPlayerPlayback(fileURL, next)
 				}
 			})
 		}
-	} else if r.state != nil && !r.state.IsDiskMaterialized() && GlobalRegistry != nil {
-		GlobalRegistry.RecordProbeActivity()
+	} else if r.state != nil && !r.state.IsDiskMaterialized() && reg != nil {
+		reg.RecordProbeActivity()
 	}
 }
 
@@ -420,9 +444,14 @@ func (r *CacheReader) Close() error {
 	isCompleted := r.state.RangeSet.IsComplete(r.state.TotalSize)
 	remainingClients := len(r.state.Clients)
 
+	app := r.runtimeApp()
+	cfg := app.runtimeConfig()
+	reg := app.runtimeRegistry()
+	pm := app.runtimePrehydration()
+
 	minThreshold := int64(5 * 1024 * 1024)
-	if GlobalConfig != nil {
-		minThreshold = GlobalConfig.GetMinReadThresholdBytes()
+	if cfg != nil {
+		minThreshold = cfg.GetMinReadThresholdBytes()
 	}
 	totalRead := atomic.LoadInt64(&r.totalBytesRead)
 	isCancelled := r.state.UpstreamStatus == "Cancelled"
@@ -433,13 +462,13 @@ func (r *CacheReader) Close() error {
 	tier := r.state.targetTierLocked()
 	cm := r.state.ChunkManager
 	liveHoldActive := !r.state.LiveHoldUntil.IsZero() && time.Now().Before(r.state.LiveHoldUntil)
-	preserveGappedGrace := r.state.Gaps != nil && r.state.Gaps.HasAny() && HasHealthyPersistentTier(GlobalConfig, GlobalStorage) && GlobalConfig != nil && GlobalConfig.GetLiveSessionGrace() > 0 && GlobalPrehydrationManager != nil
-	alreadyCommitted := (cm != nil && cm.IsRecomposed()) || (tier == TierDisk && finalCachePathExists(r.state.Path))
-	pendingRecomposeExit := tier == TierS3 && remainingClients == 0 && isCompleted && !r.state.WriterActive && !r.state.IsCommitting && !alreadyCommitted && r.state.UpstreamStatus == "Pending Recompose" && !IsS3Healthy()
+	preserveGappedGrace := r.state.Gaps != nil && r.state.Gaps.HasAny() && app.hasHealthyPersistentTier() && cfg != nil && cfg.GetLiveSessionGrace() > 0 && pm != nil
+	alreadyCommitted := (cm != nil && cm.IsRecomposed()) || (tier == TierDisk && finalCachePathExistsFor(app, r.state.Path))
+	pendingRecomposeExit := tier == TierS3 && remainingClients == 0 && isCompleted && !r.state.WriterActive && !r.state.IsCommitting && !alreadyCommitted && r.state.UpstreamStatus == "Pending Recompose" && !app.isS3Healthy()
 	shouldFinalize := tier != TierTmp && remainingClients == 0 && isCompleted && !r.state.WriterActive && !r.state.IsCommitting && !alreadyCommitted && !pendingRecomposeExit && !isCancelled
 	shouldCleanUpTmp := tier == TierTmp && remainingClients == 0 && !isProbe && !r.state.IsCommitting
 	shouldCleanUpIncomplete := tier != TierTmp && remainingClients == 0 && !r.state.WriterActive && !r.state.IsCommitting &&
-		((isCancelled && !alreadyCommitted) || (!isCompleted && !isPrehydrating && !liveHoldActive && !preserveGappedGrace && (!HasHealthyPersistentTier(GlobalConfig, GlobalStorage) || (GlobalConfig != nil && GlobalConfig.GetEvictYieldedParts()))))
+		((isCancelled && !alreadyCommitted) || (!isCompleted && !isPrehydrating && !liveHoldActive && !preserveGappedGrace && (!app.hasHealthyPersistentTier() || (cfg != nil && cfg.GetEvictYieldedParts()))))
 	abandonOrigin := r.state.OriginSource
 	abandonMeta := r.state.MetaHint
 
@@ -455,8 +484,8 @@ func (r *CacheReader) Close() error {
 	var cancelFunc context.CancelFunc
 
 	if isProbe && remainingClients == 0 {
-		if GlobalRegistry != nil {
-			GlobalRegistry.RecordProbeActivity()
+		if reg != nil {
+			reg.RecordProbeActivity()
 		}
 		cancelFunc = r.state.Cancel
 		r.state.Cancel = nil
@@ -504,8 +533,10 @@ func (r *CacheReader) Close() error {
 	dropIdleSession := shouldCleanUpTmp || shouldCleanUpIncomplete || (remainingClients == 0 && isCancelled && !alreadyCommitted)
 	r.state.Lock.Unlock()
 
-	GlobalRegistry.UpdateConnectionStarvation(r.clientID, -1)
-	GlobalRegistry.UnregisterConnectionWithOptions(r.clientID, isProbe, dropIdleSession)
+	if reg != nil {
+		reg.UpdateConnectionStarvation(r.clientID, -1)
+		reg.UnregisterConnectionWithOptions(r.clientID, isProbe, dropIdleSession)
+	}
 
 	if isProbe && remainingClients == 0 {
 		log.Printf("[Reader] Client %s closed probe (%d bytes read). Retaining in-memory probe buffer for %s (status: Probed (Idle))", r.clientID, totalRead, r.state.Key)
@@ -518,12 +549,10 @@ func (r *CacheReader) Close() error {
 		if fileToClose != nil {
 			_ = fileToClose.Close()
 		}
-		if GlobalRegistry != nil {
-			GlobalRegistry.RegisterProbeBuffer(r.state.Key)
+		if reg != nil {
+			reg.RegisterProbeBuffer(r.state.Key)
 		}
-		if GlobalLogBroker != nil {
-			go GlobalLogBroker.BroadcastStateUpdate()
-		}
+		app.notifyStateUpdate()
 		return nil
 	}
 
@@ -554,9 +583,7 @@ func (r *CacheReader) Close() error {
 				LogPrefix:         "[Reader]",
 			})
 			if cleaned {
-				if GlobalLogBroker != nil {
-					go GlobalLogBroker.BroadcastStateUpdate()
-				}
+				app.notifyStateUpdate()
 				log.Printf("[Reader] Cleaned up ephemeral TierTmp stream on last client exit: %s", r.state.Key)
 			}
 		}
@@ -587,26 +614,26 @@ func (r *CacheReader) Close() error {
 			if cleaned {
 				log.Printf("[Reader] Removed incomplete cache file on last client exit: %s", r.state.Key)
 			}
-			if GlobalLogBroker != nil {
-				go GlobalLogBroker.BroadcastStateUpdate()
-			}
+			app.notifyStateUpdate()
 		} else if pendingRecomposeExit {
-			GlobalRegistry.Lock.Lock()
-			if existingState, exists := GlobalRegistry.Files[r.state.Key]; exists && existingState == r.state {
-				delete(GlobalRegistry.Files, r.state.Key)
+			if reg != nil {
+				reg.Lock.Lock()
+				if existingState, exists := reg.Files[r.state.Key]; exists && existingState == r.state {
+					delete(reg.Files, r.state.Key)
+				}
+				reg.Lock.Unlock()
 			}
-			GlobalRegistry.Lock.Unlock()
 			log.Printf("[Reader] Released active pending-recompose state on last client exit (chunks retained in S3): %s", r.state.Key)
 		} else if remainingClients == 0 && !isCompleted && !isPrehydrating && tier != TierTmp {
 			var configuredGrace, grace time.Duration
-			if GlobalConfig != nil {
-				configuredGrace = GlobalConfig.GetLiveSessionGrace()
-				grace = EffectiveLiveSessionGrace(r.state.URL, configuredGrace)
+			if cfg != nil {
+				configuredGrace = cfg.GetLiveSessionGrace()
+				grace = EffectiveLiveSessionGraceForApp(app, r.state.URL, configuredGrace)
 				if grace < configuredGrace {
 					log.Printf("[Prehydration] Capacity tight for %s; capping LIVE_SESSION_GRACE from %s to %s", r.state.Key, configuredGrace, grace)
 				}
 			}
-			if GlobalPrehydrationManager != nil {
+			if pm != nil {
 				if grace > 0 {
 					nowHold := time.Now()
 					r.state.Lock.Lock()
@@ -617,25 +644,25 @@ func (r *CacheReader) Close() error {
 						r.state.LiveHoldUntil = nowHold.Add(grace)
 					}
 					r.state.Lock.Unlock()
-					if cancelledAfterUnlock && !alreadyCommitted && GlobalRegistry != nil {
-						if GlobalRegistry.PurgeIdleSessionsForKey(r.state.Key) > 0 && GlobalLogBroker != nil {
-							go GlobalLogBroker.BroadcastStateUpdate()
+					if cancelledAfterUnlock && !alreadyCommitted && reg != nil {
+						if reg.PurgeIdleSessionsForKey(r.state.Key) > 0 {
+							app.notifyStateUpdate()
 						}
 					} else if shouldHold {
-						getGraceTelemetry().RecordLiveHydrationHoldStarted(grace < configuredGrace)
-						log.Printf("[Prehydration] Last live client disconnected from %s. Holding live session door open for %s before downshifting.", r.state.Key, grace)
-						if GlobalLogBroker != nil {
-							go GlobalLogBroker.BroadcastStateUpdate()
+						if gt := app.runtimeGraceTelemetry(); gt != nil {
+							gt.RecordLiveHydrationHoldStarted(grace < configuredGrace)
 						}
+						log.Printf("[Prehydration] Last live client disconnected from %s. Holding live session door open for %s before downshifting.", r.state.Key, grace)
+						app.notifyStateUpdate()
 					}
 				} else {
-					GlobalPrehydrationManager.OnDownshift(r.state)
+					pm.OnDownshift(r.state)
 				}
 			}
 		}
 	}
 
-	if idx := getGlobalCacheIndex(); idx != nil && r.state != nil {
+	if idx := app.runtimeCacheIndex(); idx != nil && r.state != nil {
 		r.state.FlushTransferToIndex(idx)
 	}
 
@@ -665,6 +692,8 @@ func (r *CacheReader) ReadAt(p []byte, off int64) (int, error) {
 		p = p[:r.state.TotalSize-off]
 	}
 
+	app := r.runtimeApp()
+	reg := app.runtimeRegistry()
 	for {
 		res := r.readAtAttempt(p, off)
 		if !res.retry {
@@ -675,19 +704,21 @@ func (r *CacheReader) ReadAt(p []byte, off int64) (int, error) {
 				}
 				r.state.SetClientOffset(r.clientID, off+int64(res.n))
 				if !res.synthetic {
-					GlobalRegistry.UpdateConnectionOffset(r.clientID, off+int64(res.n))
-					GlobalRegistry.AddConnectionBytesServed(r.clientID, int64(res.n))
-					r.recordRead(off, res.n)
-					if res.readSource != "" {
-						GlobalRegistry.UpdateConnectionReadSource(r.clientID, res.readSource)
+					if reg != nil {
+						reg.UpdateConnectionOffset(r.clientID, off+int64(res.n))
+						reg.AddConnectionBytesServed(r.clientID, int64(res.n))
 					}
-					if res.inCache || (r.state != nil && r.state.RangeSet.IsComplete(r.state.TotalSize)) {
-						GlobalRegistry.SetConnectionInCache(r.clientID, true)
+					r.recordRead(off, res.n)
+					if res.readSource != "" && reg != nil {
+						reg.UpdateConnectionReadSource(r.clientID, res.readSource)
+					}
+					if reg != nil && (res.inCache || (r.state != nil && r.state.RangeSet.IsComplete(r.state.TotalSize))) {
+						reg.SetConnectionInCache(r.clientID, true)
 					}
 				}
 				if r.state != nil && (res.inCache || (r.state.RangeSet != nil && r.state.RangeSet.IsComplete(r.state.TotalSize))) &&
 					newSV-atomic.LoadInt64(&r.state.syncedBytesServed) >= cacheReaderTransferSyncBytes {
-					if idx := getGlobalCacheIndex(); idx != nil {
+					if idx := app.runtimeCacheIndex(); idx != nil {
 						r.state.syncTransferToIndex(idx, false)
 					}
 				}
@@ -718,6 +749,10 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 
 	r.state.SetClientOffset(r.clientID, off)
 
+	app := r.runtimeApp()
+	reg := app.runtimeRegistry()
+	cfg := app.runtimeConfig()
+
 	// Wait until at least some bytes are available from `off`
 	for {
 		avail := r.state.RangeSet.AvailableFrom(off)
@@ -726,7 +761,9 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 			delete(r.state.Starving, r.clientID)
 			delete(r.state.StarvingSince, r.clientID)
 			r.state.Lock.Unlock()
-			GlobalRegistry.UpdateConnectionStarvation(r.clientID, -1)
+			if reg != nil {
+				reg.UpdateConnectionStarvation(r.clientID, -1)
+			}
 			break
 		}
 
@@ -739,12 +776,16 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 			for i := int64(0); i < toZero; i++ {
 				p[i] = 0
 			}
-			getDeadZoneTelemetry().RecordReaderZeroFill(r.state.URL, toZero)
+			if dt := app.runtimeDeadZoneTelemetry(); dt != nil {
+				dt.RecordReaderZeroFill(r.state.URL, toZero)
+			}
 			r.state.Lock.Lock()
 			delete(r.state.Starving, r.clientID)
 			delete(r.state.StarvingSince, r.clientID)
 			r.state.Lock.Unlock()
-			GlobalRegistry.UpdateConnectionStarvation(r.clientID, -1)
+			if reg != nil {
+				reg.UpdateConnectionStarvation(r.clientID, -1)
+			}
 			return readAttemptResult{n: int(toZero), synthetic: true}
 		}
 
@@ -754,14 +795,16 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 			delete(r.state.Starving, r.clientID)
 			delete(r.state.StarvingSince, r.clientID)
 			r.state.Lock.Unlock()
-			GlobalRegistry.UpdateConnectionStarvation(r.clientID, -1)
+			if reg != nil {
+				reg.UpdateConnectionStarvation(r.clientID, -1)
+			}
 			return readAttemptResult{err: r.ctx.Err()}
 		default:
 		}
 
 		minThreshold := int64(5 * 1024 * 1024)
-		if GlobalConfig != nil {
-			minThreshold = GlobalConfig.GetMinReadThresholdBytes()
+		if cfg != nil {
+			minThreshold = cfg.GetMinReadThresholdBytes()
 		}
 
 		r.state.Lock.Lock()
@@ -801,7 +844,9 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 		clientChan := r.state.Clients[r.clientID]
 		r.state.Lock.Unlock()
 
-		GlobalRegistry.UpdateConnectionStarvation(r.clientID, off)
+		if reg != nil {
+			reg.UpdateConnectionStarvation(r.clientID, off)
+		}
 		if cmStarve != nil && cmStarve.IsRingBufferMode() {
 			cmStarve.SignalBudget()
 		}
@@ -825,7 +870,9 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 			delete(r.state.Starving, r.clientID)
 			delete(r.state.StarvingSince, r.clientID)
 			r.state.Lock.Unlock()
-			GlobalRegistry.UpdateConnectionStarvation(r.clientID, -1)
+			if reg != nil {
+				reg.UpdateConnectionStarvation(r.clientID, -1)
+			}
 			return readAttemptResult{err: r.ctx.Err()}
 		}
 	}
@@ -846,7 +893,7 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 	if lb != nil {
 		if memN, ok := lb.ReadAt(p[:toRead], off); ok && memN > 0 {
 			isS3Chunked := r.state.UsesScratchManager() && cm != nil
-			if memN < int(toRead) && !isS3Chunked && (r.state.IsDiskMaterialized() || FileExists(r.state.PartPath) || (tier == TierDisk && finalCachePathExists(r.state.Path))) {
+			if memN < int(toRead) && !isS3Chunked && (r.state.IsDiskMaterialized() || FileExists(r.state.PartPath) || (tier == TierDisk && finalCachePathExistsFor(app, r.state.Path))) {
 				if f, fromPart, ferr := r.getFileWithOrigin(); ferr == nil {
 					if fromPart && r.state != nil {
 						r.state.partIOMu.RLock()
@@ -886,7 +933,7 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 			if cm != nil {
 				isRecomposed = cm.IsRecomposed()
 			} else if !FileExists(r.state.PartPath) && r.state.RangeSet.IsComplete(r.state.TotalSize) {
-				if idx := getGlobalCacheIndex(); idx == nil || !idx.IsPendingRecompose(r.state.Key) {
+				if idx := app.runtimeCacheIndex(); idx == nil || !idx.IsPendingRecompose(r.state.Key) {
 					isRecomposed = true
 				}
 			}
@@ -949,10 +996,10 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 				}
 				if r.ctx.Err() == nil {
 					if shouldRecordS3ReadHealthFailure(err) {
-						RecordS3Failure(err)
+						app.recordS3Failure(err)
 					}
 					if shouldRecordS3ReadHealthFailure(s3Err) {
-						RecordS3Failure(s3Err)
+						app.recordS3Failure(s3Err)
 					}
 					cm.InvalidateUploadedChunk(chunkIdx)
 					return readAttemptResult{retry: true}
@@ -966,8 +1013,8 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 	}
 
 	// 2b. Cross-FS NAS Staged Chunks: read committed chunks from CACHE_DIR/<key>.staging before reading finalPath
-	if tier == TierDisk && cm != nil && IsNASHealthy() {
-		alreadyFinal := finalCachePathExists(r.state.Path)
+	if tier == TierDisk && cm != nil && app.isNASHealthy() {
+		alreadyFinal := finalCachePathExistsFor(app, r.state.Path)
 		if !cm.IsRecomposed() && !alreadyFinal {
 			chunkSize := cm.ChunkSize()
 			if chunkSize > 0 {
@@ -986,9 +1033,9 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 						if (rerr == nil || rerr == io.EOF || rerr == io.ErrUnexpectedEOF) && readN > 0 {
 							return readAttemptResult{n: readN, readSource: "disk"}
 						}
-						if !finalCachePathExists(r.state.Path) {
+						if !finalCachePathExistsFor(app, r.state.Path) {
 							if r.ctx.Err() == nil {
-								RecordNASFailure(rerr)
+								app.recordNASFailure(rerr)
 								cm.InvalidateUploadedChunk(chunkIdx)
 								return readAttemptResult{retry: true}
 							}
@@ -997,10 +1044,10 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 							}
 							return readAttemptResult{err: io.EOF}
 						}
-					} else if !finalCachePathExists(r.state.Path) {
+					} else if !finalCachePathExistsFor(app, r.state.Path) {
 						// Never fall back to hole-punched PartPath when chunk is committed to NAS staging
 						if r.ctx.Err() == nil {
-							RecordNASFailure(cerr)
+							app.recordNASFailure(cerr)
 							cm.InvalidateUploadedChunk(chunkIdx)
 							return readAttemptResult{retry: true}
 						}
@@ -1077,15 +1124,15 @@ func (r *CacheReader) readAtAttempt(p []byte, off int64) readAttemptResult {
 		// of reading zeroes or bypassing s3SlidingBuffer.
 		if tier == TierDisk && cm != nil {
 			recomposed := cm.IsRecomposed()
-			finalExists := finalCachePathExists(r.state.Path)
+			finalExists := finalCachePathExistsFor(app, r.state.Path)
 			if recomposed && !finalExists {
 				return readAttemptResult{err: os.ErrNotExist}
 			}
-			if !IsNASHealthy() || recomposed || finalExists {
+			if !app.isNASHealthy() || recomposed || finalExists {
 				// Step 2b will not serve startChunk on retry (or getFileWithOrigin already
 				// failed to switch off .part): break any possible tight retry loop.
-				if IsNASHealthy() && !recomposed && r.ctx.Err() == nil {
-					RecordNASFailure(errors.New("nas staged chunk fallback unavailable"))
+				if app.isNASHealthy() && !recomposed && r.ctx.Err() == nil {
+					app.recordNASFailure(errors.New("nas staged chunk fallback unavailable"))
 				}
 				cm.InvalidateUploadedChunk(startChunk)
 			}

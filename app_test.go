@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"testing"
 	"time"
@@ -216,5 +218,181 @@ func TestAppIsolatedHandlersDashboardAndShutdown(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("expected 200 from POST %s, got %d (%s)", ep, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+func TestAppIsolatedStreamingCommitHitAndPrehydration(t *testing.T) {
+	saveAndRestoreRuntimeGlobals(t)
+
+	// Poison every package-level global so any unintended global leak during
+	// probing, streaming, disk commit, CacheIndex update, Cache HIT, or
+	// next-episode prehydration fails immediately.
+	GlobalConfig = &Config{
+		StorageBackend:            "tmp",
+		AllowedHosts:              []string{"blocked.invalid"},
+		EnableEpisodePrehydration: false,
+		CacheDir:                  filepath.Join(t.TempDir(), "wrong-global-cache"),
+		TmpDir:                    filepath.Join(t.TempDir(), "wrong-global-tmp"),
+	}
+	GlobalStorage = nil
+	GlobalRegistry = &CacheRegistry{
+		Files:        make(map[string]*FileCacheState),
+		Connections:  make(map[string]*ClientConnection),
+		Sessions:     make(map[string]*ClientSession),
+		FailedProbes: make(map[string]failedProbeEntry),
+	}
+	GlobalCacheIndex = nil
+	GlobalS3Index = nil
+	GlobalPrehydrationManager = nil
+	GlobalVODMetadataCache = nil
+	GlobalLogBroker = nil
+	setGlobalStorageHealth(nil)
+	setGlobalHybridDemoter(nil)
+	setGlobalCacheAnalytics(nil)
+
+	ep1Data := bytes.Repeat([]byte("EP1-DATA-"), 8192) // 73,728 bytes
+	ep2Data := bytes.Repeat([]byte("EP2-NEXT-"), 8192) // 73,728 bytes
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ep1.mp4":
+			w.Header().Set("Content-Type", "video/mp4")
+			http.ServeContent(w, r, "ep1.mp4", time.Unix(1700000000, 0), bytes.NewReader(ep1Data))
+		case "/ep2.mp4":
+			w.Header().Set("Content-Type", "video/mp4")
+			http.ServeContent(w, r, "ep2.mp4", time.Unix(1700000000, 0), bytes.NewReader(ep2Data))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	base := t.TempDir()
+	cacheDir := filepath.Join(base, "cache")
+	tmpDir := filepath.Join(base, "tmp")
+	stateDir := filepath.Join(base, "state")
+
+	appCfg := &Config{
+		StorageBackend:          "disk",
+		CacheDir:                cacheDir,
+		TmpDir:                  tmpDir,
+		StateDir:                stateDir,
+		CacheMaxBytes:           64 * 1024 * 1024,
+		CacheMaxIdleAge:         24 * time.Hour,
+		CacheRevalidateInterval: 24 * time.Hour,
+		EvictionPolicy:          "scored",
+		WritebackBufferSize:     1 * 1024 * 1024,
+		MinReadThresholdBytes:   1024,
+		LiveSessionGrace:        2 * time.Minute,
+		MaxUpstreamWorkers:      1,
+		UpstreamReadTimeout:       5 * time.Second,
+		StarvationStallTimeout:    5 * time.Second,
+		EnableEpisodePrehydration: true,
+		UpstreamUserAgent:         "Skimmarr-Test-UA",
+		UpstreamUserAgentMode:     "force",
+	}
+	appReg := &CacheRegistry{
+		Files:        make(map[string]*FileCacheState),
+		Connections:  make(map[string]*ClientConnection),
+		Sessions:     make(map[string]*ClientSession),
+		FailedProbes: make(map[string]failedProbeEntry),
+		cfg:          appCfg,
+		stopCh:       make(chan struct{}),
+	}
+	appStorage := NewLocalStorageBackend(cacheDir, tmpDir)
+	appIdx := NewCacheIndex(filepath.Join(stateDir, "cache_index.json"))
+	appAnalytics := NewCacheAnalytics(stateDir, 0)
+	appHealth := NewStorageHealthMonitor(appCfg, appStorage)
+	appBroker := NewLogBroker(io.Discard, "", 0, 32)
+
+	app := &App{
+		Config:            appCfg,
+		HTTPClient:        NewHTTPClientForConfig(appCfg),
+		LogBroker:         appBroker,
+		Storage:           appStorage,
+		StorageHealth:     appHealth,
+		Registry:          appReg,
+		CacheIndex:        appIdx,
+		GraceTelemetry:    NewGraceTelemetry(""),
+		DeadZoneTelemetry: NewDeadZoneTelemetry(""),
+		CacheAnalytics:    appAnalytics,
+		VODMetadata:       NewVODMetadataCache(),
+	}
+	app.Prehydration = NewPrehydrationManager(app)
+	app.BindSubsystems()
+	defer app.Shutdown(5 * time.Second)
+
+	srv := httptest.NewServer(app.NewHandler())
+	defer srv.Close()
+
+	ep1URL := upstream.URL + "/ep1.mp4"
+	ep2URL := upstream.URL + "/ep2.mp4"
+	ep1Key, ep1Ext := getCacheKeyAndExt(ep1URL)
+	ep1CacheName := ep1Key + ep1Ext
+	ep2Key, ep2Ext := getCacheKeyAndExt(ep2URL)
+	ep2CacheName := ep2Key + ep2Ext
+
+	// 1. Cache MISS stream of ep1 with next_url=ep2 through isolated App
+	streamURL := srv.URL + "/stream?url=" + url.QueryEscape(ep1URL) + "&next_url=" + url.QueryEscape(ep2URL) + "&user=isolated_tester"
+	resp1, err := http.Get(streamURL)
+	if err != nil {
+		t.Fatalf("GET ep1 failed: %v", err)
+	}
+	body1, err := io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+	if err != nil {
+		t.Fatalf("read ep1 body: %v", err)
+	}
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for ep1 MISS, got %d", resp1.StatusCode)
+	}
+	if got := resp1.Header.Get("X-Cache"); got != "MISS" {
+		t.Fatalf("expected X-Cache=MISS for ep1, got %q", got)
+	}
+	if !bytes.Equal(body1, ep1Data) {
+		t.Fatalf("ep1 body mismatch: got %d bytes, want %d", len(body1), len(ep1Data))
+	}
+
+	// 2. Verify ep1 committed into app.Storage + app.CacheIndex, and ep2 prehydrated into app.Storage
+	if !waitForCondition(5*time.Second, func() bool {
+		_, ok := appIdx.Get(ep1CacheName)
+		return ok && FileExists(filepath.Join(cacheDir, ep1CacheName))
+	}) {
+		t.Fatalf("timed out waiting for ep1 committed in isolated App CacheIndex")
+	}
+	if !waitForCondition(8*time.Second, func() bool {
+		_, ok := appIdx.Get(ep2CacheName)
+		return ok && FileExists(filepath.Join(cacheDir, ep2CacheName))
+	}) {
+		t.Fatalf("timed out waiting for ep2 prehydrated and committed in isolated App")
+	}
+
+	// 3. Verify GlobalRegistry remained completely untouched
+	GlobalRegistry.Lock.RLock()
+	globalFiles := len(GlobalRegistry.Files)
+	globalConns := len(GlobalRegistry.Connections)
+	GlobalRegistry.Lock.RUnlock()
+	if globalFiles != 0 || globalConns != 0 {
+		t.Fatalf("expected poisoned GlobalRegistry to remain empty, got files=%d conns=%d", globalFiles, globalConns)
+	}
+
+	// 4. Verify Cache HIT for ep2 served cleanly from isolated App
+	resp2, err := http.Get(srv.URL + "/stream?url=" + url.QueryEscape(ep2URL) + "&user=isolated_tester")
+	if err != nil {
+		t.Fatalf("GET ep2 failed: %v", err)
+	}
+	body2, err := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if err != nil {
+		t.Fatalf("read ep2 body: %v", err)
+	}
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for ep2 HIT, got %d", resp2.StatusCode)
+	}
+	if got := resp2.Header.Get("X-Cache"); got != "HIT" {
+		t.Fatalf("expected X-Cache=HIT for prehydrated ep2, got %q", got)
+	}
+	if !bytes.Equal(body2, ep2Data) {
+		t.Fatalf("ep2 body mismatch: got %d bytes, want %d", len(body2), len(ep2Data))
 	}
 }

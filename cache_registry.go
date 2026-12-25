@@ -49,10 +49,85 @@ type CacheRegistry struct {
 	lastTmpProactiveCheckNano atomic.Int64
 	lastTmpReclaimNano        atomic.Int64
 	deferredCacheDirScan      atomic.Bool
-	cfg                  *Config
-	stopCh               chan struct{}
-	stopOnce             sync.Once
-	wg                   sync.WaitGroup
+	diskFreeBytes             atomic.Uint64
+	tmpDiskFreeBytes          atomic.Uint64
+	syncGlobalDiskFree        atomic.Bool
+	cfg                       *Config
+	boundCfg                  atomic.Pointer[Config]
+	app                       atomic.Pointer[App]
+	stopCh                    chan struct{}
+	stopOnce                  sync.Once
+	wg                        sync.WaitGroup
+}
+
+// BindApp wires this CacheRegistry to an owning App runtime.
+func (r *CacheRegistry) BindApp(app *App) {
+	if r == nil {
+		return
+	}
+	r.app.Store(app)
+	if app != nil && app.Config != nil {
+		r.boundCfg.Store(app.Config)
+	}
+}
+
+func (r *CacheRegistry) runtimeApp() *App {
+	if r == nil {
+		return nil
+	}
+	return r.app.Load()
+}
+
+func (r *CacheRegistry) runtimeConfig() *Config {
+	if r != nil {
+		if r.cfg != nil {
+			return r.cfg
+		}
+		if cfg := r.boundCfg.Load(); cfg != nil {
+			return cfg
+		}
+	}
+	return r.runtimeApp().runtimeConfig()
+}
+
+func (r *CacheRegistry) DiskFreeBytes() uint64 {
+	if r != nil {
+		if v := r.diskFreeBytes.Load(); v > 0 || r.app.Load() != nil {
+			return v
+		}
+	}
+	return atomic.LoadUint64(&GlobalDiskFreeBytes)
+}
+
+func (r *CacheRegistry) TmpDiskFreeBytes() uint64 {
+	if r != nil {
+		if v := r.tmpDiskFreeBytes.Load(); v > 0 || r.app.Load() != nil {
+			return v
+		}
+	}
+	return atomic.LoadUint64(&GlobalTmpDiskFreeBytes)
+}
+
+func (r *CacheRegistry) setDiskFreeBytes(v uint64) {
+	if r != nil {
+		r.diskFreeBytes.Store(v)
+		if r.app.Load() == nil || r.syncGlobalDiskFree.Load() {
+			atomic.StoreUint64(&GlobalDiskFreeBytes, v)
+		}
+		return
+	}
+	atomic.StoreUint64(&GlobalDiskFreeBytes, v)
+}
+
+func (r *CacheRegistry) setTmpDiskFreeBytes(v uint64) {
+	if r != nil {
+		r.tmpDiskFreeBytes.Store(v)
+		if r.app.Load() == nil || r.syncGlobalDiskFree.Load() {
+			atomic.StoreUint64(&GlobalTmpDiskFreeBytes, v)
+		}
+		return
+	}
+	atomic.StoreUint64(&GlobalTmpDiskFreeBytes, v)
 }
 
 // Stop terminates background monitor goroutines owned by this CacheRegistry instance.
@@ -94,7 +169,7 @@ func (r *CacheRegistry) CanProbeTmpPressure() bool {
 }
 
 func (r *CacheRegistry) IsProbeActive() bool {
-	if GlobalInFlightProbes.Load() > 0 {
+	if r.runtimeApp().inFlightProbesCount() > 0 {
 		return true
 	}
 	if r == nil {
@@ -187,22 +262,23 @@ func initRegistryWithHealthMonitor(cfg *Config, customHM *StorageHealthMonitor) 
 		cfg:          cfg,
 		stopCh:       make(chan struct{}),
 	}
+	GlobalRegistry.syncGlobalDiskFree.Store(true)
 
 	GlobalRegistry.LoadExistingCache()
 
 	// Initial population of disk free space
 	if cfg != nil {
 		if tmpSpace, err := GetDiskFreeSpace(cfg.GetTmpDir()); err == nil {
-			atomic.StoreUint64(&GlobalTmpDiskFreeBytes, tmpSpace)
+			GlobalRegistry.setTmpDiskFreeBytes(tmpSpace)
 		}
 		if cfg.UsesCacheDir() {
 			if IsNASHealthy() {
 				space, _ := GetDiskFreeSpace(cfg.GetCacheDir())
-				atomic.StoreUint64(&GlobalDiskFreeBytes, space)
+				GlobalRegistry.setDiskFreeBytes(space)
 			}
 		} else {
 			space, _ := GetDiskFreeSpace(cfg.GetTmpDir())
-			atomic.StoreUint64(&GlobalDiskFreeBytes, space)
+			GlobalRegistry.setDiskFreeBytes(space)
 		}
 	}
 
@@ -284,8 +360,8 @@ func (r *CacheRegistry) RegisterProbeBuffer(key string) {
 		return
 	}
 	maxProbes := 128
-	if GlobalConfig != nil {
-		maxProbes = GlobalConfig.GetMaxProbeBuffers()
+	if cfg := r.runtimeConfig(); cfg != nil {
+		maxProbes = cfg.GetMaxProbeBuffers()
 	}
 
 	r.Lock.Lock()
@@ -334,8 +410,8 @@ func (r *CacheRegistry) RegisterProbeBuffer(key string) {
 		log.Printf("[Probe] Evicted oldest probe buffer %s (capacity %d exceeded)", evictKeys[i], maxProbes)
 	}
 
-	if len(toEvict) > 0 && GlobalLogBroker != nil {
-		go GlobalLogBroker.BroadcastStateUpdate()
+	if len(toEvict) > 0 {
+		r.runtimeApp().notifyStateUpdate()
 	}
 }
 
@@ -492,18 +568,19 @@ func (r *CacheRegistry) startDiskFreeMonitor(cfg *Config) {
 			if cfg == nil {
 				continue
 			}
+			app := r.runtimeApp()
 			usesCacheDir := cfg.UsesCacheDir()
 			if tmpSpace, terr := GetDiskFreeSpace(cfg.GetTmpDir()); terr == nil {
-				atomic.StoreUint64(&GlobalTmpDiskFreeBytes, tmpSpace)
+				r.setTmpDiskFreeBytes(tmpSpace)
 			}
 			diskDir := cfg.GetTmpDir()
 			if usesCacheDir {
 				diskDir = cfg.GetCacheDir()
 			}
-			if !(usesCacheDir && !IsNASHealthy()) {
+			if !(usesCacheDir && !app.isNASHealthy()) {
 				space, err := queryDiskFreeSpace(diskDir)
 				if err == nil {
-					atomic.StoreUint64(&GlobalDiskFreeBytes, space)
+					r.setDiskFreeBytes(space)
 					if usesCacheDir {
 						minFree := EffectiveCacheMinDiskFreeBytes(cfg, GetStorageTopology())
 						if minFree > 0 && space < uint64(minFree) {
@@ -513,7 +590,7 @@ func (r *CacheRegistry) startDiskFreeMonitor(cfg *Config) {
 				}
 			}
 			if cfg.EffectiveStorageBackend() == "hybrid" {
-				if demoter := getGlobalHybridDemoter(); demoter != nil && demoter.registry == r {
+				if demoter := app.runtimeHybridDemoter(); demoter != nil && demoter.registry == r {
 					demoter.TriggerLifecycleScan()
 				}
 			}
@@ -616,8 +693,8 @@ func (r *CacheRegistry) tickSpeedMonitor() {
 		r.Lock.Unlock()
 	}
 
-	if shouldBroadcast && GlobalLogBroker != nil {
-		go GlobalLogBroker.BroadcastStateUpdate()
+	if shouldBroadcast {
+		r.runtimeApp().notifyStateUpdate()
 	}
 }
 
@@ -668,11 +745,8 @@ func (r *CacheRegistry) ScanCacheDirOnRecovery() {
 	if r == nil {
 		return
 	}
-	cfg := r.cfg
-	if cfg == nil {
-		cfg = GlobalConfig
-	}
-	if cfg == nil || !cfg.UsesCacheDir() || !IsNASHealthy() {
+	cfg := r.runtimeConfig()
+	if cfg == nil || !cfg.UsesCacheDir() || !r.runtimeApp().isNASHealthy() {
 		return
 	}
 	r.Lock.Lock()
@@ -692,10 +766,7 @@ func (r *CacheRegistry) LoadExistingCache() {
 	r.Lock.Lock()
 	defer r.Lock.Unlock()
 
-	cfg := r.cfg
-	if cfg == nil {
-		cfg = GlobalConfig
-	}
+	cfg := r.runtimeConfig()
 	usesCacheDir := cfg == nil || cfg.UsesCacheDir()
 	cacheDir := ""
 	tmpDir := ""
@@ -717,7 +788,7 @@ func (r *CacheRegistry) LoadExistingCache() {
 
 	// 1. Scan completed cache files and clean up orphaned metadata/staging files (only when CACHE_DIR is enabled & healthy)
 	if usesCacheDir && cacheDir != "" {
-		if IsNASHealthy() {
+		if r.runtimeApp().isNASHealthy() {
 			totalSize = r.scanCacheDirLocked(cacheDir)
 			r.deferredCacheDirScan.Store(false)
 		} else {

@@ -27,7 +27,7 @@ type revalidateFlight struct {
 
 var (
 	revalidateFlightMu sync.Mutex
-	revalidateFlights  = make(map[string]*revalidateFlight)
+	revalidateFlights  = make(map[appFlightKey]*revalidateFlight)
 )
 
 func cloneFileMetaPtr(m *FileMeta) *FileMeta {
@@ -92,7 +92,13 @@ func Revalidate(key string, url string, playerHeader http.Header) (bool, error) 
 // RevalidateWithMeta validates a cached item while reusing already-fetched metadata
 // and resolved tier info (avoiding redundant storage Stat/HeadObject round-trips).
 func RevalidateWithMeta(key string, url string, playerHeader http.Header, prefetchedMeta *FileMeta, tier StorageTier) (bool, *FileMeta, error) {
-	filePath := filepath.Join(GlobalConfig.GetCacheDir(), key)
+	return revalidateWithMetaForApp(nil, key, url, playerHeader, prefetchedMeta, tier)
+}
+
+func revalidateWithMetaForApp(app *App, key string, url string, playerHeader http.Header, prefetchedMeta *FileMeta, tier StorageTier) (bool, *FileMeta, error) {
+	cfg := app.runtimeConfig()
+	storage := app.runtimeStorage()
+	filePath := filepath.Join(cfg.GetCacheDir(), key)
 	metaPath := filePath + ".json"
 
 	var meta FileMeta
@@ -101,8 +107,8 @@ func RevalidateWithMeta(key string, url string, playerHeader http.Header, prefet
 	if prefetchedMeta != nil {
 		meta = *prefetchedMeta
 		found = true
-	} else if GlobalStorage != nil {
-		if tsb, ok := GlobalStorage.(TieredStatBackend); ok {
+	} else if storage != nil {
+		if tsb, ok := storage.(TieredStatBackend); ok {
 			sm, stier, exists, err := tsb.StatWithTier(context.Background(), key)
 			if err == nil && exists && sm != nil {
 				meta = *sm
@@ -112,7 +118,7 @@ func RevalidateWithMeta(key string, url string, playerHeader http.Header, prefet
 				found = true
 			}
 		} else {
-			sm, exists, err := GlobalStorage.Stat(context.Background(), key)
+			sm, exists, err := storage.Stat(context.Background(), key)
 			if err == nil && exists && sm != nil {
 				meta = *sm
 				found = true
@@ -122,7 +128,7 @@ func RevalidateWithMeta(key string, url string, playerHeader http.Header, prefet
 
 	if !found {
 		// If cached file doesn't exist, we consider it valid (we'll start a fresh download)
-		if (GlobalConfig != nil && !GlobalConfig.UsesCacheDir()) || !FileExists(filePath) {
+		if (cfg != nil && !cfg.UsesCacheDir()) || !FileExists(filePath) {
 			return true, nil, nil
 		}
 
@@ -134,13 +140,13 @@ func RevalidateWithMeta(key string, url string, playerHeader http.Header, prefet
 			err = recreateMetadata(filePath, metaPath, url)
 			if err != nil {
 				log.Printf("[Revalidate] Failed to recreate metadata for %s: %v. Evicting.", key, err)
-				evictCachedFile(filePath, metaPath)
+				evictCachedFileForApp(app, filePath, metaPath)
 				return false, nil, nil
 			}
 			// Read it back to continue validation
 			metaBytes, err = os.ReadFile(metaPath)
 			if err != nil {
-				evictCachedFile(filePath, metaPath)
+				evictCachedFileForApp(app, filePath, metaPath)
 				return false, nil, nil
 			}
 		}
@@ -148,7 +154,7 @@ func RevalidateWithMeta(key string, url string, playerHeader http.Header, prefet
 		err = json.Unmarshal(metaBytes, &meta)
 		if err != nil {
 			log.Printf("[Revalidate] Metadata corrupted for cached file %s. Evicting.", key)
-			evictCachedFile(filePath, metaPath)
+			evictCachedFileForApp(app, filePath, metaPath)
 			return false, nil, nil
 		}
 		if tier == "" {
@@ -156,8 +162,8 @@ func RevalidateWithMeta(key string, url string, playerHeader http.Header, prefet
 		}
 	}
 
-	if tier == "" && GlobalStorage != nil {
-		switch GlobalStorage.Type() {
+	if tier == "" && storage != nil {
+		switch storage.Type() {
 		case "s3":
 			tier = TierS3
 		case "disk":
@@ -165,40 +171,41 @@ func RevalidateWithMeta(key string, url string, playerHeader http.Header, prefet
 		}
 	}
 
-	if idx := getGlobalCacheIndex(); idx != nil {
+	if idx := app.runtimeCacheIndex(); idx != nil {
 		if entry, ok := idx.Get(key); ok {
 			overlayMetaFromIndex(&meta, entry, tier)
 		}
 	}
 
 	// Check if the validation time has expired
-	revalidateInterval := GlobalConfig.GetCacheRevalidateInterval()
+	revalidateInterval := cfg.GetCacheRevalidateInterval()
 	if time.Since(time.Unix(meta.LastValidated, 0)) < revalidateInterval {
 		// Fresh validation, skip network probe
 		return true, &meta, nil
 	}
 
 	// Per-key singleflight coalescing prevents concurrent range requests from stampeding origin probes.
+	flightKey := normalizeAppFlightKey(app, key)
 	revalidateFlightMu.Lock()
-	if existing := revalidateFlights[key]; existing != nil {
+	if existing := revalidateFlights[flightKey]; existing != nil {
 		revalidateFlightMu.Unlock()
 		<-existing.done
 		return existing.valid, cloneFileMetaPtr(existing.meta), existing.err
 	}
 	flight := &revalidateFlight{done: make(chan struct{})}
-	revalidateFlights[key] = flight
+	revalidateFlights[flightKey] = flight
 	revalidateFlightMu.Unlock()
 
 	defer func() {
 		revalidateFlightMu.Lock()
-		delete(revalidateFlights, key)
+		delete(revalidateFlights, flightKey)
 		revalidateFlightMu.Unlock()
 		close(flight.done)
 	}()
 
 	// Re-check persisted metadata in case an overlapping flight just refreshed LastValidated.
 	if tier == TierS3 {
-		if idx := getGlobalCacheIndex(); idx != nil {
+		if idx := app.runtimeCacheIndex(); idx != nil {
 			if entry, ok := idx.Get(key); ok {
 				overlayMetaFromIndex(&meta, entry, tier)
 				if time.Since(time.Unix(meta.LastValidated, 0)) < revalidateInterval {
@@ -221,7 +228,7 @@ func RevalidateWithMeta(key string, url string, playerHeader http.Header, prefet
 	}
 
 	age := time.Since(time.Unix(meta.LastValidated, 0))
-	if !CanAcquireUpstreamSlot(SlotPriorityBoost, url) {
+	if !CanAcquireUpstreamSlotForApp(app, SlotPriorityBoost, url) {
 		log.Printf("[Revalidate] Deferring expired metadata probe for %s (Age: %s) due to tight upstream capacity", key, age.Truncate(time.Second))
 		flight.valid = true
 		flight.meta = cloneFileMetaPtr(&meta)
@@ -229,7 +236,8 @@ func RevalidateWithMeta(key string, url string, playerHeader http.Header, prefet
 	}
 	log.Printf("[Revalidate] Cache validation expired for %s (Age: %s). Probing CDN upstream...", key, age.Truncate(time.Second))
 
-	upstreamSize, _, upstreamETag, upstreamLastModified, notModified, err := probeUpstream(context.Background(), url, playerHeader, &meta)
+	probeRes, err := probeUpstreamDetailedForApp(app, context.Background(), url, playerHeader, &meta)
+	upstreamSize, upstreamETag, upstreamLastModified, notModified := probeRes.TotalSize, probeRes.ETag, probeRes.LastModified, probeRes.NotModified
 	if err != nil {
 		log.Printf("[Revalidate] Network probe failed for %s: %v. Soft-failing and serving cache.", key, err)
 		flight.valid = true
@@ -259,7 +267,7 @@ func RevalidateWithMeta(key string, url string, playerHeader http.Header, prefet
 
 		if modified {
 			log.Printf("[Revalidate] ALERT: Media content changed on CDN upstream: %s. Evicting cache for %s.", reason, key)
-			evictCachedFile(filePath, metaPath)
+			evictCachedFileForApp(app, filePath, metaPath)
 			flight.valid = false
 			return false, nil, nil
 		}
@@ -275,15 +283,15 @@ func RevalidateWithMeta(key string, url string, playerHeader http.Header, prefet
 			meta.LastModified = upstreamLastModified
 		}
 	}
-	if tb, ok := GlobalStorage.(*TieredStorageBackend); ok {
+	if tb, ok := storage.(*TieredStorageBackend); ok {
 		_ = tb.UpdateMetadataForTier(context.Background(), key, meta, tier)
-	} else if GlobalStorage != nil {
-		_ = GlobalStorage.UpdateMetadata(context.Background(), key, meta)
+	} else if storage != nil {
+		_ = storage.UpdateMetadata(context.Background(), key, meta)
 	}
-	if idx := getGlobalCacheIndex(); idx != nil && tier != TierS3 {
+	if idx := app.runtimeCacheIndex(); idx != nil && tier != TierS3 {
 		idx.RecordValidation(key, meta, string(tier))
 	}
-	if tier != TierS3 && (GlobalConfig == nil || GlobalConfig.UsesCacheDir()) {
+	if tier != TierS3 && (cfg == nil || cfg.UsesCacheDir()) {
 		newMetaBytes, err := json.Marshal(meta)
 		if err == nil {
 			_ = writeMetaFileAtomic(metaPath, newMetaBytes)
@@ -312,6 +320,10 @@ func writeMetaFileAtomic(metaPath string, data []byte) error {
 }
 
 func evictCachedFile(path, metaPath string) {
+	evictCachedFileForApp(nil, path, metaPath)
+}
+
+func evictCachedFileForApp(app *App, path, metaPath string) {
 	key := filepath.Base(path)
 
 	var size int64
@@ -320,15 +332,15 @@ func evictCachedFile(path, metaPath string) {
 	}
 
 	var localRemoved bool
-	if GlobalStorage != nil {
-		switch b := GlobalStorage.(type) {
+	if storage := app.runtimeStorage(); storage != nil {
+		switch b := storage.(type) {
 		case *TieredStorageBackend:
 			localRemoved, _ = b.DeleteLocalIfPresent(context.Background(), key)
 			_ = b.DeleteS3(context.Background(), key)
 		case *LocalStorageBackend:
 			localRemoved, _ = b.DeleteIfPresent(context.Background(), key)
 		default:
-			_ = GlobalStorage.Delete(context.Background(), key)
+			_ = storage.Delete(context.Background(), key)
 		}
 	}
 	if !localRemoved {
@@ -339,12 +351,14 @@ func evictCachedFile(path, metaPath string) {
 	if metaPath != "" {
 		_ = os.Remove(metaPath)
 	}
-	if idx := getGlobalCacheIndex(); idx != nil {
+	if idx := app.runtimeCacheIndex(); idx != nil {
 		idx.Delete(key)
 	}
 
-	if localRemoved && size > 0 && GlobalRegistry != nil {
-		GlobalRegistry.UpdateSize(-size)
+	if localRemoved && size > 0 {
+		if reg := app.runtimeRegistry(); reg != nil {
+			reg.UpdateSize(-size)
+		}
 	}
 }
 
@@ -406,26 +420,26 @@ type probeResult struct {
 }
 
 func probeUpstream(ctx context.Context, targetURL string, playerHeader http.Header, meta *FileMeta) (int64, string, string, string, bool, error) {
-	res, err := probeUpstreamDetailed(ctx, targetURL, playerHeader, meta)
+	res, err := probeUpstreamDetailedForApp(nil, ctx, targetURL, playerHeader, meta)
 	return res.TotalSize, res.ContentType, res.ETag, res.LastModified, res.NotModified, err
 }
 
 func probeUpstreamDetailed(ctx context.Context, targetURL string, playerHeader http.Header, meta *FileMeta) (probeResult, error) {
+	return probeUpstreamDetailedForApp(nil, ctx, targetURL, playerHeader, meta)
+}
+
+func probeUpstreamDetailedForApp(app *App, ctx context.Context, targetURL string, playerHeader http.Header, meta *FileMeta) (probeResult, error) {
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 45*time.Second)
 		defer cancel()
 	}
 
-	GlobalInFlightProbes.Add(1)
-	if GlobalLogBroker != nil {
-		go GlobalLogBroker.BroadcastStateUpdate()
-	}
+	app.addInFlightProbe(1)
+	app.notifyStateUpdate()
 	defer func() {
-		GlobalInFlightProbes.Add(-1)
-		if GlobalLogBroker != nil {
-			go GlobalLogBroker.BroadcastStateUpdate()
-		}
+		app.addInFlightProbe(-1)
+		app.notifyStateUpdate()
 	}()
 
 	isDispatcharr := isDispatcharrVODURL(targetURL)
@@ -440,7 +454,7 @@ func probeUpstreamDetailed(ctx context.Context, targetURL string, playerHeader h
 	}
 
 	runMethod := func(method ProbeMethod) (probeResult, error) {
-		return executeProbe(ctx, targetURL, playerHeader, meta, method, isDispatcharr)
+		return executeProbeForApp(app, ctx, targetURL, playerHeader, meta, method, isDispatcharr)
 	}
 
 	log.Printf("[Probe] Probing %s (Host: %s, Preferred Method: %s)", redactUpstreamURL(targetURL), originalHost, preferredMethod)
@@ -510,16 +524,16 @@ func probeTimeoutFromContext(ctx context.Context) time.Duration {
 }
 
 func tryRangeProbe(ctx context.Context, targetURL string, playerHeader http.Header, meta *FileMeta) (int64, string, string, string, bool, error) {
-	res, err := executeProbe(ctx, targetURL, playerHeader, meta, ProbeMethodRange, isDispatcharrVODURL(targetURL))
+	res, err := executeProbeForApp(nil, ctx, targetURL, playerHeader, meta, ProbeMethodRange, isDispatcharrVODURL(targetURL))
 	return res.TotalSize, res.ContentType, res.ETag, res.LastModified, res.NotModified, err
 }
 
 func tryStandardProbe(ctx context.Context, targetURL string, playerHeader http.Header, meta *FileMeta) (int64, string, string, string, bool, error) {
-	res, err := executeProbe(ctx, targetURL, playerHeader, meta, ProbeMethodStandard, isDispatcharrVODURL(targetURL))
+	res, err := executeProbeForApp(nil, ctx, targetURL, playerHeader, meta, ProbeMethodStandard, isDispatcharrVODURL(targetURL))
 	return res.TotalSize, res.ContentType, res.ETag, res.LastModified, res.NotModified, err
 }
 
-func executeProbe(ctx context.Context, targetURL string, playerHeader http.Header, meta *FileMeta, method ProbeMethod, isDispatcharr bool) (probeResult, error) {
+func executeProbeForApp(app *App, ctx context.Context, targetURL string, playerHeader http.Header, meta *FileMeta, method ProbeMethod, isDispatcharr bool) (probeResult, error) {
 	probeCtx, cancelProbe := context.WithCancel(ctx)
 	defer cancelProbe()
 
@@ -531,7 +545,7 @@ func executeProbe(ctx context.Context, targetURL string, playerHeader http.Heade
 	if method == ProbeMethodRange {
 		req.Header.Set("Range", "bytes=0-0")
 	}
-	CopySafeHeaders(playerHeader, req.Header)
+	CopySafeHeadersForConfig(app.runtimeConfig(), playerHeader, req.Header)
 	applySkimmarrUpstreamHeaders(req, targetURL, "probe", probeTimeoutFromContext(probeCtx), 0)
 
 	// Set conditional headers if metadata is present
@@ -544,7 +558,7 @@ func executeProbe(ctx context.Context, targetURL string, playerHeader http.Heade
 		}
 	}
 
-	resp, err := UpstreamHTTPClient.Do(req)
+	resp, err := app.runtimeHTTPClient().Do(req)
 	if err != nil {
 		return probeResult{}, err
 	}

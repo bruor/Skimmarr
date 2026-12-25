@@ -30,16 +30,20 @@ func recordDownloadedBytesWithUnique(state *FileCacheState, wireBytes, uniqueMed
 		atomic.AddInt64(&state.BytesDownloadedSec, wireBytes)
 		atomic.AddInt64(&state.TotalBytesDownloaded, wireBytes)
 	}
-	if uniqueMediaBytes > 0 && state.GetTargetTier() == TierDisk && GlobalRegistry != nil {
-		GlobalRegistry.AddAccountedDownloadBytes(state, uniqueMediaBytes)
+	if uniqueMediaBytes > 0 && state.GetTargetTier() == TierDisk {
+		if reg := state.runtimeApp().runtimeRegistry(); reg != nil {
+			reg.AddAccountedDownloadBytes(state, uniqueMediaBytes)
+		}
 	}
 }
 
 func releaseAccountedCacheBytes(state *FileCacheState) {
-	if state == nil || GlobalRegistry == nil {
+	if state == nil {
 		return
 	}
-	GlobalRegistry.ReleaseAccountedDownloadBytes(state)
+	if reg := state.runtimeApp().runtimeRegistry(); reg != nil {
+		reg.ReleaseAccountedDownloadBytes(state)
+	}
 }
 
 type incompleteCleanupOpts struct {
@@ -70,13 +74,16 @@ func cleanupIncompleteState(state *FileCacheState, opts incompleteCleanupOpts) (
 		key = state.Key
 	}
 
-	// Verify ownership BEFORE unlinking while keeping state in GlobalRegistry.Files
+	app := state.runtimeApp()
+	reg := app.runtimeRegistry()
+
+	// Verify ownership BEFORE unlinking while keeping state in registry Files
 	// so a concurrent reconnect for the same key cannot recreate and share PartPath/MetaPath
 	// until after our old partial files have been removed.
 	canClean := true
-	if GlobalRegistry != nil {
-		GlobalRegistry.Lock.RLock()
-		existingState, exists := GlobalRegistry.Files[key]
+	if reg != nil {
+		reg.Lock.RLock()
+		existingState, exists := reg.Files[key]
 		if exists {
 			if existingState != state && existingState != nil {
 				canClean = false
@@ -84,7 +91,7 @@ func cleanupIncompleteState(state *FileCacheState, opts incompleteCleanupOpts) (
 		} else if opts.RequireRegistryMatch {
 			canClean = false
 		}
-		GlobalRegistry.Lock.RUnlock()
+		reg.Lock.RUnlock()
 	}
 
 	if canClean && state.cleanupDone.CompareAndSwap(false, true) {
@@ -102,25 +109,25 @@ func cleanupIncompleteState(state *FileCacheState, opts incompleteCleanupOpts) (
 	}
 
 	var purgedPlaybackEnds []*playbackEndEvent
-	if GlobalRegistry != nil {
-		GlobalRegistry.Lock.Lock()
-		existingState, exists := GlobalRegistry.Files[key]
+	if reg != nil {
+		reg.Lock.Lock()
+		existingState, exists := reg.Files[key]
 		if exists && (existingState == state || existingState == nil) {
-			delete(GlobalRegistry.Files, key)
+			delete(reg.Files, key)
 			if opts.PurgeIdleSessions {
-				purgedPlaybackEnds = GlobalRegistry.purgeIdleSessionsForKeyLocked(key)
+				purgedPlaybackEnds = reg.purgeIdleSessionsForKeyLocked(key)
 			}
 		}
-		GlobalRegistry.Lock.Unlock()
+		reg.Lock.Unlock()
 	}
 
 	for _, pe := range purgedPlaybackEnds {
-		recordPlaybackEndEvent(pe)
+		recordPlaybackEndEventFor(app, pe)
 	}
 	purgedSessions = len(purgedPlaybackEnds)
 
 	if cleaned && opts.TriggerTargetCleanup && (opts.ChunkManager == nil || !opts.ChunkManager.IsRecomposed()) {
-		triggerAsyncTargetCleanup(opts.ChunkManager, GlobalStorage, key, opts.LogPrefix)
+		triggerAsyncTargetCleanup(opts.ChunkManager, app.runtimeStorage(), key, opts.LogPrefix)
 	}
 	return cleaned, purgedSessions
 }
@@ -182,11 +189,14 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 		state.Lock.Unlock()
 	}()
 
+	app := state.runtimeApp()
+	reg := app.runtimeRegistry()
+
 	if state.GetTailMetaOffset() == 0 {
 		if off := sniffStateTailMetaOffset(state, fileToClose); off > 0 {
 			state.SetTailMetaOffset(off)
-			if GlobalRegistry != nil {
-				GlobalRegistry.SetKeyTailMetaOffset(state.Key, off)
+			if reg != nil {
+				reg.SetKeyTailMetaOffset(state.Key, off)
 			}
 		}
 	}
@@ -211,7 +221,9 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 	}
 	state.Lock.Unlock()
 	if wasInHold {
-		getGraceTelemetry().RecordLiveHydrationCompletedDuringHold()
+		if gt := app.runtimeGraceTelemetry(); gt != nil {
+			gt.RecordLiveHydrationCompletedDuringHold()
+		}
 	}
 
 	if pipeline != nil {
@@ -255,9 +267,7 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 		}
 		state.Lock.Unlock()
 
-		if GlobalLogBroker != nil {
-			go GlobalLogBroker.BroadcastStateUpdate()
-		}
+		app.notifyStateUpdate()
 
 		if !hasClients {
 			if cmToClose != nil {
@@ -268,16 +278,16 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 				_ = os.Remove(state.MetaPath)
 			}
 			releaseAccountedCacheBytes(state)
-			if GlobalRegistry != nil {
+			if reg != nil {
 				var purgedPlaybackEnds []*playbackEndEvent
-				GlobalRegistry.Lock.Lock()
-				if cur, exists := GlobalRegistry.Files[state.Key]; exists && cur == state {
-					delete(GlobalRegistry.Files, state.Key)
-					purgedPlaybackEnds = GlobalRegistry.purgeIdleSessionsForKeyLocked(state.Key)
+				reg.Lock.Lock()
+				if cur, exists := reg.Files[state.Key]; exists && cur == state {
+					delete(reg.Files, state.Key)
+					purgedPlaybackEnds = reg.purgeIdleSessionsForKeyLocked(state.Key)
 				}
-				GlobalRegistry.Lock.Unlock()
+				reg.Lock.Unlock()
 				for _, pe := range purgedPlaybackEnds {
-					recordPlaybackEndEvent(pe)
+					recordPlaybackEndEventFor(app, pe)
 				}
 			}
 			log.Printf("%s Ephemeral TierTmp stream finalized and cleaned up: %s", logPrefix, state.Key)
@@ -288,15 +298,18 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 	}
 
 	if tier == TierS3 {
+		cfg := app.runtimeConfig()
+		storage := app.runtimeStorage()
+		pm := app.runtimePrehydration()
 		// Release the prehydration chain before S3 recomposition when called from coordinator completion
 		// so the next queued episode can start downloading immediately instead of waiting for Recompose.
-		if earlyPrehydrateRelease && GlobalPrehydrationManager != nil {
-			GlobalPrehydrationManager.OnHydrationCompleted(state)
+		if earlyPrehydrateRelease && pm != nil {
+			pm.OnHydrationCompleted(state)
 		}
 
 		commitTimeout := 30 * time.Minute
-		if GlobalConfig != nil {
-			if rt := GlobalConfig.GetS3Config().RecomposeTimeout; rt > 0 {
+		if cfg != nil {
+			if rt := cfg.GetS3Config().RecomposeTimeout; rt > 0 {
 				commitTimeout = rt
 			}
 		}
@@ -307,8 +320,8 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 		cm := state.GetChunkManager()
 		if cm != nil {
 			commitErr = cm.WaitAndRecompose(commitCtx)
-		} else if GlobalStorage != nil {
-			commitErr = GlobalStorage.CommitLocalFile(commitCtx, state.Key, state.PartPath, meta)
+		} else if storage != nil {
+			commitErr = storage.CommitLocalFile(commitCtx, state.Key, state.PartPath, meta)
 		}
 
 		_ = os.Remove(state.PartPath)
@@ -321,7 +334,7 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 			log.Printf("%s S3 commit/recomposition FAILED for %s: %v", logPrefix, state.Key, commitErr)
 			canPreserveChunks := cm != nil && cm.IsMultipart() && cm.AllChunksUploaded()
 			if canPreserveChunks {
-				if idx := getGlobalCacheIndex(); idx != nil {
+				if idx := app.runtimeCacheIndex(); idx != nil {
 					idx.RecordPendingRecompose(state.Key, meta, cm.ChunkSize(), cm.TotalParts(), true)
 					state.FlushTransferToIndex(idx)
 				}
@@ -333,9 +346,7 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 					state.WriterActive = false
 				}
 				state.Lock.Unlock()
-				if GlobalLogBroker != nil {
-					go GlobalLogBroker.BroadcastStateUpdate()
-				}
+				app.notifyStateUpdate()
 				if hasClients {
 					log.Printf("%s Preserving S3 chunks and active reader access for %s while recompose awaits retry", logPrefix, state.Key)
 					return
@@ -344,7 +355,7 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 			} else {
 				if cm != nil {
 					cm.Close()
-					if IsS3Healthy() {
+					if app.isS3Healthy() {
 						cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 30*time.Second)
 						_ = cm.Cleanup(cleanCtx)
 						cleanCancel()
@@ -363,42 +374,42 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 			state.PendingPlaybackCount = 0
 			state.PendingViewers = nil
 			state.Lock.Unlock()
-			if idx := getGlobalCacheIndex(); idx != nil {
+			if idx := app.runtimeCacheIndex(); idx != nil {
 				idx.RecordCommitWithContext(state.Key, meta, IndexTierS3, originSrc, metaHint, pendingPlays, pendingViewers)
 				state.FlushTransferToIndex(idx)
 			}
-			if ca := getCacheAnalytics(); ca != nil {
+			if ca := app.runtimeCacheAnalytics(); ca != nil {
 				ca.RecordCommit(state.Key, meta, IndexTierS3, originSrc, metaHint)
 			}
 		}
 
-		if !earlyPrehydrateRelease && commitErr == nil && GlobalPrehydrationManager != nil {
-			GlobalPrehydrationManager.OnHydrationCompleted(state)
+		if !earlyPrehydrateRelease && commitErr == nil && pm != nil {
+			pm.OnHydrationCompleted(state)
 		}
-		if GlobalLogBroker != nil {
-			go GlobalLogBroker.BroadcastStateUpdate()
-		}
+		app.notifyStateUpdate()
 
-		if GlobalRegistry != nil {
-			GlobalRegistry.Lock.Lock()
-			if cur, exists := GlobalRegistry.Files[state.Key]; exists && cur == state {
-				delete(GlobalRegistry.Files, state.Key)
+		if reg != nil {
+			reg.Lock.Lock()
+			if cur, exists := reg.Files[state.Key]; exists && cur == state {
+				delete(reg.Files, state.Key)
 			}
-			GlobalRegistry.Lock.Unlock()
+			reg.Lock.Unlock()
 		}
 		return
 	}
 
 	// Cross-FS NAS staging path (TierDisk + ScratchChunkManager)
+	cfg := app.runtimeConfig()
+	pm := app.runtimePrehydration()
 	if cm := state.GetChunkManager(); cm != nil {
 		recomposeTimeout := 30 * time.Minute
-		if GlobalConfig != nil {
-			if rt := GlobalConfig.GetS3Config().RecomposeTimeout; rt > 0 {
+		if cfg != nil {
+			if rt := cfg.GetS3Config().RecomposeTimeout; rt > 0 {
 				recomposeTimeout = rt
 			}
 		}
-		if GlobalRegistry != nil {
-			GlobalRegistry.BeginDiskCommit()
+		if reg != nil {
+			reg.BeginDiskCommit()
 		}
 		recomposeCtx, cancelRecompose := context.WithTimeout(context.Background(), recomposeTimeout)
 		commitErr := cm.WaitAndRecompose(recomposeCtx)
@@ -418,27 +429,25 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 			log.Printf("%s Cached file finalized and committed to NAS cache: %s", logPrefix, state.Key)
 		}
 
-		if commitErr == nil && GlobalPrehydrationManager != nil {
-			GlobalPrehydrationManager.OnHydrationCompleted(state)
+		if commitErr == nil && pm != nil {
+			pm.OnHydrationCompleted(state)
 		}
-		if GlobalLogBroker != nil {
-			go GlobalLogBroker.BroadcastStateUpdate()
-		}
+		app.notifyStateUpdate()
 
-		if GlobalRegistry != nil {
+		if reg != nil {
 			var committedSize int64
 			if commitErr == nil {
 				committedSize = committedDiskFileSize(state.Path, meta.TotalSize)
 			}
-			GlobalRegistry.Lock.Lock()
+			reg.Lock.Lock()
 			if commitErr == nil {
-				GlobalRegistry.SettleAccountedDownloadBytes(state, committedSize, false)
+				reg.SettleAccountedDownloadBytes(state, committedSize, false)
 			}
-			if cur, exists := GlobalRegistry.Files[state.Key]; exists && cur == state {
-				delete(GlobalRegistry.Files, state.Key)
+			if cur, exists := reg.Files[state.Key]; exists && cur == state {
+				delete(reg.Files, state.Key)
 			}
-			GlobalRegistry.Lock.Unlock()
-			GlobalRegistry.EndDiskCommit()
+			reg.Lock.Unlock()
+			reg.EndDiskCommit()
 		}
 
 		if commitErr == nil {
@@ -449,8 +458,8 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 
 	renameOK := false
 	if !FileExists(state.Path) {
-		if GlobalRegistry != nil {
-			GlobalRegistry.BeginDiskCommit()
+		if reg != nil {
+			reg.BeginDiskCommit()
 		}
 		err := moveFileCrossFS(state.PartPath, state.Path)
 		if err == nil {
@@ -466,26 +475,24 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 			}
 			state.SetUpstreamStatus("Completed")
 
-			if GlobalRegistry != nil {
+			if reg != nil {
 				committedSize := committedDiskFileSize(state.Path, meta.TotalSize)
-				GlobalRegistry.Lock.Lock()
-				GlobalRegistry.SettleAccountedDownloadBytes(state, committedSize, false)
-				if cur, exists := GlobalRegistry.Files[state.Key]; exists && cur == state {
-					delete(GlobalRegistry.Files, state.Key)
+				reg.Lock.Lock()
+				reg.SettleAccountedDownloadBytes(state, committedSize, false)
+				if cur, exists := reg.Files[state.Key]; exists && cur == state {
+					delete(reg.Files, state.Key)
 				}
-				GlobalRegistry.Lock.Unlock()
-				GlobalRegistry.EndDiskCommit()
+				reg.Lock.Unlock()
+				reg.EndDiskCommit()
 			}
 
 			recordLocalCommitToIndexAndDemoter(state, meta)
 
-			if GlobalLogBroker != nil {
-				go GlobalLogBroker.BroadcastStateUpdate()
-			}
+			app.notifyStateUpdate()
 			log.Printf("%s Cached file finalized and committed to disk: %s", logPrefix, state.Key)
 		} else {
-			if GlobalRegistry != nil {
-				GlobalRegistry.EndDiskCommit()
+			if reg != nil {
+				reg.EndDiskCommit()
 			}
 			log.Printf("%s Commit rename failed (deferring finalization): %v", logPrefix, err)
 			if !earlyPrehydrateRelease {
@@ -499,22 +506,20 @@ func commitCompletedFile(state *FileCacheState, fileToClose *os.File, pipeline S
 			_ = cf.Close()
 		}
 		state.SetUpstreamStatus("Completed")
-		if GlobalRegistry != nil {
-			GlobalRegistry.Lock.Lock()
-			GlobalRegistry.SettleAccountedDownloadBytes(state, 0, true)
-			if cur, exists := GlobalRegistry.Files[state.Key]; exists && cur == state {
-				delete(GlobalRegistry.Files, state.Key)
+		if reg != nil {
+			reg.Lock.Lock()
+			reg.SettleAccountedDownloadBytes(state, 0, true)
+			if cur, exists := reg.Files[state.Key]; exists && cur == state {
+				delete(reg.Files, state.Key)
 			}
-			GlobalRegistry.Lock.Unlock()
+			reg.Lock.Unlock()
 		}
 		recordLocalCommitToIndexAndDemoter(state, meta)
-		if GlobalLogBroker != nil {
-			go GlobalLogBroker.BroadcastStateUpdate()
-		}
+		app.notifyStateUpdate()
 	}
 
-	if (renameOK || earlyPrehydrateRelease || FileExists(state.Path)) && GlobalPrehydrationManager != nil {
-		GlobalPrehydrationManager.OnHydrationCompleted(state)
+	if (renameOK || earlyPrehydrateRelease || FileExists(state.Path)) && pm != nil {
+		pm.OnHydrationCompleted(state)
 	}
 }
 
@@ -522,6 +527,7 @@ func recordLocalCommitToIndexAndDemoter(state *FileCacheState, meta FileMeta) {
 	if state == nil {
 		return
 	}
+	app := state.runtimeApp()
 	state.Lock.Lock()
 	originSrc := state.OriginSource
 	metaHint := state.MetaHint
@@ -530,14 +536,14 @@ func recordLocalCommitToIndexAndDemoter(state *FileCacheState, meta FileMeta) {
 	state.PendingPlaybackCount = 0
 	state.PendingViewers = nil
 	state.Lock.Unlock()
-	if idx := getGlobalCacheIndex(); idx != nil {
+	if idx := app.runtimeCacheIndex(); idx != nil {
 		idx.RecordCommitWithContext(state.Key, meta, IndexTierDisk, originSrc, metaHint, pendingPlays, pendingViewers)
 		state.FlushTransferToIndex(idx)
 	}
-	if ca := getCacheAnalytics(); ca != nil {
+	if ca := app.runtimeCacheAnalytics(); ca != nil {
 		ca.RecordCommit(state.Key, meta, IndexTierDisk, originSrc, metaHint)
 	}
-	if demoter := getGlobalHybridDemoter(); demoter != nil {
+	if demoter := app.runtimeHybridDemoter(); demoter != nil {
 		demoter.TriggerLifecycleScan()
 	}
 }

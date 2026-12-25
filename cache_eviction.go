@@ -28,13 +28,15 @@ func (r *CacheRegistry) CanAdmitToHybridL1(totalSize int64) (bool, string) {
 }
 
 func (r *CacheRegistry) canAdmitToL1(totalSize int64, allowEviction bool) (bool, string) {
-	if GlobalConfig == nil {
+	app := r.runtimeApp()
+	cfg := r.runtimeConfig()
+	if cfg == nil {
 		return true, ""
 	}
-	if !GlobalConfig.UsesCacheDir() {
+	if !cfg.UsesCacheDir() {
 		return false, "cache_dir_disabled"
 	}
-	if !IsNASHealthy() {
+	if !app.isNASHealthy() {
 		return false, "nas_circuit_open"
 	}
 	if totalSize <= 0 {
@@ -44,14 +46,14 @@ func (r *CacheRegistry) canAdmitToL1(totalSize int64, allowEviction bool) (bool,
 		return true, ""
 	}
 
-	cacheDir := GlobalConfig.GetCacheDir()
+	cacheDir := cfg.GetCacheDir()
 	snap := r.snapshotL1DiskState(cacheDir, nil)
-	minDiskFree := EffectiveCacheMinDiskFreeBytes(GlobalConfig, GetStorageTopology())
+	minDiskFree := EffectiveCacheMinDiskFreeBytes(cfg, GetStorageTopology())
 	freeSpace, spaceErr := queryDiskFreeSpace(cacheDir)
 	hasSpaceInfo := spaceErr == nil
 
-	maxBytes := GlobalConfig.GetCacheMaxBytes()
-	maxItemPct := GlobalConfig.GetCacheMaxItemPct()
+	maxBytes := cfg.GetCacheMaxBytes()
+	maxItemPct := cfg.GetCacheMaxItemPct()
 	effectiveCap, hasCap := computeEffectiveL1CapBytes(maxBytes, minDiskFree, snap.onDiskL1Bytes(), freeSpace, hasSpaceInfo)
 	if hasCap && effectiveCap > 0 && maxItemPct > 0 {
 		maxItemBytes := int64(math.Round(float64(effectiveCap) * float64(maxItemPct) / 100.0))
@@ -265,12 +267,13 @@ func (r *CacheRegistry) AdmitToHybridL1WithContext(totalSize int64, key, targetU
 		return (*CacheRegistry)(nil).CanAdmitToHybridL1(totalSize)
 	}
 
-	idx := getGlobalCacheIndex()
+	app := r.runtimeApp()
+	idx := app.runtimeCacheIndex()
 	admit, shouldNudge, flushedNeeded, reason := r.tryAdmitHybridL1Locked(totalSize, key, targetURL, origin, meta, idx)
 	if flushedNeeded && idx != nil {
 		_ = idx.Flush()
 	}
-	if demoter := getGlobalHybridDemoter(); demoter != nil && (demoter.registry == nil || demoter.registry == r) {
+	if demoter := app.runtimeHybridDemoter(); demoter != nil && (demoter.registry == nil || demoter.registry == r) {
 		if !admit && shouldNudge {
 			log.Printf("[Admission] Nudging HybridDemoter for %.2f MB L1 headroom (%s)", float64(totalSize)/(1024*1024), reason)
 			demoter.RequestHeadroom(totalSize)
@@ -285,27 +288,29 @@ func (r *CacheRegistry) tryAdmitHybridL1Locked(totalSize int64, key, targetURL, 
 	r.hybridAdmitMu.Lock()
 	defer r.hybridAdmitMu.Unlock()
 
-	if GlobalConfig == nil {
+	app := r.runtimeApp()
+	cfg := r.runtimeConfig()
+	if cfg == nil {
 		return true, false, false, ""
 	}
-	if !GlobalConfig.UsesCacheDir() {
+	if !cfg.UsesCacheDir() {
 		return false, false, false, "cache_dir_disabled"
 	}
-	if !IsNASHealthy() {
+	if !app.isNASHealthy() {
 		return false, false, false, "nas_circuit_open"
 	}
 	if totalSize <= 0 {
 		return false, false, false, "unknown_size_bypass"
 	}
 
-	cacheDir := GlobalConfig.GetCacheDir()
+	cacheDir := cfg.GetCacheDir()
 	snap := r.snapshotL1DiskState(cacheDir, idx)
-	minDiskFree := EffectiveCacheMinDiskFreeBytes(GlobalConfig, GetStorageTopology())
+	minDiskFree := EffectiveCacheMinDiskFreeBytes(cfg, GetStorageTopology())
 	freeSpace, spaceErr := queryDiskFreeSpace(cacheDir)
 	hasSpaceInfo := spaceErr == nil
 
-	maxBytes := GlobalConfig.GetCacheMaxBytes()
-	maxItemPct := GlobalConfig.GetCacheMaxItemPct()
+	maxBytes := cfg.GetCacheMaxBytes()
+	maxItemPct := cfg.GetCacheMaxItemPct()
 	effectiveCap, hasCap := computeEffectiveL1CapBytes(maxBytes, minDiskFree, snap.onDiskL1Bytes(), freeSpace, hasSpaceInfo)
 	if hasCap && effectiveCap > 0 && maxItemPct > 0 {
 		maxItemBytes := int64(math.Round(float64(effectiveCap) * float64(maxItemPct) / 100.0))
@@ -357,7 +362,7 @@ func (r *CacheRegistry) tryAdmitHybridL1Locked(totalSize int64, key, targetURL, 
 	// Free-space + marginal victim scoring gate (only evaluated when L1 must displace residents).
 	nowUTC := time.Now().UTC()
 	l1Weights := DefaultL1ScoringWeights()
-	policy := activeEvictionPolicy(GlobalConfig)
+	policy := activeEvictionPolicy(cfg)
 	useAdmissionGate := policy == "scored" && hasCap && effectiveCap > 0 &&
 		(origin != "" || meta.MediaType != "" || strings.Contains(targetURL, "/proxy/vod/"))
 	var scoringCtx *ScoringContext
@@ -398,7 +403,7 @@ func (r *CacheRegistry) tryAdmitHybridL1Locked(totalSize int64, key, targetURL, 
 	var reclaimed int64
 	reclaimedCount := 0
 	var reclaimedKeys map[string]bool
-	if idx != nil && IsS3Healthy() && snap.InactiveBackedBytes >= bytesNeeded && len(snap.BackedCandidates) > 0 {
+	if idx != nil && app.isS3Healthy() && snap.InactiveBackedBytes >= bytesNeeded && len(snap.BackedCandidates) > 0 {
 		if len(snap.BackedCandidates) > 1 || useAdmissionGate {
 			reordered, rankedBacked := rankInactiveCandidates(snap.BackedCandidates, EvictCtxL1Reclaim)
 			snap.BackedCandidates = reordered
@@ -408,7 +413,7 @@ func (r *CacheRegistry) tryAdmitHybridL1Locked(totalSize int64, key, targetURL, 
 				}
 			}
 		}
-		tieredStorage, _ := GlobalStorage.(*TieredStorageBackend)
+		tieredStorage, _ := app.runtimeStorage().(*TieredStorageBackend)
 		for _, cand := range snap.BackedCandidates {
 			if reclaimed >= bytesNeeded {
 				break
@@ -549,7 +554,9 @@ func rankBackedL1Candidates(
 // In hybrid mode with healthy S3 it unlinks inactive Tier=="both" local copies synchronously
 // (<1ms), then delegates any remaining deficit to PreEvict.
 func (r *CacheRegistry) ReclaimL1ForTmpPressure(neededBytes int64, urgent bool) int64 {
-	if r == nil || GlobalConfig == nil || !GlobalConfig.UsesCacheDir() || !IsNASHealthy() || neededBytes <= 0 {
+	app := r.runtimeApp()
+	cfg := r.runtimeConfig()
+	if r == nil || cfg == nil || !cfg.UsesCacheDir() || !app.isNASHealthy() || neededBytes <= 0 {
 		return 0
 	}
 	topo := GetStorageTopology()
@@ -573,15 +580,15 @@ func (r *CacheRegistry) ReclaimL1ForTmpPressure(neededBytes int64, urgent bool) 
 	var reclaimed int64
 	reclaimedCount := 0
 	var idx *CacheIndex
-	if GlobalConfig.EffectiveStorageBackend() == "hybrid" && IsS3Healthy() {
-		idx = getGlobalCacheIndex()
+	if cfg.EffectiveStorageBackend() == "hybrid" && app.isS3Healthy() {
+		idx = app.runtimeCacheIndex()
 		if idx != nil {
-			cacheDir := GlobalConfig.GetCacheDir()
-			minDiskFree := EffectiveCacheMinDiskFreeBytes(GlobalConfig, topo)
-			maxBytes := GlobalConfig.GetCacheMaxBytes()
-			policy := activeEvictionPolicy(GlobalConfig)
+			cacheDir := cfg.GetCacheDir()
+			minDiskFree := EffectiveCacheMinDiskFreeBytes(cfg, topo)
+			maxBytes := cfg.GetCacheMaxBytes()
+			policy := activeEvictionPolicy(cfg)
 			l1Weights := DefaultL1ScoringWeights()
-			tieredStorage, _ := GlobalStorage.(*TieredStorageBackend)
+			tieredStorage, _ := app.runtimeStorage().(*TieredStorageBackend)
 
 			r.hybridAdmitMu.Lock()
 			snap := r.snapshotL1DiskState(cacheDir, idx)
@@ -664,14 +671,16 @@ func (r *CacheRegistry) GetTotalCacheSize() int64 {
 }
 
 func (r *CacheRegistry) PreEvict(incomingSizeBytes int64) {
-	if (GlobalConfig != nil && !GlobalConfig.UsesCacheDir()) || !IsNASHealthy() {
+	app := r.runtimeApp()
+	cfg := r.runtimeConfig()
+	if cfg == nil || !cfg.UsesCacheDir() || !app.isNASHealthy() {
 		return
 	}
 	// In hybrid mode with an active HybridDemoter owned by this registry, bypass r.Evicting so
 	// concurrent PreEvict calls never drop incomingSizeBytes (RequestHardDeficit coalesces via max).
 	var delegateDemoter *HybridDemoter
-	if GlobalConfig != nil && GlobalConfig.EffectiveStorageBackend() == "hybrid" {
-		if demoter := getGlobalHybridDemoter(); demoter != nil && demoter.registry == r {
+	if cfg != nil && cfg.EffectiveStorageBackend() == "hybrid" {
+		if demoter := app.runtimeHybridDemoter(); demoter != nil && demoter.registry == r {
 			delegateDemoter = demoter
 		}
 	}
@@ -737,12 +746,12 @@ func (r *CacheRegistry) PreEvict(incomingSizeBytes int64) {
 
 	totalPending := incomingSizeBytes + unwrittenActiveBytes
 	currentSize := atomic.LoadInt64(&r.TotalCacheSize)
-	cacheDir := GlobalConfig.GetCacheDir()
+	cacheDir := cfg.GetCacheDir()
 
 	// Calculate how much space we need to free based on cache limit if incoming + unwritten active bytes are added
 	var cacheBytesToFree int64
-	maxBytes := GlobalConfig.GetCacheMaxBytes()
-	minDiskFree := EffectiveCacheMinDiskFreeBytes(GlobalConfig, GetStorageTopology())
+	maxBytes := cfg.GetCacheMaxBytes()
+	minDiskFree := EffectiveCacheMinDiskFreeBytes(cfg, GetStorageTopology())
 	if maxBytes > 0 && (currentSize+totalPending) > maxBytes {
 		cacheBytesToFree = (currentSize + totalPending) - maxBytes
 	}
@@ -782,7 +791,7 @@ func (r *CacheRegistry) PreEvict(incomingSizeBytes int64) {
 
 	// Fast in-memory pre-flight estimate via CacheIndex (avoids synchronous os.ReadDir on playback hot path)
 	var availableFreeable int64
-	if idx := getGlobalCacheIndex(); idx != nil {
+	if idx := app.runtimeCacheIndex(); idx != nil {
 		for _, e := range idx.SnapshotEntries() {
 			if (e.Tier == IndexTierDisk || e.Tier == IndexTierBoth) && !activeKeys[e.Key] && e.Size > 0 {
 				availableFreeable += e.Size
@@ -828,34 +837,37 @@ func (r *CacheRegistry) PreEvict(incomingSizeBytes int64) {
 }
 
 func (r *CacheRegistry) evictInactiveFiles(bytesToFree int64) {
-	if GlobalConfig == nil {
+	app := r.runtimeApp()
+	cfg := r.runtimeConfig()
+	if cfg == nil {
 		return
 	}
-	cacheDir := GlobalConfig.GetCacheDir()
+	cacheDir := cfg.GetCacheDir()
 	if cacheDir == "" {
 		return
 	}
 
 	var demoter *HybridDemoter
-	if d := getGlobalHybridDemoter(); d != nil && d.registry == r {
+	if d := app.runtimeHybridDemoter(); d != nil && d.registry == r {
 		demoter = d
 		demoter.passMu.Lock()
 		defer demoter.passMu.Unlock()
 	}
 
-	idx := getGlobalCacheIndex()
+	idx := app.runtimeCacheIndex()
+	storage := app.runtimeStorage()
 	ctx := context.Background()
-	allCands, localTotalBytes, effectiveCap, hasCap, err := scanL1Candidates(ctx, GlobalStorage, cacheDir, idx, r, GlobalConfig, false)
+	allCands, localTotalBytes, effectiveCap, hasCap, err := scanL1Candidates(ctx, storage, cacheDir, idx, r, cfg, false)
 	if err != nil {
 		log.Printf("[Evictor] Error reading cache directory: %v", err)
 		return
 	}
 
 	res, _ := reclaimLocalL1(ctx, l1ReclaimOptions{
-		Storage:         GlobalStorage,
+		Storage:         storage,
 		Index:           idx,
 		Registry:        r,
-		Config:          GlobalConfig,
+		Config:          cfg,
 		Demoter:         demoter,
 		EvictContext:    EvictCtxL1Evict,
 		Urgency:         l1ReclaimHardDeficit,

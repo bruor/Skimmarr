@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -111,6 +112,22 @@ type NASStagingTarget struct {
 	stagingFile *os.File
 	closed      bool
 	readWg      sync.WaitGroup
+	app         atomic.Pointer[App]
+}
+
+// BindApp wires this NASStagingTarget to an owning App runtime.
+func (t *NASStagingTarget) BindApp(app *App) {
+	if t == nil {
+		return
+	}
+	t.app.Store(app)
+}
+
+func (t *NASStagingTarget) runtimeApp() *App {
+	if t == nil {
+		return nil
+	}
+	return t.app.Load()
 }
 
 // NewNASStagingTarget constructs a ChunkTarget writing chunks to CACHE_DIR/<key>.staging.
@@ -351,7 +368,7 @@ func (t *NASStagingTarget) Cleanup(ctx context.Context, key string) error {
 	t.mu.Unlock()
 
 	t.readWg.Wait()
-	if !IsNASHealthy() {
+	if !t.runtimeApp().isNASHealthy() {
 		if f != nil {
 			_ = f.Close()
 		}

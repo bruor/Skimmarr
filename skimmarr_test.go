@@ -1996,7 +1996,7 @@ func TestMissProbeSingleflightAndClientDisconnectSafety(t *testing.T) {
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
 			missProbeFlightMu.Lock()
-			f := missProbeFlights[cacheFileName]
+			f := missProbeFlights[normalizeAppFlightKey(nil, cacheFileName)]
 			waiters := 0
 			if f != nil {
 				waiters = f.waiters
@@ -2093,7 +2093,7 @@ func TestMissProbeSingleflightAndClientDisconnectSafety(t *testing.T) {
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
 			missProbeFlightMu.Lock()
-			_, stillPresent := missProbeFlights[cacheFileName]
+			_, stillPresent := missProbeFlights[normalizeAppFlightKey(nil, cacheFileName)]
 			missProbeFlightMu.Unlock()
 			if !stillPresent {
 				break

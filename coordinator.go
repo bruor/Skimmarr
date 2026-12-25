@@ -122,9 +122,7 @@ func StartCoordinator(state *FileCacheState, initialHeader http.Header) {
 		cm.ResumeUploads()
 	}
 
-	if GlobalLogBroker != nil {
-		go GlobalLogBroker.BroadcastStateUpdate()
-	}
+	state.runtimeApp().notifyStateUpdate()
 
 	go runCoordinator(state, initialHeader, myGen)
 }
@@ -175,17 +173,17 @@ func CancelCoordinator(state *FileCacheState) {
 	}
 	state.Lock.Unlock()
 
-	if GlobalRegistry != nil {
-		GlobalRegistry.UnregisterProbeBuffer(key)
+	app := state.runtimeApp()
+	reg := app.runtimeRegistry()
+	if reg != nil {
+		reg.UnregisterProbeBuffer(key)
 	}
 
-	if GlobalPrehydrationManager != nil {
-		GlobalPrehydrationManager.OnCancelled(key)
+	if pm := app.runtimePrehydration(); pm != nil {
+		pm.OnCancelled(key)
 	}
 
-	if GlobalLogBroker != nil {
-		go GlobalLogBroker.BroadcastStateUpdate()
-	}
+	app.notifyStateUpdate()
 
 	if cancel != nil {
 		cancel()
@@ -227,16 +225,16 @@ func CancelCoordinator(state *FileCacheState) {
 		}
 	} else {
 		log.Printf("[Coord] Manually cancelled hydration for %s (%d active clients remain)", key, clientsCount)
-		if !alreadyCommitted && GlobalRegistry != nil {
-			GlobalRegistry.PurgeIdleSessionsForKey(key)
+		if !alreadyCommitted && reg != nil {
+			reg.PurgeIdleSessionsForKey(key)
 		}
 	}
 
-	GlobalRegistry.ClearFailedProbe(key)
-
-	if GlobalLogBroker != nil {
-		go GlobalLogBroker.BroadcastStateUpdate()
+	if reg != nil {
+		reg.ClearFailedProbe(key)
 	}
+
+	app.notifyStateUpdate()
 }
 
 type Worker struct {
@@ -270,8 +268,8 @@ type workerSpawnOpts struct {
 
 func calcStallBreakoutCooldown(state *FileCacheState, consecutive int) time.Duration {
 	stallCooldown := 2 * time.Second
-	if GlobalConfig != nil {
-		stallCooldown = GlobalConfig.GetStallTeardownCooldown()
+	if cfg := state.runtimeApp().runtimeConfig(); cfg != nil {
+		stallCooldown = cfg.GetStallTeardownCooldown()
 	}
 	multiplier := consecutive
 	if multiplier < 1 {
@@ -354,7 +352,7 @@ func waitForSlotBeforeRespawn(state *FileCacheState, prevWorker *Worker, ctx con
 	if state == nil || prevWorker == nil {
 		return
 	}
-	if view := SnapshotUpstreamCapacity(state.URL); view.Known && view.MaxSlots > 0 {
+	if view := SnapshotUpstreamCapacityForApp(state.runtimeApp(), state.URL); view.Known && view.MaxSlots > 0 {
 		effectiveAvail := view.Available
 		if !view.FromDispatcharr {
 			effectiveAvail--
@@ -397,8 +395,15 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 	pipeline := state.Pipeline
 	state.Lock.Unlock()
 
+	app := state.runtimeApp()
+	cfg := app.runtimeConfig()
+
 	if pipeline == nil {
-		pipeline = NewWritebackPipeline(file, state, GlobalConfig.GetWritebackBufferSize())
+		bufSize := int64(64 * 1024 * 1024)
+		if cfg != nil {
+			bufSize = cfg.GetWritebackBufferSize()
+		}
+		pipeline = NewWritebackPipeline(file, state, bufSize)
 		state.Lock.Lock()
 		state.Pipeline = pipeline
 		state.Lock.Unlock()
@@ -453,9 +458,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			state.UpstreamStatus = "Committing"
 			state.Lock.Unlock()
 
-			if GlobalLogBroker != nil {
-				go GlobalLogBroker.BroadcastStateUpdate()
-			}
+			app.notifyStateUpdate()
 			log.Printf("[Coord] Committing completed cache file to disk: %s", state.Key)
 
 			finalizeCommitWg.Add(1)
@@ -469,10 +472,10 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			pipelineToClose := state.Pipeline
 			state.Pipeline = nil
 			tier := state.targetTierLocked()
-			pm := GlobalPrehydrationManager
+			pm := app.runtimePrehydration()
 			liveHoldActive := !state.LiveHoldUntil.IsZero() && time.Now().Before(state.LiveHoldUntil)
 			abandoned := state.UpstreamStatus == "Abandoned"
-			canSuspendToYield := !abandoned && tier != TierTmp && state.DiskMaterialized && state.UpstreamStatus != "Cancelled" && pm != nil && (GlobalConfig == nil || (GlobalConfig.GetEnableEpisodePrehydration() && !GlobalConfig.GetEvictYieldedParts()))
+			canSuspendToYield := !abandoned && tier != TierTmp && state.DiskMaterialized && state.UpstreamStatus != "Cancelled" && pm != nil && (cfg == nil || (cfg.GetEnableEpisodePrehydration() && !cfg.GetEvictYieldedParts()))
 			shouldSuspendToYield := isCurrentGen && !abandoned && len(state.Clients) == 0 && !liveHoldActive && !state.IsYielding && (state.IsPrehydrating || canSuspendToYield)
 			shouldCleanUpIncomplete := isCurrentGen && !abandoned && len(state.Clients) == 0 && !liveHoldActive && !state.IsYielding && (!state.IsPrehydrating || tier == TierTmp) && !shouldSuspendToYield
 			var abandonOrigin string
@@ -519,8 +522,8 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 					RequireRegistryMatch: true,
 					LogPrefix:            "[Coord]",
 				})
-				if purgedCount > 0 && GlobalLogBroker != nil {
-					go GlobalLogBroker.BroadcastStateUpdate()
+				if purgedCount > 0 {
+					app.notifyStateUpdate()
 				}
 				if cleaned {
 					log.Printf("[Coord] Removed incomplete cache file from registry and disk: %s", state.Key)
@@ -660,7 +663,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 
 	if initialTargetOffset != -1 {
 		if !initialIsPrehydrating {
-			PrepareForLiveUpstreamRequest(parentCtx, state.URL, state.Key)
+			PrepareForLiveUpstreamRequestForApp(app, parentCtx, state.URL, state.Key)
 		}
 		if initialTargetOffset < state.GetRingFloorOffset() {
 			state.LowerRingFloorOffset(initialTargetOffset)
@@ -670,7 +673,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 		gapStart, gapEnd, isHeal, found := state.findNextUnclaimedGap(0, state.GetRingFloorOffset())
 		if found {
 			if !initialIsPrehydrating {
-				PrepareForLiveUpstreamRequest(parentCtx, state.URL, state.Key)
+				PrepareForLiveUpstreamRequestForApp(app, parentCtx, state.URL, state.Key)
 			}
 			spawnWorkerWithOpts(workerSpawnOpts{
 				startOffset:       gapStart,
@@ -693,7 +696,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			lastTotalBytesDownloaded = currentTotalBytes
 		}
 		if len(stallReconnectTried) > 0 {
-			maxTriedAge := 2 * GlobalConfig.GetPrehydrateStallTimeout()
+			maxTriedAge := 2 * cfg.GetPrehydrateStallTimeout()
 			if maxTriedAge < time.Minute {
 				maxTriedAge = time.Minute
 			}
@@ -717,8 +720,8 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 				prehydrateTailChecked = true
 				if off := sniffStateTailMetaOffset(state, file); off > 0 {
 					state.SetTailMetaOffset(off)
-					if GlobalRegistry != nil {
-						GlobalRegistry.SetKeyTailMetaOffset(state.Key, off)
+					if reg := app.runtimeRegistry(); reg != nil {
+						reg.SetKeyTailMetaOffset(state.Key, off)
 					}
 				}
 			}
@@ -745,7 +748,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 		state.WorkersLock.Unlock()
 
 		if activeCount == 0 {
-			if state.IsBackgroundPrehydrating() && !CanContinuePrehydrationSlot(state.URL) {
+			if state.IsBackgroundPrehydrating() && !CanContinuePrehydrationSlotForApp(app, state.URL) {
 				state.SetUpstreamStatus("Retrying")
 			} else {
 				gapStart, gapEnd, isHeal, found := state.findNextUnclaimedGap(0, state.GetRingFloorOffset())
@@ -757,7 +760,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 					coordIsPrehydrating := state.IsPrehydrating
 					state.Lock.Unlock()
 					if !coordIsPrehydrating {
-						PrepareForLiveUpstreamRequest(parentCtx, state.URL, state.Key)
+						PrepareForLiveUpstreamRequestForApp(app, parentCtx, state.URL, state.Key)
 					}
 					log.Printf("[Coord] No active workers but hydration incomplete. Spawning worker at offset %d", gapStart)
 					spawnWorkerWithOpts(workerSpawnOpts{
@@ -787,7 +790,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 		state.Lock.Lock()
 		pendingTail := state.PendingTailPrefetchOffset
 		isPrehydrating = state.IsPrehydrating
-		if pendingTail > 0 && (!GlobalConfig.GetEnableTailPrefetch() || GlobalConfig.GetMaxUpstreamWorkers() <= 1) {
+		if pendingTail > 0 && (!cfg.GetEnableTailPrefetch() || cfg.GetMaxUpstreamWorkers() <= 1) {
 			state.PendingTailPrefetchOffset = -1
 			pendingTail = -1
 		}
@@ -797,13 +800,13 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			activeWorkerCount := len(state.ActiveWorkers)
 			state.WorkersLock.Unlock()
 
-			slotAvailable := activeWorkerCount < GlobalConfig.GetMaxUpstreamWorkers() &&
-				CanAcquireUpstreamSlot(SlotPriorityBoost, state.URL)
+			slotAvailable := activeWorkerCount < cfg.GetMaxUpstreamWorkers() &&
+				CanAcquireUpstreamSlotForApp(app, SlotPriorityBoost, state.URL)
 
 			state.Lock.Lock()
 			if !slotAvailable && state.PendingTailPrefetchOffset == pendingTail {
 				state.PendingTailPrefetchOffset = -1
-			} else if slotAvailable && state.PendingTailPrefetchOffset == pendingTail && !state.IsPrehydrating && GlobalConfig.GetEnableTailPrefetch() && GlobalConfig.GetMaxUpstreamWorkers() > 1 {
+			} else if slotAvailable && state.PendingTailPrefetchOffset == pendingTail && !state.IsPrehydrating && cfg.GetEnableTailPrefetch() && cfg.GetMaxUpstreamWorkers() > 1 {
 				state.PendingTailPrefetchOffset = -1
 				alreadyCached := state.RangeSet.Contains(pendingTail)
 				state.Lock.Unlock()
@@ -837,9 +840,9 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 		}
 		state.Lock.Unlock()
 
-		baseStallTimeout := GlobalConfig.GetUpstreamStallTimeout()
-		proactiveStallTimeout := GlobalConfig.GetProactiveStallTimeout()
-		prehydrateStallTimeout := GlobalConfig.GetPrehydrateStallTimeout()
+		baseStallTimeout := cfg.GetUpstreamStallTimeout()
+		proactiveStallTimeout := cfg.GetProactiveStallTimeout()
+		prehydrateStallTimeout := cfg.GetPrehydrateStallTimeout()
 		minReadAhead, hasUnfinishedReader := state.MinReaderReadAhead()
 		handledWorkerIDs := make(map[int]bool)
 
@@ -860,11 +863,11 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			if !active || isYielding || parentCtx.Err() != nil {
 				return
 			}
-			maxWorkers := GlobalConfig.GetMaxUpstreamWorkers()
+			maxWorkers := cfg.GetMaxUpstreamWorkers()
 			state.WorkersLock.Lock()
 			curActive := len(state.ActiveWorkers)
 			state.WorkersLock.Unlock()
-			useMultiScout := maxWorkers >= 2 && curActive < maxWorkers && CanAcquireUpstreamSlot(SlotPriorityBoost, state.URL)
+			useMultiScout := maxWorkers >= 2 && curActive < maxWorkers && CanAcquireUpstreamSlotForApp(app, SlotPriorityBoost, state.URL)
 			if useMultiScout {
 				spawnWorkerWithOpts(workerSpawnOpts{
 					startOffset:      goodOffset,
@@ -898,7 +901,9 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 						// GapQuarantined: promote to zero-fill if already retried or very recently tried.
 						if tg.Attempts >= 2 || (!tg.LastAttemptAt.IsZero() && now.Sub(tg.LastAttemptAt) < gapApproachingMinSpacing) {
 							if _, promoted := state.PromoteGapToDead(sb); promoted {
-								getDeadZoneTelemetry().RecordGapPromotedDead(state.URL)
+								if dt := app.runtimeDeadZoneTelemetry(); dt != nil {
+									dt.RecordGapPromotedDead(state.URL)
+								}
 								log.Printf("[Coord] Starving reader hit quarantined gap [%d, %d) (attempts=%d). Promoting to zero-fill dead zone.",
 									tg.Start, tg.End, tg.Attempts)
 							}
@@ -951,7 +956,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 							}
 
 							if wSpeed > 0 {
-								hydrationWait := GlobalConfig.GetClientHydrationWait()
+								hydrationWait := cfg.GetClientHydrationWait()
 								bytesRemaining := sb - wCurrent
 								eta := time.Duration((float64(bytesRemaining) / float64(wSpeed)) * float64(time.Second))
 								if eta < hydrationWait {
@@ -973,7 +978,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 
 				// Case 1: At least one healthy worker is actively covering sb -> Suppress!
 				if len(healthyWorkers) > 0 {
-					if GlobalConfig.GetLogVerbose() {
+					if cfg.GetLogVerbose() {
 						log.Printf("[Coord] [Verbose] Client Hydration Wait active for offset %d (worker %d is at %d). Suppressing jump.",
 							sb, healthyWorkers[0].id, atomic.LoadInt64(&healthyWorkers[0].currentOffset))
 					}
@@ -1004,7 +1009,9 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 						if _, inGap := state.Gaps.Contains(sb); inGap {
 							_, _ = state.Gaps.MarkAttemptFailed(sb, now)
 							if _, promoted := state.PromoteGapToDead(sb); promoted {
-								getDeadZoneTelemetry().RecordGapPromotedDead(state.URL)
+								if dt := app.runtimeDeadZoneTelemetry(); dt != nil {
+									dt.RecordGapPromotedDead(state.URL)
+								}
 							}
 							state.Lock.Lock()
 							for _, ch := range state.Clients {
@@ -1057,10 +1064,14 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 							log.Printf("[Coord] Live dead zone detected [%d, %d). Authorizing zero-fill and advancing worker to %d.",
 								sb, goodOffset, goodOffset)
 							state.RecordStalledGap(sb, goodOffset)
-							getDeadZoneTelemetry().RecordGapPromotedDead(state.URL)
+							if dt := app.runtimeDeadZoneTelemetry(); dt != nil {
+								dt.RecordGapPromotedDead(state.URL)
+							}
 						} else {
 							if created := state.RecordQuarantinedGap(sb, goodOffset); created {
-								getDeadZoneTelemetry().RecordGapQuarantined(state.URL)
+								if dt := app.runtimeDeadZoneTelemetry(); dt != nil {
+									dt.RecordGapQuarantined(state.URL)
+								}
 							}
 							log.Printf("[Coord] Large dead zone [%d, %d) (>16MB zero-fill cap) quarantined without zero-fill; advancing worker to %d.",
 								sb, goodOffset, goodOffset)
@@ -1114,18 +1125,18 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 					continue
 				}
 				activeCount = len(state.ActiveWorkers)
-				maxWorkers := GlobalConfig.GetMaxUpstreamWorkers()
+				maxWorkers := cfg.GetMaxUpstreamWorkers()
 				if activeCount < maxWorkers {
 					state.WorkersLock.Unlock()
 					canSpawn := activeCount == 0
 					if !canSpawn {
-						canSpawn = CanAcquireUpstreamSlot(SlotPriorityBoost, state.URL)
+						canSpawn = CanAcquireUpstreamSlotForApp(app, SlotPriorityBoost, state.URL)
 					} else {
 						state.Lock.Lock()
 						coordIsPrehydrating := state.IsPrehydrating
 						state.Lock.Unlock()
 						if !coordIsPrehydrating {
-							PrepareForLiveUpstreamRequest(parentCtx, state.URL, state.Key)
+							PrepareForLiveUpstreamRequestForApp(app, parentCtx, state.URL, state.Key)
 						}
 					}
 					if canSpawn {
@@ -1169,7 +1180,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 				// Priority 2: If no stalled worker, find furthest worker past minTime
 				if workerToPreempt == nil {
 					maxDistance := int64(-1)
-					minTime := GlobalConfig.GetSchedulerMinTime()
+					minTime := cfg.GetSchedulerMinTime()
 					for _, w := range state.ActiveWorkers {
 						wCurrent := atomic.LoadInt64(&w.currentOffset)
 						connStartNano := atomic.LoadInt64(&w.connStartTimeNano)
@@ -1308,7 +1319,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 					act.worker.id, S, act.duration.Round(time.Millisecond), act.threshold)
 
 				if act.threshold >= proactiveStallTimeout {
-					pause := GlobalConfig.GetStallTeardownCooldown()
+					pause := cfg.GetStallTeardownCooldown()
 					if pause > 2*time.Second {
 						pause = 2 * time.Second
 					}
@@ -1335,9 +1346,9 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			log.Printf("[Coord] Worker %d stalled again at offset %d (%s >= %s). Probing forward for quarantine bypass...",
 				act.worker.id, S, act.duration.Round(time.Millisecond), act.threshold)
 
-			if state.IsBackgroundPrehydrating() && !CanContinuePrehydrationSlot(state.URL) {
-				if GlobalPrehydrationManager != nil {
-					GlobalPrehydrationManager.YieldState(state, "Insufficient capacity for prehydration dead-zone probe")
+			if state.IsBackgroundPrehydrating() && !CanContinuePrehydrationSlotForApp(app, state.URL) {
+				if pm := app.runtimePrehydration(); pm != nil {
+					pm.YieldState(state, "Insufficient capacity for prehydration dead-zone probe")
 				}
 				return
 			}
@@ -1359,7 +1370,9 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 
 				if starvingHere && (goodOffset-S) <= MaxDeadZoneSkip {
 					state.RecordStalledGap(S, goodOffset)
-					getDeadZoneTelemetry().RecordGapPromotedDead(state.URL)
+					if dt := app.runtimeDeadZoneTelemetry(); dt != nil {
+						dt.RecordGapPromotedDead(state.URL)
+					}
 					state.Lock.Lock()
 					for _, ch := range state.Clients {
 						safeSignal(ch)
@@ -1367,7 +1380,9 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 					state.Lock.Unlock()
 				} else {
 					if created := state.RecordQuarantinedGap(S, goodOffset); created {
-						getDeadZoneTelemetry().RecordGapQuarantined(state.URL)
+						if dt := app.runtimeDeadZoneTelemetry(); dt != nil {
+							dt.RecordGapQuarantined(state.URL)
+						}
 					}
 					log.Printf("[Coord] Quarantined gap [%d, %d); jumping worker ahead to %d for post-gap runway.", S, goodOffset, goodOffset)
 				}
@@ -1400,7 +1415,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 		if len(starvingOffsets) == 0 && state.Gaps != nil && state.Gaps.HasAny() && !state.RangeSet.IsComplete(state.TotalSize) {
 			nowHeal := time.Now()
 			bgPrehydrate := state.IsBackgroundPrehydrating()
-			if !bgPrehydrate || (!state.IsPrehydrateHealCoolingDown(nowHeal) && CanContinuePrehydrationSlot(state.URL)) {
+			if !bgPrehydrate || (!state.IsPrehydrateHealCoolingDown(nowHeal) && CanContinuePrehydrationSlotForApp(app, state.URL)) {
 				_, _, readerOffsets, _ := state.GetReaderOffsetBounds()
 
 				state.WorkersLock.Lock()
@@ -1442,7 +1457,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 					gStart, gEnd, foundHeal = state.Gaps.NextDueGap(nowHeal, GapQuarantined, isSpanClaimed)
 					isQuarantinedTarget = foundHeal
 				}
-				maxWorkers := GlobalConfig.GetMaxUpstreamWorkers()
+				maxWorkers := cfg.GetMaxUpstreamWorkers()
 				if !foundHeal && activeCnt < maxWorkers {
 					gStart, gEnd, foundHeal = state.Gaps.NextDueGap(nowHeal, GapDeadZeroFill, isSpanClaimed)
 				}
@@ -1455,10 +1470,10 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 					if gEnd > gStart {
 						gapS, gapE, ok := state.RangeSet.FindNextGap(gStart, gEnd)
 						if ok && !isSpanClaimed(gapS, gapE) {
-							canSpawnHeal := activeCnt < maxWorkers && ((!bgPrehydrate && (activeCnt == 0 || CanAcquireUpstreamSlot(SlotPriorityBoost, state.URL))) || (bgPrehydrate && activeCnt == 0 && CanContinuePrehydrationSlot(state.URL)))
+							canSpawnHeal := activeCnt < maxWorkers && ((!bgPrehydrate && (activeCnt == 0 || CanAcquireUpstreamSlotForApp(app, SlotPriorityBoost, state.URL))) || (bgPrehydrate && activeCnt == 0 && CanContinuePrehydrationSlotForApp(app, state.URL)))
 							if canSpawnHeal {
 								if activeCnt == 0 && !isPrehydrating {
-									PrepareForLiveUpstreamRequest(parentCtx, state.URL, state.Key)
+									PrepareForLiveUpstreamRequestForApp(app, parentCtx, state.URL, state.Key)
 								}
 								log.Printf("[Coord] Spawning gap-healing worker for [%d, %d) (Active: %d/%d)", gapS, gapE, activeCnt+1, maxWorkers)
 								spawnWorkerWithOpts(workerSpawnOpts{
@@ -1500,12 +1515,12 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			}
 		}
 		if manualRequested && !hasActivePlayerSkip(state) && !state.RangeSet.IsComplete(state.TotalSize) {
-			maxWorkers := GlobalConfig.GetMaxUpstreamWorkers()
+			maxWorkers := cfg.GetMaxUpstreamWorkers()
 			if maxWorkers > 1 {
 				state.WorkersLock.Lock()
 				curWorkers := len(state.ActiveWorkers)
 				state.WorkersLock.Unlock()
-				if curWorkers < maxWorkers && CanAcquireUpstreamSlot(SlotPriorityBoost, state.URL) {
+				if curWorkers < maxWorkers && CanAcquireUpstreamSlotForApp(app, SlotPriorityBoost, state.URL) {
 					if mid, gs, ge, ok := findLargestGapMidpoint(state); ok {
 						log.Printf("[Coord] Manual +Worker spawning at midpoint %d of largest remaining gap [%d, %d) (Active: %d/%d)",
 							mid, gs, ge, curWorkers+1, maxWorkers)
@@ -1586,15 +1601,15 @@ func hasActivePlayerSkip(state *FileCacheState) bool {
 // returns a user-facing block reason plus the target midpoint when allowed.
 // Must be called WITHOUT holding state.WorkersLock or state.Lock.
 func evaluateAddWorkerEligibility(state *FileCacheState) (canAdd bool, reason string, midpoint int64) {
+	if state == nil {
+		return false, "Hydration not active", 0
+	}
 	maxWorkers := 2
-	if GlobalConfig != nil {
-		maxWorkers = GlobalConfig.GetMaxUpstreamWorkers()
+	if cfg := state.runtimeApp().runtimeConfig(); cfg != nil {
+		maxWorkers = cfg.GetMaxUpstreamWorkers()
 	}
 	if maxWorkers <= 1 {
 		return false, "MAX_UPSTREAM_WORKERS must be > 1 to add an additional worker", 0
-	}
-	if state == nil {
-		return false, "Hydration not active", 0
 	}
 
 	state.WorkersLock.Lock()
@@ -1619,7 +1634,7 @@ func evaluateAddWorkerEligibility(state *FileCacheState) (canAdd bool, reason st
 	if activeWorkers >= maxWorkers {
 		return false, fmt.Sprintf("Maximum upstream workers already active (%d/%d)", activeWorkers, maxWorkers), 0
 	}
-	if !CanAcquireUpstreamSlot(SlotPriorityBoost, fileURL) {
+	if !CanAcquireUpstreamSlotForApp(state.runtimeApp(), SlotPriorityBoost, fileURL) {
 		return false, "No spare upstream provider slot available for an additional worker", 0
 	}
 	mid, _, _, ok := findLargestGapMidpoint(state)

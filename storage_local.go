@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -15,6 +16,22 @@ import (
 type LocalStorageBackend struct {
 	cacheDir string
 	mu       sync.RWMutex
+	app      atomic.Pointer[App]
+}
+
+// BindApp wires this LocalStorageBackend to an owning App runtime.
+func (b *LocalStorageBackend) BindApp(app *App) {
+	if b == nil {
+		return
+	}
+	b.app.Store(app)
+}
+
+func (b *LocalStorageBackend) runtimeApp() *App {
+	if b == nil {
+		return nil
+	}
+	return b.app.Load()
 }
 
 // NewLocalStorageBackend initializes a local filesystem storage backend.
@@ -61,10 +78,10 @@ func (b *LocalStorageBackend) StatWithTier(ctx context.Context, key string) (*Fi
 		if os.IsNotExist(err) {
 			return nil, "", false, nil
 		}
-		RecordNASFailure(err)
+		b.runtimeApp().recordNASFailure(err)
 		return nil, "", false, err
 	}
-	RecordNASSuccess()
+	b.runtimeApp().recordNASSuccess()
 
 	metaPath := filePath + ".json"
 	metaBytes, err := os.ReadFile(metaPath)
@@ -129,19 +146,19 @@ func (b *LocalStorageBackend) Open(ctx context.Context, key string) (StorageRead
 	f, err := os.Open(filePath)
 	if err != nil {
 		if !os.IsNotExist(err) {
-			RecordNASFailure(err)
+			b.runtimeApp().recordNASFailure(err)
 		}
 		return nil, err
 	}
 
 	info, err := f.Stat()
 	if err != nil {
-		RecordNASFailure(err)
+		b.runtimeApp().recordNASFailure(err)
 		_ = f.Close()
 		return nil, err
 	}
 
-	RecordNASSuccess()
+	b.runtimeApp().recordNASSuccess()
 	return &localFileReadSeeker{
 		file: f,
 		size: info.Size(),
@@ -173,14 +190,14 @@ func (b *LocalStorageBackend) OpenRange(ctx context.Context, key string, offset,
 	f, err := os.Open(filePath)
 	if err != nil {
 		if !os.IsNotExist(err) {
-			RecordNASFailure(err)
+			b.runtimeApp().recordNASFailure(err)
 		}
 		return nil, err
 	}
 
 	if offset > 0 {
 		if _, err := f.Seek(offset, io.SeekStart); err != nil {
-			RecordNASFailure(err)
+			b.runtimeApp().recordNASFailure(err)
 			_ = f.Close()
 			return nil, err
 		}
@@ -191,7 +208,7 @@ func (b *LocalStorageBackend) OpenRange(ctx context.Context, key string, offset,
 		r = io.LimitReader(f, length)
 	}
 
-	RecordNASSuccess()
+	b.runtimeApp().recordNASSuccess()
 	return &rangeReadCloser{
 		file:   f,
 		reader: r,

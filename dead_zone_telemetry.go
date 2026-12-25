@@ -690,12 +690,14 @@ func (a *App) handleDebugDeadZoneTelemetryReset(w http.ResponseWriter, r *http.R
 		return
 	}
 	dt := a.DeadZoneTelemetry
-	if dt == nil {
+	if dt == nil && (a == nil || a.isGlobalView) {
 		dt = getDeadZoneTelemetry()
 	}
-	if err := dt.Reset(); err != nil {
-		http.Error(w, fmt.Sprintf("Failed to reset dead-zone telemetry: %v", err), http.StatusInternalServerError)
-		return
+	if dt != nil {
+		if err := dt.Reset(); err != nil {
+			http.Error(w, fmt.Sprintf("Failed to reset dead-zone telemetry: %v", err), http.StatusInternalServerError)
+			return
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{

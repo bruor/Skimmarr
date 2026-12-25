@@ -139,10 +139,11 @@ func runDownloadWorker(
 
 		// Dead-Zone Skip: After 3 consecutive failures at the exact same offset without payload bytes,
 		// probe forward to bypass the dead sector and establish post-gap runway!
+		app := state.runtimeApp()
 		if consecutiveFailures >= 3 && currentOffset < state.TotalSize {
-			if state.IsBackgroundPrehydrating() && !CanContinuePrehydrationSlot(state.URL) {
-				if GlobalPrehydrationManager != nil {
-					GlobalPrehydrationManager.YieldState(state, "Insufficient capacity for prehydration dead-zone probe")
+			if state.IsBackgroundPrehydrating() && !CanContinuePrehydrationSlotForApp(app, state.URL) {
+				if pm := app.runtimePrehydration(); pm != nil {
+					pm.YieldState(state, "Insufficient capacity for prehydration dead-zone probe")
 				}
 				return true
 			}
@@ -165,7 +166,9 @@ func runDownloadWorker(
 
 				if starvingHere && (goodOffset-currentOffset) <= MaxDeadZoneSkip {
 					state.RecordStalledGap(currentOffset, goodOffset)
-					getDeadZoneTelemetry().RecordGapPromotedDead(state.URL)
+					if dt := app.runtimeDeadZoneTelemetry(); dt != nil {
+						dt.RecordGapPromotedDead(state.URL)
+					}
 					state.Lock.Lock()
 					for _, ch := range state.Clients {
 						safeSignal(ch)
@@ -173,7 +176,9 @@ func runDownloadWorker(
 					state.Lock.Unlock()
 				} else {
 					if created := state.RecordQuarantinedGap(currentOffset, goodOffset); created {
-						getDeadZoneTelemetry().RecordGapQuarantined(state.URL)
+						if dt := app.runtimeDeadZoneTelemetry(); dt != nil {
+							dt.RecordGapQuarantined(state.URL)
+						}
 					}
 				}
 
@@ -181,7 +186,7 @@ func runDownloadWorker(
 				if gs, ge, ok := state.RangeSet.FindNextGap(goodOffset, state.TotalSize); ok && gs == goodOffset && ge > goodOffset {
 					newTarget = ge
 				}
-				if GlobalConfig != nil && GlobalConfig.GetMaxUpstreamWorkers() <= 1 {
+				if cfg := app.runtimeConfig(); cfg != nil && cfg.GetMaxUpstreamWorkers() <= 1 {
 					runway := calcPostGapRunwayEnd(state, goodOffset)
 					if runway > goodOffset && runway < newTarget {
 						newTarget = runway
@@ -192,7 +197,10 @@ func runDownloadWorker(
 			}
 		}
 
-		maxRetries := GlobalConfig.GetMaxUpstreamRetries()
+		maxRetries := 0
+		if cfg := app.runtimeConfig(); cfg != nil {
+			maxRetries = cfg.GetMaxUpstreamRetries()
+		}
 		if maxRetries > 0 && consecutiveFailures >= maxRetries {
 			log.Printf("[Worker-%d] Maximum consecutive failures reached (%d/%d). Exiting worker.", w.id, consecutiveFailures, maxRetries)
 
@@ -252,7 +260,7 @@ func runDownloadWorker(
 		if berr != nil {
 			closeConnection()
 			if errors.Is(berr, errScratchDeadZoneSaturated) {
-				go abandonAndPassBaton(GlobalPrehydrationManager, state, "Scratch budget saturated by unhealable dead-zone chunks")
+				go abandonAndPassBaton(state.runtimeApp().runtimePrehydration(), state, "Scratch budget saturated by unhealable dead-zone chunks")
 			}
 			return false
 		}
@@ -337,19 +345,21 @@ func runDownloadWorker(
 			rangeHeader := fmt.Sprintf("bytes=%d-%d", currentOffset, reqEnd-1)
 			req.Header.Set("Range", rangeHeader)
 
-			CopySafeHeaders(initialHeader, req.Header)
+			CopySafeHeadersForConfig(state.runtimeApp().runtimeConfig(), initialHeader, req.Header)
 			if ua := req.Header.Get("User-Agent"); ua != "" {
 				state.Lock.Lock()
 				state.UpstreamUserAgent = ua
 				state.Lock.Unlock()
 			}
+			app := state.runtimeApp()
+			cfg := app.runtimeConfig()
 			workerReadTimeout := 10 * time.Second
-			if GlobalConfig != nil {
-				workerReadTimeout = GlobalConfig.GetUpstreamStallTimeout()
+			if cfg != nil {
+				workerReadTimeout = cfg.GetUpstreamStallTimeout()
 				if state.IsBackgroundPrehydrating() {
-					workerReadTimeout = GlobalConfig.GetPrehydrateStallTimeout()
+					workerReadTimeout = cfg.GetPrehydrateStallTimeout()
 				}
-				if rt := GlobalConfig.GetUpstreamReadTimeout(); rt > 0 && rt < workerReadTimeout {
+				if rt := cfg.GetUpstreamReadTimeout(); rt > 0 && rt < workerReadTimeout {
 					workerReadTimeout = rt
 				}
 			}
@@ -363,7 +373,7 @@ func runDownloadWorker(
 			state.SetUpstreamStatus("Connecting")
 
 			log.Printf("[Worker-%d] Connecting upstream for offset %d (Range: %s)", w.id, currentOffset, rangeHeader)
-			resp, err := UpstreamHTTPClient.Do(req)
+			resp, err := app.runtimeHTTPClient().Do(req)
 			if err != nil {
 				reqCancel()
 				if usingSessionURL && ctx.Err() == nil {
@@ -400,8 +410,8 @@ func runDownloadWorker(
 				isMaterialized := state.DiskMaterialized
 				state.Lock.Unlock()
 				if isPrehydrating && (resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusForbidden) {
-					if GlobalPrehydrationManager != nil {
-						GlobalPrehydrationManager.YieldState(state, fmt.Sprintf("HTTP %d upstream backpressure", resp.StatusCode))
+					if pm := app.runtimePrehydration(); pm != nil {
+						pm.YieldState(state, fmt.Sprintf("HTTP %d upstream backpressure", resp.StatusCode))
 					}
 					return
 				}
@@ -414,7 +424,7 @@ func runDownloadWorker(
 				}
 
 				if resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden {
-					preempted := PreemptLowerPrioritySlot(ctx, SlotPriorityLivePrimary, state.Key, fmt.Sprintf("Preempted on live HTTP %d", resp.StatusCode))
+					preempted := PreemptLowerPrioritySlotForApp(app, ctx, SlotPriorityLivePrimary, state.Key, fmt.Sprintf("Preempted on live HTTP %d", resp.StatusCode))
 					if resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusTooManyRequests {
 						if preempted {
 							log.Printf("[Worker-%d] Upstream returned HTTP %d; preempted lower-priority slot and retrying shortly", w.id, resp.StatusCode)
@@ -433,7 +443,7 @@ func runDownloadWorker(
 
 					// HTTP 403 handling: permanent on unmaterialized files unless we just preempted a lower-priority slot
 					// or we are operating in a known 1-2 slot capacity profile (bounded to 2 short retries).
-					view := SnapshotUpstreamCapacity(state.URL)
+					view := SnapshotUpstreamCapacityForApp(app, state.URL)
 					constrainedProfile := view.Known && view.MaxSlots > 0 && view.MaxSlots <= 2
 					if (preempted || (!isMaterialized && constrainedProfile)) && consecutiveFailures < 2 {
 						consecutiveFailures++
@@ -532,7 +542,12 @@ func runDownloadWorker(
 
 		// Read streaming chunk from upstream HTTP body
 		readStartTime := time.Now()
-		n, err := readWithIdleTimeout(ctx, activeRespBody, buf, GlobalConfig.GetUpstreamReadTimeout(), activeReqCancel)
+		app := state.runtimeApp()
+		readTimeout := time.Duration(0)
+		if cfg := app.runtimeConfig(); cfg != nil {
+			readTimeout = cfg.GetUpstreamReadTimeout()
+		}
+		n, err := readWithIdleTimeout(ctx, activeRespBody, buf, readTimeout, activeReqCancel)
 		if n > 0 {
 			chunk := buf[:n]
 			if skipPrefix > 0 {
@@ -561,8 +576,8 @@ func runDownloadWorker(
 					state.Lock.Unlock()
 					liveBufFull := lb != nil && lb.maxBytes > 0 && lb.GetCurBytes()+int64(len(chunk)) > lb.maxBytes
 					if state.RangeSet.TotalBytes()+int64(len(chunk)) >= matThreshold || liveBufFull {
-						if GlobalRegistry != nil && state.TotalSize > 0 && state.GetTargetTier() == TierDisk {
-							GlobalRegistry.PreEvict(state.TotalSize)
+						if reg := app.runtimeRegistry(); reg != nil && state.TotalSize > 0 && state.GetTargetTier() == TierDisk {
+							reg.PreEvict(state.TotalSize)
 						}
 						if mErr := state.MaterializeDiskFile(); mErr != nil {
 							log.Printf("[Worker-%d] Disk materialization failed at %d: %v", w.id, currentOffset, mErr)
@@ -614,7 +629,9 @@ func runDownloadWorker(
 					if state.Gaps != nil && state.Gaps.HasAny() {
 						healedEvents := state.Gaps.ReconcileWithRangeSet(state.RangeSet, time.Now())
 						for _, ev := range healedEvents {
-							getDeadZoneTelemetry().RecordGapHealed(state.URL, ev)
+							if dt := app.runtimeDeadZoneTelemetry(); dt != nil {
+								dt.RecordGapHealed(state.URL, ev)
+							}
 							log.Printf("[Worker-%d] Healed tracked gap [%d, %d) (was_dead=%v, time_to_heal=%s)",
 								w.id, ev.Start, ev.End, ev.WasDead, ev.TimeToHeal.Round(time.Millisecond))
 						}

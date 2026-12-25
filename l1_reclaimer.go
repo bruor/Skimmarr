@@ -107,7 +107,17 @@ func unlinkBackedL1Asset(
 		idx.MarkRemovedFromTier(key, IndexTierDisk)
 		idx.RecordDemotionDiskToS3(1, size)
 		idx.MarkDemoted(key)
-		if ca := getCacheAnalytics(); ca != nil {
+		app := idx.runtimeApp()
+		if app == nil && reg != nil {
+			app = reg.runtimeApp()
+		}
+		if app == nil && tieredStorage != nil {
+			app = tieredStorage.runtimeApp()
+		}
+		if app == nil && localStorage != nil {
+			app = localStorage.runtimeApp()
+		}
+		if ca := app.runtimeCacheAnalytics(); ca != nil {
 			demCopy := entrySnap
 			demCopy.Tier = IndexTierS3
 			ca.RecordDemotion(demCopy, IndexTierDisk, IndexTierS3, analyticsReason)
@@ -405,8 +415,24 @@ func reclaimLocalL1(ctx context.Context, opts l1ReclaimOptions, allCands []l1Can
 		var localMeta FileMeta
 		hasMeta := false
 
+		var reclaimApp *App
+		if opts.Registry != nil {
+			reclaimApp = opts.Registry.runtimeApp()
+		}
+		if reclaimApp == nil && opts.Index != nil {
+			reclaimApp = opts.Index.runtimeApp()
+		}
+		if reclaimApp == nil && opts.Demoter != nil {
+			reclaimApp = opts.Demoter.runtimeApp()
+		}
+		if reclaimApp == nil && tieredStorage != nil {
+			reclaimApp = tieredStorage.runtimeApp()
+		}
+		if reclaimApp == nil && localStorage != nil {
+			reclaimApp = localStorage.runtimeApp()
+		}
 		if !backedOnS3 && tieredStorage != nil && tieredStorage.S3() != nil {
-			if !IsS3Healthy() {
+			if !reclaimApp.isS3Healthy() {
 				if !allowLocalFallback {
 					return buildResult(), ErrStorageCircuitOpen
 				}
@@ -564,10 +590,10 @@ func reclaimLocalL1(ctx context.Context, opts l1ReclaimOptions, allCands []l1Can
 				}
 				opts.Index.MarkRemovedFromTier(cand.Key, IndexTierDisk)
 				opts.Index.RecordCapacityEviction(1, cand.Size)
-				if ca := getCacheAnalytics(); ca != nil {
+				if ca := reclaimApp.runtimeCacheAnalytics(); ca != nil {
 					ca.RecordEviction(entrySnap, "l1_capacity", shadowPcts[cand.Key])
 				}
-			} else if ca := getCacheAnalytics(); ca != nil {
+			} else if ca := reclaimApp.runtimeCacheAnalytics(); ca != nil {
 				ca.RecordEviction(CacheIndexEntry{
 					Key:          cand.Key,
 					Size:         cand.Size,

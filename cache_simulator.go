@@ -124,11 +124,15 @@ func normalizeSimulatorTier(raw string) string {
 }
 
 func inferHybridS3Capacity(requestedS3Cap int64) int64 {
+	return inferHybridS3CapacityFor(GlobalConfig, requestedS3Cap)
+}
+
+func inferHybridS3CapacityFor(cfg *Config, requestedS3Cap int64) int64 {
 	if requestedS3Cap > 0 {
 		return requestedS3Cap
 	}
-	if GlobalConfig != nil {
-		if capB := GlobalConfig.GetS3MaxBytes(); capB > 0 {
+	if cfg != nil {
+		if capB := cfg.GetS3MaxBytes(); capB > 0 {
 			return capB
 		}
 	}
@@ -136,21 +140,25 @@ func inferHybridS3Capacity(requestedS3Cap int64) int64 {
 }
 
 func inferSimulationCapacity(events []CacheEvent, tier string, requestedCap int64) int64 {
+	return inferSimulationCapacityFor(GlobalConfig, events, tier, requestedCap)
+}
+
+func inferSimulationCapacityFor(cfg *Config, events []CacheEvent, tier string, requestedCap int64) int64 {
 	if requestedCap > 0 {
 		return requestedCap
 	}
-	if GlobalConfig != nil {
+	if cfg != nil {
 		switch tier {
 		case "disk", "hybrid":
-			if capB := GlobalConfig.GetCacheMaxBytes(); capB > 0 {
+			if capB := cfg.GetCacheMaxBytes(); capB > 0 {
 				return capB
 			}
 		case "s3":
-			if capB := GlobalConfig.GetS3MaxBytes(); capB > 0 {
+			if capB := cfg.GetS3MaxBytes(); capB > 0 {
 				return capB
 			}
 		default:
-			sumCap := GlobalConfig.GetCacheMaxBytes() + GlobalConfig.GetS3MaxBytes()
+			sumCap := cfg.GetCacheMaxBytes() + cfg.GetS3MaxBytes()
 			if sumCap > 0 {
 				return sumCap
 			}
@@ -687,6 +695,10 @@ func runPolicySimulation(events []CacheEvent, tier, policy string, capBytes int6
 }
 
 func runHybridSimulation(events []CacheEvent, policy string, l1CapBytes, s3CapBytes, maxIdleSecs int64, l1WeightsOverride, s3WeightsOverride *ScoringWeights) SimulatedPolicyOutcome {
+	return runHybridSimulationFor(GlobalConfig, events, policy, l1CapBytes, s3CapBytes, maxIdleSecs, l1WeightsOverride, s3WeightsOverride)
+}
+
+func runHybridSimulationFor(cfg *Config, events []CacheEvent, policy string, l1CapBytes, s3CapBytes, maxIdleSecs int64, l1WeightsOverride, s3WeightsOverride *ScoringWeights) SimulatedPolicyOutcome {
 	out := SimulatedPolicyOutcome{
 		Policy:          policy,
 		CapacityBytes:   l1CapBytes,
@@ -715,8 +727,8 @@ func runHybridSimulation(events []CacheEvent, policy string, l1CapBytes, s3CapBy
 	}
 
 	maxL1ItemBytes := l1CapBytes / 2
-	if GlobalConfig != nil {
-		if pct := GlobalConfig.GetCacheMaxItemPct(); pct > 0 && l1CapBytes > 0 {
+	if cfg != nil {
+		if pct := cfg.GetCacheMaxItemPct(); pct > 0 && l1CapBytes > 0 {
 			maxL1ItemBytes = (l1CapBytes * int64(pct)) / 100
 		}
 	}
@@ -1201,6 +1213,10 @@ func loadSimulatorEvents(stateDir string) ([]CacheEvent, string, float64, error)
 // SimulateFromEventLog streams cache_events.jsonl.1 then cache_events.jsonl chronologically
 // and compares baseline LRU against the requested policy/weights/capacity parameters.
 func SimulateFromEventLog(stateDir string, req SimulateRequest) (SimulateResponse, error) {
+	return SimulateFromEventLogFor(GlobalConfig, stateDir, req)
+}
+
+func SimulateFromEventLogFor(cfg *Config, stateDir string, req SimulateRequest) (SimulateResponse, error) {
 	now := time.Now().UTC()
 	tier := normalizeSimulatorTier(req.Tier)
 	policy := strings.ToLower(strings.TrimSpace(req.Policy))
@@ -1218,7 +1234,7 @@ func SimulateFromEventLog(stateDir string, req SimulateRequest) (SimulateRespons
 		return SimulateResponse{}, err
 	}
 
-	effCap := inferSimulationCapacity(events, tier, req.CapacityBytes)
+	effCap := inferSimulationCapacityFor(cfg, events, tier, req.CapacityBytes)
 	var effS3Cap int64
 	var maxIdleSecs int64
 	if req.MaxIdleHours > 0 {
@@ -1227,9 +1243,9 @@ func SimulateFromEventLog(stateDir string, req SimulateRequest) (SimulateRespons
 
 	var baseline, simulated SimulatedPolicyOutcome
 	if tier == "hybrid" {
-		effS3Cap = inferHybridS3Capacity(req.S3CapacityBytes)
-		baseline = runHybridSimulation(events, "lru", effCap, effS3Cap, maxIdleSecs, nil, nil)
-		simulated = runHybridSimulation(events, policy, effCap, effS3Cap, maxIdleSecs, nil, req.Weights)
+		effS3Cap = inferHybridS3CapacityFor(cfg, req.S3CapacityBytes)
+		baseline = runHybridSimulationFor(cfg, events, "lru", effCap, effS3Cap, maxIdleSecs, nil, nil)
+		simulated = runHybridSimulationFor(cfg, events, policy, effCap, effS3Cap, maxIdleSecs, nil, req.Weights)
 	} else {
 		evictCtx := EvictCtxL1Evict
 		if tier == "s3" {
@@ -1375,12 +1391,16 @@ func computeSimulateDelta(baseline, simulated SimulatedPolicyOutcome) SimulateDe
 }
 
 func inferDefaultSweepTier() string {
-	if GlobalConfig != nil {
-		b := strings.ToLower(strings.TrimSpace(GlobalConfig.GetStorageBackend()))
+	return inferDefaultSweepTierFor(GlobalConfig)
+}
+
+func inferDefaultSweepTierFor(cfg *Config) string {
+	if cfg != nil {
+		b := strings.ToLower(strings.TrimSpace(cfg.GetStorageBackend()))
 		if b == "hybrid" || b == "disk" || b == "s3" {
 			return b
 		}
-		if GlobalConfig.GetS3MaxBytes() > 0 {
+		if cfg.GetS3MaxBytes() > 0 {
 			return "hybrid"
 		}
 	}
@@ -1390,10 +1410,14 @@ func inferDefaultSweepTier() string {
 // SimulateCapacitySweep loads cache_events.jsonl once and replays LRU vs Scored across
 // a bounded set of L1 and/or S3 capacity points around the active configuration.
 func SimulateCapacitySweep(stateDir string, req SimulateSweepRequest) (SimulateSweepResponse, error) {
+	return SimulateCapacitySweepFor(GlobalConfig, stateDir, req)
+}
+
+func SimulateCapacitySweepFor(cfg *Config, stateDir string, req SimulateSweepRequest) (SimulateSweepResponse, error) {
 	now := time.Now().UTC()
 	tier := strings.ToLower(strings.TrimSpace(req.Tier))
 	if tier != "hybrid" && tier != "disk" && tier != "s3" {
-		tier = inferDefaultSweepTier()
+		tier = inferDefaultSweepTierFor(cfg)
 	}
 
 	events, _, spanHours, err := loadSimulatorEvents(stateDir)
@@ -1417,15 +1441,15 @@ func SimulateCapacitySweep(stateDir string, req SimulateSweepRequest) (SimulateS
 
 	switch tier {
 	case "hybrid":
-		curL1 := inferSimulationCapacity(events, "hybrid", req.L1BaseBytes)
-		curS3 := inferHybridS3Capacity(req.S3BaseBytes)
+		curL1 := inferSimulationCapacityFor(cfg, events, "hybrid", req.L1BaseBytes)
+		curS3 := inferHybridS3CapacityFor(cfg, req.S3BaseBytes)
 		resp.CurrentL1Bytes = curL1
 		resp.CurrentS3Bytes = curS3
 
 		l1Caps := buildSweepCapacities(curL1, req.L1Capacities, []float64{0.5, 1.0, 2.0, 4.0})
 		for _, c := range l1Caps {
-			lruOut := runHybridSimulation(events, "lru", c, curS3, maxIdleSecs, nil, nil)
-			scOut := runHybridSimulation(events, "scored", c, curS3, maxIdleSecs, nil, req.Weights)
+			lruOut := runHybridSimulationFor(cfg, events, "lru", c, curS3, maxIdleSecs, nil, nil)
+			scOut := runHybridSimulationFor(cfg, events, "scored", c, curS3, maxIdleSecs, nil, req.Weights)
 			resp.L1Sweep = append(resp.L1Sweep, CapacitySweepPoint{
 				Label:           formatSweepCapLabel(c),
 				CapacityBytes:   c,
@@ -1439,8 +1463,8 @@ func SimulateCapacitySweep(stateDir string, req SimulateSweepRequest) (SimulateS
 
 		s3Caps := buildSweepCapacities(curS3, req.S3Capacities, []float64{0.75, 1.0, 1.5, 2.0})
 		for _, sc := range s3Caps {
-			lruOut := runHybridSimulation(events, "lru", curL1, sc, maxIdleSecs, nil, nil)
-			scOut := runHybridSimulation(events, "scored", curL1, sc, maxIdleSecs, nil, req.Weights)
+			lruOut := runHybridSimulationFor(cfg, events, "lru", curL1, sc, maxIdleSecs, nil, nil)
+			scOut := runHybridSimulationFor(cfg, events, "scored", curL1, sc, maxIdleSecs, nil, req.Weights)
 			resp.S3Sweep = append(resp.S3Sweep, CapacitySweepPoint{
 				Label:           formatSweepCapLabel(sc),
 				CapacityBytes:   curL1,
@@ -1453,7 +1477,7 @@ func SimulateCapacitySweep(stateDir string, req SimulateSweepRequest) (SimulateS
 		}
 
 	case "disk":
-		curL1 := inferSimulationCapacity(events, "disk", req.L1BaseBytes)
+		curL1 := inferSimulationCapacityFor(cfg, events, "disk", req.L1BaseBytes)
 		resp.CurrentL1Bytes = curL1
 		weights := DefaultScoringWeightsForContext(EvictCtxL1Evict)
 		if req.Weights != nil {
@@ -1474,7 +1498,7 @@ func SimulateCapacitySweep(stateDir string, req SimulateSweepRequest) (SimulateS
 		}
 
 	case "s3":
-		curS3 := inferSimulationCapacity(events, "s3", req.S3BaseBytes)
+		curS3 := inferSimulationCapacityFor(cfg, events, "s3", req.S3BaseBytes)
 		resp.CurrentS3Bytes = curS3
 		weights := DefaultScoringWeightsForContext(EvictCtxS3Evict)
 		if req.Weights != nil {

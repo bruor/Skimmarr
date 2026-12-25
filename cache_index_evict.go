@@ -122,7 +122,7 @@ func (idx *CacheIndex) SweepExpired(ctx context.Context, storage StorageBackend,
 		idx.mu.Unlock()
 
 		if hasEvictedEntry {
-			if ca := getCacheAnalytics(); ca != nil {
+			if ca := idx.runtimeApp().runtimeCacheAnalytics(); ca != nil {
 				ca.RecordEviction(evictedEntry, "idle_ttl", shadowPcts[cand.Key])
 			}
 		}
@@ -146,7 +146,8 @@ func (idx *CacheIndex) SweepExpired(ctx context.Context, storage StorageBackend,
 // SweepS3OverCapacity evicts least-recently-used S3 objects whenever total S3 usage exceeds maxBytes,
 // preserving warm L1 disk files in hybrid mode and skipping in-use or pending-recompose keys.
 func (idx *CacheIndex) SweepS3OverCapacity(ctx context.Context, storage StorageBackend, registry *CacheRegistry, maxBytes int64, skipReconcile bool) (int, int64) {
-	if idx == nil || storage == nil || maxBytes <= 0 || !IsS3Healthy() {
+	app := idx.runtimeApp()
+	if idx == nil || storage == nil || maxBytes <= 0 || !app.isS3Healthy() {
 		return 0, 0
 	}
 	s3b := extractS3Backend(storage)
@@ -183,7 +184,7 @@ func (idx *CacheIndex) SweepS3OverCapacity(ctx context.Context, storage StorageB
 	}
 
 	nowUTC := idx.now()
-	policy := activeEvictionPolicy(GlobalConfig)
+	policy := activeEvictionPolicy(app.runtimeConfig())
 	evCands := make([]EvictionCandidate, 0, len(candidates))
 	candByKey := make(map[string]CacheIndexEntry, len(candidates))
 	for _, c := range candidates {
@@ -209,7 +210,7 @@ func (idx *CacheIndex) SweepS3OverCapacity(ctx context.Context, storage StorageB
 	var freedBytes int64
 
 	for _, cand := range candidates {
-		if totalS3Bytes <= maxBytes || ctx.Err() != nil || !IsS3Healthy() {
+		if totalS3Bytes <= maxBytes || ctx.Err() != nil || !app.isS3Healthy() {
 			break
 		}
 		if registry != nil && registry.IsKeyInUse(cand.Key) {
@@ -231,14 +232,14 @@ func (idx *CacheIndex) SweepS3OverCapacity(ctx context.Context, storage StorageB
 		}
 
 		if err := s3b.Delete(ctx, cand.Key); err != nil {
-			RecordS3Failure(err)
+			app.recordS3Failure(err)
 			log.Printf("[S3SizeEvictor] Failed to delete %s (%s) from S3: %v", cand.Key, curTier, err)
-			if !IsS3Healthy() {
+			if !app.isS3Healthy() {
 				break
 			}
 			continue
 		}
-		RecordS3Success()
+		app.recordS3Success()
 
 		idx.mu.Lock()
 		var evictedEntry CacheIndexEntry
@@ -262,7 +263,7 @@ func (idx *CacheIndex) SweepS3OverCapacity(ctx context.Context, storage StorageB
 		idx.mu.Unlock()
 
 		if hasFullEvict {
-			if ca := getCacheAnalytics(); ca != nil {
+			if ca := app.runtimeCacheAnalytics(); ca != nil {
 				ca.RecordEviction(evictedEntry, "s3_capacity", shadowPcts[cand.Key])
 			}
 		}
@@ -288,7 +289,8 @@ func (idx *CacheIndex) SweepS3OverCapacity(ctx context.Context, storage StorageB
 // ProcessPendingRecomposes retries sealing any PendingRecompose entries whose chunks remain in S3.
 // If bypassBackoff is true (e.g. on S3 recovery or startup), eligible entries are retried immediately.
 func (idx *CacheIndex) ProcessPendingRecomposes(ctx context.Context, storage StorageBackend, registry *CacheRegistry, bypassBackoff bool) int {
-	if idx == nil || storage == nil || !IsS3Healthy() {
+	app := idx.runtimeApp()
+	if idx == nil || storage == nil || !app.isS3Healthy() {
 		return 0
 	}
 	s3b := extractS3Backend(storage)
@@ -332,7 +334,7 @@ func (idx *CacheIndex) ProcessPendingRecomposes(ctx context.Context, storage Sto
 
 	sealed := 0
 	for _, entry := range due {
-		if ctx.Err() != nil || !IsS3Healthy() {
+		if ctx.Err() != nil || !app.isS3Healthy() {
 			break
 		}
 		if registry != nil {
@@ -400,9 +402,7 @@ func (idx *CacheIndex) ProcessPendingRecomposes(ctx context.Context, storage Sto
 			idx.RecordCommitForTier(entry.Key, meta, IndexTierS3)
 			sealed++
 			log.Printf("[PendingRecompose] Successfully sealed vod/%s on retry", entry.Key)
-			if GlobalLogBroker != nil {
-				go GlobalLogBroker.BroadcastStateUpdate()
-			}
+			app.notifyStateUpdate()
 			continue
 		}
 
@@ -429,7 +429,7 @@ func (idx *CacheIndex) StartBackgroundLoops(storage StorageBackend, registry *Ca
 
 	// Capture config reference and parameters on the caller goroutine so background
 	// loops never race on GlobalConfig pointer reassignment in tests.
-	cfg := GlobalConfig
+	cfg := idx.runtimeApp().runtimeConfig()
 	maxIdle := 720 * time.Hour
 	interval := 6 * time.Hour
 	if cfg != nil {

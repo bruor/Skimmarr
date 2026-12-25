@@ -74,6 +74,22 @@ type HybridDemoter struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 	wg       sync.WaitGroup
+	app      atomic.Pointer[App]
+}
+
+// BindApp wires this HybridDemoter to an owning App runtime.
+func (d *HybridDemoter) BindApp(app *App) {
+	if d == nil {
+		return
+	}
+	d.app.Store(app)
+}
+
+func (d *HybridDemoter) runtimeApp() *App {
+	if d == nil {
+		return nil
+	}
+	return d.app.Load()
 }
 
 // NewHybridDemoter creates and starts the background lifecycle pre-staging and headroom worker.
@@ -111,9 +127,7 @@ func (d *HybridDemoter) startActiveTransfer(key, url string, totalSize int64, ki
 		StartedAt: time.Now(),
 	}
 	d.mu.Unlock()
-	if GlobalLogBroker != nil {
-		go GlobalLogBroker.BroadcastStateUpdate()
-	}
+	d.runtimeApp().notifyStateUpdate()
 }
 
 func (d *HybridDemoter) updateActiveTransfer(key, stage string, completed, total int) {
@@ -164,9 +178,7 @@ func (d *HybridDemoter) updateActiveTransfer(key, stage string, completed, total
 		}
 	}
 	d.mu.Unlock()
-	if GlobalLogBroker != nil {
-		go GlobalLogBroker.BroadcastStateUpdate()
-	}
+	d.runtimeApp().notifyStateUpdate()
 }
 
 func (d *HybridDemoter) finishActiveTransfer(key string) {
@@ -178,9 +190,7 @@ func (d *HybridDemoter) finishActiveTransfer(key string) {
 		delete(d.activeTransfers, key)
 	}
 	d.mu.Unlock()
-	if GlobalLogBroker != nil {
-		go GlobalLogBroker.BroadcastStateUpdate()
-	}
+	d.runtimeApp().notifyStateUpdate()
 }
 
 // HasActiveTransfer reports whether key currently has an active S3 demotion or pre-stage upload.
@@ -428,7 +438,7 @@ func (d *HybridDemoter) RunDemotionPass(ctx context.Context) (int, int64, error)
 		d.mu.Unlock()
 	}
 
-	if !IsNASHealthy() {
+	if !d.runtimeApp().isNASHealthy() {
 		restorePending(true)
 		return 0, 0, ErrStorageCircuitOpen
 	}
@@ -440,7 +450,7 @@ func (d *HybridDemoter) RunDemotionPass(ctx context.Context) (int, int64, error)
 	}
 
 	hasHardTarget := hasCap && localTotalBytes > effectiveCap
-	if !IsS3Healthy() && reqDeficit == 0 && !hasHardTarget {
+	if !d.runtimeApp().isS3Healthy() && reqDeficit == 0 && !hasHardTarget {
 		restorePending(false)
 		return 0, 0, ErrStorageCircuitOpen
 	}
@@ -527,7 +537,7 @@ func (d *HybridDemoter) RunDemotionPass(ctx context.Context) (int, int64, error)
 		hadUnreclaimedShortfall = res.HasHardShortfall || (hasSpecTarget && localTotalBytes > specTarget) || (hasCap && localTotalBytes > effectiveCap)
 	}
 
-	if !IsS3Healthy() {
+	if !d.runtimeApp().isS3Healthy() {
 		return demoted, freed, nil
 	}
 
@@ -558,7 +568,7 @@ func (d *HybridDemoter) RunDemotionPass(ctx context.Context) (int, int64, error)
 		if err := ctx.Err(); err != nil {
 			return demoted, freed, err
 		}
-		if !IsNASHealthy() || !IsS3Healthy() {
+		if !d.runtimeApp().isNASHealthy() || !d.runtimeApp().isS3Healthy() {
 			return demoted, freed, ErrStorageCircuitOpen
 		}
 		localMeta, exists, statErr := d.storage.Local().Stat(ctx, cand.Key)

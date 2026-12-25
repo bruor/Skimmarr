@@ -103,15 +103,21 @@ func probeNextReadableOffsetWithOptions(ctx context.Context, targetURL string, s
 		}
 	}
 
+	var probeApp *App
+	if opts.State != nil {
+		probeApp = opts.State.runtimeApp()
+	}
+	probeCfg := probeApp.runtimeConfig()
 	probeClient := &http.Client{Timeout: 0}
 	var baseCheckRedirect func(*http.Request, []*http.Request) error
-	if UpstreamHTTPClient != nil {
-		probeClient.Transport = UpstreamHTTPClient.Transport
-		probeClient.Jar = UpstreamHTTPClient.Jar
-		baseCheckRedirect = UpstreamHTTPClient.CheckRedirect
+	baseClient := probeApp.runtimeHTTPClient()
+	if baseClient != nil && baseClient != http.DefaultClient {
+		probeClient.Transport = baseClient.Transport
+		probeClient.Jar = baseClient.Jar
+		baseCheckRedirect = baseClient.CheckRedirect
 	} else {
 		probeClient.Transport = &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: GlobalConfig.GetUpstreamTLSInsecureSkipVerify()},
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: probeCfg.GetUpstreamTLSInsecureSkipVerify()},
 		}
 	}
 	if baseCheckRedirect != nil {
@@ -127,7 +133,9 @@ func probeNextReadableOffsetWithOptions(ctx context.Context, targetURL string, s
 			return nil
 		}
 	} else {
-		probeClient.CheckRedirect = upstreamCheckRedirect
+		probeClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			return upstreamCheckRedirectForConfig(probeCfg, req, via)
+		}
 	}
 
 	var probeSessionURL string
@@ -198,7 +206,7 @@ func probeNextReadableOffsetWithOptions(ctx context.Context, targetURL string, s
 			return false, false
 		}
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", probeStart, probeEnd))
-		CopySafeHeaders(srcHeader, req.Header)
+		CopySafeHeadersForConfig(probeApp.runtimeConfig(), srcHeader, req.Header)
 		applySkimmarrUpstreamHeaders(req, targetURL, "probe", hopTimeout, opts.ExcludeProfileID)
 
 		rec.ProbeRequests++
@@ -273,7 +281,9 @@ func probeNextReadableOffsetWithOptions(ctx context.Context, targetURL string, s
 		if ctx != nil && ctx.Err() != nil {
 			rec.Canceled = true
 			rec.Duration = time.Since(startTime)
-			getDeadZoneTelemetry().RecordProbe(rec)
+			if dt := probeApp.runtimeDeadZoneTelemetry(); dt != nil {
+				dt.RecordProbe(rec)
+			}
 			return 0, rec, ctx.Err()
 		}
 
@@ -291,7 +301,9 @@ func probeNextReadableOffsetWithOptions(ctx context.Context, targetURL string, s
 		if canceled {
 			rec.Canceled = true
 			rec.Duration = time.Since(startTime)
-			getDeadZoneTelemetry().RecordProbe(rec)
+			if dt := probeApp.runtimeDeadZoneTelemetry(); dt != nil {
+				dt.RecordProbe(rec)
+			}
 			return 0, rec, ctx.Err()
 		}
 		if ok {
@@ -315,7 +327,9 @@ func probeNextReadableOffsetWithOptions(ctx context.Context, targetURL string, s
 		rec.Found = false
 		rec.CoarseHopSize = maxHop + 1
 		rec.Duration = time.Since(startTime)
-		getDeadZoneTelemetry().RecordProbe(rec)
+		if dt := probeApp.runtimeDeadZoneTelemetry(); dt != nil {
+			dt.RecordProbe(rec)
+		}
 		return 0, rec, fmt.Errorf("no readable offset found within %dMB probe window", maxHop/(1024*1024))
 	}
 
@@ -351,7 +365,9 @@ func probeNextReadableOffsetWithOptions(ctx context.Context, targetURL string, s
 		rec.BytesSaved = coarseHopSize - rec.RefinedSize
 	}
 	rec.Duration = time.Since(startTime)
-	getDeadZoneTelemetry().RecordProbe(rec)
+	if dt := probeApp.runtimeDeadZoneTelemetry(); dt != nil {
+		dt.RecordProbe(rec)
+	}
 
 	log.Printf("[DeadZoneProbe] Found readable bytes at offset %d (+%d KB from stalled %d, coarse +%d KB, saved %d KB)",
 		refined, rec.RefinedSize/1024, stallOffset, coarseHopSize/1024, rec.BytesSaved/1024)
@@ -467,15 +483,17 @@ func sniffAndSchedulePrefetch(state *FileCacheState, file *os.File) {
 			state.Lock.Unlock()
 		}
 
+		app := state.runtimeApp()
 		if validTail := validTailMetaOffset(state.TotalSize, tailStartOffset); validTail > 0 {
 			state.SetTailMetaOffset(validTail)
-			if GlobalRegistry != nil {
-				GlobalRegistry.SetKeyTailMetaOffset(state.Key, validTail)
+			if reg := app.runtimeRegistry(); reg != nil {
+				reg.SetKeyTailMetaOffset(state.Key, validTail)
 			}
 		}
 
 		if tailStartOffset > 0 && tailStartOffset < state.TotalSize && tailStartOffset > avail {
-			if !GlobalConfig.GetEnableTailPrefetch() || GlobalConfig.GetMaxUpstreamWorkers() < 2 {
+			cfg := app.runtimeConfig()
+			if cfg == nil || !cfg.GetEnableTailPrefetch() || cfg.GetMaxUpstreamWorkers() < 2 {
 				return
 			}
 			tailBytes := state.TotalSize - tailStartOffset

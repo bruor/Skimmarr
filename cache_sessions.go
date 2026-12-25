@@ -92,7 +92,7 @@ func (r *CacheRegistry) recomputeSessionActiveConnsLocked(session *ClientSession
 			continue
 		}
 		ccOffset := atomic.LoadInt64(&cc.Offset)
-		if cc.PendingProbe || isTailProbeConn(cc, session, ccOffset) {
+		if cc.PendingProbe || isTailProbeConnFor(r.runtimeConfig(), cc, session, ccOffset) {
 			continue
 		}
 		nonProbeCount++
@@ -171,19 +171,23 @@ func computeSessionCompletionPct(session *ClientSession, completed bool) float64
 }
 
 func recordPlaybackEndEvent(pe *playbackEndEvent) {
+	recordPlaybackEndEventFor(nil, pe)
+}
+
+func recordPlaybackEndEventFor(app *App, pe *playbackEndEvent) {
 	if pe == nil || pe.key == "" {
 		return
 	}
 	var metaHint VODMetadata
-	if GlobalVODMetadataCache != nil {
-		if m, ok := GlobalVODMetadataCache.LookupByKeyOrURL(pe.key, pe.url); ok {
+	if vm := app.runtimeVODMetadata(); vm != nil {
+		if m, ok := vm.LookupByKeyOrURL(pe.key, pe.url); ok {
 			metaHint = m
 		}
 	}
-	if idx := getGlobalCacheIndex(); idx != nil {
+	if idx := app.runtimeCacheIndex(); idx != nil {
 		idx.RecordPlaybackCompletion(pe.key, pe.completionPct)
 	}
-	if ca := getCacheAnalytics(); ca != nil {
+	if ca := app.runtimeCacheAnalytics(); ca != nil {
 		reuseSecs := int64(0)
 		if pe.hasReuseGap && pe.reuseGapSecs > 0 {
 			reuseSecs = pe.reuseGapSecs
@@ -194,9 +198,6 @@ func recordPlaybackEndEvent(pe *playbackEndEvent) {
 
 func effectiveSessionIdleTTLFor(cfg *Config) time.Duration {
 	sessionIdleTTL := 120 * time.Second
-	if cfg == nil {
-		cfg = GlobalConfig
-	}
 	if cfg != nil {
 		if g := cfg.GetLiveSessionGrace(); g > 0 {
 			sessionIdleTTL = g
@@ -209,7 +210,7 @@ func (r *CacheRegistry) sweepExpiredSessionsLocked(now time.Time) []expiredSessi
 	if r == nil || r.Sessions == nil {
 		return nil
 	}
-	sessionIdleTTL := effectiveSessionIdleTTLFor(r.cfg)
+	sessionIdleTTL := effectiveSessionIdleTTLFor(r.runtimeConfig())
 	var expired []expiredSessionRecord
 	for id, session := range r.Sessions {
 		if len(session.Conns) != 0 {
@@ -247,17 +248,17 @@ func (r *CacheRegistry) sweepExpiredSessionsLocked(now time.Time) []expiredSessi
 	return expired
 }
 
-func recordExpiredSessionTelemetry(records []expiredSessionRecord) {
+func recordExpiredSessionTelemetryFor(app *App, records []expiredSessionRecord) {
 	if len(records) == 0 {
 		return
 	}
-	gt := getGraceTelemetry()
+	gt := app.runtimeGraceTelemetry()
 	for _, rec := range records {
-		if rec.graceExpired {
+		if rec.graceExpired && gt != nil {
 			gt.RecordSessionExpired(rec.key, rec.remoteAddr, rec.userAgent, rec.username, rec.idleSince)
 		}
 		if rec.playbackEnd != nil {
-			recordPlaybackEndEvent(rec.playbackEnd)
+			recordPlaybackEndEventFor(app, rec.playbackEnd)
 		}
 	}
 }
@@ -270,7 +271,7 @@ func (r *CacheRegistry) SweepExpiredSessions() {
 	r.Lock.Lock()
 	expired := r.sweepExpiredSessionsLocked(time.Now())
 	r.Lock.Unlock()
-	recordExpiredSessionTelemetry(expired)
+	recordExpiredSessionTelemetryFor(r.runtimeApp(), expired)
 }
 
 func (r *CacheRegistry) purgeIdleSessionsForKeyLocked(key string) []*playbackEndEvent {
@@ -309,8 +310,9 @@ func (r *CacheRegistry) PurgeIdleSessionsForKey(key string) int {
 	r.Lock.Lock()
 	ended := r.purgeIdleSessionsForKeyLocked(key)
 	r.Lock.Unlock()
+	app := r.runtimeApp()
 	for _, pe := range ended {
-		recordPlaybackEndEvent(pe)
+		recordPlaybackEndEventFor(app, pe)
 	}
 	return len(ended)
 }
@@ -329,9 +331,10 @@ func (r *CacheRegistry) recordGraduatedPlayback(ev *graduatedPlaybackEvent) {
 	if ev == nil || ev.key == "" {
 		return
 	}
+	app := r.runtimeApp()
 	var metaHint VODMetadata
-	if GlobalVODMetadataCache != nil {
-		if m, ok := GlobalVODMetadataCache.LookupByKeyOrURL(ev.key, ev.url); ok {
+	if vm := app.runtimeVODMetadata(); vm != nil {
+		if m, ok := vm.LookupByKeyOrURL(ev.key, ev.url); ok {
 			metaHint = m
 		}
 	}
@@ -348,9 +351,9 @@ func (r *CacheRegistry) recordGraduatedPlayback(ev *graduatedPlaybackEvent) {
 
 	if !ev.isHit {
 		if fs == nil || fs.remissChecked.CompareAndSwap(false, true) {
-			if ca := getCacheAnalytics(); ca != nil {
+			if ca := app.runtimeCacheAnalytics(); ca != nil {
 				if ca.CheckAndRecordRemiss(ev.key, metaHint.Title, metaHint.MediaType, ev.size) {
-					if idx := getGlobalCacheIndex(); idx != nil {
+					if idx := app.runtimeCacheIndex(); idx != nil {
 						idx.RecordGhostReentry(ev.key)
 					}
 				}
@@ -358,11 +361,11 @@ func (r *CacheRegistry) recordGraduatedPlayback(ev *graduatedPlaybackEvent) {
 		}
 	}
 
-	if idx := getGlobalCacheIndex(); idx != nil {
+	if idx := app.runtimeCacheIndex(); idx != nil {
 		res := idx.RecordPlaybackSessionDetailed(ev.key, ev.url, ev.size, ev.tier, ev.viewerHash, metaHint, ev.isHit)
 		if res.Recorded {
 			if ev.isHit && res.ReuseGapSecs >= 0 {
-				if ca := getCacheAnalytics(); ca != nil {
+				if ca := app.runtimeCacheAnalytics(); ca != nil {
 					ca.RecordHitReuse(res.ResolvedTier, res.OriginSource, res.MediaType, res.Size, res.ReuseGapSecs)
 				}
 				if r != nil && ev.sessionID != "" {
@@ -466,7 +469,7 @@ func (r *CacheRegistry) RegisterConnection(connID string, conn *ClientConnection
 		if matchedSession.Conns == nil {
 			matchedSession.Conns = make(map[string]*SessionConnInfo)
 		}
-		isProbe := isTailProbeConn(conn, matchedSession, conn.Offset)
+		isProbe := isTailProbeConnFor(r.runtimeConfig(), conn, matchedSession, conn.Offset)
 		isImmediateGraduated := !conn.PendingProbe && !isProbe
 		wasIdle := !matchedSession.IdleSince.IsZero()
 		var idleGap time.Duration
@@ -533,7 +536,7 @@ func (r *CacheRegistry) RegisterConnection(connID string, conn *ClientConnection
 		if r.Sessions == nil {
 			r.Sessions = make(map[string]*ClientSession)
 		}
-		isProbe := isTailProbeConn(conn, nil, conn.Offset)
+		isProbe := isTailProbeConnFor(r.runtimeConfig(), conn, nil, conn.Offset)
 		isPending := conn.PendingProbe || isProbe
 
 		var initialMaxOffset int64
@@ -595,12 +598,15 @@ func (r *CacheRegistry) RegisterConnection(connID string, conn *ClientConnection
 	}
 	r.Lock.Unlock()
 
-	recordExpiredSessionTelemetry(expired)
-	if reconnectEvent != nil {
-		getGraceTelemetry().RecordSessionReconnect(reconnectEvent.ua, reconnectEvent.username, reconnectEvent.gap)
-	}
-	if lateCheck != nil {
-		getGraceTelemetry().CheckAndRecordLateReconnect(lateCheck.key, lateCheck.remoteAddr, lateCheck.ua, lateCheck.username, lateCheck.openedAt)
+	app := r.runtimeApp()
+	recordExpiredSessionTelemetryFor(app, expired)
+	if gt := app.runtimeGraceTelemetry(); gt != nil {
+		if reconnectEvent != nil {
+			gt.RecordSessionReconnect(reconnectEvent.ua, reconnectEvent.username, reconnectEvent.gap)
+		}
+		if lateCheck != nil {
+			gt.CheckAndRecordLateReconnect(lateCheck.key, lateCheck.remoteAddr, lateCheck.ua, lateCheck.username, lateCheck.openedAt)
+		}
 	}
 	if gradEvent != nil {
 		r.recordGraduatedPlayback(gradEvent)
@@ -657,7 +663,7 @@ func (r *CacheRegistry) MarkConnectionGraduated(connID string) {
 					session.StarvingOffset = cc.StarvingOffset
 					session.StarvingSince = cc.StarvingSince
 					ccOffset := atomic.LoadInt64(&cc.Offset)
-					if !isTailProbeConn(cc, session, ccOffset) {
+					if !isTailProbeConnFor(r.runtimeConfig(), cc, session, ccOffset) {
 						session.Offset = ccOffset
 						if ccOffset > session.MaxOffset {
 							session.MaxOffset = ccOffset
@@ -702,17 +708,20 @@ func (r *CacheRegistry) MarkConnectionGraduated(connID string) {
 	}
 	r.Lock.Unlock()
 
-	if reconnectEvent != nil {
-		getGraceTelemetry().RecordSessionReconnect(reconnectEvent.ua, reconnectEvent.username, reconnectEvent.gap)
-	}
-	if lateCheck != nil {
-		getGraceTelemetry().CheckAndRecordLateReconnect(lateCheck.key, lateCheck.remoteAddr, lateCheck.ua, lateCheck.username, lateCheck.openedAt)
+	app := r.runtimeApp()
+	if gt := app.runtimeGraceTelemetry(); gt != nil {
+		if reconnectEvent != nil {
+			gt.RecordSessionReconnect(reconnectEvent.ua, reconnectEvent.username, reconnectEvent.gap)
+		}
+		if lateCheck != nil {
+			gt.CheckAndRecordLateReconnect(lateCheck.key, lateCheck.remoteAddr, lateCheck.ua, lateCheck.username, lateCheck.openedAt)
+		}
 	}
 	if gradEvent != nil {
 		r.recordGraduatedPlayback(gradEvent)
 	}
-	if changed && GlobalLogBroker != nil {
-		go GlobalLogBroker.BroadcastStateUpdate()
+	if changed {
+		app.notifyStateUpdate()
 	}
 }
 
@@ -752,7 +761,7 @@ func (r *CacheRegistry) UnregisterConnectionWithOptions(connID string, isProbe b
 				delete(session.Conns, connID)
 				r.recomputeSessionActiveConnsLocked(session)
 				tailMeta := effectiveConnTailMeta(cc, session)
-				effectiveProbe := isProbe || (cc != nil && isTailProbeConn(cc, session, finalOffset))
+				effectiveProbe := isProbe || (cc != nil && isTailProbeConnFor(r.runtimeConfig(), cc, session, finalOffset))
 				if effectiveProbe {
 					completed := isSessionCompleted(session.Offset, session.TotalSize, tailMeta)
 					if len(session.Conns) == 0 && (session.PendingProbe || dropIdleSession || completed) {
@@ -820,17 +829,20 @@ func (r *CacheRegistry) UnregisterConnectionWithOptions(connID string, isProbe b
 	}
 	r.Lock.Unlock()
 
-	if completedEvent != nil {
-		getGraceTelemetry().RecordSessionCompletedImmediately(completedEvent.ua, completedEvent.username)
-	}
-	if holdEvent != nil {
-		getGraceTelemetry().RecordSessionHoldStarted(holdEvent.ua, holdEvent.username)
+	app := r.runtimeApp()
+	if gt := app.runtimeGraceTelemetry(); gt != nil {
+		if completedEvent != nil {
+			gt.RecordSessionCompletedImmediately(completedEvent.ua, completedEvent.username)
+		}
+		if holdEvent != nil {
+			gt.RecordSessionHoldStarted(holdEvent.ua, holdEvent.username)
+		}
 	}
 	if playbackEnd != nil {
-		recordPlaybackEndEvent(playbackEnd)
+		recordPlaybackEndEventFor(app, playbackEnd)
 	}
-	if purgedCompleted && GlobalLogBroker != nil {
-		go GlobalLogBroker.BroadcastStateUpdate()
+	if purgedCompleted {
+		app.notifyStateUpdate()
 	}
 }
 
@@ -874,8 +886,8 @@ func (r *CacheRegistry) SetConnectionInCache(connID string, inCache bool) {
 	if inCache {
 		if fs != nil {
 			resolvedSource = string(fs.GetTargetTier())
-		} else if GlobalStorage != nil && GlobalStorage.Type() != "" && GlobalStorage.Type() != "hybrid" {
-			resolvedSource = GlobalStorage.Type()
+		} else if st := r.runtimeApp().runtimeStorage(); st != nil && st.Type() != "" && st.Type() != "hybrid" {
+			resolvedSource = st.Type()
 		} else {
 			resolvedSource = string(TierDisk)
 		}
@@ -892,7 +904,7 @@ func (r *CacheRegistry) SetConnectionInCache(connID string, inCache bool) {
 			if r.Sessions != nil {
 				for _, session := range r.Sessions {
 					if _, exists := session.Conns[connID]; exists {
-						if !conn.PendingProbe && !isTailProbeConn(conn, session, atomic.LoadInt64(&conn.Offset)) {
+						if !conn.PendingProbe && !isTailProbeConnFor(r.runtimeConfig(), conn, session, atomic.LoadInt64(&conn.Offset)) {
 							if !inCache {
 								session.InCache = false
 							}
@@ -926,7 +938,7 @@ func (r *CacheRegistry) UpdateConnectionStarvation(connID string, starvingOffset
 			if r.Sessions != nil {
 				for _, session := range r.Sessions {
 					if _, exists := session.Conns[connID]; exists {
-						if !conn.PendingProbe && !isTailProbeConn(conn, session, atomic.LoadInt64(&conn.Offset)) {
+						if !conn.PendingProbe && !isTailProbeConnFor(r.runtimeConfig(), conn, session, atomic.LoadInt64(&conn.Offset)) {
 							session.StarvingOffset = starvingOffset
 							session.StarvingSince = conn.StarvingSince
 							session.LastActive = now
@@ -963,7 +975,7 @@ func (r *CacheRegistry) UpdateConnectionReadSource(connID, source string) {
 			if r.Sessions != nil {
 				for _, session := range r.Sessions {
 					if _, exists := session.Conns[connID]; exists {
-						if !conn.PendingProbe && !isTailProbeConn(conn, session, atomic.LoadInt64(&conn.Offset)) {
+						if !conn.PendingProbe && !isTailProbeConnFor(r.runtimeConfig(), conn, session, atomic.LoadInt64(&conn.Offset)) {
 							session.ReadSource = source
 							session.LastActive = time.Now()
 						}
@@ -979,7 +991,7 @@ func (r *CacheRegistry) GetActiveSessions() []ClientSession {
 	r.Lock.Lock()
 
 	now := time.Now()
-	sessionIdleTTL := effectiveSessionIdleTTLFor(r.cfg)
+	sessionIdleTTL := effectiveSessionIdleTTLFor(r.runtimeConfig())
 	var expired []expiredSessionRecord
 
 	if r.Sessions != nil {
@@ -1001,7 +1013,7 @@ func (r *CacheRegistry) GetActiveSessions() []ClientSession {
 					if now.Sub(info.Opened) > 2*time.Second {
 						if cc, ok := r.Connections[id]; ok {
 							ccOffset := atomic.LoadInt64(&cc.Offset)
-							isProbe := isTailProbeConn(cc, nil, ccOffset)
+							isProbe := isTailProbeConnFor(r.runtimeConfig(), cc, nil, ccOffset)
 							isPending := cc.PendingProbe || isProbe
 							var initialMaxOffset int64
 							if !isProbe {
@@ -1084,6 +1096,6 @@ func (r *CacheRegistry) GetActiveSessions() []ClientSession {
 	}
 	r.Lock.Unlock()
 
-	recordExpiredSessionTelemetry(expired)
+	recordExpiredSessionTelemetryFor(r.runtimeApp(), expired)
 	return list
 }

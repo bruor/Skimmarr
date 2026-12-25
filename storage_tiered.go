@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"sync/atomic"
 	"time"
 )
 
@@ -13,6 +14,28 @@ import (
 type TieredStorageBackend struct {
 	local *LocalStorageBackend
 	s3    *S3StorageBackend
+	app   atomic.Pointer[App]
+}
+
+// BindApp wires this TieredStorageBackend and its child local/S3 backends to app.
+func (b *TieredStorageBackend) BindApp(app *App) {
+	if b == nil {
+		return
+	}
+	b.app.Store(app)
+	if b.local != nil {
+		b.local.BindApp(app)
+	}
+	if b.s3 != nil {
+		b.s3.BindApp(app)
+	}
+}
+
+func (b *TieredStorageBackend) runtimeApp() *App {
+	if b == nil {
+		return nil
+	}
+	return b.app.Load()
 }
 
 // NewTieredStorageBackend creates a hybrid storage backend pairing local L1 and S3 L2.
@@ -47,8 +70,9 @@ func (b *TieredStorageBackend) Stat(ctx context.Context, key string) (*FileMeta,
 }
 
 func (b *TieredStorageBackend) StatWithTier(ctx context.Context, key string) (*FileMeta, StorageTier, bool, error) {
+	app := b.runtimeApp()
 	var localErr error
-	if b.local != nil && IsNASHealthy() {
+	if b.local != nil && app.isNASHealthy() {
 		meta, tier, exists, err := b.local.StatWithTier(ctx, key)
 		if err == nil {
 			if exists {
@@ -59,7 +83,7 @@ func (b *TieredStorageBackend) StatWithTier(ctx context.Context, key string) (*F
 		}
 	}
 
-	if b.s3 != nil && IsS3Healthy() {
+	if b.s3 != nil && app.isS3Healthy() {
 		meta, tier, exists, err := b.s3.StatWithTier(ctx, key)
 		if err == nil && exists {
 			return meta, tier, true, nil
@@ -77,44 +101,45 @@ func (b *TieredStorageBackend) Open(ctx context.Context, key string) (StorageRea
 }
 
 func (b *TieredStorageBackend) OpenWithMeta(ctx context.Context, key string, meta *FileMeta, tier StorageTier) (StorageReadSeeker, error) {
+	app := b.runtimeApp()
 	switch tier {
 	case TierS3:
 		if b.s3 == nil {
 			return nil, os.ErrNotExist
 		}
-		if !IsS3Healthy() {
+		if !app.isS3Healthy() {
 			return nil, ErrStorageCircuitOpen
 		}
 		return b.s3.OpenWithMeta(ctx, key, meta, TierS3)
 	case TierDisk:
-		if b.local != nil && IsNASHealthy() {
+		if b.local != nil && app.isNASHealthy() {
 			r, err := b.local.Open(ctx, key)
 			if err == nil {
 				return r, nil
 			}
-			if b.s3 != nil && IsS3Healthy() {
+			if b.s3 != nil && app.isS3Healthy() {
 				return b.s3.Open(ctx, key)
 			}
 			return nil, err
 		}
-		if b.s3 != nil && IsS3Healthy() {
+		if b.s3 != nil && app.isS3Healthy() {
 			return b.s3.Open(ctx, key)
 		}
-		if !IsNASHealthy() {
+		if !app.isNASHealthy() {
 			return nil, ErrStorageCircuitOpen
 		}
 		return nil, os.ErrNotExist
 	default:
-		if b.local != nil && IsNASHealthy() {
+		if b.local != nil && app.isNASHealthy() {
 			r, err := b.local.Open(ctx, key)
 			if err == nil {
 				return r, nil
 			}
 		}
-		if b.s3 != nil && IsS3Healthy() {
+		if b.s3 != nil && app.isS3Healthy() {
 			return b.s3.OpenWithMeta(ctx, key, meta, TierS3)
 		}
-		if (b.local != nil && !IsNASHealthy()) || (b.s3 != nil && !IsS3Healthy()) {
+		if (b.local != nil && !app.isNASHealthy()) || (b.s3 != nil && !app.isS3Healthy()) {
 			return nil, ErrStorageCircuitOpen
 		}
 		return nil, os.ErrNotExist
@@ -122,19 +147,20 @@ func (b *TieredStorageBackend) OpenWithMeta(ctx context.Context, key string, met
 }
 
 func (b *TieredStorageBackend) OpenRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
-	if b.local != nil && IsNASHealthy() {
+	app := b.runtimeApp()
+	if b.local != nil && app.isNASHealthy() {
 		rc, err := b.local.OpenRange(ctx, key, offset, length)
 		if err == nil {
 			return rc, nil
 		}
-		if b.s3 == nil || !IsS3Healthy() {
+		if b.s3 == nil || !app.isS3Healthy() {
 			return nil, err
 		}
 	}
-	if b.s3 != nil && IsS3Healthy() {
+	if b.s3 != nil && app.isS3Healthy() {
 		return b.s3.OpenRange(ctx, key, offset, length)
 	}
-	if (b.local != nil && !IsNASHealthy()) || (b.s3 != nil && !IsS3Healthy()) {
+	if (b.local != nil && !app.isNASHealthy()) || (b.s3 != nil && !app.isS3Healthy()) {
 		return nil, ErrStorageCircuitOpen
 	}
 	return nil, os.ErrNotExist

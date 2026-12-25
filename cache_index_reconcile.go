@@ -39,15 +39,16 @@ func (idx *CacheIndex) hydrateMissingURLs(ctx context.Context, storage StorageBa
 		return 0
 	}
 
+	app := idx.runtimeApp()
 	recovered := make(map[string]FileMeta)
 	for _, tk := range missing {
 		if ctx != nil && ctx.Err() != nil {
 			break
 		}
-		if tk.tier == IndexTierS3 && !IsS3Healthy() {
+		if tk.tier == IndexTierS3 && !app.isS3Healthy() {
 			continue
 		}
-		if tk.tier == IndexTierDisk && !IsNASHealthy() {
+		if tk.tier == IndexTierDisk && !app.isNASHealthy() {
 			continue
 		}
 		opCtx := ctx
@@ -99,6 +100,10 @@ func (idx *CacheIndex) hydrateMissingURLs(ctx context.Context, storage StorageBa
 // BackfillMetadata hydrates missing URLs from storage, infers fallback media types,
 // and resolves Dispatcharr catalog metadata across up to 10 batches (500 items).
 func (idx *CacheIndex) BackfillMetadata(ctx context.Context, storage StorageBackend, forceIncomplete bool) MetadataBackfillReport {
+	return idx.backfillMetadataWithCache(ctx, storage, idx.runtimeApp().runtimeVODMetadata(), forceIncomplete)
+}
+
+func (idx *CacheIndex) backfillMetadataWithCache(ctx context.Context, storage StorageBackend, vm *VODMetadataCache, forceIncomplete bool) MetadataBackfillReport {
 	var rep MetadataBackfillReport
 	if idx == nil {
 		return rep
@@ -138,7 +143,7 @@ func (idx *CacheIndex) BackfillMetadata(ctx context.Context, storage StorageBack
 		_ = idx.Flush()
 	}
 
-	if GlobalVODMetadataCache == nil {
+	if vm == nil {
 		return rep
 	}
 
@@ -184,7 +189,7 @@ func (idx *CacheIndex) BackfillMetadata(ctx context.Context, storage StorageBack
 		return rep
 	}
 
-	baseURL := GlobalVODMetadataCache.resolveBaseURL(sampleURLs)
+	baseURL := vm.resolveBaseURL(sampleURLs)
 	rep.DispatcharrURL = baseURL
 	if baseURL == "" {
 		rep.RemainingUnenriched += len(itemOrder)
@@ -196,7 +201,7 @@ func (idx *CacheIndex) BackfillMetadata(ctx context.Context, storage StorageBack
 		if ctx != nil && ctx.Err() != nil {
 			break
 		}
-		if GlobalVODMetadataCache.EndpointBackedOff() {
+		if vm.EndpointBackedOff() {
 			break
 		}
 		end := start + vodMetadataBatchMaxItems
@@ -207,7 +212,7 @@ func (idx *CacheIndex) BackfillMetadata(ctx context.Context, storage StorageBack
 		for _, k := range itemOrder[start:end] {
 			chunkMap[k] = itemToKeys[k]
 		}
-		rep.Enriched += GlobalVODMetadataCache.FetchAndApplyBatch(baseURL, chunkMap, idx)
+		rep.Enriched += vm.FetchAndApplyBatch(baseURL, chunkMap, idx)
 		if end < len(itemOrder) {
 			time.Sleep(50 * time.Millisecond)
 		}
@@ -231,7 +236,7 @@ func (idx *CacheIndex) BackfillMetadata(ctx context.Context, storage StorageBack
 // BackfillMetadataBatch resolves Dispatcharr metadata for un-enriched resident entries
 // without blocking playback or holding idx.mu.
 func (idx *CacheIndex) BackfillMetadataBatch(ctx context.Context) int {
-	return idx.BackfillMetadata(ctx, GlobalStorage, false).Enriched
+	return idx.BackfillMetadata(ctx, idx.runtimeApp().runtimeStorage(), false).Enriched
 }
 
 
@@ -247,6 +252,11 @@ func (idx *CacheIndex) ReconcileWithRegistry(ctx context.Context, storage Storag
 		return nil
 	}
 
+	app := idx.runtimeApp()
+	if app == nil && registry != nil {
+		app = registry.runtimeApp()
+	}
+
 	nowUnix := idx.now().Unix()
 	type observedEntry struct {
 		size      int64
@@ -258,10 +268,10 @@ func (idx *CacheIndex) ReconcileWithRegistry(ctx context.Context, storage Storag
 
 	switch b := storage.(type) {
 	case *TieredStorageBackend:
-		if b.Local() != nil && !IsNASHealthy() {
+		if b.Local() != nil && !app.isNASHealthy() {
 			return ErrStorageCircuitOpen
 		}
-		if b.S3() != nil && !IsS3Healthy() {
+		if b.S3() != nil && !app.isS3Healthy() {
 			return ErrStorageCircuitOpen
 		}
 		var localObjs, s3Objs []StorageObjectInfo
@@ -273,10 +283,10 @@ func (idx *CacheIndex) ReconcileWithRegistry(ctx context.Context, storage Storag
 			}
 			localObjs, err = b.Local().List(ctx)
 			if err != nil {
-				RecordNASFailure(err)
+				app.recordNASFailure(err)
 				return err
 			}
-			RecordNASSuccess()
+			app.recordNASSuccess()
 			if registry != nil {
 				var committedLocalBytes int64
 				committedKeys := make(map[string]bool, len(localObjs))
@@ -290,10 +300,10 @@ func (idx *CacheIndex) ReconcileWithRegistry(ctx context.Context, storage Storag
 		if b.S3() != nil {
 			s3Objs, err = b.S3().List(ctx)
 			if err != nil {
-				RecordS3Failure(err)
+				app.recordS3Failure(err)
 				return err
 			}
-			RecordS3Success()
+			app.recordS3Success()
 		}
 		for _, obj := range localObjs {
 			var lm *FileMeta
@@ -323,7 +333,7 @@ func (idx *CacheIndex) ReconcileWithRegistry(ctx context.Context, storage Storag
 		}
 
 	case *LocalStorageBackend:
-		if !IsNASHealthy() {
+		if !app.isNASHealthy() {
 			return ErrStorageCircuitOpen
 		}
 		var genBefore uint64
@@ -332,10 +342,10 @@ func (idx *CacheIndex) ReconcileWithRegistry(ctx context.Context, storage Storag
 		}
 		objs, err := b.List(ctx)
 		if err != nil {
-			RecordNASFailure(err)
+			app.recordNASFailure(err)
 			return err
 		}
-		RecordNASSuccess()
+		app.recordNASSuccess()
 		if registry != nil {
 			var committedLocalBytes int64
 			committedKeys := make(map[string]bool, len(objs))
@@ -359,15 +369,15 @@ func (idx *CacheIndex) ReconcileWithRegistry(ctx context.Context, storage Storag
 		}
 
 	default:
-		if !IsS3Healthy() {
+		if !app.isS3Healthy() {
 			return ErrStorageCircuitOpen
 		}
 		objs, err := storage.List(ctx)
 		if err != nil {
-			RecordS3Failure(err)
+			app.recordS3Failure(err)
 			return err
 		}
-		RecordS3Success()
+		app.recordS3Success()
 		for _, obj := range objs {
 			live[obj.Key] = &observedEntry{
 				size:    obj.Size,
@@ -388,8 +398,8 @@ func (idx *CacheIndex) ReconcileWithRegistry(ctx context.Context, storage Storag
 		if !ok {
 			var fallbackMeta VODMetadata
 			if obs.localMeta != nil && obs.localMeta.URL != "" {
-				if GlobalVODMetadataCache != nil {
-					if cached, found := GlobalVODMetadataCache.LookupByKeyOrURL(key, obs.localMeta.URL); found {
+				if vm := idx.runtimeApp().runtimeVODMetadata(); vm != nil {
+					if cached, found := vm.LookupByKeyOrURL(key, obs.localMeta.URL); found {
 						fallbackMeta = cached
 					}
 				}

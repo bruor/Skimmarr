@@ -71,23 +71,34 @@ func IsLifecycleReadyForS3Prestage(c EvictionCandidate, isBeingWatched bool, wei
 }
 
 func currentEffectiveL1CapBytes() int64 {
-	if GlobalConfig == nil || !GlobalConfig.UsesCacheDir() {
+	return currentEffectiveL1CapBytesFor(nil)
+}
+
+func currentEffectiveL1CapBytesFor(app *App) int64 {
+	cfg := app.runtimeConfig()
+	if cfg == nil || !cfg.UsesCacheDir() {
 		return 0
 	}
+	reg := app.runtimeRegistry()
 	var used int64
-	if GlobalRegistry != nil {
-		used = GlobalRegistry.GetTotalSize()
+	if reg != nil {
+		used = reg.GetTotalSize()
 	}
 	if used == 0 {
-		if idx := getGlobalCacheIndex(); idx != nil {
+		if idx := app.runtimeCacheIndex(); idx != nil {
 			_, diskIdxBytes, _, _, _ := idx.StatsByTier()
 			used = diskIdxBytes
 		}
 	}
-	free := atomic.LoadUint64(&GlobalDiskFreeBytes)
+	var free uint64
+	if reg != nil {
+		free = reg.DiskFreeBytes()
+	} else if app == nil || app.isGlobalView {
+		free = atomic.LoadUint64(&GlobalDiskFreeBytes)
+	}
 	hasFree := free > 0
-	minFree := EffectiveCacheMinDiskFreeBytes(GlobalConfig, GetStorageTopology())
-	capB, hasCap := computeEffectiveL1CapBytes(GlobalConfig.GetCacheMaxBytes(), minFree, used, free, hasFree)
+	minFree := EffectiveCacheMinDiskFreeBytes(cfg, GetStorageTopology())
+	capB, hasCap := computeEffectiveL1CapBytes(cfg.GetCacheMaxBytes(), minFree, used, free, hasFree)
 	if !hasCap || capB <= 0 {
 		return 0
 	}

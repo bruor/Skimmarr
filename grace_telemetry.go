@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -502,6 +503,22 @@ type GraceTelemetry struct {
 	stopCh   chan struct{}
 	stopOnce sync.Once
 	wg       sync.WaitGroup
+	app      atomic.Pointer[App]
+}
+
+// BindApp wires this GraceTelemetry collector to an owning App runtime.
+func (gt *GraceTelemetry) BindApp(app *App) {
+	if gt == nil {
+		return
+	}
+	gt.app.Store(app)
+}
+
+func (gt *GraceTelemetry) runtimeApp() *App {
+	if gt == nil {
+		return nil
+	}
+	return gt.app.Load()
 }
 
 var (
@@ -1091,8 +1108,8 @@ func (gt *GraceTelemetry) Snapshot(s3Live S3ReadBufferLiveStats) GraceTelemetryS
 	}
 
 	var configuredGrace time.Duration = 5 * time.Minute
-	if GlobalConfig != nil {
-		configuredGrace = GlobalConfig.GetLiveSessionGrace()
+	if cfg := gt.runtimeApp().runtimeConfig(); cfg != nil {
+		configuredGrace = cfg.GetLiveSessionGrace()
 	}
 	effectiveTTL := 120 * time.Second
 	if configuredGrace > 0 {
@@ -1159,12 +1176,14 @@ func (a *App) handleDebugGraceTelemetryReset(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	gt := a.GraceTelemetry
-	if gt == nil {
+	if gt == nil && (a == nil || a.isGlobalView) {
 		gt = getGraceTelemetry()
 	}
-	if err := gt.Reset(); err != nil {
-		http.Error(w, fmt.Sprintf("Failed to reset grace telemetry: %v", err), http.StatusInternalServerError)
-		return
+	if gt != nil {
+		if err := gt.Reset(); err != nil {
+			http.Error(w, fmt.Sprintf("Failed to reset grace telemetry: %v", err), http.StatusInternalServerError)
+			return
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
