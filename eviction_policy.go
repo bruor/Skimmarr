@@ -97,7 +97,7 @@ func currentEffectiveL1CapBytesFor(app *App) int64 {
 		free = atomic.LoadUint64(&GlobalDiskFreeBytes)
 	}
 	hasFree := free > 0
-	minFree := EffectiveCacheMinDiskFreeBytes(cfg, GetStorageTopology())
+	minFree := EffectiveCacheMinDiskFreeBytes(cfg, app.runtimeStorageTopology())
 	capB, hasCap := computeEffectiveL1CapBytes(cfg.GetCacheMaxBytes(), minFree, used, free, hasFree)
 	if !hasCap || capB <= 0 {
 		return 0

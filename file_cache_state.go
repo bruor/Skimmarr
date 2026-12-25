@@ -822,7 +822,7 @@ func resolveS3TargetBackendFor(app *App) (StorageBackend, int64) {
 func (s *FileCacheState) configureNASStagingTarget() {
 	app := s.runtimeApp()
 	cfg := app.runtimeConfig()
-	topo := GetStorageTopology()
+	topo := app.runtimeStorageTopology()
 	cacheDir := ""
 	if cfg != nil {
 		cacheDir = cfg.GetCacheDir()

@@ -246,11 +246,11 @@ func probePunchHoleSupport(tmpDir string) bool {
 	return PunchHole(f.Fd(), 0, probeSize) == nil
 }
 
-// InitStorageTopology initializes required directories according to EffectiveStorageBackend(),
-// detects mount types / cross-filesystem boundaries / hole-punch support, and computes effective limits.
-func InitStorageTopology(cfg *Config) *StorageTopology {
+// detectStorageTopology initializes required directories according to EffectiveStorageBackend(),
+// detects mount types / cross-filesystem boundaries / hole-punch support, and computes effective limits
+// without reading or mutating package-level topology or health globals.
+func detectStorageTopology(cfg *Config, nasHealthy bool) *StorageTopology {
 	if cfg == nil {
-		SetStorageTopology(nil)
 		return nil
 	}
 
@@ -258,7 +258,6 @@ func InitStorageTopology(cfg *Config) *StorageTopology {
 	cacheDir := cfg.GetCacheDir()
 	stateDir := cfg.GetStateDir()
 	usesCacheDir := cfg.UsesCacheDir()
-	nasHealthy := IsNASHealthy()
 
 	if tmpDir != "" {
 		if err := os.MkdirAll(tmpDir, 0755); err != nil {
@@ -357,6 +356,14 @@ func InitStorageTopology(cfg *Config) *StorageTopology {
 		topo.EffectiveCacheMinFree/(1024*1024),
 	)
 
+	return topo
+}
+
+// InitStorageTopology initializes required directories according to EffectiveStorageBackend(),
+// detects mount types / cross-filesystem boundaries / hole-punch support, and stores the
+// resulting snapshot in the package-level topology variable.
+func InitStorageTopology(cfg *Config) *StorageTopology {
+	topo := detectStorageTopology(cfg, IsNASHealthy())
 	SetStorageTopology(topo)
 	return topo
 }

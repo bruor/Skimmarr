@@ -211,7 +211,17 @@ func scanL1Candidates(ctx context.Context, storage StorageBackend, cacheDir stri
 	if cfg != nil {
 		maxBytes = cfg.GetCacheMaxBytes()
 	}
-	minDiskFree := EffectiveCacheMinDiskFreeBytes(cfg, GetStorageTopology())
+	var scanApp *App
+	if reg != nil {
+		scanApp = reg.runtimeApp()
+	}
+	if scanApp == nil && idx != nil {
+		scanApp = idx.runtimeApp()
+	}
+	if scanApp == nil && localBackend != nil {
+		scanApp = localBackend.runtimeApp()
+	}
+	minDiskFree := EffectiveCacheMinDiskFreeBytes(cfg, scanApp.runtimeStorageTopology())
 	effectiveCap, hasCap := computeEffectiveL1CapBytes(maxBytes, minDiskFree, localTotalBytes, freeSpace, hasFreeSpace)
 
 	now := time.Now().UTC()

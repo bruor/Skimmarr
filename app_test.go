@@ -25,16 +25,30 @@ func TestAppLifecycleInitServeAndShutdown(t *testing.T) {
 	t.Setenv("STATE_DIR", filepath.Join(base, "state"))
 	t.Setenv("PORT", "127.0.0.1:0")
 
+	sentinelCfg := &Config{AdminToken: "sentinel-untouched"}
+	sentinelReg := &CacheRegistry{Files: make(map[string]*FileCacheState)}
+	GlobalConfig = sentinelCfg
+	GlobalRegistry = sentinelReg
+	GlobalStorage = nil
+	GlobalCacheIndex = nil
+	GlobalS3Index = nil
+	GlobalPrehydrationManager = nil
+
 	app, err := InitApp()
 	if err != nil {
 		t.Fatalf("InitApp failed: %v", err)
 	}
 	if app.Config == nil || app.HTTPClient == nil || app.LogBroker == nil ||
 		app.Storage == nil || app.StorageHealth == nil || app.Registry == nil ||
-		app.Prehydration == nil || app.GraceTelemetry == nil ||
+		app.CacheIndex == nil || app.Prehydration == nil || app.GraceTelemetry == nil ||
 		app.DeadZoneTelemetry == nil || app.CacheAnalytics == nil ||
-		app.VODMetadata == nil {
+		app.VODMetadata == nil || app.runtimeStorageTopology() == nil {
 		t.Fatalf("expected core App dependencies to be initialized, got %+v", app)
+	}
+	if GlobalConfig != sentinelCfg || GlobalRegistry != sentinelReg ||
+		GlobalStorage != nil || GlobalCacheIndex != nil || GlobalS3Index != nil ||
+		GlobalPrehydrationManager != nil {
+		t.Fatalf("expected InitApp to initialize an isolated App without mutating package globals")
 	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -395,4 +409,86 @@ func TestAppIsolatedStreamingCommitHitAndPrehydration(t *testing.T) {
 	if !bytes.Equal(body2, ep2Data) {
 		t.Fatalf("ep2 body mismatch: got %d bytes, want %d", len(body2), len(ep2Data))
 	}
+}
+
+func TestNewTestAppParallelIsolation(t *testing.T) {
+	t.Run("instance-A", func(t *testing.T) {
+		t.Parallel()
+		payload := bytes.Repeat([]byte("A"), 256*1024)
+		upstream := newRangeSeekUpstream(payload)
+		defer upstream.Close()
+
+		app := newTestApp(t, withTestConfig(func(c *Config) {
+			c.AdminToken = "token-A"
+			c.MinReadThresholdBytes = 32 * 1024
+		}))
+		srv := httptest.NewServer(app.NewHandler())
+		defer srv.Close()
+
+		mediaURL := upstream.URL + "/movie-a.mp4"
+		resp, err := http.Get(srv.URL + "/stream?url=" + url.QueryEscape(mediaURL) + "&user=alice")
+		if err != nil {
+			t.Fatalf("GET A failed: %v", err)
+		}
+		got, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK || !bytes.Equal(got, payload) {
+			t.Fatalf("unexpected A response: status=%d len=%d err=%v", resp.StatusCode, len(got), err)
+		}
+		key, ext := getCacheKeyAndExt(mediaURL)
+		cacheName := key + ext
+		if !waitForCondition(5*time.Second, func() bool {
+			_, ok := app.CacheIndex.Get(cacheName)
+			return ok
+		}) {
+			t.Fatalf("timed out waiting for instance-A commit")
+		}
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/debug/state", nil)
+		req.Header.Set("Authorization", "Bearer token-A")
+		dbgResp, err := http.DefaultClient.Do(req)
+		if err != nil || dbgResp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 on instance-A /debug/state, got resp=%v err=%v", dbgResp, err)
+		}
+		_ = dbgResp.Body.Close()
+	})
+
+	t.Run("instance-B", func(t *testing.T) {
+		t.Parallel()
+		payload := bytes.Repeat([]byte("B"), 256*1024)
+		upstream := newRangeSeekUpstream(payload)
+		defer upstream.Close()
+
+		app := newTestApp(t, withTestConfig(func(c *Config) {
+			c.AdminToken = "token-B"
+			c.MinReadThresholdBytes = 32 * 1024
+		}))
+		srv := httptest.NewServer(app.NewHandler())
+		defer srv.Close()
+
+		mediaURL := upstream.URL + "/movie-b.mp4"
+		resp, err := http.Get(srv.URL + "/stream?url=" + url.QueryEscape(mediaURL) + "&user=bob")
+		if err != nil {
+			t.Fatalf("GET B failed: %v", err)
+		}
+		got, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK || !bytes.Equal(got, payload) {
+			t.Fatalf("unexpected B response: status=%d len=%d err=%v", resp.StatusCode, len(got), err)
+		}
+		key, ext := getCacheKeyAndExt(mediaURL)
+		cacheName := key + ext
+		if !waitForCondition(5*time.Second, func() bool {
+			_, ok := app.CacheIndex.Get(cacheName)
+			return ok
+		}) {
+			t.Fatalf("timed out waiting for instance-B commit")
+		}
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/debug/state", nil)
+		req.Header.Set("Authorization", "Bearer token-A")
+		dbgResp, err := http.DefaultClient.Do(req)
+		if err != nil || dbgResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("expected 401 when using instance-A token on instance-B, got resp=%v err=%v", dbgResp, err)
+		}
+		_ = dbgResp.Body.Close()
+	})
 }

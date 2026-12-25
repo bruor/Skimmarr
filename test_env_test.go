@@ -2,10 +2,12 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -169,4 +171,96 @@ func newRangeSeekUpstream(data []byte) *httptest.Server {
 		}
 		http.ServeContent(w, r, "video.mp4", time.Unix(1700000000, 0), bytes.NewReader(data))
 	}))
+}
+
+type testAppOptions struct {
+	configure func(*Config)
+	appOpts   []AppOption
+}
+
+type testAppOption func(*testAppOptions)
+
+func withTestConfig(fn func(*Config)) testAppOption {
+	return func(o *testAppOptions) {
+		prev := o.configure
+		o.configure = func(c *Config) {
+			if prev != nil {
+				prev(c)
+			}
+			if fn != nil {
+				fn(c)
+			}
+		}
+	}
+}
+
+func withTestAppOpts(opts ...AppOption) testAppOption {
+	return func(o *testAppOptions) {
+		o.appOpts = append(o.appOpts, opts...)
+	}
+}
+
+// newTestConfig creates an isolated disk-backed Config rooted in t.TempDir()
+// suitable for parallel tests without mutating env vars or package globals.
+func newTestConfig(t *testing.T, configure ...func(*Config)) *Config {
+	t.Helper()
+	base := t.TempDir()
+	cfg := &Config{
+		Port:                  "127.0.0.1:0",
+		StorageBackend:        "disk",
+		CacheDir:              filepath.Join(base, "cache"),
+		TmpDir:                filepath.Join(base, "tmp"),
+		StateDir:              filepath.Join(base, "state"),
+		CacheMaxBytes:         256 * 1024 * 1024,
+		CacheMaxIdleAge:       48 * time.Hour,
+		CacheEvictInterval:    time.Hour,
+		MaxUpstreamWorkers:     2,
+		UpstreamReadTimeout:    5 * time.Second,
+		StarvationStallTimeout: 5 * time.Second,
+		StallTeardownCooldown: 200 * time.Millisecond,
+		StallAbandonTimeout:   30 * time.Minute,
+		ClientHydrationWait:   200 * time.Millisecond,
+		ProbeFailureCooldown:  5 * time.Second,
+		SchedulerMinTime:      200 * time.Millisecond,
+		MinReadThresholdBytes: 5 * 1024 * 1024,
+		MaxProbeBuffers:       16,
+		LiveSessionGrace:      2 * time.Minute,
+		EvictionPolicy:        "scored",
+		TmpFileMaxBytes:       512 * 1024 * 1024,
+		WritebackBufferSize:   4 * 1024 * 1024,
+		S3Config: S3Config{
+			UploadConcurrency:    2,
+			RecomposeConcurrency: 2,
+			ReadBufferSize:       2 * 1024 * 1024,
+			ChunkSize:            5 * 1024 * 1024,
+		},
+	}
+	for _, fn := range configure {
+		if fn != nil {
+			fn(cfg)
+		}
+	}
+	return cfg
+}
+
+// newTestApp constructs an isolated, fully wired *App rooted in t.TempDir() with
+// automatic Shutdown cleanup on t.Cleanup and zero mutation of package globals.
+func newTestApp(t *testing.T, opts ...testAppOption) *App {
+	t.Helper()
+	var o testAppOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
+	cfg := newTestConfig(t, o.configure)
+	appOpts := append([]AppOption{WithLogOutput(io.Discard)}, o.appOpts...)
+	app, err := NewAppFromConfig(cfg, appOpts...)
+	if err != nil {
+		t.Fatalf("NewAppFromConfig failed: %v", err)
+	}
+	t.Cleanup(func() {
+		app.Shutdown(5 * time.Second)
+	})
+	return app
 }

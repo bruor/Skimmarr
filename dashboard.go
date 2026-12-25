@@ -110,19 +110,25 @@ func NewLogBroker(stdout io.Writer, logPath string, maxBytes int64, maxHistory i
 	return lb
 }
 
+// NewLogBrokerForConfig constructs a LogBroker configured from cfg without
+// touching package-level globals or redirecting the global standard logger.
+func NewLogBrokerForConfig(cfg *Config, out io.Writer) *LogBroker {
+	var logPath string
+	var maxBytes int64
+	if cfg != nil {
+		maxBytes = cfg.GetLogMaxBytes()
+		if stateDir := cfg.GetStateDir(); stateDir != "" && maxBytes > 0 {
+			logPath = filepath.Join(stateDir, "skimmarr.log")
+		}
+	}
+	return NewLogBroker(out, logPath, maxBytes, 500)
+}
+
 func InitLogBroker() {
 	if old := GlobalLogBroker; old != nil {
 		old.Stop()
 	}
-	var logPath string
-	var maxBytes int64
-	if GlobalConfig != nil {
-		maxBytes = GlobalConfig.GetLogMaxBytes()
-		if stateDir := GlobalConfig.GetStateDir(); stateDir != "" && maxBytes > 0 {
-			logPath = filepath.Join(stateDir, "skimmarr.log")
-		}
-	}
-	GlobalLogBroker = NewLogBroker(os.Stderr, logPath, maxBytes, 500)
+	GlobalLogBroker = NewLogBrokerForConfig(GlobalConfig, os.Stderr)
 	// Direct all Go log output to our broker
 	log.SetOutput(GlobalLogBroker)
 }
@@ -1405,7 +1411,7 @@ func (a *App) collectDashboardSnapshot() dashboardSnapshot {
 	}
 
 	effBackend := cfg.EffectiveStorageBackend()
-	topo := GetStorageTopology()
+	topo := a.runtimeStorageTopology()
 	tmpDir := cfg.GetTmpDir()
 	cacheDir := cfg.GetCacheDir()
 	if topo != nil {
@@ -1450,7 +1456,7 @@ func (a *App) collectDashboardSnapshot() dashboardSnapshot {
 	if reg != nil {
 		tmpFreeBytes = reg.TmpDiskFreeBytes()
 		diskFreeBytes = reg.DiskFreeBytes()
-	} else {
+	} else if a == nil || a.isGlobalView {
 		tmpFreeBytes = atomic.LoadUint64(&GlobalTmpDiskFreeBytes)
 		diskFreeBytes = atomic.LoadUint64(&GlobalDiskFreeBytes)
 	}

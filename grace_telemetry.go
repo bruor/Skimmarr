@@ -526,14 +526,14 @@ var (
 	GlobalGraceTelemetry   *GraceTelemetry
 )
 
-// InitGraceTelemetry initializes the global GraceTelemetry collector, loading persisted
-// metrics from <STATE_DIR>/grace_telemetry.json when a state directory is configured.
-func InitGraceTelemetry() {
+// NewGraceTelemetryForConfig constructs a GraceTelemetry collector backed by
+// <STATE_DIR>/grace_telemetry.json when configured in cfg, without mutating globals.
+func NewGraceTelemetryForConfig(cfg *Config) *GraceTelemetry {
 	stateDir := ""
-	if GlobalConfig != nil {
-		stateDir = strings.TrimSpace(GlobalConfig.GetStateDir())
+	if cfg != nil {
+		stateDir = strings.TrimSpace(cfg.GetStateDir())
 		if stateDir == "" {
-			if tmpDir := strings.TrimSpace(GlobalConfig.GetTmpDir()); tmpDir != "" {
+			if tmpDir := strings.TrimSpace(cfg.GetTmpDir()); tmpDir != "" {
 				stateDir = filepath.Join(tmpDir, "state")
 			}
 		}
@@ -542,7 +542,12 @@ func InitGraceTelemetry() {
 	if stateDir != "" {
 		persistPath = filepath.Join(stateDir, "grace_telemetry.json")
 	}
+	return NewGraceTelemetry(persistPath)
+}
 
+// InitGraceTelemetry initializes the global GraceTelemetry collector, loading persisted
+// metrics from <STATE_DIR>/grace_telemetry.json when a state directory is configured.
+func InitGraceTelemetry() {
 	globalGraceTelemetryMu.Lock()
 	old := GlobalGraceTelemetry
 	GlobalGraceTelemetry = nil
@@ -552,7 +557,7 @@ func InitGraceTelemetry() {
 		old.Stop()
 	}
 
-	gt := NewGraceTelemetry(persistPath)
+	gt := NewGraceTelemetryForConfig(GlobalConfig)
 
 	globalGraceTelemetryMu.Lock()
 	GlobalGraceTelemetry = gt

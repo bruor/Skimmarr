@@ -513,22 +513,29 @@ func setGlobalCacheAnalytics(ca *CacheAnalytics) {
 	}
 }
 
-// InitCacheAnalytics initializes the process-wide CacheAnalytics singleton from GlobalConfig.
-func InitCacheAnalytics() *CacheAnalytics {
+// NewCacheAnalyticsForConfig constructs a CacheAnalytics instance configured from cfg
+// without reading or mutating package-level globals.
+func NewCacheAnalyticsForConfig(cfg *Config) *CacheAnalytics {
 	stateDir := ""
 	var eventMaxBytes int64 = 25 * 1024 * 1024
-	if GlobalConfig != nil {
-		stateDir = GlobalConfig.GetStateDir()
-		eventMaxBytes = GlobalConfig.GetCacheEventLogMaxBytes()
+	if cfg != nil {
+		stateDir = cfg.GetStateDir()
+		eventMaxBytes = cfg.GetCacheEventLogMaxBytes()
 	}
 	ca := NewCacheAnalytics(stateDir, eventMaxBytes)
-	setGlobalCacheAnalytics(ca)
 	if stateDir != "" {
 		log.Printf("[CacheAnalytics] Initialized (snapshot=%s, event_log=%s, max_bytes=%s)",
 			filepath.Join(stateDir, "cache_analytics.json"),
 			filepath.Join(stateDir, "cache_events.jsonl"),
 			formatLogMaxBytesLog(eventMaxBytes))
 	}
+	return ca
+}
+
+// InitCacheAnalytics initializes the process-wide CacheAnalytics singleton from GlobalConfig.
+func InitCacheAnalytics() *CacheAnalytics {
+	ca := NewCacheAnalyticsForConfig(GlobalConfig)
+	setGlobalCacheAnalytics(ca)
 	return ca
 }
 

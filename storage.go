@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"time"
 )
@@ -197,29 +198,35 @@ func s3ReadClientInfoFromContext(ctx context.Context) (S3ReadClientInfo, bool) {
 // GlobalStorage holds the active singleton storage backend
 var GlobalStorage StorageBackend
 
+// NewStorageBackendForConfig constructs a StorageBackend according to cfg
+// without reading or mutating package-level globals.
+func NewStorageBackendForConfig(cfg *Config) (StorageBackend, error) {
+	if cfg == nil {
+		return nil, fmt.Errorf("storage config is nil")
+	}
+	switch cfg.EffectiveStorageBackend() {
+	case "s3":
+		return NewS3StorageBackend(cfg.GetS3Config())
+	case "tmp":
+		return NewTmpStorageBackend(cfg.GetTmpDir()), nil
+	case "hybrid":
+		s3Backend, err := NewS3StorageBackend(cfg.GetS3Config())
+		if err != nil {
+			return nil, err
+		}
+		local := NewLocalStorageBackend(cfg.GetCacheDir(), cfg.GetTmpDir())
+		return NewTieredStorageBackend(local, s3Backend), nil
+	default:
+		return NewLocalStorageBackend(cfg.GetCacheDir(), cfg.GetTmpDir()), nil
+	}
+}
+
 // InitStorage initializes the global storage backend according to configuration
 func InitStorage() error {
-	switch GlobalConfig.EffectiveStorageBackend() {
-	case "s3":
-		s3Backend, err := NewS3StorageBackend(GlobalConfig.GetS3Config())
-		if err != nil {
-			return err
-		}
-		GlobalStorage = s3Backend
-		return nil
-	case "tmp":
-		GlobalStorage = NewTmpStorageBackend(GlobalConfig.GetTmpDir())
-		return nil
-	case "hybrid":
-		s3Backend, err := NewS3StorageBackend(GlobalConfig.GetS3Config())
-		if err != nil {
-			return err
-		}
-		local := NewLocalStorageBackend(GlobalConfig.GetCacheDir(), GlobalConfig.GetTmpDir())
-		GlobalStorage = NewTieredStorageBackend(local, s3Backend)
-		return nil
-	default:
-		GlobalStorage = NewLocalStorageBackend(GlobalConfig.GetCacheDir(), GlobalConfig.GetTmpDir())
-		return nil
+	backend, err := NewStorageBackendForConfig(GlobalConfig)
+	if err != nil {
+		return err
 	}
+	GlobalStorage = backend
+	return nil
 }

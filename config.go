@@ -1119,12 +1119,22 @@ func formatLogMaxBytesLog(maxBytes int64) string {
 	return fmt.Sprintf("%dB", maxBytes)
 }
 
-func LoadConfig() {
+// LoadConfigFromEnv parses environment variables into a new Config and logs
+// startup configuration diagnostics without mutating package-level globals.
+func LoadConfigFromEnv() *Config {
 	for _, w := range detectLegacyConfigWarnings() {
 		log.Printf("[Config] WARNING: %s", w)
 	}
 	cfg := parseConfigFromEnv()
-	GlobalConfig = cfg
+	logLoadedConfig(cfg)
+	return cfg
+}
+
+func LoadConfig() {
+	GlobalConfig = LoadConfigFromEnv()
+}
+
+func logLoadedConfig(cfg *Config) {
 	s3Cfg := cfg.GetS3Config()
 	_, s3Ahead, s3Lookback, s3BufMax := effectiveS3ReadBufferConfig(s3Cfg)
 	log.Printf("[Config] Loaded configuration: Port=%s, CacheDir=%s, TmpDir=%s, StateDir=%s, StorageBackend=%s (Effective=%s), NASSequentialStage=%s, HybridMode=lifecycle-prestage, DispatcharrURL=%s, MaxCache=%dGB, CacheMaxItemPct=%d%%, CacheMinDiskFree=%dGB, TmpFileMax=%dMB, TmpMinDiskFree=%dMB, CacheMaxIdleAge=%s, CacheEvictInterval=%s, S3MaxBytes=%s, S3ReadBuffer=%dMB (Ahead=%dMB, Lookback=%dMB, GlobalCap=%s), S3UploadConcurrency=%d, S3RecomposeConcurrency=%d, UpstreamReadTimeout=%s, MaxUpstreamRetries=%d, UpstreamStallTimeout=%s, StallTeardownCooldown=%s, StallAbandonTimeout=%s, MaxUpstreamWorkers=%d, MaxUpstreamConns=%d, PrehydrateReservation=%d (explicit=%v), EnableTailPrefetch=%v, ClientHydrationWait=%s, ProbeFailureCooldown=%s, SchedulerMinTime=%s, UpstreamUserAgent=%q, UpstreamUserAgentMode=%s, MinReadThreshold=%dMB, MaxProbeBuffers=%d, LiveSessionGrace=%s, EvictionPolicy=%s, LogMaxBytes=%s, CacheEventLogMaxBytes=%s",

@@ -317,14 +317,14 @@ var (
 	GlobalDeadZoneTelemetry   *DeadZoneTelemetry
 )
 
-// InitDeadZoneTelemetry initializes the global DeadZoneTelemetry collector, loading persisted
-// metrics from <STATE_DIR>/dead_zone_telemetry.json when a state directory is configured.
-func InitDeadZoneTelemetry() {
+// NewDeadZoneTelemetryForConfig constructs a DeadZoneTelemetry collector backed by
+// <STATE_DIR>/dead_zone_telemetry.json when configured in cfg, without mutating globals.
+func NewDeadZoneTelemetryForConfig(cfg *Config) *DeadZoneTelemetry {
 	stateDir := ""
-	if GlobalConfig != nil {
-		stateDir = strings.TrimSpace(GlobalConfig.GetStateDir())
+	if cfg != nil {
+		stateDir = strings.TrimSpace(cfg.GetStateDir())
 		if stateDir == "" {
-			if tmpDir := strings.TrimSpace(GlobalConfig.GetTmpDir()); tmpDir != "" {
+			if tmpDir := strings.TrimSpace(cfg.GetTmpDir()); tmpDir != "" {
 				stateDir = filepath.Join(tmpDir, "state")
 			}
 		}
@@ -333,7 +333,12 @@ func InitDeadZoneTelemetry() {
 	if stateDir != "" {
 		persistPath = filepath.Join(stateDir, "dead_zone_telemetry.json")
 	}
+	return NewDeadZoneTelemetry(persistPath)
+}
 
+// InitDeadZoneTelemetry initializes the global DeadZoneTelemetry collector, loading persisted
+// metrics from <STATE_DIR>/dead_zone_telemetry.json when a state directory is configured.
+func InitDeadZoneTelemetry() {
 	globalDeadZoneTelemetryMu.Lock()
 	old := GlobalDeadZoneTelemetry
 	GlobalDeadZoneTelemetry = nil
@@ -343,7 +348,7 @@ func InitDeadZoneTelemetry() {
 		old.Stop()
 	}
 
-	dt := NewDeadZoneTelemetry(persistPath)
+	dt := NewDeadZoneTelemetryForConfig(GlobalConfig)
 
 	globalDeadZoneTelemetryMu.Lock()
 	GlobalDeadZoneTelemetry = dt

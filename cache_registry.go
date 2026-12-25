@@ -202,6 +202,124 @@ func (r *CacheRegistry) IsProbeActive() bool {
 	return false
 }
 
+func newCacheRegistryBase(cfg *Config) *CacheRegistry {
+	return &CacheRegistry{
+		Files:        make(map[string]*FileCacheState),
+		Connections:  make(map[string]*ClientConnection),
+		Sessions:     make(map[string]*ClientSession),
+		FailedProbes: make(map[string]failedProbeEntry),
+		probeLRU:     make([]string, 0, 128),
+		cfg:          cfg,
+		stopCh:       make(chan struct{}),
+	}
+}
+
+// initRegistryAndIndex initializes StorageHealth, StorageTopology, CacheRegistry,
+// CacheIndex, and HybridDemoter directly onto a in exact boot dependency order
+// without mutating package-level Global* variables.
+func (a *App) initRegistryAndIndex(customHM *StorageHealthMonitor) {
+	if a == nil {
+		return
+	}
+	cfg := a.Config
+
+	// Start StorageHealthMonitor and run a bounded bootstrap probe BEFORE
+	// topology detection and LoadExistingCache so a hung/offline NAS cannot stall boot.
+	if cfg != nil {
+		hm := customHM
+		if hm == nil {
+			hm = NewStorageHealthMonitor(cfg, a.Storage)
+		}
+		a.StorageHealth = hm
+		hm.BindApp(a)
+		_ = hm.ProbeNASBootstrap(context.Background())
+		hm.Start()
+	}
+
+	if cfg != nil {
+		a.initStorageTopology()
+	}
+
+	reg := newCacheRegistryBase(cfg)
+	a.Registry = reg
+	// Bind before LoadExistingCache and background monitors so every read resolves through a.
+	a.BindSubsystems()
+
+	reg.LoadExistingCache()
+
+	if cfg != nil {
+		if tmpSpace, err := GetDiskFreeSpace(cfg.GetTmpDir()); err == nil {
+			reg.setTmpDiskFreeBytes(tmpSpace)
+		}
+		if cfg.UsesCacheDir() {
+			if a.isNASHealthy() {
+				space, _ := GetDiskFreeSpace(cfg.GetCacheDir())
+				reg.setDiskFreeBytes(space)
+			}
+		} else {
+			space, _ := GetDiskFreeSpace(cfg.GetTmpDir())
+			reg.setDiskFreeBytes(space)
+		}
+	}
+
+	reg.wg.Add(2)
+	go reg.startDiskFreeMonitor(cfg)
+	go reg.startSpeedMonitor()
+
+	if a.Storage != nil && a.Storage.Type() != "tmp" {
+		stateDir := ""
+		legacyCacheDir := ""
+		if cfg != nil {
+			stateDir = cfg.GetStateDir()
+			if stateDir == "" {
+				stateDir = filepath.Join(cfg.GetTmpDir(), "state")
+			}
+			legacyCacheDir = cfg.GetCacheDir()
+		}
+		if stateDir != "" {
+			_ = os.MkdirAll(stateDir, 0755)
+		}
+		indexPath := filepath.Join(stateDir, "cache_index.json")
+
+		// Seamless upgrade migration: prefer STATE_DIR/s3_index.json (Phase 1/2), then legacy CACHE_DIR/s3_index.json.
+		if !FileExists(indexPath) {
+			var candidateSrcs []string
+			if stateDir != "" {
+				candidateSrcs = append(candidateSrcs, filepath.Join(stateDir, "s3_index.json"))
+			}
+			normLegacy := strings.ToLower(strings.TrimSpace(legacyCacheDir))
+			if normLegacy != "" && normLegacy != "none" && normLegacy != "off" && normLegacy != "disabled" && a.isNASHealthy() {
+				candidateSrcs = append(candidateSrcs, filepath.Join(legacyCacheDir, "s3_index.json"))
+			}
+			for _, srcPath := range candidateSrcs {
+				if srcPath != indexPath && FileExists(srcPath) {
+					if err := moveFileCrossFS(srcPath, indexPath); err != nil {
+						log.Printf("[CacheIndex] Warning: Failed to migrate legacy %s to %s: %v", srcPath, indexPath, err)
+					} else {
+						log.Printf("[CacheIndex] Migrated legacy index %s -> %s", srcPath, indexPath)
+					}
+					break
+				}
+			}
+		}
+
+		idx := NewCacheIndex(indexPath)
+		idx.BindApp(a)
+		if err := idx.Load(); err != nil {
+			log.Printf("[CacheIndex] Warning: Failed to load %s: %v", indexPath, err)
+		}
+		a.CacheIndex = idx
+		idx.StartBackgroundLoops(a.Storage, reg)
+
+		if tb, ok := a.Storage.(*TieredStorageBackend); ok {
+			demoter := NewHybridDemoter(tb, idx, reg, cfg)
+			demoter.BindApp(a)
+			a.HybridDemoter = demoter
+		}
+		a.BindSubsystems()
+	}
+}
+
 func InitRegistry() {
 	initRegistryWithHealthMonitor(GlobalConfig, nil)
 }
@@ -582,7 +700,7 @@ func (r *CacheRegistry) startDiskFreeMonitor(cfg *Config) {
 				if err == nil {
 					r.setDiskFreeBytes(space)
 					if usesCacheDir {
-						minFree := EffectiveCacheMinDiskFreeBytes(cfg, GetStorageTopology())
+						minFree := EffectiveCacheMinDiskFreeBytes(cfg, r.runtimeApp().runtimeStorageTopology())
 						if minFree > 0 && space < uint64(minFree) {
 							r.PreEvict(0)
 						}

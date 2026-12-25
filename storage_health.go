@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"skimmarr/internal/storage/health"
@@ -113,6 +114,7 @@ type StorageHealthMonitor struct {
 	*health.Monitor
 	cfg           *Config
 	storage       StorageBackend
+	app           atomic.Pointer[App]
 	depsMu        sync.RWMutex
 	depsWired     bool
 	registry      *CacheRegistry
@@ -120,6 +122,14 @@ type StorageHealthMonitor struct {
 	hybridDemoter *HybridDemoter
 	cacheIndex    *CacheIndex
 	logBroker     *LogBroker
+}
+
+// BindApp wires this StorageHealthMonitor to an owning App runtime.
+func (m *StorageHealthMonitor) BindApp(app *App) {
+	if m == nil {
+		return
+	}
+	m.app.Store(app)
 }
 
 // SetRuntimeDeps wires explicit Skimmarr subsystem references used by outage
@@ -277,7 +287,11 @@ func (m *StorageHealthMonitor) notifyRecovery(tier string) {
 	if tier == "nas" {
 		if reg != nil && reg.deferredCacheDirScan.CompareAndSwap(true, false) {
 			if m.cfg != nil {
-				InitStorageTopology(m.cfg)
+				if app := m.app.Load(); app != nil {
+					app.initStorageTopology()
+				} else {
+					InitStorageTopology(m.cfg)
+				}
 			}
 			reg.ScanCacheDirOnRecovery()
 		}

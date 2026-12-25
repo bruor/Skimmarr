@@ -208,9 +208,10 @@ func NewScratchChunkManagerWithTarget(state *FileCacheState, target ChunkTarget,
 
 	maxInFlight := int64(512 * 1024 * 1024)    // 512MB default (TMP_FILE_MAX_BYTES)
 	minFreeDisk := int64(2 * 1024 * 1024 * 1024) // 2GB default (TMP_MIN_DISK_FREE_BYTES)
-	if cfg := state.runtimeApp().runtimeConfig(); cfg != nil {
+	if app := state.runtimeApp(); app.runtimeConfig() != nil {
+		cfg := app.runtimeConfig()
 		maxInFlight = cfg.GetTmpFileMaxBytes()
-		minFreeDisk = EffectiveTmpMinDiskFreeBytes(cfg, GetStorageTopology())
+		minFreeDisk = EffectiveTmpMinDiskFreeBytes(cfg, app.runtimeStorageTopology())
 	}
 
 	uploadConc := 4
@@ -262,7 +263,7 @@ func NewRingBufferScratchChunkManager(state *FileCacheState) *ScratchChunkManage
 		if tmpMax := cfg.GetTmpFileMaxBytes(); tmpMax > 0 {
 			maxInFlight = tmpMax
 		}
-		minFreeDisk = EffectiveTmpMinDiskFreeBytes(cfg, GetStorageTopology())
+		minFreeDisk = EffectiveTmpMinDiskFreeBytes(cfg, state.runtimeApp().runtimeStorageTopology())
 		if sc := cfg.GetS3Config().ChunkSize; sc > 0 && sc < chunkSize {
 			chunkSize = sc
 		}
@@ -435,8 +436,10 @@ func (m *ScratchChunkManager) isDiskFreeOK() bool {
 		return true
 	}
 	minFree := m.minFreeDiskBytes
-	if cfg := m.runtimeApp().runtimeConfig(); minFree == m.defaultMinFreeDiskBytes && cfg != nil {
-		minFree = EffectiveTmpMinDiskFreeBytes(cfg, GetStorageTopology())
+	if app := m.runtimeApp(); minFree == m.defaultMinFreeDiskBytes {
+		if cfg := app.runtimeConfig(); cfg != nil {
+			minFree = EffectiveTmpMinDiskFreeBytes(cfg, app.runtimeStorageTopology())
+		}
 	}
 	diskPath := ""
 	if m.state != nil {
@@ -462,7 +465,7 @@ func (m *ScratchChunkManager) maybeReclaimSharedL1ForTmp(urgent bool) bool {
 	if reg == nil || cfg == nil || !app.isNASHealthy() {
 		return false
 	}
-	topo := GetStorageTopology()
+	topo := app.runtimeStorageTopology()
 	if topo == nil || !topo.SameFilesystem || !topo.UsesCacheDir {
 		return false
 	}

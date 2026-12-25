@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"io"
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"sync/atomic"
 	"time"
 )
@@ -27,8 +29,9 @@ type App struct {
 	CacheAnalytics    *CacheAnalytics
 	VODMetadata       *VODMetadataCache
 
-	inFlightProbes atomic.Int32
-	isGlobalView   bool
+	storageTopology atomic.Pointer[StorageTopology]
+	inFlightProbes  atomic.Int32
+	isGlobalView    bool
 }
 
 type appBindable interface {
@@ -74,6 +77,7 @@ func (a *App) BindSubsystems() {
 		})
 	}
 	if a.StorageHealth != nil {
+		a.StorageHealth.BindApp(a)
 		a.StorageHealth.SetRuntimeDeps(
 			a.Registry,
 			a.Prehydration,
@@ -82,6 +86,30 @@ func (a *App) BindSubsystems() {
 			a.LogBroker,
 		)
 	}
+}
+
+func (a *App) runtimeStorageTopology() *StorageTopology {
+	if a != nil && !a.isGlobalView {
+		return a.storageTopology.Load()
+	}
+	return GetStorageTopology()
+}
+
+func (a *App) setStorageTopology(t *StorageTopology) {
+	if a != nil && !a.isGlobalView {
+		a.storageTopology.Store(t)
+		return
+	}
+	SetStorageTopology(t)
+}
+
+func (a *App) initStorageTopology() *StorageTopology {
+	if a == nil || a.isGlobalView {
+		return InitStorageTopology(a.runtimeConfig())
+	}
+	topo := detectStorageTopology(a.Config, a.isNASHealthy())
+	a.setStorageTopology(topo)
+	return topo
 }
 
 func (a *App) runtimeConfig() *Config {
@@ -310,49 +338,123 @@ func globalAppView() *App {
 	}
 }
 
-// InitApp initializes all Skimmarr subsystems in dependency order and returns
-// the wired App container. It also populates the package-level runtime bindings
-// used by lower-level streaming internals.
-func InitApp() (*App, error) {
-	LoadConfig()
-	InitHTTPClient()
-	InitLogBroker()
-	InitGraceTelemetry()
-	InitDeadZoneTelemetry()
-	ca := InitCacheAnalytics()
+type appOptions struct {
+	storage             StorageBackend
+	storageHealth       *StorageHealthMonitor
+	httpClient          *http.Client
+	logOut              io.Writer
+	attachStdLogger     bool
+	disableLogBroker    bool
+	disablePrehydration bool
+}
 
-	if err := InitStorage(); err != nil {
-		return nil, err
+// AppOption configures NewAppFromConfig.
+type AppOption func(*appOptions)
+
+// WithStorageBackend injects a custom StorageBackend instead of building one from Config.
+func WithStorageBackend(storage StorageBackend) AppOption {
+	return func(o *appOptions) { o.storage = storage }
+}
+
+// WithStorageHealthMonitor injects a custom StorageHealthMonitor instead of creating the default one.
+func WithStorageHealthMonitor(hm *StorageHealthMonitor) AppOption {
+	return func(o *appOptions) { o.storageHealth = hm }
+}
+
+// WithHTTPClient injects a custom upstream *http.Client instead of NewHTTPClientForConfig(cfg).
+func WithHTTPClient(client *http.Client) AppOption {
+	return func(o *appOptions) { o.httpClient = client }
+}
+
+// WithLogOutput directs the App's LogBroker stdout mirror to out (defaults to io.Discard).
+func WithLogOutput(out io.Writer) AppOption {
+	return func(o *appOptions) { o.logOut = out }
+}
+
+// WithAttachStdLogger controls whether Go's package log output is redirected to the App's LogBroker.
+func WithAttachStdLogger(attach bool) AppOption {
+	return func(o *appOptions) { o.attachStdLogger = attach }
+}
+
+// WithoutLogBroker skips creating a LogBroker (useful for lightweight unit tests).
+func WithoutLogBroker() AppOption {
+	return func(o *appOptions) { o.disableLogBroker = true }
+}
+
+// WithoutPrehydration skips starting a PrehydrationManager.
+func WithoutPrehydration() AppOption {
+	return func(o *appOptions) { o.disablePrehydration = true }
+}
+
+// NewAppFromConfig constructs and starts an isolated, fully wired App runtime
+// from cfg without reading or mutating any package-level Global* singletons.
+func NewAppFromConfig(cfg *Config, opts ...AppOption) (*App, error) {
+	if cfg == nil {
+		cfg = parseConfigFromEnv()
 	}
-	InitRegistry()
-	InitPrehydrationManager()
+	var o appOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
 
-	globalGraceTelemetryMu.Lock()
-	gt := GlobalGraceTelemetry
-	globalGraceTelemetryMu.Unlock()
-	globalDeadZoneTelemetryMu.Lock()
-	dt := GlobalDeadZoneTelemetry
-	globalDeadZoneTelemetryMu.Unlock()
+	httpClient := o.httpClient
+	if httpClient == nil {
+		httpClient = NewHTTPClientForConfig(cfg)
+	}
+
+	var lb *LogBroker
+	if !o.disableLogBroker {
+		out := o.logOut
+		if out == nil {
+			out = io.Discard
+		}
+		lb = NewLogBrokerForConfig(cfg, out)
+		if o.attachStdLogger {
+			log.SetOutput(lb)
+		}
+	}
+
+	storage := o.storage
+	if storage == nil {
+		var err error
+		storage, err = NewStorageBackendForConfig(cfg)
+		if err != nil {
+			if lb != nil {
+				lb.Stop()
+			}
+			return nil, err
+		}
+	}
 
 	app := &App{
-		Config:            GlobalConfig,
-		HTTPClient:        UpstreamHTTPClient,
-		LogBroker:         GlobalLogBroker,
-		Storage:           GlobalStorage,
-		StorageHealth:     getGlobalStorageHealth(),
-		Registry:          GlobalRegistry,
-		CacheIndex:        getGlobalCacheIndex(),
-		HybridDemoter:     getGlobalHybridDemoter(),
-		Prehydration:      GlobalPrehydrationManager,
-		GraceTelemetry:    gt,
-		DeadZoneTelemetry: dt,
-		CacheAnalytics:    ca,
-		VODMetadata:       GlobalVODMetadataCache,
+		Config:            cfg,
+		HTTPClient:        httpClient,
+		LogBroker:         lb,
+		Storage:           storage,
+		GraceTelemetry:    NewGraceTelemetryForConfig(cfg),
+		DeadZoneTelemetry: NewDeadZoneTelemetryForConfig(cfg),
+		CacheAnalytics:    NewCacheAnalyticsForConfig(cfg),
+		VODMetadata:       NewVODMetadataCache(),
 	}
 
+	app.initRegistryAndIndex(o.storageHealth)
+
+	if !o.disablePrehydration {
+		app.Prehydration = NewPrehydrationManager(app)
+	}
 	app.BindSubsystems()
 
 	return app, nil
+}
+
+// InitApp initializes all Skimmarr subsystems from environment variables in
+// dependency order and returns an isolated, wired App container without
+// mutating package-level Global* variables.
+func InitApp() (*App, error) {
+	cfg := LoadConfigFromEnv()
+	return NewAppFromConfig(cfg, WithLogOutput(os.Stderr), WithAttachStdLogger(true))
 }
 
 // NewHandler constructs the HTTP router for media proxy, dashboard, and debug endpoints.

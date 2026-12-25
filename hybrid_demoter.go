@@ -389,7 +389,7 @@ func (d *HybridDemoter) hasUrgentHeadroomPressure() bool {
 	}
 	if d.cfg != nil {
 		if cacheDir := d.cfg.GetCacheDir(); cacheDir != "" {
-			minFree := EffectiveCacheMinDiskFreeBytes(d.cfg, GetStorageTopology())
+			minFree := EffectiveCacheMinDiskFreeBytes(d.cfg, d.runtimeApp().runtimeStorageTopology())
 			if minFree > 0 {
 				if fsSpace, fsErr := queryDiskFreeSpace(cacheDir); fsErr == nil && fsSpace < uint64(minFree) {
 					return true

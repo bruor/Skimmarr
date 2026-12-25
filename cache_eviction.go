@@ -48,7 +48,7 @@ func (r *CacheRegistry) canAdmitToL1(totalSize int64, allowEviction bool) (bool,
 
 	cacheDir := cfg.GetCacheDir()
 	snap := r.snapshotL1DiskState(cacheDir, nil)
-	minDiskFree := EffectiveCacheMinDiskFreeBytes(cfg, GetStorageTopology())
+	minDiskFree := EffectiveCacheMinDiskFreeBytes(cfg, app.runtimeStorageTopology())
 	freeSpace, spaceErr := queryDiskFreeSpace(cacheDir)
 	hasSpaceInfo := spaceErr == nil
 
@@ -305,7 +305,7 @@ func (r *CacheRegistry) tryAdmitHybridL1Locked(totalSize int64, key, targetURL, 
 
 	cacheDir := cfg.GetCacheDir()
 	snap := r.snapshotL1DiskState(cacheDir, idx)
-	minDiskFree := EffectiveCacheMinDiskFreeBytes(cfg, GetStorageTopology())
+	minDiskFree := EffectiveCacheMinDiskFreeBytes(cfg, app.runtimeStorageTopology())
 	freeSpace, spaceErr := queryDiskFreeSpace(cacheDir)
 	hasSpaceInfo := spaceErr == nil
 
@@ -559,7 +559,7 @@ func (r *CacheRegistry) ReclaimL1ForTmpPressure(neededBytes int64, urgent bool) 
 	if r == nil || cfg == nil || !cfg.UsesCacheDir() || !app.isNASHealthy() || neededBytes <= 0 {
 		return 0
 	}
-	topo := GetStorageTopology()
+	topo := app.runtimeStorageTopology()
 	if topo == nil || !topo.SameFilesystem {
 		return 0
 	}
@@ -751,7 +751,7 @@ func (r *CacheRegistry) PreEvict(incomingSizeBytes int64) {
 	// Calculate how much space we need to free based on cache limit if incoming + unwritten active bytes are added
 	var cacheBytesToFree int64
 	maxBytes := cfg.GetCacheMaxBytes()
-	minDiskFree := EffectiveCacheMinDiskFreeBytes(cfg, GetStorageTopology())
+	minDiskFree := EffectiveCacheMinDiskFreeBytes(cfg, app.runtimeStorageTopology())
 	if maxBytes > 0 && (currentSize+totalPending) > maxBytes {
 		cacheBytesToFree = (currentSize + totalPending) - maxBytes
 	}
