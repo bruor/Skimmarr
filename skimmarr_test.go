@@ -19,35 +19,6 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	// Set up temporary configuration values for testing
-	GlobalConfig = &Config{
-		Port:                    ":9999",
-		CacheDir:                "./test_cache/files",
-		TmpDir:                  "./test_cache/tmp",
-		StateDir:                "./test_cache/state",
-		CacheMaxBytes:           512 * 1024 * 1024,
-		CacheMaxItemPct:         50,
-		CacheMinDiskFreeBytes:   1000,
-		TmpMinDiskFreeBytes:     1000,
-		CacheRevalidateInterval: 50 * time.Millisecond, // short for test
-		SchedulerMinTime:        20 * time.Millisecond,
-		MaxUpstreamRetries:      8, // Cap retries in unit test harness to prevent infinite background retry loops on closed mock servers
-		MaxUpstreamWorkers:          2,
-		EnableEpisodePrehydration:     true,
-		PrehydrateCapacityReservation: 1,
-	}
-
-	_ = os.MkdirAll(GlobalConfig.CacheDir, 0755)
-	_ = os.MkdirAll(GlobalConfig.TmpDir, 0755)
-	_ = os.MkdirAll(GlobalConfig.StateDir, 0755)
-
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-	}
-	InitHTTPClient()
-	InitLogBroker()
-
 	// Mock coordinator sleep in tests to prevent long delays
 	coordinatorSleepMu.Lock()
 	coordinatorSleepFn = func(d time.Duration) {
@@ -55,20 +26,38 @@ func TestMain(m *testing.M) {
 	}
 	coordinatorSleepMu.Unlock()
 
-	code := m.Run()
+	os.Exit(m.Run())
+}
 
-	// Cleanup
-	_ = os.RemoveAll("./test_cache")
-	os.Exit(code)
+func newSkimmarrTestApp(t *testing.T, configure ...func(*Config)) *App {
+	t.Helper()
+	return newBareTestApp(t, append([]func(*Config){func(cfg *Config) {
+		cfg.Port = ":0"
+		cfg.StorageBackend = "disk"
+		cfg.CacheMaxBytes = 512 * 1024 * 1024
+		cfg.CacheMaxItemPct = 50
+		cfg.CacheMinDiskFreeBytes = 1000
+		cfg.TmpMinDiskFreeBytes = 1000
+		cfg.CacheRevalidateInterval = 50 * time.Millisecond
+		cfg.SchedulerMinTime = 20 * time.Millisecond
+		cfg.UpstreamReadTimeout = 0
+		cfg.ClientHydrationWait = 0
+		cfg.LiveSessionGrace = 0
+		cfg.MaxUpstreamRetries = 8
+		cfg.MaxUpstreamWorkers = 2
+		cfg.EnableEpisodePrehydration = true
+		cfg.PrehydrateCapacityReservation = 1
+	}}, configure...)...)
 }
 
 func TestCacheReaderCancellation(t *testing.T) {
-	state := NewFileCacheState(
+	app := newSkimmarrTestApp(t)
+	state := app.NewFileCacheState(
 		"test_cancel",
 		"http://localhost/dummy",
-		filepath.Join(GlobalConfig.CacheDir, "test_cancel"),
-		filepath.Join(GlobalConfig.TmpDir, "test_cancel.part"),
-		filepath.Join(GlobalConfig.TmpDir, "test_cancel.json"),
+		filepath.Join(app.Config.CacheDir, "test_cancel"),
+		filepath.Join(app.Config.TmpDir, "test_cancel.part"),
+		filepath.Join(app.Config.TmpDir, "test_cancel.json"),
 		"video/x-matroska",
 		"",
 		"",
@@ -96,15 +85,18 @@ func TestCacheReaderCancellation(t *testing.T) {
 }
 
 func TestOnDemandEviction(t *testing.T) {
-	defer cleanupAfterTest(t, nil)
+	app := newSkimmarrTestApp(t, func(cfg *Config) {
+		cfg.CacheMaxBytes = 25
+	})
+	defer cleanupAfterTest(t, app, nil)
 
 	// Clear registry size
-	atomic.StoreInt64(&GlobalRegistry.TotalCacheSize, 0)
+	atomic.StoreInt64(&app.Registry.TotalCacheSize, 0)
 
 	// Create 4 mock files in cache folder
 	fileNames := []string{"a", "b", "c", "d"}
 	for i, name := range fileNames {
-		path := filepath.Join(GlobalConfig.CacheDir, name)
+		path := filepath.Join(app.Config.CacheDir, name)
 		_ = os.WriteFile(path, []byte("1234567890"), 0644) // 10 bytes each
 
 		// Write companion metadata with staggered last-validated times
@@ -119,25 +111,14 @@ func TestOnDemandEviction(t *testing.T) {
 	}
 
 	// Set starting total size (4 files * 10 bytes = 40 bytes)
-	atomic.StoreInt64(&GlobalRegistry.TotalCacheSize, 40)
-
-	// Update Max Cache size limit to 25 bytes (triggers immediate eviction on next write/update)
-	GlobalConfig.Lock()
-	oldMax := GlobalConfig.CacheMaxBytes
-	GlobalConfig.CacheMaxBytes = 25
-	GlobalConfig.Unlock()
-	defer func() {
-		GlobalConfig.Lock()
-		GlobalConfig.CacheMaxBytes = oldMax
-		GlobalConfig.Unlock()
-	}()
+	atomic.StoreInt64(&app.Registry.TotalCacheSize, 40)
 
 	// Trigger pre-eviction for an incoming 5-byte file
-	GlobalRegistry.PreEvict(5)
+	app.Registry.PreEvict(5)
 
 	// Wait for async background eviction to complete (up to 1s)
 	for i := 0; i < 100; i++ {
-		if !FileExists(filepath.Join(GlobalConfig.CacheDir, "a")) && !FileExists(filepath.Join(GlobalConfig.CacheDir, "b")) {
+		if !FileExists(filepath.Join(app.Config.CacheDir, "a")) && !FileExists(filepath.Join(app.Config.CacheDir, "b")) {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -145,22 +126,25 @@ func TestOnDemandEviction(t *testing.T) {
 
 	// Check which files exist. We expect 'a' and 'b' (oldest) to be evicted.
 	// Only 'c' and 'd' should remain.
-	if FileExists(filepath.Join(GlobalConfig.CacheDir, "a")) {
+	if FileExists(filepath.Join(app.Config.CacheDir, "a")) {
 		t.Errorf("Expected file 'a' to be evicted (oldest)")
 	}
-	if FileExists(filepath.Join(GlobalConfig.CacheDir, "b")) {
+	if FileExists(filepath.Join(app.Config.CacheDir, "b")) {
 		t.Errorf("Expected file 'b' to be evicted")
 	}
-	if !FileExists(filepath.Join(GlobalConfig.CacheDir, "c")) {
+	if !FileExists(filepath.Join(app.Config.CacheDir, "c")) {
 		t.Errorf("Expected file 'c' to remain")
 	}
-	if !FileExists(filepath.Join(GlobalConfig.CacheDir, "d")) {
+	if !FileExists(filepath.Join(app.Config.CacheDir, "d")) {
 		t.Errorf("Expected file 'd' to remain (newest)")
 	}
 }
 
 func TestRevalidateEvictsOldMediaFirst(t *testing.T) {
-	defer cleanupAfterTest(t, nil)
+	app := newSkimmarrTestApp(t, func(cfg *Config) {
+		cfg.CacheRevalidateInterval = 1 * time.Second
+	})
+	defer cleanupAfterTest(t, app, nil)
 
 	// Setup mock upstream server that changes ETag on second call
 	etag := "etag-v1"
@@ -173,7 +157,7 @@ func TestRevalidateEvictsOldMediaFirst(t *testing.T) {
 	defer server.Close()
 
 	key := "test_reprobe.mp4"
-	filePath := filepath.Join(GlobalConfig.CacheDir, key)
+	filePath := filepath.Join(app.Config.CacheDir, key)
 	metaPath := filePath + ".json"
 
 	_ = os.WriteFile(filePath, make([]byte, 100), 0644)
@@ -187,22 +171,12 @@ func TestRevalidateEvictsOldMediaFirst(t *testing.T) {
 	metaBytes, _ := json.Marshal(meta)
 	_ = os.WriteFile(metaPath, metaBytes, 0644)
 
-	atomic.StoreInt64(&GlobalRegistry.TotalCacheSize, 100)
+	atomic.StoreInt64(&app.Registry.TotalCacheSize, 100)
 
 	// Change etag on server to simulate media content modification
 	etag = "etag-v2"
 
-	GlobalConfig.Lock()
-	oldInterval := GlobalConfig.CacheRevalidateInterval
-	GlobalConfig.CacheRevalidateInterval = 1 * time.Second
-	GlobalConfig.Unlock()
-	defer func() {
-		GlobalConfig.Lock()
-		GlobalConfig.CacheRevalidateInterval = oldInterval
-		GlobalConfig.Unlock()
-	}()
-
-	valid, err := Revalidate(key, server.URL, nil)
+	valid, err := app.Revalidate(key, server.URL, nil)
 	if err != nil {
 		t.Fatalf("Revalidate error: %v", err)
 	}
@@ -224,14 +198,15 @@ func TestRevalidateEvictsOldMediaFirst(t *testing.T) {
 	}
 
 	// TotalCacheSize should be reduced by 100
-	size := GlobalRegistry.GetTotalCacheSize()
+	size := app.Registry.GetTotalCacheSize()
 	if size != 0 {
 		t.Errorf("Expected TotalCacheSize to be 0 after old media eviction, got %d", size)
 	}
 }
 
 func TestRevalidationChangeDetection(t *testing.T) {
-	defer cleanupAfterTest(t, nil)
+	app := newSkimmarrTestApp(t)
+	defer cleanupAfterTest(t, app, nil)
 
 	mockETag := "etag-v1"
 	mockSize := int64(1000)
@@ -246,7 +221,7 @@ func TestRevalidationChangeDetection(t *testing.T) {
 	defer server.Close()
 
 	key := "test_reval"
-	filePath := filepath.Join(GlobalConfig.CacheDir, key)
+	filePath := filepath.Join(app.Config.CacheDir, key)
 	metaPath := filePath + ".json"
 
 	_ = os.WriteFile(filePath, make([]byte, 1000), 0644)
@@ -261,7 +236,7 @@ func TestRevalidationChangeDetection(t *testing.T) {
 	_ = os.WriteFile(metaPath, metaBytes, 0644)
 
 	// 1. Run revalidation when headers match. Should succeed (HIT).
-	valid, err := Revalidate(key, server.URL, nil)
+	valid, err := app.Revalidate(key, server.URL, nil)
 	if err != nil || !valid {
 		t.Errorf("Expected revalidation to succeed with matching headers, got valid=%t, err=%v", valid, err)
 	}
@@ -277,7 +252,7 @@ func TestRevalidationChangeDetection(t *testing.T) {
 	metaBytes, _ = json.Marshal(meta)
 	_ = os.WriteFile(metaPath, metaBytes, 0644)
 
-	valid, err = Revalidate(key, server.URL, nil)
+	valid, err = app.Revalidate(key, server.URL, nil)
 	if err != nil || valid {
 		t.Errorf("Expected revalidation to detect modification and return valid=false, got valid=%t, err=%v", valid, err)
 	}
@@ -295,6 +270,11 @@ func TestRevalidationChangeDetection(t *testing.T) {
 }
 
 func TestDebouncedSchedulerTimeSlicing(t *testing.T) {
+	// Set debouncer to 0 to trigger instant preemption in single-worker setup
+	app := newSkimmarrTestApp(t, func(cfg *Config) {
+		cfg.SchedulerMinTime = 0
+	})
+
 	var connCount int
 	var lock sync.Mutex
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -307,29 +287,18 @@ func TestDebouncedSchedulerTimeSlicing(t *testing.T) {
 	}))
 	defer server.Close()
 
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		"test_sched",
 		server.URL,
-		filepath.Join(GlobalConfig.CacheDir, "test_sched"),
-		filepath.Join(GlobalConfig.TmpDir, "test_sched.part"),
-		filepath.Join(GlobalConfig.TmpDir, "test_sched.json"),
+		filepath.Join(app.Config.CacheDir, "test_sched"),
+		filepath.Join(app.Config.TmpDir, "test_sched.part"),
+		filepath.Join(app.Config.TmpDir, "test_sched.json"),
 		"video/x-matroska",
 		"",
 		"",
 		500,
 	)
-	defer cleanupAfterTest(t, state)
-
-	// Set debouncer to 0 to trigger instant preemption in single-worker setup
-	GlobalConfig.Lock()
-	oldMinTime := GlobalConfig.SchedulerMinTime
-	GlobalConfig.SchedulerMinTime = 0
-	GlobalConfig.Unlock()
-	defer func() {
-		GlobalConfig.Lock()
-		GlobalConfig.SchedulerMinTime = oldMinTime
-		GlobalConfig.Unlock()
-	}()
+	defer cleanupAfterTest(t, app, state)
 
 	StartCoordinator(state, nil)
 	time.Sleep(20 * time.Millisecond)
@@ -396,6 +365,7 @@ func TestParseSizeString(t *testing.T) {
 }
 
 func TestStarvationLoopPrevention(t *testing.T) {
+	app := newSkimmarrTestApp(t)
 	var connCount int
 	var lock sync.Mutex
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -409,18 +379,18 @@ func TestStarvationLoopPrevention(t *testing.T) {
 	}))
 	defer server.Close()
 
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		"test_loop",
 		server.URL,
-		filepath.Join(GlobalConfig.CacheDir, "test_loop"),
-		filepath.Join(GlobalConfig.TmpDir, "test_loop.part"),
-		filepath.Join(GlobalConfig.TmpDir, "test_loop.json"),
+		filepath.Join(app.Config.CacheDir, "test_loop"),
+		filepath.Join(app.Config.TmpDir, "test_loop.part"),
+		filepath.Join(app.Config.TmpDir, "test_loop.json"),
 		"video/x-matroska",
 		"",
 		"",
 		500,
 	)
-	defer cleanupAfterTest(t, state)
+	defer cleanupAfterTest(t, app, state)
 
 	state.Lock.Lock()
 	state.Clients["client-1"] = make(chan struct{}, 1)
@@ -447,6 +417,7 @@ func TestStarvationLoopPrevention(t *testing.T) {
 }
 
 func TestHeaderPropagation(t *testing.T) {
+	app := newSkimmarrTestApp(t)
 	var receivedHeaders []http.Header
 	var lock sync.Mutex
 
@@ -460,18 +431,18 @@ func TestHeaderPropagation(t *testing.T) {
 	}))
 	defer cdnServer.Close()
 
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		"test_headers",
 		cdnServer.URL,
-		filepath.Join(GlobalConfig.CacheDir, "test_headers"),
-		filepath.Join(GlobalConfig.TmpDir, "test_headers.part"),
-		filepath.Join(GlobalConfig.TmpDir, "test_headers.json"),
+		filepath.Join(app.Config.CacheDir, "test_headers"),
+		filepath.Join(app.Config.TmpDir, "test_headers.part"),
+		filepath.Join(app.Config.TmpDir, "test_headers.json"),
 		"video/x-matroska",
 		"",
 		"",
 		500,
 	)
-	defer cleanupAfterTest(t, state)
+	defer cleanupAfterTest(t, app, state)
 
 	chromeHeaders := make(http.Header)
 	chromeHeaders.Set("User-Agent", "Mozilla/5.0 Chrome/120.0.0.0")
@@ -513,32 +484,17 @@ func TestHeaderPropagation(t *testing.T) {
 }
 
 func TestCacheFinalizationOrder(t *testing.T) {
-	GlobalConfig.Lock()
-	oldCacheDir := GlobalConfig.CacheDir
-	oldTmpDir := GlobalConfig.TmpDir
-	GlobalConfig.CacheDir = t.TempDir()
-	GlobalConfig.TmpDir = t.TempDir()
-	GlobalConfig.Unlock()
-	defer func() {
-		GlobalConfig.Lock()
-		GlobalConfig.CacheDir = oldCacheDir
-		GlobalConfig.TmpDir = oldTmpDir
-		GlobalConfig.Unlock()
-	}()
-	defer cleanupAfterTest(t, nil)
-
 	t.Run("client_close_after_coordinator_exit", func(t *testing.T) {
-		GlobalRegistry.Lock.Lock()
-		GlobalRegistry.Files = make(map[string]*FileCacheState)
-		GlobalRegistry.Lock.Unlock()
+		app := newSkimmarrTestApp(t)
+		defer cleanupAfterTest(t, app, nil)
 
 		key := "test_final_1.mkv"
-		state := NewFileCacheState(
+		state := app.NewFileCacheState(
 			key,
 			"http://dummy",
-			filepath.Join(GlobalConfig.CacheDir, key),
-			filepath.Join(GlobalConfig.TmpDir, key+".part"),
-			filepath.Join(GlobalConfig.CacheDir, key+".json"),
+			filepath.Join(app.Config.CacheDir, key),
+			filepath.Join(app.Config.TmpDir, key+".part"),
+			filepath.Join(app.Config.CacheDir, key+".json"),
 			"video/x-matroska",
 			"",
 			"",
@@ -581,17 +537,16 @@ func TestCacheFinalizationOrder(t *testing.T) {
 	})
 
 	t.Run("coordinator_exit_after_client_close", func(t *testing.T) {
-		GlobalRegistry.Lock.Lock()
-		GlobalRegistry.Files = make(map[string]*FileCacheState)
-		GlobalRegistry.Lock.Unlock()
+		app := newSkimmarrTestApp(t)
+		defer cleanupAfterTest(t, app, nil)
 
 		key := "test_final_2.mkv"
-		state := NewFileCacheState(
+		state := app.NewFileCacheState(
 			key,
 			"http://dummy",
-			filepath.Join(GlobalConfig.CacheDir, key),
-			filepath.Join(GlobalConfig.TmpDir, key+".part"),
-			filepath.Join(GlobalConfig.CacheDir, key+".json"),
+			filepath.Join(app.Config.CacheDir, key),
+			filepath.Join(app.Config.TmpDir, key+".part"),
+			filepath.Join(app.Config.CacheDir, key+".json"),
 			"video/x-matroska",
 			"",
 			"",
@@ -678,16 +633,18 @@ func TestURLSanitizationAndKeyGeneration(t *testing.T) {
 }
 
 func TestRevalidateMissingMetadata(t *testing.T) {
+	app := newSkimmarrTestApp(t, func(cfg *Config) {
+		cfg.CacheRevalidateInterval = 1 * time.Hour
+	})
+	// Exercise direct-disk fallback metadata recreation when no StorageBackend is attached.
+	app.Storage = nil
+	app.BindSubsystems()
+
 	targetURL := "http://localhost/series/test_reval.mkv"
 	key, ext := getCacheKeyAndExt(targetURL)
 	cacheFileName := key + ext
-	filePath := filepath.Join(GlobalConfig.CacheDir, cacheFileName)
+	filePath := filepath.Join(app.Config.CacheDir, cacheFileName)
 	metaPath := filePath + ".json"
-
-	_ = os.Remove(filePath)
-	_ = os.Remove(metaPath)
-	defer os.Remove(filePath)
-	defer os.Remove(metaPath)
 
 	fileData := []byte("some cache video bytes")
 	err := os.WriteFile(filePath, fileData, 0644)
@@ -695,13 +652,7 @@ func TestRevalidateMissingMetadata(t *testing.T) {
 		t.Fatalf("Failed to write mock cache file: %v", err)
 	}
 
-	oldInterval := GlobalConfig.CacheRevalidateInterval
-	GlobalConfig.CacheRevalidateInterval = 1 * time.Hour
-	defer func() {
-		GlobalConfig.CacheRevalidateInterval = oldInterval
-	}()
-
-	valid, err := Revalidate(cacheFileName, targetURL, nil)
+	valid, err := app.Revalidate(cacheFileName, targetURL, nil)
 	if err != nil {
 		t.Fatalf("Revalidate returned error: %v", err)
 	}
@@ -736,30 +687,19 @@ func TestRevalidateMissingMetadata(t *testing.T) {
 }
 
 func TestIncompleteDownloadCleanup(t *testing.T) {
-	oldCacheDir := GlobalConfig.CacheDir
-	oldTmpDir := GlobalConfig.TmpDir
-	GlobalConfig.CacheDir = t.TempDir()
-	GlobalConfig.TmpDir = t.TempDir()
-	GlobalConfig.EvictYieldedParts = true
-	defer func() {
-		GlobalConfig.EvictYieldedParts = false
-		GlobalConfig.CacheDir = oldCacheDir
-		GlobalConfig.TmpDir = oldTmpDir
-	}()
-	defer cleanupAfterTest(t, nil)
-
 	t.Run("incomplete_coordinator_exit_with_active_client", func(t *testing.T) {
-		GlobalRegistry.Lock.Lock()
-		GlobalRegistry.Files = make(map[string]*FileCacheState)
-		GlobalRegistry.Lock.Unlock()
+		app := newSkimmarrTestApp(t, func(cfg *Config) {
+			cfg.EvictYieldedParts = true
+		})
+		defer cleanupAfterTest(t, app, nil)
 
 		key := "test_incomplete_client.mkv"
-		state := NewFileCacheState(
+		state := app.NewFileCacheState(
 			key,
 			"http://dummy",
-			filepath.Join(GlobalConfig.CacheDir, key),
-			filepath.Join(GlobalConfig.TmpDir, key+".part"),
-			filepath.Join(GlobalConfig.CacheDir, key+".json"),
+			filepath.Join(app.Config.CacheDir, key),
+			filepath.Join(app.Config.TmpDir, key+".part"),
+			filepath.Join(app.Config.CacheDir, key+".json"),
 			"video/x-matroska",
 			"",
 			"",
@@ -767,9 +707,9 @@ func TestIncompleteDownloadCleanup(t *testing.T) {
 		)
 		state.RangeSet.Add(0, 50) // Incomplete (only first 50 bytes)
 
-		GlobalRegistry.Lock.Lock()
-		GlobalRegistry.Files[key] = state
-		GlobalRegistry.Lock.Unlock()
+		app.Registry.Lock.Lock()
+		app.Registry.Files[key] = state
+		app.Registry.Lock.Unlock()
 
 		_ = os.WriteFile(state.PartPath, []byte("partial data"), 0644)
 		_ = os.WriteFile(state.MetaPath, []byte("{}"), 0644)
@@ -804,9 +744,9 @@ func TestIncompleteDownloadCleanup(t *testing.T) {
 			t.Errorf("Expected part file to exist while client is active")
 		}
 
-		GlobalRegistry.Lock.Lock()
-		_, inRegistry := GlobalRegistry.Files[key]
-		GlobalRegistry.Lock.Unlock()
+		app.Registry.Lock.Lock()
+		_, inRegistry := app.Registry.Files[key]
+		app.Registry.Lock.Unlock()
 		if !inRegistry {
 			t.Errorf("Expected file state to remain in registry while client is active")
 		}
@@ -823,26 +763,27 @@ func TestIncompleteDownloadCleanup(t *testing.T) {
 			t.Errorf("Expected meta file to be deleted on last client Close")
 		}
 
-		GlobalRegistry.Lock.Lock()
-		_, inRegistry = GlobalRegistry.Files[key]
-		GlobalRegistry.Lock.Unlock()
+		app.Registry.Lock.Lock()
+		_, inRegistry = app.Registry.Files[key]
+		app.Registry.Lock.Unlock()
 		if inRegistry {
 			t.Errorf("Expected file state to be removed from registry on last client Close")
 		}
 	})
 
 	t.Run("incomplete_coordinator_exit_no_active_client", func(t *testing.T) {
-		GlobalRegistry.Lock.Lock()
-		GlobalRegistry.Files = make(map[string]*FileCacheState)
-		GlobalRegistry.Lock.Unlock()
+		app := newSkimmarrTestApp(t, func(cfg *Config) {
+			cfg.EvictYieldedParts = true
+		})
+		defer cleanupAfterTest(t, app, nil)
 
 		key := "test_incomplete_no_client.mkv"
-		state := NewFileCacheState(
+		state := app.NewFileCacheState(
 			key,
 			"http://dummy",
-			filepath.Join(GlobalConfig.CacheDir, key),
-			filepath.Join(GlobalConfig.TmpDir, key+".part"),
-			filepath.Join(GlobalConfig.CacheDir, key+".json"),
+			filepath.Join(app.Config.CacheDir, key),
+			filepath.Join(app.Config.TmpDir, key+".part"),
+			filepath.Join(app.Config.CacheDir, key+".json"),
 			"video/x-matroska",
 			"",
 			"",
@@ -850,9 +791,9 @@ func TestIncompleteDownloadCleanup(t *testing.T) {
 		)
 		state.RangeSet.Add(0, 50)
 
-		GlobalRegistry.Lock.Lock()
-		GlobalRegistry.Files[key] = state
-		GlobalRegistry.Lock.Unlock()
+		app.Registry.Lock.Lock()
+		app.Registry.Files[key] = state
+		app.Registry.Lock.Unlock()
 
 		_ = os.WriteFile(state.PartPath, []byte("partial data"), 0644)
 		_ = os.WriteFile(state.MetaPath, []byte("{}"), 0644)
@@ -884,9 +825,9 @@ func TestIncompleteDownloadCleanup(t *testing.T) {
 		if shouldCleanUpIncomplete {
 			_ = os.Remove(state.PartPath)
 			_ = os.Remove(state.MetaPath)
-			GlobalRegistry.Lock.Lock()
-			delete(GlobalRegistry.Files, state.Key)
-			GlobalRegistry.Lock.Unlock()
+			app.Registry.Lock.Lock()
+			delete(app.Registry.Files, state.Key)
+			app.Registry.Lock.Unlock()
 		}
 
 		if FileExists(state.PartPath) {
@@ -896,9 +837,9 @@ func TestIncompleteDownloadCleanup(t *testing.T) {
 			t.Errorf("Expected meta file to be deleted immediately")
 		}
 
-		GlobalRegistry.Lock.Lock()
-		_, inRegistry := GlobalRegistry.Files[key]
-		GlobalRegistry.Lock.Unlock()
+		app.Registry.Lock.Lock()
+		_, inRegistry := app.Registry.Files[key]
+		app.Registry.Lock.Unlock()
 		if inRegistry {
 			t.Errorf("Expected file state to be removed from registry immediately")
 		}
@@ -906,18 +847,6 @@ func TestIncompleteDownloadCleanup(t *testing.T) {
 }
 
 func TestCoordinatorRetryTempering(t *testing.T) {
-	oldCacheDir := GlobalConfig.CacheDir
-	oldTmpDir := GlobalConfig.TmpDir
-	GlobalConfig.CacheDir = t.TempDir()
-	GlobalConfig.TmpDir = t.TempDir()
-	GlobalConfig.EvictYieldedParts = true
-	defer func() {
-		GlobalConfig.EvictYieldedParts = false
-		GlobalConfig.CacheDir = oldCacheDir
-		GlobalConfig.TmpDir = oldTmpDir
-	}()
-	defer cleanupAfterTest(t, nil)
-
 	coordinatorSleepMu.Lock()
 	oldSleep := coordinatorSleepFn
 	coordinatorSleepFn = func(d time.Duration) {}
@@ -929,9 +858,10 @@ func TestCoordinatorRetryTempering(t *testing.T) {
 	}()
 
 	t.Run("permanent_403_fast_exit", func(t *testing.T) {
-		GlobalRegistry.Lock.Lock()
-		GlobalRegistry.Files = make(map[string]*FileCacheState)
-		GlobalRegistry.Lock.Unlock()
+		app := newSkimmarrTestApp(t, func(cfg *Config) {
+			cfg.EvictYieldedParts = true
+		})
+		defer cleanupAfterTest(t, app, nil)
 
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusForbidden)
@@ -939,21 +869,21 @@ func TestCoordinatorRetryTempering(t *testing.T) {
 		defer server.Close()
 
 		key := "test_403_fast_exit.mkv"
-		state := NewFileCacheState(
+		state := app.NewFileCacheState(
 			key,
 			server.URL,
-			filepath.Join(GlobalConfig.CacheDir, key),
-			filepath.Join(GlobalConfig.TmpDir, key+".part"),
-			filepath.Join(GlobalConfig.CacheDir, key+".json"),
+			filepath.Join(app.Config.CacheDir, key),
+			filepath.Join(app.Config.TmpDir, key+".part"),
+			filepath.Join(app.Config.CacheDir, key+".json"),
 			"video/x-matroska",
 			"",
 			"",
 			100,
 		)
 
-		GlobalRegistry.Lock.Lock()
-		GlobalRegistry.Files[key] = state
-		GlobalRegistry.Lock.Unlock()
+		app.Registry.Lock.Lock()
+		app.Registry.Files[key] = state
+		app.Registry.Lock.Unlock()
 
 		StartCoordinator(state, nil)
 
@@ -975,9 +905,9 @@ func TestCoordinatorRetryTempering(t *testing.T) {
 			t.Errorf("Expected coordinator to exit immediately on 403, but it is still running")
 		}
 
-		GlobalRegistry.Lock.Lock()
-		_, inRegistry := GlobalRegistry.Files[key]
-		GlobalRegistry.Lock.Unlock()
+		app.Registry.Lock.Lock()
+		_, inRegistry := app.Registry.Files[key]
+		app.Registry.Lock.Unlock()
 
 		if inRegistry {
 			t.Errorf("Expected registry entry to be cleaned up on coordinator exit")
@@ -985,19 +915,11 @@ func TestCoordinatorRetryTempering(t *testing.T) {
 	})
 
 	t.Run("consecutive_failures_exhaustion_exit", func(t *testing.T) {
-		GlobalConfig.Lock()
-		origRetries := GlobalConfig.MaxUpstreamRetries
-		GlobalConfig.MaxUpstreamRetries = 8
-		GlobalConfig.Unlock()
-		defer func() {
-			GlobalConfig.Lock()
-			GlobalConfig.MaxUpstreamRetries = origRetries
-			GlobalConfig.Unlock()
-		}()
-
-		GlobalRegistry.Lock.Lock()
-		GlobalRegistry.Files = make(map[string]*FileCacheState)
-		GlobalRegistry.Lock.Unlock()
+		app := newSkimmarrTestApp(t, func(cfg *Config) {
+			cfg.EvictYieldedParts = true
+			cfg.MaxUpstreamRetries = 8
+		})
+		defer cleanupAfterTest(t, app, nil)
 
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusInternalServerError)
@@ -1005,21 +927,21 @@ func TestCoordinatorRetryTempering(t *testing.T) {
 		defer server.Close()
 
 		key := "test_500_exhaustion.mkv"
-		state := NewFileCacheState(
+		state := app.NewFileCacheState(
 			key,
 			server.URL,
-			filepath.Join(GlobalConfig.CacheDir, key),
-			filepath.Join(GlobalConfig.TmpDir, key+".part"),
-			filepath.Join(GlobalConfig.CacheDir, key+".json"),
+			filepath.Join(app.Config.CacheDir, key),
+			filepath.Join(app.Config.TmpDir, key+".part"),
+			filepath.Join(app.Config.CacheDir, key+".json"),
 			"video/x-matroska",
 			"",
 			"",
 			100,
 		)
 
-		GlobalRegistry.Lock.Lock()
-		GlobalRegistry.Files[key] = state
-		GlobalRegistry.Lock.Unlock()
+		app.Registry.Lock.Lock()
+		app.Registry.Files[key] = state
+		app.Registry.Lock.Unlock()
 
 		StartCoordinator(state, nil)
 
@@ -1041,9 +963,9 @@ func TestCoordinatorRetryTempering(t *testing.T) {
 			t.Errorf("Expected coordinator to exit after 8 failures, but it is still running")
 		}
 
-		GlobalRegistry.Lock.Lock()
-		_, inRegistry := GlobalRegistry.Files[key]
-		GlobalRegistry.Lock.Unlock()
+		app.Registry.Lock.Lock()
+		_, inRegistry := app.Registry.Files[key]
+		app.Registry.Lock.Unlock()
 
 		if inRegistry {
 			t.Errorf("Expected registry entry to be cleaned up after failure exit")
@@ -1052,16 +974,9 @@ func TestCoordinatorRetryTempering(t *testing.T) {
 }
 
 func TestCoordinatorNoBlockSkippingOnFailure(t *testing.T) {
-	oldCacheDir := GlobalConfig.CacheDir
-	oldTmpDir := GlobalConfig.TmpDir
-	GlobalConfig.CacheDir = t.TempDir()
-	GlobalConfig.TmpDir = t.TempDir()
-	GlobalConfig.EvictYieldedParts = true
-	defer func() {
-		GlobalConfig.EvictYieldedParts = false
-		GlobalConfig.CacheDir = oldCacheDir
-		GlobalConfig.TmpDir = oldTmpDir
-	}()
+	app := newSkimmarrTestApp(t, func(cfg *Config) {
+		cfg.EvictYieldedParts = true
+	})
 
 	coordinatorSleepMu.Lock()
 	oldSleep := coordinatorSleepFn
@@ -1096,22 +1011,22 @@ func TestCoordinatorNoBlockSkippingOnFailure(t *testing.T) {
 	defer server.Close()
 
 	key := "test_no_skipping.mkv"
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		key,
 		server.URL,
-		filepath.Join(GlobalConfig.CacheDir, key),
-		filepath.Join(GlobalConfig.TmpDir, key+".part"),
-		filepath.Join(GlobalConfig.CacheDir, key+".json"),
+		filepath.Join(app.Config.CacheDir, key),
+		filepath.Join(app.Config.TmpDir, key+".part"),
+		filepath.Join(app.Config.CacheDir, key+".json"),
 		"video/x-matroska",
 		"",
 		"",
 		200,
 	)
-	defer cleanupAfterTest(t, state)
+	defer cleanupAfterTest(t, app, state)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
 	StartCoordinator(state, nil)
 	time.Sleep(100 * time.Millisecond)
@@ -1133,7 +1048,7 @@ func TestCoordinatorNoBlockSkippingOnFailure(t *testing.T) {
 	}
 }
 
-func cleanupAfterTest(t *testing.T, state *FileCacheState) {
+func cleanupAfterTest(t *testing.T, app *App, state *FileCacheState) {
 	if state != nil {
 		deadline := time.Now().Add(1 * time.Second)
 		for time.Now().Before(deadline) {
@@ -1153,26 +1068,32 @@ func cleanupAfterTest(t *testing.T, state *FileCacheState) {
 		}
 	}
 
+	if app == nil || app.Registry == nil {
+		return
+	}
+
 	deadlineEvict := time.Now().Add(1 * time.Second)
 	for time.Now().Before(deadlineEvict) {
-		GlobalRegistry.Lock.Lock()
-		evicting := GlobalRegistry.Evicting
-		GlobalRegistry.Lock.Unlock()
+		app.Registry.Lock.Lock()
+		evicting := app.Registry.Evicting
+		app.Registry.Lock.Unlock()
 		if !evicting {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
 
-	GlobalRegistry.Lock.Lock()
+	app.Registry.Lock.Lock()
 	if state != nil {
-		delete(GlobalRegistry.Files, state.Key)
+		delete(app.Registry.Files, state.Key)
 	}
-	GlobalRegistry.Files = make(map[string]*FileCacheState)
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Files = make(map[string]*FileCacheState)
+	app.Registry.Lock.Unlock()
 }
 
 func TestRobustProbe(t *testing.T) {
+	app := newSkimmarrTestApp(t)
+
 	rawURL := "http://example.com:8080/some/path?query=1"
 	if host := GetCleanHost(rawURL); host != "example.com" {
 		t.Errorf("GetCleanHost failed: expected 'example.com', got %q", host)
@@ -1188,7 +1109,7 @@ func TestRobustProbe(t *testing.T) {
 	srcHeaders.Set("X-Custom", "val")
 
 	dstHeaders := http.Header{}
-	CopySafeHeaders(srcHeaders, dstHeaders)
+	CopySafeHeadersForConfig(app.Config, srcHeaders, dstHeaders)
 
 	if dstHeaders.Get("Range") != "" || dstHeaders.Get("Connection") != "" || dstHeaders.Get("Host") != "" || dstHeaders.Get("Accept-Encoding") != "" || dstHeaders.Get("If-None-Match") != "" {
 		t.Errorf("CopySafeHeaders did not strip forbidden headers: %v", dstHeaders)
@@ -1218,7 +1139,7 @@ func TestRobustProbe(t *testing.T) {
 	defer server.Close()
 
 	ctx := context.Background()
-	size, _, etag, lm, notModified, err := probeUpstream(ctx, server.URL, nil, nil)
+	size, _, etag, lm, notModified, err := app.probeUpstream(ctx, server.URL, nil, nil)
 	if err != nil {
 		t.Fatalf("probeUpstream failed: %v", err)
 	}
@@ -1245,7 +1166,7 @@ func TestRobustProbe(t *testing.T) {
 	requestCountBefore := requestCount
 	lock.Unlock()
 
-	size2, _, _, _, _, err := probeUpstream(ctx, server.URL, nil, nil)
+	size2, _, _, _, _, err := app.probeUpstream(ctx, server.URL, nil, nil)
 	if err != nil {
 		t.Fatalf("second probeUpstream failed: %v", err)
 	}
@@ -1263,30 +1184,10 @@ func TestRobustProbe(t *testing.T) {
 }
 
 func TestConcurrentUpstreamWorkers(t *testing.T) {
-	oldCacheDir := GlobalConfig.CacheDir
-	oldTmpDir := GlobalConfig.TmpDir
-	tmpDir, err := os.MkdirTemp("", "sc-test-concurrent-*")
-	if err != nil {
-		t.Fatalf("Failed to create temp dir: %v", err)
-	}
-	defer os.RemoveAll(tmpDir)
-
-	GlobalConfig.CacheDir = tmpDir
-	GlobalConfig.TmpDir = tmpDir
-	defer func() {
-		GlobalConfig.CacheDir = oldCacheDir
-		GlobalConfig.TmpDir = oldTmpDir
-	}()
-
-	oldMaxWorkers := GlobalConfig.MaxUpstreamWorkers
-	oldWait := GlobalConfig.ClientHydrationWait
-	GlobalConfig.MaxUpstreamWorkers = 2
-	GlobalConfig.ClientHydrationWait = 0 // Disable wait to trigger instant spawn for seek
-
-	defer func() {
-		GlobalConfig.MaxUpstreamWorkers = oldMaxWorkers
-		GlobalConfig.ClientHydrationWait = oldWait
-	}()
+	app := newSkimmarrTestApp(t, func(cfg *Config) {
+		cfg.MaxUpstreamWorkers = 2
+		cfg.ClientHydrationWait = 0 // Disable wait to trigger instant spawn for seek
+	})
 
 	var lock sync.Mutex
 	var requestedRanges []string
@@ -1302,22 +1203,22 @@ func TestConcurrentUpstreamWorkers(t *testing.T) {
 	defer server.Close()
 
 	key := "test_concurrent.mkv"
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		key,
 		server.URL,
-		filepath.Join(GlobalConfig.CacheDir, key),
-		filepath.Join(GlobalConfig.TmpDir, key+".part"),
-		filepath.Join(GlobalConfig.CacheDir, key+".json"),
+		filepath.Join(app.Config.CacheDir, key),
+		filepath.Join(app.Config.TmpDir, key+".part"),
+		filepath.Join(app.Config.CacheDir, key+".json"),
 		"video/x-matroska",
 		"",
 		"",
 		400,
 	)
-	defer cleanupAfterTest(t, state)
+	defer cleanupAfterTest(t, app, state)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
 	StartCoordinator(state, nil)
 	time.Sleep(50 * time.Millisecond)
@@ -1359,25 +1260,10 @@ func TestConcurrentUpstreamWorkers(t *testing.T) {
 }
 
 func TestClientSequentialReadSuppression(t *testing.T) {
-	oldCacheDir := GlobalConfig.CacheDir
-	oldTmpDir := GlobalConfig.TmpDir
-	tmpDir := t.TempDir()
-	GlobalConfig.CacheDir = tmpDir
-	GlobalConfig.TmpDir = tmpDir
-	defer func() {
-		GlobalConfig.CacheDir = oldCacheDir
-		GlobalConfig.TmpDir = oldTmpDir
-	}()
-
-	oldMaxWorkers := GlobalConfig.MaxUpstreamWorkers
-	oldWait := GlobalConfig.ClientHydrationWait
-	GlobalConfig.MaxUpstreamWorkers = 2
-	GlobalConfig.ClientHydrationWait = 2 * time.Second
-
-	defer func() {
-		GlobalConfig.MaxUpstreamWorkers = oldMaxWorkers
-		GlobalConfig.ClientHydrationWait = oldWait
-	}()
+	app := newSkimmarrTestApp(t, func(cfg *Config) {
+		cfg.MaxUpstreamWorkers = 2
+		cfg.ClientHydrationWait = 2 * time.Second
+	})
 
 	var lock sync.Mutex
 	var requestedRanges []string
@@ -1398,22 +1284,22 @@ func TestClientSequentialReadSuppression(t *testing.T) {
 	defer server.Close()
 
 	key := "test_sequential_suppression.mkv"
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		key,
 		server.URL,
-		filepath.Join(GlobalConfig.CacheDir, key),
-		filepath.Join(GlobalConfig.TmpDir, key+".part"),
-		filepath.Join(GlobalConfig.CacheDir, key+".json"),
+		filepath.Join(app.Config.CacheDir, key),
+		filepath.Join(app.Config.TmpDir, key+".part"),
+		filepath.Join(app.Config.CacheDir, key+".json"),
 		"video/x-matroska",
 		"",
 		"",
 		400,
 	)
-	defer cleanupAfterTest(t, state)
+	defer cleanupAfterTest(t, app, state)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
 	StartCoordinator(state, nil)
 	time.Sleep(50 * time.Millisecond)
@@ -1441,7 +1327,7 @@ func TestClientSequentialReadSuppression(t *testing.T) {
 
 func TestConnectionTelemetry(t *testing.T) {
 	state := &FileCacheState{}
-	
+
 	conn1 := "conn-1"
 	state.RecordConnStart(conn1)
 	if len(state.RecentConnections) != 1 {
@@ -1475,31 +1361,10 @@ func TestConnectionTelemetry(t *testing.T) {
 }
 
 func TestCoordinatorObservedCooldown(t *testing.T) {
-	tmpDir, err := os.MkdirTemp("", "sc-test-cooldown-*")
-	if err != nil {
-		t.Fatalf("Failed to create temp dir: %v", err)
-	}
-	defer os.RemoveAll(tmpDir)
-
-	GlobalConfig.Lock()
-	oldCacheDir := GlobalConfig.CacheDir
-	oldTmpDir := GlobalConfig.TmpDir
-	oldMaxWorkers := GlobalConfig.MaxUpstreamWorkers
-	oldWait := GlobalConfig.ClientHydrationWait
-	GlobalConfig.CacheDir = tmpDir
-	GlobalConfig.TmpDir = tmpDir
-	GlobalConfig.MaxUpstreamWorkers = 1
-	GlobalConfig.ClientHydrationWait = 0
-	GlobalConfig.Unlock()
-
-	defer func() {
-		GlobalConfig.Lock()
-		GlobalConfig.CacheDir = oldCacheDir
-		GlobalConfig.TmpDir = oldTmpDir
-		GlobalConfig.MaxUpstreamWorkers = oldMaxWorkers
-		GlobalConfig.ClientHydrationWait = oldWait
-		GlobalConfig.Unlock()
-	}()
+	app := newSkimmarrTestApp(t, func(cfg *Config) {
+		cfg.MaxUpstreamWorkers = 1
+		cfg.ClientHydrationWait = 0
+	})
 
 	var lock sync.Mutex
 	reqCount := 0
@@ -1524,22 +1389,22 @@ func TestCoordinatorObservedCooldown(t *testing.T) {
 	defer server.Close()
 
 	key := "test_cooldown.mkv"
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		key,
 		server.URL,
-		filepath.Join(GlobalConfig.CacheDir, key),
-		filepath.Join(GlobalConfig.TmpDir, key+".part"),
-		filepath.Join(GlobalConfig.CacheDir, key+".json"),
+		filepath.Join(app.Config.CacheDir, key),
+		filepath.Join(app.Config.TmpDir, key+".part"),
+		filepath.Join(app.Config.CacheDir, key+".json"),
 		"video/x-matroska",
 		"",
 		"",
 		200,
 	)
-	defer cleanupAfterTest(t, state)
+	defer cleanupAfterTest(t, app, state)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
 	StartCoordinator(state, nil)
 
@@ -1562,6 +1427,7 @@ func TestCoordinatorObservedCooldown(t *testing.T) {
 }
 
 func TestProbeHTMLTypeRejection(t *testing.T) {
+	app := newSkimmarrTestApp(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
@@ -1569,7 +1435,7 @@ func TestProbeHTMLTypeRejection(t *testing.T) {
 	}))
 	defer server.Close()
 
-	_, _, _, _, _, err := probeUpstream(context.Background(), server.URL, nil, nil)
+	_, _, _, _, _, err := app.probeUpstream(context.Background(), server.URL, nil, nil)
 	if err == nil {
 		t.Fatal("Expected probe to fail when Content-Type is HTML, but it succeeded")
 	}
@@ -1579,6 +1445,7 @@ func TestProbeHTMLTypeRejection(t *testing.T) {
 }
 
 func TestProbeCatastrophicAbort(t *testing.T) {
+	app := newSkimmarrTestApp(t)
 	var lock sync.Mutex
 	reqCount := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1591,7 +1458,7 @@ func TestProbeCatastrophicAbort(t *testing.T) {
 	}))
 	defer server.Close()
 
-	_, _, _, _, _, err := probeUpstream(context.Background(), server.URL, nil, nil)
+	_, _, _, _, _, err := app.probeUpstream(context.Background(), server.URL, nil, nil)
 	if err == nil {
 		t.Fatal("Expected probe to fail")
 	}
@@ -1645,7 +1512,9 @@ func resetProbeMethodForTest(t *testing.T, rawURL string) {
 
 func TestProbeFailureNegativeCaching(t *testing.T) {
 	t.Run("refreshable_quiet_window_and_status_passthrough", func(t *testing.T) {
-		setupIsolatedArbiterEnv(t)
+		app := newArbiterTestApp(t, func(cfg *Config) {
+			cfg.ProbeFailureCooldown = 90 * time.Millisecond
+		})
 
 		var countsMu sync.Mutex
 		counts := make(map[string]int)
@@ -1672,14 +1541,10 @@ func TestProbeFailureNegativeCaching(t *testing.T) {
 		defer server.Close()
 		resetProbeMethodForTest(t, server.URL)
 
-		GlobalConfig.Lock()
-		GlobalConfig.ProbeFailureCooldown = 90 * time.Millisecond
-		GlobalConfig.Unlock()
-
 		hit := func(path string) *httptest.ResponseRecorder {
 			req := httptest.NewRequest(http.MethodGet, "/stream?url="+url.QueryEscape(server.URL+path), nil)
 			rec := httptest.NewRecorder()
-			handleMediaStream(rec, req)
+			app.handleMediaStream(rec, req)
 			return rec
 		}
 		getCount := func(path string) int {
@@ -1747,18 +1612,18 @@ func TestProbeFailureNegativeCaching(t *testing.T) {
 	})
 
 	t.Run("refreshable_hard_max_ceiling", func(t *testing.T) {
-		setupIsolatedArbiterEnv(t)
+		app := newArbiterTestApp(t)
 
 		key := "capped_tombstone.mkv"
 		cooldown := 50 * time.Millisecond
 		maxDur := 140 * time.Millisecond
-		GlobalRegistry.RecordFailedProbeWithCap(key, http.StatusNotFound, cooldown, maxDur)
+		app.Registry.RecordFailedProbeWithCap(key, http.StatusNotFound, cooldown, maxDur)
 
 		start := time.Now()
 		stayedActivePastCooldown := false
 		expiredByCap := false
 		for time.Since(start) < 260*time.Millisecond {
-			code, active := GlobalRegistry.CheckAndRefreshFailedProbe(key, cooldown)
+			code, active := app.Registry.CheckAndRefreshFailedProbe(key, cooldown)
 			elapsed := time.Since(start)
 			if elapsed > 70*time.Millisecond && elapsed < 120*time.Millisecond && active && code == http.StatusNotFound {
 				stayedActivePastCooldown = true
@@ -1780,7 +1645,7 @@ func TestProbeFailureNegativeCaching(t *testing.T) {
 }
 
 func TestProbeTransient500RetryPreservesRangeMethod(t *testing.T) {
-	setupIsolatedArbiterEnv(t)
+	app := newArbiterTestApp(t)
 
 	payload := bytes.Repeat([]byte("V"), 1024)
 	var mu sync.Mutex
@@ -1839,7 +1704,7 @@ func TestProbeTransient500RetryPreservesRangeMethod(t *testing.T) {
 	resetProbeMethodForTest(t, server.URL)
 
 	// 1. probeUpstream retries once with Range: bytes=0-0 and does NOT flip host to Standard GET
-	size, _, _, _, _, err := probeUpstream(context.Background(), server.URL+"/unit_500.mkv", nil, nil)
+	size, _, _, _, _, err := app.probeUpstream(context.Background(), server.URL+"/unit_500.mkv", nil, nil)
 	if err != nil {
 		t.Fatalf("Expected transient 500 to recover on same-method retry, got err: %v", err)
 	}
@@ -1867,7 +1732,7 @@ func TestProbeTransient500RetryPreservesRangeMethod(t *testing.T) {
 	defer cancel()
 	req = req.WithContext(ctx)
 	rec := httptest.NewRecorder()
-	handleMediaStream(rec, req)
+	app.handleMediaStream(rec, req)
 
 	if rec.Code != http.StatusOK && rec.Code != http.StatusPartialContent {
 		t.Fatalf("Expected first-click stream recovery (200/206), got HTTP %d (%s)", rec.Code, rec.Body.String())
@@ -1877,19 +1742,19 @@ func TestProbeTransient500RetryPreservesRangeMethod(t *testing.T) {
 	}
 
 	key, ext := getCacheKeyAndExt(e2eURL)
-	if GlobalRegistry.IsProbeFailed(key + ext) {
+	if app.Registry.IsProbeFailed(key + ext) {
 		t.Fatalf("Expected recovered stream NOT to leave a failed probe tombstone")
 	}
 
 	// Wait cleanly for coordinator goroutines spawned by handleMediaStream before server.Close()
-	GlobalRegistry.Lock.RLock()
+	app.Registry.Lock.RLock()
 	var activeFS []*FileCacheState
-	for _, fs := range GlobalRegistry.Files {
+	for _, fs := range app.Registry.Files {
 		if fs != nil {
 			activeFS = append(activeFS, fs)
 		}
 	}
-	GlobalRegistry.Lock.RUnlock()
+	app.Registry.Lock.RUnlock()
 	for _, fs := range activeFS {
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
@@ -1906,7 +1771,9 @@ func TestProbeTransient500RetryPreservesRangeMethod(t *testing.T) {
 }
 
 func TestProbeConfirmed500AfterRetryActivatesCooldown(t *testing.T) {
-	setupIsolatedArbiterEnv(t)
+	app := newArbiterTestApp(t, func(cfg *Config) {
+		cfg.ProbeFailureCooldown = 250 * time.Millisecond
+	})
 
 	var reqCount atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1916,15 +1783,11 @@ func TestProbeConfirmed500AfterRetryActivatesCooldown(t *testing.T) {
 	defer server.Close()
 	resetProbeMethodForTest(t, server.URL)
 
-	GlobalConfig.Lock()
-	GlobalConfig.ProbeFailureCooldown = 250 * time.Millisecond
-	GlobalConfig.Unlock()
-
 	target := server.URL + "/always_500.mkv"
 	hit := func() *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, "/stream?url="+url.QueryEscape(target), nil)
 		rec := httptest.NewRecorder()
-		handleMediaStream(rec, req)
+		app.handleMediaStream(rec, req)
 		return rec
 	}
 
@@ -1949,7 +1812,7 @@ func TestProbeConfirmed500AfterRetryActivatesCooldown(t *testing.T) {
 
 func TestMissProbeSingleflightAndClientDisconnectSafety(t *testing.T) {
 	t.Run("concurrent_waiters_and_first_caller_disconnect", func(t *testing.T) {
-		setupIsolatedArbiterEnv(t)
+		app := newArbiterTestApp(t)
 
 		var reqCount atomic.Int32
 		probeStarted := make(chan struct{})
@@ -1978,7 +1841,7 @@ func TestMissProbeSingleflightAndClientDisconnectSafety(t *testing.T) {
 		go func() {
 			req := httptest.NewRequest(http.MethodHead, "/stream?url="+url.QueryEscape(target), nil).WithContext(ctx1)
 			rec := httptest.NewRecorder()
-			handleMediaStream(rec, req)
+			app.handleMediaStream(rec, req)
 			done1 <- rec
 		}()
 
@@ -1988,7 +1851,7 @@ func TestMissProbeSingleflightAndClientDisconnectSafety(t *testing.T) {
 		go func() {
 			req := httptest.NewRequest(http.MethodHead, "/stream?url="+url.QueryEscape(target), nil)
 			rec := httptest.NewRecorder()
-			handleMediaStream(rec, req)
+			app.handleMediaStream(rec, req)
 			done2 <- rec
 		}()
 
@@ -1996,7 +1859,7 @@ func TestMissProbeSingleflightAndClientDisconnectSafety(t *testing.T) {
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
 			missProbeFlightMu.Lock()
-			f := missProbeFlights[normalizeAppFlightKey(nil, cacheFileName)]
+			f := missProbeFlights[normalizeAppFlightKey(app, cacheFileName)]
 			waiters := 0
 			if f != nil {
 				waiters = f.waiters
@@ -2033,13 +1896,13 @@ func TestMissProbeSingleflightAndClientDisconnectSafety(t *testing.T) {
 		if c := reqCount.Load(); c != 1 {
 			t.Fatalf("Expected exactly 1 upstream probe across coalesced callers, got %d", c)
 		}
-		if GlobalRegistry.IsProbeFailed(cacheFileName) {
+		if app.Registry.IsProbeFailed(cacheFileName) {
 			t.Fatalf("Expected no failed probe tombstone after caller 1 disconnect")
 		}
 	})
 
 	t.Run("sole_caller_disconnect_does_not_tombstone", func(t *testing.T) {
-		setupIsolatedArbiterEnv(t)
+		app := newArbiterTestApp(t)
 
 		var reqCount atomic.Int32
 		upstreamStarted := make(chan struct{})
@@ -2071,7 +1934,7 @@ func TestMissProbeSingleflightAndClientDisconnectSafety(t *testing.T) {
 		go func() {
 			req := httptest.NewRequest(http.MethodHead, "/stream?url="+url.QueryEscape(target), nil).WithContext(ctx)
 			rec := httptest.NewRecorder()
-			handleMediaStream(rec, req)
+			app.handleMediaStream(rec, req)
 			done <- rec
 		}()
 
@@ -2093,7 +1956,7 @@ func TestMissProbeSingleflightAndClientDisconnectSafety(t *testing.T) {
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
 			missProbeFlightMu.Lock()
-			_, stillPresent := missProbeFlights[normalizeAppFlightKey(nil, cacheFileName)]
+			_, stillPresent := missProbeFlights[normalizeAppFlightKey(app, cacheFileName)]
 			missProbeFlightMu.Unlock()
 			if !stillPresent {
 				break
@@ -2101,14 +1964,14 @@ func TestMissProbeSingleflightAndClientDisconnectSafety(t *testing.T) {
 			time.Sleep(5 * time.Millisecond)
 		}
 
-		if GlobalRegistry.IsProbeFailed(cacheFileName) {
+		if app.Registry.IsProbeFailed(cacheFileName) {
 			t.Fatalf("Expected canceled client probe NOT to record a tombstone")
 		}
 
 		// Subsequent request must probe upstream cleanly and succeed
 		req2 := httptest.NewRequest(http.MethodHead, "/stream?url="+url.QueryEscape(target), nil)
 		rec2 := httptest.NewRecorder()
-		handleMediaStream(rec2, req2)
+		app.handleMediaStream(rec2, req2)
 		if rec2.Code != http.StatusOK {
 			t.Fatalf("Expected HTTP 200 OK after earlier client abort, got %d", rec2.Code)
 		}
@@ -2122,16 +1985,9 @@ func TestMissProbeSingleflightAndClientDisconnectSafety(t *testing.T) {
 }
 
 func TestSequentialLastBlockPrefetch(t *testing.T) {
-	oldCacheDir := GlobalConfig.CacheDir
-	oldTmpDir := GlobalConfig.TmpDir
-	GlobalConfig.CacheDir = t.TempDir()
-	GlobalConfig.TmpDir = t.TempDir()
-	GlobalConfig.EvictYieldedParts = true
-	defer func() {
-		GlobalConfig.EvictYieldedParts = false
-		GlobalConfig.CacheDir = oldCacheDir
-		GlobalConfig.TmpDir = oldTmpDir
-	}()
+	app := newSkimmarrTestApp(t, func(cfg *Config) {
+		cfg.EvictYieldedParts = true
+	})
 
 	totalSize := int64(1000000)
 	cuesOffset := int64(800000)
@@ -2176,22 +2032,22 @@ func TestSequentialLastBlockPrefetch(t *testing.T) {
 	defer server.Close()
 
 	key := "test_prefetch.mkv"
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		key,
 		server.URL,
-		filepath.Join(GlobalConfig.CacheDir, key),
-		filepath.Join(GlobalConfig.TmpDir, key+".part"),
-		filepath.Join(GlobalConfig.CacheDir, key+".json"),
+		filepath.Join(app.Config.CacheDir, key),
+		filepath.Join(app.Config.TmpDir, key+".part"),
+		filepath.Join(app.Config.CacheDir, key+".json"),
 		"video/x-matroska",
 		"",
 		"",
 		totalSize,
 	)
-	defer cleanupAfterTest(t, state)
+	defer cleanupAfterTest(t, app, state)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
 	state.Lock.Lock()
 	state.Starving["client-1"] = 0
@@ -2226,23 +2082,10 @@ func TestSequentialLastBlockPrefetch(t *testing.T) {
 }
 
 func TestMp4NonFastStartOpportunisticPrefetch(t *testing.T) {
-	GlobalConfig.Lock()
-	oldCacheDir := GlobalConfig.CacheDir
-	oldTmpDir := GlobalConfig.TmpDir
-	GlobalConfig.CacheDir = t.TempDir()
-	GlobalConfig.TmpDir = t.TempDir()
-	GlobalConfig.EvictYieldedParts = true
-	GlobalConfig.Unlock()
-	oldEnableTailPrefetch := GlobalConfig.GetEnableTailPrefetch()
-	GlobalConfig.SetEnableTailPrefetch(true)
-	defer func() {
-		GlobalConfig.Lock()
-		GlobalConfig.EvictYieldedParts = false
-		GlobalConfig.CacheDir = oldCacheDir
-		GlobalConfig.TmpDir = oldTmpDir
-		GlobalConfig.Unlock()
-		GlobalConfig.SetEnableTailPrefetch(oldEnableTailPrefetch)
-	}()
+	app := newSkimmarrTestApp(t, func(cfg *Config) {
+		cfg.EvictYieldedParts = true
+		cfg.EnableTailPrefetch = true
+	})
 
 	totalSize := int64(1000016)
 	mdatSize := int64(800000)
@@ -2277,22 +2120,22 @@ func TestMp4NonFastStartOpportunisticPrefetch(t *testing.T) {
 	defer server.Close()
 
 	key := "test_prefetch.mp4"
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		key,
 		server.URL,
-		filepath.Join(GlobalConfig.CacheDir, key),
-		filepath.Join(GlobalConfig.TmpDir, key+".part"),
-		filepath.Join(GlobalConfig.CacheDir, key+".json"),
+		filepath.Join(app.Config.CacheDir, key),
+		filepath.Join(app.Config.TmpDir, key+".part"),
+		filepath.Join(app.Config.CacheDir, key+".json"),
 		"video/mp4",
 		"",
 		"",
 		totalSize,
 	)
-	defer cleanupAfterTest(t, state)
+	defer cleanupAfterTest(t, app, state)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
 	req := httptest.NewRequest("GET", "/stream", nil)
 	reader := NewCacheReader(context.Background(), state, req)
@@ -2328,24 +2171,15 @@ func TestMp4NonFastStartOpportunisticPrefetch(t *testing.T) {
 }
 
 func TestCommittingStateIncluded(t *testing.T) {
-	GlobalRegistry.Lock.Lock()
-	oldFiles := GlobalRegistry.Files
-	GlobalRegistry.Files = make(map[string]*FileCacheState)
-	GlobalRegistry.Lock.Unlock()
-
-	defer func() {
-		GlobalRegistry.Lock.Lock()
-		GlobalRegistry.Files = oldFiles
-		GlobalRegistry.Lock.Unlock()
-	}()
+	app := newSkimmarrTestApp(t)
 
 	key := "test_committing_filter.mkv"
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		key,
 		"http://example.com/test.mkv",
-		filepath.Join(GlobalConfig.CacheDir, key),
-		filepath.Join(GlobalConfig.TmpDir, key+".part"),
-		filepath.Join(GlobalConfig.CacheDir, key+".json"),
+		filepath.Join(app.Config.CacheDir, key),
+		filepath.Join(app.Config.TmpDir, key+".part"),
+		filepath.Join(app.Config.CacheDir, key+".json"),
 		"video/x-matroska",
 		"",
 		"",
@@ -2354,9 +2188,9 @@ func TestCommittingStateIncluded(t *testing.T) {
 	state.RangeSet.Add(0, 1000)
 	state.UpstreamStatus = "Committing"
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
 	req, err := http.NewRequest("GET", "/debug/state", nil)
 	if err != nil {
@@ -2364,7 +2198,7 @@ func TestCommittingStateIncluded(t *testing.T) {
 	}
 
 	rr := httptest.NewRecorder()
-	handler := http.HandlerFunc(handleDebugState)
+	handler := http.HandlerFunc(app.handleDebugState)
 	handler.ServeHTTP(rr, req)
 
 	if rr.Code != http.StatusOK {
@@ -2396,19 +2230,7 @@ func TestCommittingStateIncluded(t *testing.T) {
 }
 
 func TestClientSessionMapping(t *testing.T) {
-	GlobalRegistry.Lock.Lock()
-	oldConnections := GlobalRegistry.Connections
-	oldSessions := GlobalRegistry.Sessions
-	GlobalRegistry.Connections = make(map[string]*ClientConnection)
-	GlobalRegistry.Sessions = make(map[string]*ClientSession)
-	GlobalRegistry.Lock.Unlock()
-
-	defer func() {
-		GlobalRegistry.Lock.Lock()
-		GlobalRegistry.Connections = oldConnections
-		GlobalRegistry.Sessions = oldSessions
-		GlobalRegistry.Lock.Unlock()
-	}()
+	app := newSkimmarrTestApp(t)
 
 	key := "test_session_video.mp4"
 	url := "http://example.com/test_session_video.mp4"
@@ -2427,9 +2249,9 @@ func TestClientSessionMapping(t *testing.T) {
 		InCache:        false,
 		StarvingOffset: -1,
 	}
-	GlobalRegistry.RegisterConnection("conn1", conn1)
+	app.Registry.RegisterConnection("conn1", conn1)
 
-	sessions := GlobalRegistry.GetActiveSessions()
+	sessions := app.Registry.GetActiveSessions()
 	if len(sessions) != 1 {
 		t.Fatalf("Expected 1 active session, got %d", len(sessions))
 	}
@@ -2453,9 +2275,9 @@ func TestClientSessionMapping(t *testing.T) {
 		InCache:        false,
 		StarvingOffset: -1,
 	}
-	GlobalRegistry.RegisterConnection("conn2", conn2)
+	app.Registry.RegisterConnection("conn2", conn2)
 
-	sessions = GlobalRegistry.GetActiveSessions()
+	sessions = app.Registry.GetActiveSessions()
 	if len(sessions) != 1 {
 		t.Fatalf("Expected connections from same IP/key to be grouped, got %d sessions", len(sessions))
 	}
@@ -2464,8 +2286,8 @@ func TestClientSessionMapping(t *testing.T) {
 		t.Errorf("Expected active_conns to be 2, got %d", session.ActiveConns)
 	}
 
-	GlobalRegistry.UnregisterConnection("conn1")
-	sessions = GlobalRegistry.GetActiveSessions()
+	app.Registry.UnregisterConnection("conn1")
+	sessions = app.Registry.GetActiveSessions()
 	if len(sessions) != 1 {
 		t.Fatalf("Expected 1 session to remain, got %d", len(sessions))
 	}
@@ -2474,8 +2296,8 @@ func TestClientSessionMapping(t *testing.T) {
 		t.Errorf("Expected active_conns to be 1 after unregistering conn1, got %d", session.ActiveConns)
 	}
 
-	GlobalRegistry.UnregisterConnection("conn2")
-	sessions = GlobalRegistry.GetActiveSessions()
+	app.Registry.UnregisterConnection("conn2")
+	sessions = app.Registry.GetActiveSessions()
 	if len(sessions) != 1 {
 		t.Fatalf("Expected session to remain in idle cooldown, got %d sessions", len(sessions))
 	}
@@ -2484,10 +2306,10 @@ func TestClientSessionMapping(t *testing.T) {
 		t.Errorf("Expected active_conns to be 0, got %d", session.ActiveConns)
 	}
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Connections = make(map[string]*ClientConnection)
-	GlobalRegistry.Sessions = make(map[string]*ClientSession)
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Connections = make(map[string]*ClientConnection)
+	app.Registry.Sessions = make(map[string]*ClientSession)
+	app.Registry.Lock.Unlock()
 
 	conn3 := &ClientConnection{
 		ID:             "conn3",
@@ -2514,28 +2336,28 @@ func TestClientSessionMapping(t *testing.T) {
 		StarvingOffset: -1,
 	}
 
-	GlobalRegistry.RegisterConnection("conn3", conn3)
-	GlobalRegistry.RegisterConnection("conn4", conn4)
+	app.Registry.RegisterConnection("conn3", conn3)
+	app.Registry.RegisterConnection("conn4", conn4)
 
-	GlobalRegistry.Lock.Lock()
-	sess, ok := GlobalRegistry.Sessions["conn3"]
+	app.Registry.Lock.Lock()
+	sess, ok := app.Registry.Sessions["conn3"]
 	if !ok {
-		GlobalRegistry.Lock.Unlock()
+		app.Registry.Lock.Unlock()
 		t.Fatal("Expected session for conn3 to exist")
 	}
 	sess.Conns["conn3"].Opened = time.Now().Add(-5 * time.Second)
 	sess.Conns["conn4"].Opened = time.Now().Add(-3 * time.Second)
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Unlock()
 
-	sessions = GlobalRegistry.GetActiveSessions()
+	sessions = app.Registry.GetActiveSessions()
 	if len(sessions) != 2 {
 		t.Fatalf("Expected concurrency split to result in 2 sessions, got %d", len(sessions))
 	}
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Connections = make(map[string]*ClientConnection)
-	GlobalRegistry.Sessions = make(map[string]*ClientSession)
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Connections = make(map[string]*ClientConnection)
+	app.Registry.Sessions = make(map[string]*ClientSession)
+	app.Registry.Lock.Unlock()
 
 	conn5 := &ClientConnection{
 		ID:          "conn5",
@@ -2547,23 +2369,23 @@ func TestClientSessionMapping(t *testing.T) {
 		TotalSize:   100000,
 		StartTime:   time.Now().Unix(),
 	}
-	GlobalRegistry.RegisterConnection("conn5", conn5)
-	GlobalRegistry.UnregisterConnection("conn5")
+	app.Registry.RegisterConnection("conn5", conn5)
+	app.Registry.UnregisterConnection("conn5")
 
-	GlobalRegistry.Lock.Lock()
-	sess5 := GlobalRegistry.Sessions["conn5"]
+	app.Registry.Lock.Lock()
+	sess5 := app.Registry.Sessions["conn5"]
 	sess5.LastActive = time.Now().Add(-6 * time.Minute)
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Unlock()
 
-	sessions = GlobalRegistry.GetActiveSessions()
+	sessions = app.Registry.GetActiveSessions()
 	if len(sessions) != 0 {
 		t.Errorf("Expected idle session to be purged, got %d sessions", len(sessions))
 	}
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Connections = make(map[string]*ClientConnection)
-	GlobalRegistry.Sessions = make(map[string]*ClientSession)
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Connections = make(map[string]*ClientConnection)
+	app.Registry.Sessions = make(map[string]*ClientSession)
+	app.Registry.Lock.Unlock()
 
 	conn6 := &ClientConnection{
 		ID:          "conn6",
@@ -2576,7 +2398,7 @@ func TestClientSessionMapping(t *testing.T) {
 		TotalSize:   100000000,
 		StartTime:   time.Now().Unix(),
 	}
-	GlobalRegistry.RegisterConnection("conn6", conn6)
+	app.Registry.RegisterConnection("conn6", conn6)
 
 	conn7 := &ClientConnection{
 		ID:          "conn7",
@@ -2589,9 +2411,9 @@ func TestClientSessionMapping(t *testing.T) {
 		TotalSize:   100000000,
 		StartTime:   time.Now().Unix(),
 	}
-	GlobalRegistry.RegisterConnection("conn7", conn7)
+	app.Registry.RegisterConnection("conn7", conn7)
 
-	sessions = GlobalRegistry.GetActiveSessions()
+	sessions = app.Registry.GetActiveSessions()
 	if len(sessions) != 1 {
 		t.Fatalf("Expected EOF connection to group with existing session, got %d sessions", len(sessions))
 	}
@@ -2605,18 +2427,18 @@ func TestClientSessionMapping(t *testing.T) {
 	}
 
 	conn7.Offset = 97000000
-	GlobalRegistry.UpdateConnectionOffset("conn7", 97000000)
+	app.Registry.UpdateConnectionOffset("conn7", 97000000)
 
-	sessions = GlobalRegistry.GetActiveSessions()
+	sessions = app.Registry.GetActiveSessions()
 	session = sessions[0]
 	if session.ActiveConns != 1 {
 		t.Errorf("Expected active_conns to stay 1 after conn7 read 3MB (<5MB tail threshold), got %d", session.ActiveConns)
 	}
 
 	conn7.Offset = 99500000
-	GlobalRegistry.UpdateConnectionOffset("conn7", 99500000)
+	app.Registry.UpdateConnectionOffset("conn7", 99500000)
 
-	sessions = GlobalRegistry.GetActiveSessions()
+	sessions = app.Registry.GetActiveSessions()
 	session = sessions[0]
 	if session.ActiveConns != 2 {
 		t.Errorf("Expected active_conns to be 2 after conn7 read >=5MB, got %d", session.ActiveConns)
@@ -2624,21 +2446,9 @@ func TestClientSessionMapping(t *testing.T) {
 }
 
 func TestCoordinatorResuscitationOnClientStarvation(t *testing.T) {
-	GlobalConfig.Lock()
-	oldCacheDir := GlobalConfig.CacheDir
-	oldTmpDir := GlobalConfig.TmpDir
-	oldEvictYieldedParts := GlobalConfig.EvictYieldedParts
-	GlobalConfig.CacheDir = t.TempDir()
-	GlobalConfig.TmpDir = t.TempDir()
-	GlobalConfig.EvictYieldedParts = true
-	GlobalConfig.Unlock()
-	defer func() {
-		GlobalConfig.Lock()
-		GlobalConfig.EvictYieldedParts = oldEvictYieldedParts
-		GlobalConfig.CacheDir = oldCacheDir
-		GlobalConfig.TmpDir = oldTmpDir
-		GlobalConfig.Unlock()
-	}()
+	app := newSkimmarrTestApp(t, func(cfg *Config) {
+		cfg.EvictYieldedParts = true
+	})
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -2647,29 +2457,29 @@ func TestCoordinatorResuscitationOnClientStarvation(t *testing.T) {
 	defer server.Close()
 
 	key := "test_resuscitation.mkv"
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		key,
 		server.URL,
-		filepath.Join(GlobalConfig.CacheDir, key),
-		filepath.Join(GlobalConfig.TmpDir, key+".part"),
-		filepath.Join(GlobalConfig.CacheDir, key+".json"),
+		filepath.Join(app.Config.CacheDir, key),
+		filepath.Join(app.Config.TmpDir, key+".part"),
+		filepath.Join(app.Config.CacheDir, key+".json"),
 		"video/x-matroska",
 		"",
 		"",
 		1000,
 	)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 	defer func() {
 		CancelCoordinator(state)
 		state.coordMu.Lock()
 		state.coordMu.Unlock()
 		WaitForPendingCommits()
-		GlobalRegistry.Lock.Lock()
-		delete(GlobalRegistry.Files, key)
-		GlobalRegistry.Lock.Unlock()
+		app.Registry.Lock.Lock()
+		delete(app.Registry.Files, key)
+		app.Registry.Lock.Unlock()
 	}()
 
 	req := httptest.NewRequest("GET", "/stream", nil)
@@ -2697,27 +2507,20 @@ func TestCoordinatorResuscitationOnClientStarvation(t *testing.T) {
 }
 
 func TestCancelHydrationAPI(t *testing.T) {
-	oldCacheDir := GlobalConfig.CacheDir
-	oldTmpDir := GlobalConfig.TmpDir
-	GlobalConfig.CacheDir = t.TempDir()
-	GlobalConfig.TmpDir = t.TempDir()
-	GlobalConfig.EvictYieldedParts = true
-	defer func() {
-		GlobalConfig.EvictYieldedParts = false
-		GlobalConfig.CacheDir = oldCacheDir
-		GlobalConfig.TmpDir = oldTmpDir
-	}()
+	app := newSkimmarrTestApp(t, func(cfg *Config) {
+		cfg.EvictYieldedParts = true
+	})
 
 	key := "test_cancel_api.mkv"
-	partPath := filepath.Join(GlobalConfig.TmpDir, key+".part")
-	metaPath := filepath.Join(GlobalConfig.CacheDir, key+".json")
+	partPath := filepath.Join(app.Config.TmpDir, key+".part")
+	metaPath := filepath.Join(app.Config.CacheDir, key+".json")
 	_ = os.WriteFile(metaPath, []byte("{}"), 0644)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		key,
 		"http://example.com/test.mkv",
-		filepath.Join(GlobalConfig.CacheDir, key),
+		filepath.Join(app.Config.CacheDir, key),
 		partPath,
 		metaPath,
 		"video/x-matroska",
@@ -2729,14 +2532,14 @@ func TestCancelHydrationAPI(t *testing.T) {
 	state.WriterActive = true
 	state.Cancel = cancel
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
 	req := httptest.NewRequest("POST", "/api/hydration/cancel?key="+key, nil)
 	rr := httptest.NewRecorder()
 
-	handleCancelHydration(rr, req)
+	app.handleCancelHydration(rr, req)
 
 	if rr.Code != http.StatusOK {
 		t.Fatalf("Expected HTTP 200 OK from cancel API, got status %d", rr.Code)
@@ -2748,9 +2551,9 @@ func TestCancelHydrationAPI(t *testing.T) {
 		t.Errorf("Expected coordinator context to be cancelled")
 	}
 
-	GlobalRegistry.Lock.Lock()
-	_, exists := GlobalRegistry.Files[key]
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	_, exists := app.Registry.Files[key]
+	app.Registry.Lock.Unlock()
 	if exists {
 		t.Errorf("Expected file state to be removed from registry after cancellation with 0 clients")
 	}
@@ -2764,14 +2567,15 @@ func TestCancelHydrationAPI(t *testing.T) {
 }
 
 func TestEMASpeedSmoothingAndAverageSpeed(t *testing.T) {
+	app := newSkimmarrTestApp(t)
 	key := "test_ema_speed.mkv"
 	now := time.Now().Unix()
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		key,
 		"http://example.com/test.mkv",
-		filepath.Join(GlobalConfig.CacheDir, key),
-		filepath.Join(GlobalConfig.TmpDir, key+".part"),
-		filepath.Join(GlobalConfig.CacheDir, key+".json"),
+		filepath.Join(app.Config.CacheDir, key),
+		filepath.Join(app.Config.TmpDir, key+".part"),
+		filepath.Join(app.Config.CacheDir, key+".json"),
 		"video/x-matroska",
 		"",
 		"",
@@ -2783,14 +2587,14 @@ func TestEMASpeedSmoothingAndAverageSpeed(t *testing.T) {
 	state.TotalBytesDownloaded = 500000
 	state.BytesDownloadedSec = 100000
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
 	defer func() {
-		GlobalRegistry.Lock.Lock()
-		delete(GlobalRegistry.Files, key)
-		GlobalRegistry.Lock.Unlock()
+		app.Registry.Lock.Lock()
+		delete(app.Registry.Files, key)
+		app.Registry.Lock.Unlock()
 	}()
 
 	state.Lock.Lock()
@@ -2833,21 +2637,9 @@ func TestEMASpeedSmoothingAndAverageSpeed(t *testing.T) {
 }
 
 func TestCancellationAndResuscitation(t *testing.T) {
-	GlobalConfig.Lock()
-	oldCacheDir := GlobalConfig.CacheDir
-	oldTmpDir := GlobalConfig.TmpDir
-	oldEvictYieldedParts := GlobalConfig.EvictYieldedParts
-	GlobalConfig.CacheDir = t.TempDir()
-	GlobalConfig.TmpDir = t.TempDir()
-	GlobalConfig.EvictYieldedParts = true
-	GlobalConfig.Unlock()
-	defer func() {
-		GlobalConfig.Lock()
-		GlobalConfig.EvictYieldedParts = oldEvictYieldedParts
-		GlobalConfig.CacheDir = oldCacheDir
-		GlobalConfig.TmpDir = oldTmpDir
-		GlobalConfig.Unlock()
-	}()
+	app := newSkimmarrTestApp(t, func(cfg *Config) {
+		cfg.EvictYieldedParts = true
+	})
 
 	testBytes := make([]byte, 400)
 	for i := range testBytes {
@@ -2862,29 +2654,29 @@ func TestCancellationAndResuscitation(t *testing.T) {
 	defer server.Close()
 
 	key := "test_cancel_resuscitate.mkv"
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		key,
 		server.URL,
-		filepath.Join(GlobalConfig.CacheDir, key),
-		filepath.Join(GlobalConfig.TmpDir, key+".part"),
-		filepath.Join(GlobalConfig.CacheDir, key+".json"),
+		filepath.Join(app.Config.CacheDir, key),
+		filepath.Join(app.Config.TmpDir, key+".part"),
+		filepath.Join(app.Config.CacheDir, key+".json"),
 		"video/x-matroska",
 		"",
 		"",
 		int64(len(testBytes)),
 	)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 	defer func() {
 		CancelCoordinator(state)
 		state.coordMu.Lock()
 		state.coordMu.Unlock()
 		WaitForPendingCommits()
-		GlobalRegistry.Lock.Lock()
-		delete(GlobalRegistry.Files, key)
-		GlobalRegistry.Lock.Unlock()
+		app.Registry.Lock.Lock()
+		delete(app.Registry.Files, key)
+		app.Registry.Lock.Unlock()
 	}()
 
 	req := httptest.NewRequest("GET", "/stream", nil)
@@ -2911,32 +2703,12 @@ func TestCancellationAndResuscitation(t *testing.T) {
 }
 
 func TestSingleWorkerTailPrefetch(t *testing.T) {
-	GlobalConfig.Lock()
-	oldCacheDir := GlobalConfig.CacheDir
-	oldTmpDir := GlobalConfig.TmpDir
-	oldMaxWorkers := GlobalConfig.MaxUpstreamWorkers
-	oldSchedulerMinTime := GlobalConfig.SchedulerMinTime
-	oldHydrationWait := GlobalConfig.ClientHydrationWait
-
-	GlobalConfig.CacheDir = t.TempDir()
-	GlobalConfig.TmpDir = t.TempDir()
-	GlobalConfig.MaxUpstreamWorkers = 1
-	GlobalConfig.SchedulerMinTime = 50 * time.Millisecond
-	GlobalConfig.ClientHydrationWait = 0
-	GlobalConfig.Unlock()
-	oldEnableTailPrefetch := GlobalConfig.GetEnableTailPrefetch()
-	GlobalConfig.SetEnableTailPrefetch(true)
-
-	defer func() {
-		GlobalConfig.Lock()
-		GlobalConfig.CacheDir = oldCacheDir
-		GlobalConfig.TmpDir = oldTmpDir
-		GlobalConfig.MaxUpstreamWorkers = oldMaxWorkers
-		GlobalConfig.SchedulerMinTime = oldSchedulerMinTime
-		GlobalConfig.ClientHydrationWait = oldHydrationWait
-		GlobalConfig.Unlock()
-		GlobalConfig.SetEnableTailPrefetch(oldEnableTailPrefetch)
-	}()
+	app := newSkimmarrTestApp(t, func(cfg *Config) {
+		cfg.MaxUpstreamWorkers = 1
+		cfg.SchedulerMinTime = 50 * time.Millisecond
+		cfg.ClientHydrationWait = 0
+		cfg.EnableTailPrefetch = true
+	})
 
 	const totalSize = int64(2 * 1024 * 1024)
 	const cuesRelOffset = int64(1500000)
@@ -2987,25 +2759,25 @@ func TestSingleWorkerTailPrefetch(t *testing.T) {
 	defer closeFirst()
 
 	key := "test_single_prefetch.mkv"
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		key,
 		server.URL,
-		filepath.Join(GlobalConfig.CacheDir, key),
-		filepath.Join(GlobalConfig.TmpDir, key+".part"),
-		filepath.Join(GlobalConfig.CacheDir, key+".json"),
+		filepath.Join(app.Config.CacheDir, key),
+		filepath.Join(app.Config.TmpDir, key+".part"),
+		filepath.Join(app.Config.CacheDir, key+".json"),
 		"video/x-matroska",
 		"",
 		"",
 		totalSize,
 	)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
 	defer func() {
 		CancelCoordinator(state)
-		cleanupAfterTest(t, state)
+		cleanupAfterTest(t, app, state)
 		os.Remove(state.Path)
 		os.Remove(state.PartPath)
 		os.Remove(state.MetaPath)
@@ -3076,20 +2848,9 @@ func TestSingleWorkerTailPrefetch(t *testing.T) {
 }
 
 func TestCancelAndRehydrateSameMedia(t *testing.T) {
-	GlobalConfig.Lock()
-	oldCacheDir := GlobalConfig.CacheDir
-	oldTmpDir := GlobalConfig.TmpDir
-	GlobalConfig.CacheDir = t.TempDir()
-	GlobalConfig.TmpDir = t.TempDir()
-	GlobalConfig.EvictYieldedParts = true
-	GlobalConfig.Unlock()
-	defer func() {
-		GlobalConfig.Lock()
-		GlobalConfig.EvictYieldedParts = false
-		GlobalConfig.CacheDir = oldCacheDir
-		GlobalConfig.TmpDir = oldTmpDir
-		GlobalConfig.Unlock()
-	}()
+	app := newSkimmarrTestApp(t, func(cfg *Config) {
+		cfg.EvictYieldedParts = true
+	})
 
 	testBytes := make([]byte, 10000)
 	for i := range testBytes {
@@ -3131,7 +2892,7 @@ func TestCancelAndRehydrateSameMedia(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		handleMediaStream(rr1, req1)
+		app.handleMediaStream(rr1, req1)
 	}()
 
 	time.Sleep(100 * time.Millisecond)
@@ -3141,7 +2902,7 @@ func TestCancelAndRehydrateSameMedia(t *testing.T) {
 
 	cancelReq := httptest.NewRequest("POST", "/api/hydration/cancel?key="+cacheFileName, nil)
 	cancelRR := httptest.NewRecorder()
-	handleCancelHydration(cancelRR, cancelReq)
+	app.handleCancelHydration(cancelRR, cancelReq)
 
 	if cancelRR.Code != http.StatusOK {
 		t.Fatalf("Expected HTTP 200 from cancel API, got status %d", cancelRR.Code)
@@ -3158,14 +2919,14 @@ func TestCancelAndRehydrateSameMedia(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		handleMediaStream(rr2, req2)
+		app.handleMediaStream(rr2, req2)
 	}()
 
 	time.Sleep(200 * time.Millisecond)
 
-	GlobalRegistry.Lock.RLock()
-	state2, exists := GlobalRegistry.Files[cacheFileName]
-	GlobalRegistry.Lock.RUnlock()
+	app.Registry.Lock.RLock()
+	state2, exists := app.Registry.Files[cacheFileName]
+	app.Registry.Lock.RUnlock()
 
 	if !exists || state2 == nil {
 		t.Fatalf("Expected new FileCacheState in registry for re-hydrated media %s", cacheFileName)
@@ -3186,22 +2947,10 @@ func TestCancelAndRehydrateSameMedia(t *testing.T) {
 }
 
 func TestUpstreamUserAgentModes(t *testing.T) {
-	GlobalConfig.Lock()
-	oldUA := GlobalConfig.UpstreamUserAgent
-	oldMode := GlobalConfig.UpstreamUserAgentMode
-	GlobalConfig.UpstreamUserAgent = "TestUA/1.0"
-	GlobalConfig.Unlock()
-
-	defer func() {
-		GlobalConfig.Lock()
-		GlobalConfig.UpstreamUserAgent = oldUA
-		GlobalConfig.UpstreamUserAgentMode = oldMode
-		GlobalConfig.Unlock()
-	}()
-
-	GlobalConfig.Lock()
-	GlobalConfig.UpstreamUserAgentMode = "smart"
-	GlobalConfig.Unlock()
+	cfg := newTestConfig(t, func(c *Config) {
+		c.UpstreamUserAgent = "TestUA/1.0"
+		c.UpstreamUserAgentMode = "smart"
+	})
 
 	throttledUAs := []string{
 		"Lavf/59.27.100",
@@ -3218,7 +2967,7 @@ func TestUpstreamUserAgentModes(t *testing.T) {
 			src.Set("User-Agent", ua)
 		}
 		dst := make(http.Header)
-		CopySafeHeaders(src, dst)
+		CopySafeHeadersForConfig(cfg, src, dst)
 		if dst.Get("User-Agent") != "TestUA/1.0" {
 			t.Errorf("Smart mode failed: expected %q for input %q, got %q", "TestUA/1.0", ua, dst.Get("User-Agent"))
 		}
@@ -3234,15 +2983,15 @@ func TestUpstreamUserAgentModes(t *testing.T) {
 		src := make(http.Header)
 		src.Set("User-Agent", ua)
 		dst := make(http.Header)
-		CopySafeHeaders(src, dst)
+		CopySafeHeadersForConfig(cfg, src, dst)
 		if dst.Get("User-Agent") != ua {
 			t.Errorf("Smart mode failed: expected valid UA %q to pass through, got %q", ua, dst.Get("User-Agent"))
 		}
 	}
 
-	GlobalConfig.Lock()
-	GlobalConfig.UpstreamUserAgentMode = "force"
-	GlobalConfig.Unlock()
+	cfg.Lock()
+	cfg.UpstreamUserAgentMode = "force"
+	cfg.Unlock()
 
 	allUAs := append(throttledUAs, validUAs...)
 	for _, ua := range allUAs {
@@ -3251,49 +3000,40 @@ func TestUpstreamUserAgentModes(t *testing.T) {
 			src.Set("User-Agent", ua)
 		}
 		dst := make(http.Header)
-		CopySafeHeaders(src, dst)
+		CopySafeHeadersForConfig(cfg, src, dst)
 		if dst.Get("User-Agent") != "TestUA/1.0" {
 			t.Errorf("Force mode failed: expected %q for input %q, got %q", "TestUA/1.0", ua, dst.Get("User-Agent"))
 		}
 	}
 
-	GlobalConfig.Lock()
-	GlobalConfig.UpstreamUserAgentMode = "passthrough"
-	GlobalConfig.Unlock()
+	cfg.Lock()
+	cfg.UpstreamUserAgentMode = "passthrough"
+	cfg.Unlock()
 
 	src := make(http.Header)
 	src.Set("User-Agent", "Lavf/59.27.100")
 	dst := make(http.Header)
-	CopySafeHeaders(src, dst)
+	CopySafeHeadersForConfig(cfg, src, dst)
 	if dst.Get("User-Agent") != "Lavf/59.27.100" {
 		t.Errorf("Passthrough mode failed: expected %q, got %q", "Lavf/59.27.100", dst.Get("User-Agent"))
 	}
 
 	srcEmpty := make(http.Header)
 	dstEmpty := make(http.Header)
-	CopySafeHeaders(srcEmpty, dstEmpty)
+	CopySafeHeadersForConfig(cfg, srcEmpty, dstEmpty)
 	if dstEmpty.Get("User-Agent") != "TestUA/1.0" {
 		t.Errorf("Passthrough mode empty fallback failed: expected %q, got %q", "TestUA/1.0", dstEmpty.Get("User-Agent"))
 	}
 }
 
 func TestNonBlockingCommit(t *testing.T) {
-	GlobalRegistry.Lock.Lock()
-	oldFiles := GlobalRegistry.Files
-	GlobalRegistry.Files = make(map[string]*FileCacheState)
-	GlobalRegistry.Lock.Unlock()
-
-	defer func() {
-		GlobalRegistry.Lock.Lock()
-		GlobalRegistry.Files = oldFiles
-		GlobalRegistry.Lock.Unlock()
-	}()
+	app := newSkimmarrTestApp(t)
 
 	key := "test_non_blocking_commit.mkv"
 	partPath := filepath.Join(t.TempDir(), key+".part")
 	finalPath := filepath.Join(t.TempDir(), key)
 
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		key,
 		"http://dummy",
 		finalPath,
@@ -3309,9 +3049,9 @@ func TestNonBlockingCommit(t *testing.T) {
 	state.UpstreamStatus = "Downloading"
 	state.WriterActive = true
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
 	start := time.Now()
 
@@ -3341,19 +3081,10 @@ func TestNonBlockingCommit(t *testing.T) {
 }
 
 func TestThrottledStatusNetworkOnly(t *testing.T) {
-	GlobalRegistry.Lock.Lock()
-	oldFiles := GlobalRegistry.Files
-	GlobalRegistry.Files = make(map[string]*FileCacheState)
-	GlobalRegistry.Lock.Unlock()
-
-	defer func() {
-		GlobalRegistry.Lock.Lock()
-		GlobalRegistry.Files = oldFiles
-		GlobalRegistry.Lock.Unlock()
-	}()
+	app := newSkimmarrTestApp(t)
 
 	committingKey := "committing_file.mkv"
-	committingState := NewFileCacheState(
+	committingState := app.NewFileCacheState(
 		committingKey,
 		"http://dummy",
 		filepath.Join(t.TempDir(), committingKey),
@@ -3367,7 +3098,7 @@ func TestThrottledStatusNetworkOnly(t *testing.T) {
 	committingState.UpstreamStatus = "Committing"
 
 	activeKey := "active_download.mkv"
-	activeState := NewFileCacheState(
+	activeState := app.NewFileCacheState(
 		activeKey,
 		"http://dummy",
 		filepath.Join(t.TempDir(), activeKey),
@@ -3382,17 +3113,17 @@ func TestThrottledStatusNetworkOnly(t *testing.T) {
 	activeState.WriterActive = true
 	activeState.ZeroSpeedSec = 2
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[committingKey] = committingState
-	GlobalRegistry.Files[activeKey] = activeState
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[committingKey] = committingState
+	app.Registry.Files[activeKey] = activeState
+	app.Registry.Lock.Unlock()
 
-	GlobalRegistry.Lock.RLock()
-	files := make([]*FileCacheState, 0, len(GlobalRegistry.Files))
-	for _, fs := range GlobalRegistry.Files {
+	app.Registry.Lock.RLock()
+	files := make([]*FileCacheState, 0, len(app.Registry.Files))
+	for _, fs := range app.Registry.Files {
 		files = append(files, fs)
 	}
-	GlobalRegistry.Lock.RUnlock()
+	app.Registry.Lock.RUnlock()
 
 	isAnyCommitting := false
 	for _, fs := range files {
@@ -3428,19 +3159,7 @@ func TestThrottledStatusNetworkOnly(t *testing.T) {
 }
 
 func TestActiveReaderDuringCommitAndRename(t *testing.T) {
-	GlobalConfig.Lock()
-	oldCacheDir := GlobalConfig.CacheDir
-	oldTmpDir := GlobalConfig.TmpDir
-	GlobalConfig.CacheDir = t.TempDir()
-	GlobalConfig.TmpDir = t.TempDir()
-	GlobalConfig.Unlock()
-
-	defer func() {
-		GlobalConfig.Lock()
-		GlobalConfig.CacheDir = oldCacheDir
-		GlobalConfig.TmpDir = oldTmpDir
-		GlobalConfig.Unlock()
-	}()
+	app := newSkimmarrTestApp(t)
 
 	testPayload := make([]byte, 300)
 	for i := range testPayload {
@@ -3453,23 +3172,23 @@ func TestActiveReaderDuringCommitAndRename(t *testing.T) {
 	defer server.Close()
 
 	key := "active_reader_test.mkv"
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		key,
 		server.URL,
-		filepath.Join(GlobalConfig.CacheDir, key),
-		filepath.Join(GlobalConfig.TmpDir, key+".part"),
-		filepath.Join(GlobalConfig.CacheDir, key+".json"),
+		filepath.Join(app.Config.CacheDir, key),
+		filepath.Join(app.Config.TmpDir, key+".part"),
+		filepath.Join(app.Config.CacheDir, key+".json"),
 		"video/x-matroska",
 		"",
 		"",
 		300,
 	)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
-	defer cleanupAfterTest(t, state)
+	defer cleanupAfterTest(t, app, state)
 
 	req := httptest.NewRequest("GET", "/stream", nil)
 	reader := NewCacheReader(context.Background(), state, req)
@@ -3514,33 +3233,12 @@ func TestActiveReaderDuringCommitAndRename(t *testing.T) {
 }
 
 func TestStarvationStallTimeoutBreakout(t *testing.T) {
-	GlobalConfig.Lock()
-	oldCacheDir := GlobalConfig.CacheDir
-	oldTmpDir := GlobalConfig.TmpDir
-	tmpDir := t.TempDir()
-	GlobalConfig.CacheDir = tmpDir
-	GlobalConfig.TmpDir = tmpDir
-	oldMaxWorkers := GlobalConfig.MaxUpstreamWorkers
-	oldWait := GlobalConfig.ClientHydrationWait
-	oldMinTime := GlobalConfig.SchedulerMinTime
-	oldStallTimeout := GlobalConfig.StarvationStallTimeout
-
-	GlobalConfig.MaxUpstreamWorkers = 1
-	GlobalConfig.ClientHydrationWait = 2 * time.Second
-	GlobalConfig.SchedulerMinTime = 50 * time.Millisecond
-	GlobalConfig.StarvationStallTimeout = 100 * time.Millisecond
-	GlobalConfig.Unlock()
-
-	defer func() {
-		GlobalConfig.Lock()
-		GlobalConfig.CacheDir = oldCacheDir
-		GlobalConfig.TmpDir = oldTmpDir
-		GlobalConfig.MaxUpstreamWorkers = oldMaxWorkers
-		GlobalConfig.ClientHydrationWait = oldWait
-		GlobalConfig.SchedulerMinTime = oldMinTime
-		GlobalConfig.StarvationStallTimeout = oldStallTimeout
-		GlobalConfig.Unlock()
-	}()
+	app := newSkimmarrTestApp(t, func(cfg *Config) {
+		cfg.MaxUpstreamWorkers = 1
+		cfg.ClientHydrationWait = 2 * time.Second
+		cfg.SchedulerMinTime = 50 * time.Millisecond
+		cfg.StarvationStallTimeout = 100 * time.Millisecond
+	})
 
 	var lock sync.Mutex
 	var requestedRanges []string
@@ -3567,22 +3265,22 @@ func TestStarvationStallTimeoutBreakout(t *testing.T) {
 	defer server.Close()
 
 	key := "test_starvation_stall.mkv"
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		key,
 		server.URL,
-		filepath.Join(GlobalConfig.CacheDir, key),
-		filepath.Join(GlobalConfig.TmpDir, key+".part"),
-		filepath.Join(GlobalConfig.CacheDir, key+".json"),
+		filepath.Join(app.Config.CacheDir, key),
+		filepath.Join(app.Config.TmpDir, key+".part"),
+		filepath.Join(app.Config.CacheDir, key+".json"),
 		"video/x-matroska",
 		"",
 		"",
 		1000,
 	)
-	defer cleanupAfterTest(t, state)
+	defer cleanupAfterTest(t, app, state)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
 	StartCoordinator(state, nil)
 	time.Sleep(20 * time.Millisecond) // Worker 1 connects and begins download
@@ -3634,33 +3332,12 @@ func TestStarvationStallTimeoutBreakout(t *testing.T) {
 }
 
 func TestStarvationStallTimeoutMultiWorker(t *testing.T) {
-	GlobalConfig.Lock()
-	oldCacheDir := GlobalConfig.CacheDir
-	oldTmpDir := GlobalConfig.TmpDir
-	tmpDir := t.TempDir()
-	GlobalConfig.CacheDir = tmpDir
-	GlobalConfig.TmpDir = tmpDir
-	oldMaxWorkers := GlobalConfig.MaxUpstreamWorkers
-	oldWait := GlobalConfig.ClientHydrationWait
-	oldMinTime := GlobalConfig.SchedulerMinTime
-	oldStallTimeout := GlobalConfig.StarvationStallTimeout
-
-	GlobalConfig.MaxUpstreamWorkers = 2
-	GlobalConfig.ClientHydrationWait = 2 * time.Second
-	GlobalConfig.SchedulerMinTime = 50 * time.Millisecond
-	GlobalConfig.StarvationStallTimeout = 100 * time.Millisecond
-	GlobalConfig.Unlock()
-
-	defer func() {
-		GlobalConfig.Lock()
-		GlobalConfig.CacheDir = oldCacheDir
-		GlobalConfig.TmpDir = oldTmpDir
-		GlobalConfig.MaxUpstreamWorkers = oldMaxWorkers
-		GlobalConfig.ClientHydrationWait = oldWait
-		GlobalConfig.SchedulerMinTime = oldMinTime
-		GlobalConfig.StarvationStallTimeout = oldStallTimeout
-		GlobalConfig.Unlock()
-	}()
+	app := newSkimmarrTestApp(t, func(cfg *Config) {
+		cfg.MaxUpstreamWorkers = 2
+		cfg.ClientHydrationWait = 2 * time.Second
+		cfg.SchedulerMinTime = 50 * time.Millisecond
+		cfg.StarvationStallTimeout = 100 * time.Millisecond
+	})
 
 	var lock sync.Mutex
 	var requestedRanges []string
@@ -3687,22 +3364,22 @@ func TestStarvationStallTimeoutMultiWorker(t *testing.T) {
 	defer server.Close()
 
 	key := "test_starvation_stall_mw.mkv"
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		key,
 		server.URL,
-		filepath.Join(GlobalConfig.CacheDir, key),
-		filepath.Join(GlobalConfig.TmpDir, key+".part"),
-		filepath.Join(GlobalConfig.CacheDir, key+".json"),
+		filepath.Join(app.Config.CacheDir, key),
+		filepath.Join(app.Config.TmpDir, key+".part"),
+		filepath.Join(app.Config.CacheDir, key+".json"),
 		"video/x-matroska",
 		"",
 		"",
 		1000,
 	)
-	defer cleanupAfterTest(t, state)
+	defer cleanupAfterTest(t, app, state)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
 	StartCoordinator(state, nil)
 	time.Sleep(20 * time.Millisecond) // Worker 1 connects and begins download
@@ -3754,23 +3431,16 @@ func TestStarvationStallTimeoutMultiWorker(t *testing.T) {
 }
 
 func TestDashboardSSEStateStream(t *testing.T) {
-	GlobalRegistry.Lock.Lock()
-	oldFiles := GlobalRegistry.Files
-	oldSessions := GlobalRegistry.Sessions
-	GlobalRegistry.Files = make(map[string]*FileCacheState)
-	GlobalRegistry.Sessions = make(map[string]*ClientSession)
-	GlobalRegistry.MaxObservedSpeed = 15000000 // 15 MB/s
-	GlobalRegistry.Lock.Unlock()
+	app := newSkimmarrTestApp(t)
+	app.LogBroker = NewLogBrokerForConfig(app.Config, io.Discard)
+	app.BindSubsystems()
 
-	defer func() {
-		GlobalRegistry.Lock.Lock()
-		GlobalRegistry.Files = oldFiles
-		GlobalRegistry.Sessions = oldSessions
-		GlobalRegistry.Lock.Unlock()
-	}()
+	app.Registry.Lock.Lock()
+	app.Registry.MaxObservedSpeed = 15000000 // 15 MB/s
+	app.Registry.Lock.Unlock()
 
 	key := "test_dashboard_stream.mp4"
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		key,
 		"http://dummy.test/video.mp4",
 		filepath.Join(t.TempDir(), key),
@@ -3789,9 +3459,9 @@ func TestDashboardSSEStateStream(t *testing.T) {
 	state.ZeroSpeedSec = 4 // Stalled
 	state.DiskMaterialized = true
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Sessions["sess-1"] = &ClientSession{
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Sessions["sess-1"] = &ClientSession{
 		ID:             "sess-1",
 		Key:            key,
 		RemoteAddr:     "192.168.1.50",
@@ -3803,7 +3473,7 @@ func TestDashboardSSEStateStream(t *testing.T) {
 		StartTime:      time.Now().Unix() - 10,
 		LastActive:     time.Now(),
 	}
-	GlobalRegistry.Sessions["sess-2"] = &ClientSession{
+	app.Registry.Sessions["sess-2"] = &ClientSession{
 		ID:             "sess-2",
 		Key:            key,
 		RemoteAddr:     "192.168.1.51",
@@ -3815,9 +3485,9 @@ func TestDashboardSSEStateStream(t *testing.T) {
 		StartTime:      time.Now().Unix() - 5,
 		LastActive:     time.Now(),
 	}
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Unlock()
 
-	payloadBytes, err := buildStatePayload()
+	payloadBytes, err := app.buildStatePayload()
 	if err != nil {
 		t.Fatalf("buildStatePayload failed: %v", err)
 	}
@@ -3869,7 +3539,7 @@ func TestDashboardSSEStateStream(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		handleSSE(w, req)
+		app.handleSSE(w, req)
 	}()
 
 	select {
@@ -3908,29 +3578,17 @@ func (r *sseNotifyRecorder) Flush() {
 }
 
 func TestDynamicSSEActivityInterval(t *testing.T) {
-	GlobalRegistry.Lock.Lock()
-	oldFiles := GlobalRegistry.Files
-	oldSessions := GlobalRegistry.Sessions
-	GlobalRegistry.Files = make(map[string]*FileCacheState)
-	GlobalRegistry.Sessions = make(map[string]*ClientSession)
-	GlobalRegistry.Lock.Unlock()
+	app := newSkimmarrTestApp(t)
 
-	defer func() {
-		GlobalRegistry.Lock.Lock()
-		GlobalRegistry.Files = oldFiles
-		GlobalRegistry.Sessions = oldSessions
-		GlobalRegistry.Lock.Unlock()
-	}()
-
-	if GlobalRegistry.HasActiveActivity() {
+	if app.Registry.HasActiveActivity() {
 		t.Errorf("Expected HasActiveActivity() = false when registry is empty")
 	}
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Sessions["sess-1"] = &ClientSession{ID: "sess-1"}
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Sessions["sess-1"] = &ClientSession{ID: "sess-1"}
+	app.Registry.Lock.Unlock()
 
-	if !GlobalRegistry.HasActiveActivity() {
+	if !app.Registry.HasActiveActivity() {
 		t.Errorf("Expected HasActiveActivity() = true when active session exists")
 	}
 }
@@ -4082,19 +3740,7 @@ func TestWritebackPipelineDrainAndFlush(t *testing.T) {
 }
 
 func TestAsynchronousCommitHandoff(t *testing.T) {
-	GlobalConfig.Lock()
-	oldCacheDir := GlobalConfig.CacheDir
-	oldTmpDir := GlobalConfig.TmpDir
-	GlobalConfig.CacheDir = t.TempDir()
-	GlobalConfig.TmpDir = t.TempDir()
-	GlobalConfig.Unlock()
-
-	defer func() {
-		GlobalConfig.Lock()
-		GlobalConfig.CacheDir = oldCacheDir
-		GlobalConfig.TmpDir = oldTmpDir
-		GlobalConfig.Unlock()
-	}()
+	app := newSkimmarrTestApp(t)
 
 	testPayload := make([]byte, 2048)
 	for i := range testPayload {
@@ -4107,23 +3753,23 @@ func TestAsynchronousCommitHandoff(t *testing.T) {
 	defer server.Close()
 
 	key := "async_commit_test.mkv"
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		key,
 		server.URL,
-		filepath.Join(GlobalConfig.CacheDir, key),
-		filepath.Join(GlobalConfig.TmpDir, key+".part"),
-		filepath.Join(GlobalConfig.CacheDir, key+".json"),
+		filepath.Join(app.Config.CacheDir, key),
+		filepath.Join(app.Config.TmpDir, key+".part"),
+		filepath.Join(app.Config.CacheDir, key+".json"),
 		"video/x-matroska",
 		"",
 		"",
 		int64(len(testPayload)),
 	)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
-	defer cleanupAfterTest(t, state)
+	defer cleanupAfterTest(t, app, state)
 
 	StartCoordinator(state, nil)
 
@@ -4163,19 +3809,7 @@ func TestAsynchronousCommitHandoff(t *testing.T) {
 }
 
 func TestConcurrentHydrationDuringCommit(t *testing.T) {
-	GlobalConfig.Lock()
-	oldCacheDir := GlobalConfig.CacheDir
-	oldTmpDir := GlobalConfig.TmpDir
-	GlobalConfig.CacheDir = t.TempDir()
-	GlobalConfig.TmpDir = t.TempDir()
-	GlobalConfig.Unlock()
-
-	defer func() {
-		GlobalConfig.Lock()
-		GlobalConfig.CacheDir = oldCacheDir
-		GlobalConfig.TmpDir = oldTmpDir
-		GlobalConfig.Unlock()
-	}()
+	app := newSkimmarrTestApp(t)
 
 	payloadA := make([]byte, 1024)
 	payloadB := make([]byte, 8192)
@@ -4210,12 +3844,12 @@ func TestConcurrentHydrationDuringCommit(t *testing.T) {
 	defer server.Close()
 
 	keyA := "fileA.mkv"
-	stateA := NewFileCacheState(
+	stateA := app.NewFileCacheState(
 		keyA,
 		server.URL+"/fileA.mkv",
-		filepath.Join(GlobalConfig.CacheDir, keyA),
-		filepath.Join(GlobalConfig.TmpDir, keyA+".part"),
-		filepath.Join(GlobalConfig.CacheDir, keyA+".json"),
+		filepath.Join(app.Config.CacheDir, keyA),
+		filepath.Join(app.Config.TmpDir, keyA+".part"),
+		filepath.Join(app.Config.CacheDir, keyA+".json"),
 		"video/x-matroska",
 		"",
 		"",
@@ -4223,25 +3857,25 @@ func TestConcurrentHydrationDuringCommit(t *testing.T) {
 	)
 
 	keyB := "fileB.mkv"
-	stateB := NewFileCacheState(
+	stateB := app.NewFileCacheState(
 		keyB,
 		server.URL+"/fileB.mkv",
-		filepath.Join(GlobalConfig.CacheDir, keyB),
-		filepath.Join(GlobalConfig.TmpDir, keyB+".part"),
-		filepath.Join(GlobalConfig.CacheDir, keyB+".json"),
+		filepath.Join(app.Config.CacheDir, keyB),
+		filepath.Join(app.Config.TmpDir, keyB+".part"),
+		filepath.Join(app.Config.CacheDir, keyB+".json"),
 		"video/x-matroska",
 		"",
 		"",
 		int64(len(payloadB)),
 	)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[keyA] = stateA
-	GlobalRegistry.Files[keyB] = stateB
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[keyA] = stateA
+	app.Registry.Files[keyB] = stateB
+	app.Registry.Lock.Unlock()
 
-	defer cleanupAfterTest(t, stateA)
-	defer cleanupAfterTest(t, stateB)
+	defer cleanupAfterTest(t, app, stateA)
+	defer cleanupAfterTest(t, app, stateB)
 
 	// Start File B first so it is actively downloading
 	StartCoordinator(stateB, nil)
@@ -4273,25 +3907,10 @@ func TestConcurrentHydrationDuringCommit(t *testing.T) {
 }
 
 func TestSeekForward_MultiWorker(t *testing.T) {
-	GlobalConfig.Lock()
-	oldCacheDir := GlobalConfig.CacheDir
-	oldTmpDir := GlobalConfig.TmpDir
-	GlobalConfig.CacheDir = t.TempDir()
-	GlobalConfig.TmpDir = t.TempDir()
-	oldMaxWorkers := GlobalConfig.MaxUpstreamWorkers
-	oldHydrationWait := GlobalConfig.ClientHydrationWait
-	GlobalConfig.MaxUpstreamWorkers = 2
-	GlobalConfig.ClientHydrationWait = 2 * time.Second
-	GlobalConfig.Unlock()
-
-	defer func() {
-		GlobalConfig.Lock()
-		GlobalConfig.CacheDir = oldCacheDir
-		GlobalConfig.TmpDir = oldTmpDir
-		GlobalConfig.MaxUpstreamWorkers = oldMaxWorkers
-		GlobalConfig.ClientHydrationWait = oldHydrationWait
-		GlobalConfig.Unlock()
-	}()
+	app := newSkimmarrTestApp(t, func(cfg *Config) {
+		cfg.MaxUpstreamWorkers = 2
+		cfg.ClientHydrationWait = 2 * time.Second
+	})
 
 	totalSize := int64(10 * 1024 * 1024) // 10MB
 	seekOffset := int64(7 * 1024 * 1024)  // 7MB (skip forward)
@@ -4332,25 +3951,25 @@ func TestSeekForward_MultiWorker(t *testing.T) {
 	defer server.Close()
 
 	key := "seek_forward_multi_worker_test.mkv"
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		key,
 		server.URL,
-		filepath.Join(GlobalConfig.CacheDir, key),
-		filepath.Join(GlobalConfig.TmpDir, key+".part"),
-		filepath.Join(GlobalConfig.CacheDir, key+".json"),
+		filepath.Join(app.Config.CacheDir, key),
+		filepath.Join(app.Config.TmpDir, key+".part"),
+		filepath.Join(app.Config.CacheDir, key+".json"),
 		"video/x-matroska",
 		"",
 		"",
 		totalSize,
 	)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
 	defer func() {
 		CancelCoordinator(state)
-		cleanupAfterTest(t, state)
+		cleanupAfterTest(t, app, state)
 	}()
 
 	// 1. Start hydration from offset 0
@@ -4401,29 +4020,11 @@ func TestSeekForward_MultiWorker(t *testing.T) {
 }
 
 func TestSeekForward_SingleWorker(t *testing.T) {
-	GlobalConfig.Lock()
-	oldCacheDir := GlobalConfig.CacheDir
-	oldTmpDir := GlobalConfig.TmpDir
-	GlobalConfig.CacheDir = t.TempDir()
-	GlobalConfig.TmpDir = t.TempDir()
-	oldMaxWorkers := GlobalConfig.MaxUpstreamWorkers
-	oldHydrationWait := GlobalConfig.ClientHydrationWait
-	oldMinTime := GlobalConfig.SchedulerMinTime
-
-	GlobalConfig.MaxUpstreamWorkers = 1
-	GlobalConfig.ClientHydrationWait = 2 * time.Second
-	GlobalConfig.SchedulerMinTime = 50 * time.Millisecond
-	GlobalConfig.Unlock()
-
-	defer func() {
-		GlobalConfig.Lock()
-		GlobalConfig.CacheDir = oldCacheDir
-		GlobalConfig.TmpDir = oldTmpDir
-		GlobalConfig.MaxUpstreamWorkers = oldMaxWorkers
-		GlobalConfig.ClientHydrationWait = oldHydrationWait
-		GlobalConfig.SchedulerMinTime = oldMinTime
-		GlobalConfig.Unlock()
-	}()
+	app := newSkimmarrTestApp(t, func(cfg *Config) {
+		cfg.MaxUpstreamWorkers = 1
+		cfg.ClientHydrationWait = 2 * time.Second
+		cfg.SchedulerMinTime = 50 * time.Millisecond
+	})
 
 	totalSize := int64(10 * 1024 * 1024) // 10MB
 	seekOffset := int64(7 * 1024 * 1024)  // 7MB (skip forward)
@@ -4463,25 +4064,25 @@ func TestSeekForward_SingleWorker(t *testing.T) {
 	defer server.Close()
 
 	key := "seek_forward_single_worker_test.mkv"
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		key,
 		server.URL,
-		filepath.Join(GlobalConfig.CacheDir, key),
-		filepath.Join(GlobalConfig.TmpDir, key+".part"),
-		filepath.Join(GlobalConfig.CacheDir, key+".json"),
+		filepath.Join(app.Config.CacheDir, key),
+		filepath.Join(app.Config.TmpDir, key+".part"),
+		filepath.Join(app.Config.CacheDir, key+".json"),
 		"video/x-matroska",
 		"",
 		"",
 		totalSize,
 	)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
 	defer func() {
 		CancelCoordinator(state)
-		cleanupAfterTest(t, state)
+		cleanupAfterTest(t, app, state)
 	}()
 
 	// 1. Start hydration from offset 0
@@ -4532,19 +4133,7 @@ func TestSeekForward_SingleWorker(t *testing.T) {
 }
 
 func TestUserAttributionAndAPISessions(t *testing.T) {
-	GlobalRegistry.Lock.Lock()
-	oldConnections := GlobalRegistry.Connections
-	oldSessions := GlobalRegistry.Sessions
-	GlobalRegistry.Connections = make(map[string]*ClientConnection)
-	GlobalRegistry.Sessions = make(map[string]*ClientSession)
-	GlobalRegistry.Lock.Unlock()
-
-	defer func() {
-		GlobalRegistry.Lock.Lock()
-		GlobalRegistry.Connections = oldConnections
-		GlobalRegistry.Sessions = oldSessions
-		GlobalRegistry.Lock.Unlock()
-	}()
+	app := newSkimmarrTestApp(t)
 
 	key := "test_user_video.mp4"
 	url := "http://example.com/test_user_video.mp4"
@@ -4565,9 +4154,9 @@ func TestUserAttributionAndAPISessions(t *testing.T) {
 		StartTime:   time.Now().Unix(),
 		InCache:     true,
 	}
-	GlobalRegistry.RegisterConnection("conn-user-1", conn1)
+	app.Registry.RegisterConnection("conn-user-1", conn1)
 
-	sessions := GlobalRegistry.GetActiveSessions()
+	sessions := app.Registry.GetActiveSessions()
 	if len(sessions) != 1 {
 		t.Fatalf("Expected 1 session, got %d", len(sessions))
 	}
@@ -4589,9 +4178,9 @@ func TestUserAttributionAndAPISessions(t *testing.T) {
 		StartTime:   time.Now().Unix(),
 		InCache:     true,
 	}
-	GlobalRegistry.RegisterConnection("conn-user-2", conn2)
+	app.Registry.RegisterConnection("conn-user-2", conn2)
 
-	sessions = GlobalRegistry.GetActiveSessions()
+	sessions = app.Registry.GetActiveSessions()
 	if len(sessions) != 1 {
 		t.Fatalf("Expected 1 grouped session, got %d", len(sessions))
 	}
@@ -4613,38 +4202,38 @@ func TestUserAttributionAndAPISessions(t *testing.T) {
 		StartTime:   time.Now().Unix(),
 		InCache:     true,
 	}
-	GlobalRegistry.RegisterConnection("conn-user-other", connOther)
+	app.Registry.RegisterConnection("conn-user-other", connOther)
 
-	sessions = GlobalRegistry.GetActiveSessions()
+	sessions = app.Registry.GetActiveSessions()
 	if len(sessions) != 2 {
 		t.Fatalf("Expected 2 isolated sessions for distinct usernames, got %d", len(sessions))
 	}
-	GlobalRegistry.UnregisterConnection("conn-user-other")
-	GlobalRegistry.Lock.Lock()
-	delete(GlobalRegistry.Sessions, "conn-user-other")
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.UnregisterConnection("conn-user-other")
+	app.Registry.Lock.Lock()
+	delete(app.Registry.Sessions, "conn-user-other")
+	app.Registry.Lock.Unlock()
 
 	// 3. 120-second sliding idle lease
-	GlobalRegistry.UnregisterConnection("conn-user-1")
-	GlobalRegistry.UnregisterConnection("conn-user-2")
+	app.Registry.UnregisterConnection("conn-user-1")
+	app.Registry.UnregisterConnection("conn-user-2")
 
 	// Set LastActive to 90 seconds ago (should remain active because < 120s and MaxOffset > 0)
-	GlobalRegistry.Lock.Lock()
-	sess := GlobalRegistry.Sessions["conn-user-1"]
+	app.Registry.Lock.Lock()
+	sess := app.Registry.Sessions["conn-user-1"]
 	sess.LastActive = time.Now().Add(-90 * time.Second)
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Unlock()
 
-	sessions = GlobalRegistry.GetActiveSessions()
+	sessions = app.Registry.GetActiveSessions()
 	if len(sessions) != 1 {
 		t.Fatalf("Expected session to remain active at 90s idle (< 120s), got %d sessions", len(sessions))
 	}
 
 	// Set LastActive to 125 seconds ago (should be purged after 120s)
-	GlobalRegistry.Lock.Lock()
+	app.Registry.Lock.Lock()
 	sess.LastActive = time.Now().Add(-125 * time.Second)
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Unlock()
 
-	sessions = GlobalRegistry.GetActiveSessions()
+	sessions = app.Registry.GetActiveSessions()
 	if len(sessions) != 0 {
 		t.Fatalf("Expected session to be purged at 125s idle (> 120s), got %d sessions", len(sessions))
 	}
@@ -4676,13 +4265,13 @@ func TestUserAttributionAndAPISessions(t *testing.T) {
 		StartTime:   time.Now().Unix(),
 		InCache:     true,
 	}
-	GlobalRegistry.RegisterConnection("conn-bob", connBob)
-	GlobalRegistry.RegisterConnection("conn-charlie", connCharlie)
+	app.Registry.RegisterConnection("conn-bob", connBob)
+	app.Registry.RegisterConnection("conn-charlie", connCharlie)
 
 	// Test all sessions
 	reqAll, _ := http.NewRequest("GET", "/api/sessions", nil)
 	rrAll := httptest.NewRecorder()
-	handleAPISessions(rrAll, reqAll)
+	app.handleAPISessions(rrAll, reqAll)
 
 	if rrAll.Code != http.StatusOK {
 		t.Fatalf("Expected 200 OK from /api/sessions, got %d", rrAll.Code)
@@ -4706,7 +4295,7 @@ func TestUserAttributionAndAPISessions(t *testing.T) {
 	// Test filter by user case-insensitive
 	reqFilter, _ := http.NewRequest("GET", "/api/sessions?user=BOB", nil)
 	rrFilter := httptest.NewRecorder()
-	handleAPISessions(rrFilter, reqFilter)
+	app.handleAPISessions(rrFilter, reqFilter)
 
 	var respFilter struct {
 		Count    int             `json:"count"`
@@ -4728,12 +4317,13 @@ func TestUserAttributionAndAPISessions(t *testing.T) {
 }
 
 func TestLiveReaderDeadZoneZeroFill(t *testing.T) {
-	state := NewFileCacheState(
+	app := newSkimmarrTestApp(t)
+	state := app.NewFileCacheState(
 		"test_dead_zone",
 		"http://localhost/dummy",
-		filepath.Join(GlobalConfig.CacheDir, "test_dead_zone"),
-		filepath.Join(GlobalConfig.TmpDir, "test_dead_zone.part"),
-		filepath.Join(GlobalConfig.TmpDir, "test_dead_zone.json"),
+		filepath.Join(app.Config.CacheDir, "test_dead_zone"),
+		filepath.Join(app.Config.TmpDir, "test_dead_zone.part"),
+		filepath.Join(app.Config.TmpDir, "test_dead_zone.json"),
 		"video/mp4",
 		"",
 		"",
@@ -4811,7 +4401,7 @@ func TestLiveReaderDeadZoneZeroFill(t *testing.T) {
 }
 
 func TestExponentialDeadZoneProbe(t *testing.T) {
-	_ = getDeadZoneTelemetry().Reset()
+	app := newSkimmarrTestApp(t)
 	// Corrupt sector from byte 0 to byte 300,000.
 	// First probe at +256KB (262,144) will fail (HTTP 500).
 	// Second probe at +1MB (1,048,576) will succeed (HTTP 206), then binary-search refines <= 512KB.
@@ -4832,10 +4422,12 @@ func TestExponentialDeadZoneProbe(t *testing.T) {
 	}))
 	defer ts.Close()
 
+	state := app.NewFileCacheState("exp_probe.mkv", ts.URL, "", "", "", "video/mp4", "", "", 10000000)
+
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	readableOffset, err := probeNextReadableOffset(ctx, ts.URL, 0, 10000000, "TestAgent")
+	readableOffset, _, err := probeNextReadableOffsetWithOptions(ctx, ts.URL, 0, 10000000, "TestAgent", nil, deadZoneProbeOptions{State: state})
 	if err != nil {
 		t.Fatalf("Expected probe to find readable offset, got error: %v", err)
 	}
@@ -4844,7 +4436,7 @@ func TestExponentialDeadZoneProbe(t *testing.T) {
 		t.Fatalf("Expected binary-search refined offset in [300000, %d], got %d", 512*1024, readableOffset)
 	}
 
-	snap := getDeadZoneTelemetry().Snapshot()
+	snap := app.DeadZoneTelemetry.Snapshot()
 	if snap.Overall.ProbesFound != 1 {
 		t.Fatalf("Expected ProbesFound=1, got %d", snap.Overall.ProbesFound)
 	}
@@ -4857,12 +4449,13 @@ func TestExponentialDeadZoneProbe(t *testing.T) {
 }
 
 func TestLargeGapNeverZeroFilled(t *testing.T) {
-	state := NewFileCacheState(
+	app := newSkimmarrTestApp(t)
+	state := app.NewFileCacheState(
 		"large_gap_test",
 		"http://localhost/dummy",
-		filepath.Join(GlobalConfig.CacheDir, "large_gap_test"),
-		filepath.Join(GlobalConfig.TmpDir, "large_gap_test.part"),
-		filepath.Join(GlobalConfig.TmpDir, "large_gap_test.json"),
+		filepath.Join(app.Config.CacheDir, "large_gap_test"),
+		filepath.Join(app.Config.TmpDir, "large_gap_test.part"),
+		filepath.Join(app.Config.TmpDir, "large_gap_test.json"),
 		"video/mp4",
 		"",
 		"",
@@ -4897,6 +4490,7 @@ func TestLargeGapNeverZeroFilled(t *testing.T) {
 }
 
 func TestCoordinatorResuscitationAtStarvingOffset(t *testing.T) {
+	app := newSkimmarrTestApp(t)
 	requestedOffsets := make(chan int64, 10)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rangeHeader := r.Header.Get("Range")
@@ -4919,18 +4513,20 @@ func TestCoordinatorResuscitationAtStarvingOffset(t *testing.T) {
 	defer ts.Close()
 
 	key := "test_resuscitate_starve"
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		key,
 		ts.URL,
-		filepath.Join(GlobalConfig.CacheDir, key),
-		filepath.Join(GlobalConfig.TmpDir, key+".part"),
-		filepath.Join(GlobalConfig.TmpDir, key+".json"),
+		filepath.Join(app.Config.CacheDir, key),
+		filepath.Join(app.Config.TmpDir, key+".part"),
+		filepath.Join(app.Config.TmpDir, key+".json"),
 		"video/mp4",
 		"",
 		"",
 		104857600, // 100MB
 	)
 	defer func() {
+		CancelCoordinator(state)
+		cleanupAfterTest(t, app, state)
 		os.Remove(state.Path)
 		os.Remove(state.PartPath)
 		os.Remove(state.MetaPath)
@@ -4987,18 +4583,10 @@ func buildTestNonFaststartMkvHeader(totalSize, cuesRelOffset int64, padSize int)
 }
 
 func TestProbeThenMidFileSeekSpawnsWorkersAndTailProbe(t *testing.T) {
-	GlobalConfig.Lock()
-	oldMaxWorkers := GlobalConfig.MaxUpstreamWorkers
-	GlobalConfig.MaxUpstreamWorkers = 2
-	GlobalConfig.Unlock()
-	oldEnableTailPrefetch := GlobalConfig.GetEnableTailPrefetch()
-	GlobalConfig.SetEnableTailPrefetch(true)
-	defer func() {
-		GlobalConfig.Lock()
-		GlobalConfig.MaxUpstreamWorkers = oldMaxWorkers
-		GlobalConfig.Unlock()
-		GlobalConfig.SetEnableTailPrefetch(oldEnableTailPrefetch)
-	}()
+	app := newSkimmarrTestApp(t, func(cfg *Config) {
+		cfg.MaxUpstreamWorkers = 2
+		cfg.EnableTailPrefetch = true
+	})
 
 	const totalSize = int64(24 * 1024 * 1024)
 	const cuesRelOffset = int64(23 * 1024 * 1024)
@@ -5059,12 +4647,12 @@ func TestProbeThenMidFileSeekSpawnsWorkersAndTailProbe(t *testing.T) {
 	defer closeRelease()
 
 	key := "test_probe_then_mid_seek"
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		key,
 		ts.URL,
-		filepath.Join(GlobalConfig.CacheDir, key),
-		filepath.Join(GlobalConfig.TmpDir, key+".part"),
-		filepath.Join(GlobalConfig.TmpDir, key+".json"),
+		filepath.Join(app.Config.CacheDir, key),
+		filepath.Join(app.Config.TmpDir, key+".part"),
+		filepath.Join(app.Config.TmpDir, key+".json"),
 		"video/x-matroska",
 		"",
 		"",
@@ -5156,18 +4744,11 @@ func TestProbeThenMidFileSeekSpawnsWorkersAndTailProbe(t *testing.T) {
 }
 
 func TestLivePlaybackDownshiftThenMidFileSeekSpawnsSecondWorkerAndTailProbe(t *testing.T) {
-	GlobalConfig.Lock()
-	oldMaxWorkers := GlobalConfig.MaxUpstreamWorkers
-	GlobalConfig.MaxUpstreamWorkers = 2
-	GlobalConfig.Unlock()
-	oldEnableTailPrefetch := GlobalConfig.GetEnableTailPrefetch()
-	GlobalConfig.SetEnableTailPrefetch(true)
-	defer func() {
-		GlobalConfig.Lock()
-		GlobalConfig.MaxUpstreamWorkers = oldMaxWorkers
-		GlobalConfig.Unlock()
-		GlobalConfig.SetEnableTailPrefetch(oldEnableTailPrefetch)
-	}()
+	app := newSkimmarrTestApp(t, func(cfg *Config) {
+		cfg.MaxUpstreamWorkers = 2
+		cfg.EnableTailPrefetch = true
+		cfg.LiveSessionGrace = 0
+	})
 
 	const totalSize = int64(24 * 1024 * 1024)
 	const cuesRelOffset = int64(23 * 1024 * 1024)
@@ -5245,7 +4826,6 @@ func TestLivePlaybackDownshiftThenMidFileSeekSpawnsSecondWorkerAndTailProbe(t *t
 	defer closeRelease()
 	defer openTailGate()
 
-	tmpDir := t.TempDir()
 	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		stopCh:              make(chan struct{}),
@@ -5258,22 +4838,22 @@ func TestLivePlaybackDownshiftThenMidFileSeekSpawnsSecondWorkerAndTailProbe(t *t
 			TargetAvailableStreams: 1,
 		},
 	}
+	app.Prehydration = pm
+	app.BindSubsystems()
 
 	key := "test_live_downshift_mid_seek"
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		key,
 		ts.URL,
-		filepath.Join(tmpDir, key),
-		filepath.Join(tmpDir, key+".part"),
-		filepath.Join(tmpDir, key+".json"),
+		filepath.Join(app.Config.CacheDir, key),
+		filepath.Join(app.Config.TmpDir, key+".part"),
+		filepath.Join(app.Config.CacheDir, key+".json"),
 		"video/x-matroska",
 		"",
 		"",
 		totalSize,
 	)
 	state.IsPrehydrating = true
-	oldPM := GlobalPrehydrationManager
-	GlobalPrehydrationManager = pm
 	defer func() {
 		openTailGate()
 		closeRelease()
@@ -5291,7 +4871,6 @@ func TestLivePlaybackDownshiftThenMidFileSeekSpawnsSecondWorkerAndTailProbe(t *t
 		state.coordMu.Lock()
 		state.coordMu.Unlock()
 		ts.Close()
-		GlobalPrehydrationManager = oldPM
 	}()
 
 	// Step 1: Player 1 reads past the 5MB probe threshold -> live upgrade & disk materialization.
@@ -5459,26 +5038,8 @@ func TestClientAddrForwardedHeaders(t *testing.T) {
 	}
 
 	// Verify NewCacheReader records forwarded IP onto ClientConnection & ClientSession
-	GlobalRegistry.Lock.Lock()
-	if GlobalRegistry.Connections == nil {
-		GlobalRegistry.Connections = make(map[string]*ClientConnection)
-	}
-	if GlobalRegistry.Sessions == nil {
-		GlobalRegistry.Sessions = make(map[string]*ClientSession)
-	}
-	origSessions := make(map[string]*ClientSession, len(GlobalRegistry.Sessions))
-	for k, v := range GlobalRegistry.Sessions {
-		origSessions[k] = v
-	}
-	GlobalRegistry.Sessions = make(map[string]*ClientSession)
-	GlobalRegistry.Lock.Unlock()
-	defer func() {
-		GlobalRegistry.Lock.Lock()
-		GlobalRegistry.Sessions = origSessions
-		GlobalRegistry.Lock.Unlock()
-	}()
-
-	state := NewFileCacheState("forwarded_test.mkv", "http://origin/forwarded_test.mkv", "/tmp/x", "/tmp/x.part", "/tmp/x.json", "video/x-matroska", "", "", 1024*1024)
+	app := newSkimmarrTestApp(t)
+	state := app.NewFileCacheState("forwarded_test.mkv", "http://origin/forwarded_test.mkv", filepath.Join(app.Config.CacheDir, "x"), filepath.Join(app.Config.TmpDir, "x.part"), filepath.Join(app.Config.CacheDir, "x.json"), "video/x-matroska", "", "", 1024*1024)
 	state.DiskMaterialized = true
 	state.IsPrehydrating = true
 	req := httptest.NewRequest(http.MethodGet, "http://skimmarr.local/stream", nil)
@@ -5489,7 +5050,7 @@ func TestClientAddrForwardedHeaders(t *testing.T) {
 	reader := NewCacheReader(context.Background(), state, req)
 	defer reader.Close()
 
-	sessions := GlobalRegistry.GetActiveSessions()
+	sessions := app.Registry.GetActiveSessions()
 	if len(sessions) != 1 || sessions[0].RemoteAddr != "192.168.1.50" {
 		t.Fatalf("Expected session RemoteAddr 192.168.1.50, got %+v", sessions)
 	}

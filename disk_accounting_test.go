@@ -14,22 +14,22 @@ import (
 )
 
 func TestConcurrentDemoteAndEvictDoNotDoubleDecrement(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	clearConfigEnv(t)
-
 	const bucket = "race-acct-bucket"
 	mockS3 := NewMockS3Server(bucket)
 	t.Cleanup(mockS3.Close)
 
-	base := t.TempDir()
-	cacheDir := filepath.Join(base, "cache")
-	tmpDir := filepath.Join(base, "tmp")
-	stateDir := filepath.Join(base, "state")
-	for _, d := range []string{cacheDir, tmpDir, stateDir} {
-		if err := os.MkdirAll(d, 0755); err != nil {
-			t.Fatal(err)
-		}
-	}
+	app := newBareTestApp(t, func(c *Config) {
+		c.StorageBackend = "disk"
+		c.CacheMaxBytes = 2000
+		c.CacheMinDiskFreeBytes = 0
+		c.EvictionPolicy = "lru"
+		c.CacheRevalidateInterval = time.Hour
+	})
+	cfg := app.Config
+	cfg.StorageBackend = "hybrid"
+	cacheDir := cfg.CacheDir
+	tmpDir := cfg.TmpDir
+	stateDir := cfg.StateDir
 
 	local := NewLocalStorageBackend(cacheDir, tmpDir)
 	s3Backend, err := NewS3StorageBackend(S3Config{
@@ -46,28 +46,15 @@ func TestConcurrentDemoteAndEvictDoNotDoubleDecrement(t *testing.T) {
 		t.Fatalf("NewS3StorageBackend: %v", err)
 	}
 	tiered := NewTieredStorageBackend(local, s3Backend)
-
-	cfg := &Config{
-		StorageBackend:          "hybrid",
-		CacheDir:                cacheDir,
-		TmpDir:                  tmpDir,
-		StateDir:                stateDir,
-		CacheMaxBytes:           2000,
-		CacheMinDiskFreeBytes:   0,
-		EvictionPolicy:          "lru",
-		CacheRevalidateInterval: time.Hour,
-	}
-	reg := &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-	}
+	reg := app.Registry
 	idx := NewCacheIndex(filepath.Join(stateDir, "cache_index.json"))
+	demoter := NewHybridDemoter(tiered, idx, reg, cfg)
 
-	GlobalConfig = cfg
-	GlobalStorage = tiered
-	GlobalRegistry = reg
-	GlobalCacheIndex = idx
-	GlobalS3Index = idx
+	app.Storage = tiered
+	app.StorageHealth = NewStorageHealthMonitor(cfg, tiered)
+	app.CacheIndex = idx
+	app.HybridDemoter = demoter
+	app.BindSubsystems()
 
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -101,9 +88,6 @@ func TestConcurrentDemoteAndEvictDoNotDoubleDecrement(t *testing.T) {
 	}
 
 	atomic.StoreInt64(&reg.TotalCacheSize, int64(len(keys)*fileSize))
-
-	demoter := NewHybridDemoter(tiered, idx, reg, cfg)
-	t.Cleanup(demoter.Stop)
 
 	start := make(chan struct{})
 	var wg sync.WaitGroup
@@ -143,38 +127,17 @@ func TestConcurrentDemoteAndEvictDoNotDoubleDecrement(t *testing.T) {
 }
 
 func TestOverlapDownloadAccountingAndCommitSettlement(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	clearConfigEnv(t)
-
-	base := t.TempDir()
-	cacheDir := filepath.Join(base, "cache")
-	tmpDir := filepath.Join(base, "tmp")
-	stateDir := filepath.Join(base, "state")
-	for _, d := range []string{cacheDir, tmpDir, stateDir} {
-		if err := os.MkdirAll(d, 0755); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	GlobalConfig = &Config{
-		StorageBackend:          "disk",
-		CacheDir:                cacheDir,
-		TmpDir:                  tmpDir,
-		StateDir:                stateDir,
-		CacheMaxBytes:           100 * 1024,
-		MaxProbeBuffers:         1,
-		CacheRevalidateInterval: time.Hour,
-	}
-	GlobalStorage = NewLocalStorageBackend(cacheDir, tmpDir)
-	GlobalCacheIndex = nil
-	GlobalS3Index = nil
-	reg := &CacheRegistry{
-		Files:        make(map[string]*FileCacheState),
-		Connections:  make(map[string]*ClientConnection),
-		FailedProbes: make(map[string]failedProbeEntry),
-		probeLRU:     make([]string, 0, 4),
-	}
-	GlobalRegistry = reg
+	app := newBareTestApp(t, func(c *Config) {
+		c.StorageBackend = "disk"
+		c.CacheMaxBytes = 100 * 1024
+		c.MaxProbeBuffers = 1
+		c.CacheRevalidateInterval = time.Hour
+	})
+	app.CacheIndex = nil
+	app.BindSubsystems()
+	cacheDir := app.Config.CacheDir
+	tmpDir := app.Config.TmpDir
+	reg := app.Registry
 
 	// 1. Overlapping wire chunks only account unique bytes; commit settles to exact file size.
 	key1 := "overlap.mkv"
@@ -195,6 +158,7 @@ func TestOverlapDownloadAccountingAndCommitSettlement(t *testing.T) {
 		RangeSet:         NewRangeSet(),
 		DiskRangeSet:     NewRangeSet(),
 	}
+	st1.BindApp(app)
 	reg.Files[key1] = st1
 
 	recordDownloadedBytesWithUnique(st1, 600, 600)
@@ -234,6 +198,7 @@ func TestOverlapDownloadAccountingAndCommitSettlement(t *testing.T) {
 		RangeSet:         NewRangeSet(),
 		DiskRangeSet:     NewRangeSet(),
 	}
+	st2.BindApp(app)
 	reg.Files[key2] = st2
 	recordDownloadedBytesWithUnique(st2, 1200, 1200)
 	commitCompletedFile(st2, nil, nil, false, "[Test]")
@@ -254,6 +219,7 @@ func TestOverlapDownloadAccountingAndCommitSettlement(t *testing.T) {
 		RangeSet:         NewRangeSet(),
 		DiskRangeSet:     NewRangeSet(),
 	}
+	dupSt.BindApp(app)
 	reg.Files[key1] = dupSt
 	recordDownloadedBytesWithUnique(dupSt, 500, 500)
 	if got := reg.GetTotalSize(); got != 2250 {
@@ -269,7 +235,9 @@ func TestOverlapDownloadAccountingAndCommitSettlement(t *testing.T) {
 
 	// 4. Evicting a probe buffer via RegisterProbeBuffer releases any AccountedCacheBytes.
 	p1 := &FileCacheState{Key: "probe1.mkv", PartPath: filepath.Join(tmpDir, "probe1.part"), TargetTier: TierDisk}
+	p1.BindApp(app)
 	p2 := &FileCacheState{Key: "probe2.mkv", PartPath: filepath.Join(tmpDir, "probe2.part"), TargetTier: TierDisk}
+	p2.BindApp(app)
 	reg.Files["probe1.mkv"] = p1
 	reg.Files["probe2.mkv"] = p2
 	recordDownloadedBytesWithUnique(p1, 300, 300)
@@ -284,22 +252,21 @@ func TestOverlapDownloadAccountingAndCommitSettlement(t *testing.T) {
 }
 
 func TestReconcileCommittedDiskSizeIfUnchanged(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	clearConfigEnv(t)
-
 	const bucket = "reconcile-size-bucket"
 	mockS3 := NewMockS3Server(bucket)
 	t.Cleanup(mockS3.Close)
 
-	base := t.TempDir()
-	cacheDir := filepath.Join(base, "cache")
-	tmpDir := filepath.Join(base, "tmp")
-	stateDir := filepath.Join(base, "state")
-	for _, d := range []string{cacheDir, tmpDir, stateDir} {
-		if err := os.MkdirAll(d, 0755); err != nil {
-			t.Fatal(err)
-		}
-	}
+	app := newBareTestApp(t, func(c *Config) {
+		c.StorageBackend = "disk"
+		c.CacheMaxBytes = 100 * 1024
+		c.CacheMinDiskFreeBytes = 0
+		c.CacheRevalidateInterval = time.Hour
+	})
+	cfg := app.Config
+	cfg.StorageBackend = "hybrid"
+	cacheDir := cfg.CacheDir
+	tmpDir := cfg.TmpDir
+	stateDir := cfg.StateDir
 
 	local := NewLocalStorageBackend(cacheDir, tmpDir)
 	s3Backend, err := NewS3StorageBackend(S3Config{
@@ -316,25 +283,14 @@ func TestReconcileCommittedDiskSizeIfUnchanged(t *testing.T) {
 		t.Fatalf("NewS3StorageBackend: %v", err)
 	}
 	tiered := NewTieredStorageBackend(local, s3Backend)
-	cfg := &Config{
-		StorageBackend:          "hybrid",
-		CacheDir:                cacheDir,
-		TmpDir:                  tmpDir,
-		StateDir:                stateDir,
-		CacheMaxBytes:           100 * 1024,
-		CacheMinDiskFreeBytes:   0,
-		CacheRevalidateInterval: time.Hour,
-	}
-	reg := &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-	}
+	reg := app.Registry
 	idx := NewCacheIndex(filepath.Join(stateDir, "cache_index.json"))
-	GlobalConfig = cfg
-	GlobalStorage = tiered
-	GlobalRegistry = reg
-	GlobalCacheIndex = idx
-	GlobalS3Index = idx
+	demoter := NewHybridDemoter(tiered, idx, reg, cfg)
+	app.Storage = tiered
+	app.StorageHealth = NewStorageHealthMonitor(cfg, tiered)
+	app.CacheIndex = idx
+	app.HybridDemoter = demoter
+	app.BindSubsystems()
 
 	ctx := context.Background()
 	for name, sz := range map[string]int{"one.mkv": 1000, "two.mkv": 2000} {
@@ -347,13 +303,12 @@ func TestReconcileCommittedDiskSizeIfUnchanged(t *testing.T) {
 		}
 	}
 	inFlight := &FileCacheState{Key: "inflight.mkv", TargetTier: TierDisk}
+	inFlight.BindApp(app)
 	reg.Files["inflight.mkv"] = inFlight
 	reg.AddAccountedDownloadBytes(inFlight, 700)
 
 	// Subtest A: HybridDemoter.RunDemotionPass heals drift while preserving in-flight bytes.
 	atomic.StoreInt64(&reg.TotalCacheSize, 400)
-	demoter := NewHybridDemoter(tiered, idx, reg, cfg)
-	t.Cleanup(demoter.Stop)
 	if _, _, err := demoter.RunDemotionPass(ctx); err != nil {
 		t.Fatalf("RunDemotionPass: %v", err)
 	}
@@ -386,38 +341,19 @@ func TestReconcileCommittedDiskSizeIfUnchanged(t *testing.T) {
 }
 
 func TestDashboardSnapshotDoesNotDoubleCountInFlightDiskBytes(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	clearConfigEnv(t)
-
-	base := t.TempDir()
-	cacheDir := filepath.Join(base, "cache")
-	tmpDir := filepath.Join(base, "tmp")
-	stateDir := filepath.Join(base, "state")
-	for _, d := range []string{cacheDir, tmpDir, stateDir} {
-		if err := os.MkdirAll(d, 0755); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	GlobalConfig = &Config{
-		StorageBackend:          "disk",
-		CacheDir:                cacheDir,
-		TmpDir:                  tmpDir,
-		StateDir:                stateDir,
-		CacheMaxBytes:           100 * 1024,
-		CacheMinDiskFreeBytes:   0,
-		CacheRevalidateInterval: time.Hour,
-	}
-	GlobalStorage = NewLocalStorageBackend(cacheDir, tmpDir)
+	app := newBareTestApp(t, func(c *Config) {
+		c.StorageBackend = "disk"
+		c.CacheMaxBytes = 100 * 1024
+		c.CacheMinDiskFreeBytes = 0
+		c.CacheRevalidateInterval = time.Hour
+	})
+	cacheDir := app.Config.CacheDir
+	stateDir := app.Config.StateDir
 	idx := NewCacheIndex(filepath.Join(stateDir, "cache_index.json"))
-	GlobalCacheIndex = idx
-	GlobalS3Index = idx
+	app.CacheIndex = idx
+	app.BindSubsystems()
 
-	reg := &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-	}
-	GlobalRegistry = reg
+	reg := app.Registry
 	atomic.StoreInt64(&reg.TotalCacheSize, 1000)
 
 	st := &FileCacheState{
@@ -431,57 +367,51 @@ func TestDashboardSnapshotDoesNotDoubleCountInFlightDiskBytes(t *testing.T) {
 		RangeSet:         NewRangeSet(),
 		DiskRangeSet:     NewRangeSet(),
 	}
+	st.BindApp(app)
 	st.DiskRangeSet.Add(0, 512)
 	recordDownloadedBytesWithUnique(st, 512, 512)
 	reg.Files["live.mkv"] = st
 
-	snap := collectDashboardSnapshot()
+	snap := app.collectDashboardSnapshot()
 	if snap.Storage.CacheUsedBytes != 1512 {
 		t.Fatalf("expected CacheUsedBytes=1512 (no in-flight double-count), got %d", snap.Storage.CacheUsedBytes)
 	}
 
-	// Verify currentEffectiveL1CapBytes falls back to CacheIndex diskBytes when TotalCacheSize == 0.
+	// Verify currentEffectiveL1CapBytesFor falls back to CacheIndex diskBytes when TotalCacheSize == 0.
 	idx.RecordCommitForTier("indexed.mkv", FileMeta{TotalSize: 4096, Completed: true}, IndexTierDisk)
 	atomic.StoreInt64(&reg.TotalCacheSize, 0)
-	GlobalConfig.Lock()
-	GlobalConfig.CacheMaxBytes = 0
-	GlobalConfig.Unlock()
-	atomic.StoreUint64(&GlobalDiskFreeBytes, 1000)
-	if capB := currentEffectiveL1CapBytes(); capB != 5096 {
-		t.Fatalf("expected currentEffectiveL1CapBytes fallback=5096 (4096+1000), got %d", capB)
+	app.Config.Lock()
+	app.Config.CacheMaxBytes = 0
+	app.Config.Unlock()
+	app.Registry.setDiskFreeBytes(1000)
+	if capB := currentEffectiveL1CapBytesFor(app); capB != 5096 {
+		t.Fatalf("expected currentEffectiveL1CapBytesFor fallback=5096 (4096+1000), got %d", capB)
 	}
 }
 
 func TestSweepExpiredAndRevalidatorDoNotDoubleDecrement(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	clearConfigEnv(t)
+	app := newBareTestApp(t, func(c *Config) {
+		c.StorageBackend = "disk"
+		c.CacheMaxBytes = 0
+		c.CacheMinDiskFreeBytes = 0
+		c.EvictionPolicy = "lru"
+		c.CacheRevalidateInterval = time.Hour
+	})
+	cacheDir := app.Config.CacheDir
+	tmpDir := app.Config.TmpDir
+	stateDir := app.Config.StateDir
 
-	base := t.TempDir()
-	cacheDir := filepath.Join(base, "cache")
-	tmpDir := filepath.Join(base, "tmp")
-	stateDir := filepath.Join(base, "state")
-	for _, d := range []string{cacheDir, tmpDir, stateDir} {
-		if err := os.MkdirAll(d, 0755); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	local := NewLocalStorageBackend(cacheDir, tmpDir)
-	GlobalStorage = local
-	reg := &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-	}
-	GlobalRegistry = reg
+	local := app.Storage.(*LocalStorageBackend)
+	reg := app.Registry
 	idx := NewCacheIndex(filepath.Join(stateDir, "cache_index.json"))
-	GlobalCacheIndex = idx
-	GlobalS3Index = idx
+	app.CacheIndex = idx
+	app.BindSubsystems()
 
-	// 1. evictCachedFile on a file that was already deleted must not decrement TotalCacheSize.
+	// 1. evictCachedFileForApp on a file that was already deleted must not decrement TotalCacheSize.
 	atomic.StoreInt64(&reg.TotalCacheSize, 2000)
-	evictCachedFile(filepath.Join(cacheDir, "already_gone.mkv"), filepath.Join(cacheDir, "already_gone.mkv.json"))
+	evictCachedFileForApp(app, filepath.Join(cacheDir, "already_gone.mkv"), filepath.Join(cacheDir, "already_gone.mkv.json"))
 	if got := reg.GetTotalSize(); got != 2000 {
-		t.Fatalf("expected evictCachedFile on missing file to leave TotalCacheSize=2000, got %d", got)
+		t.Fatalf("expected evictCachedFileForApp on missing file to leave TotalCacheSize=2000, got %d", got)
 	}
 
 	// 2. Concurrent SweepExpired + evictInactiveFiles on the same expired files must match exact remaining bytes.
@@ -511,16 +441,6 @@ func TestSweepExpiredAndRevalidatorDoNotDoubleDecrement(t *testing.T) {
 		idx.mu.Unlock()
 	}
 	atomic.StoreInt64(&reg.TotalCacheSize, int64(len(keys)*fileSize))
-	GlobalConfig = &Config{
-		StorageBackend:          "disk",
-		CacheDir:                cacheDir,
-		TmpDir:                  tmpDir,
-		StateDir:                stateDir,
-		CacheMaxBytes:           0,
-		CacheMinDiskFreeBytes:   0,
-		EvictionPolicy:          "lru",
-		CacheRevalidateInterval: time.Hour,
-	}
 
 	start := make(chan struct{})
 	var wg sync.WaitGroup
@@ -552,22 +472,22 @@ func TestSweepExpiredAndRevalidatorDoNotDoubleDecrement(t *testing.T) {
 }
 
 func TestUnifiedL1Engine_PreEvictDelegatesToDemoterAndFallsBackOnS3Outage(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	clearConfigEnv(t)
-
 	const bucket = "unified-l1-bucket"
 	mockS3 := NewMockS3Server(bucket)
 	t.Cleanup(mockS3.Close)
 
-	base := t.TempDir()
-	cacheDir := filepath.Join(base, "cache")
-	tmpDir := filepath.Join(base, "tmp")
-	stateDir := filepath.Join(base, "state")
-	for _, d := range []string{cacheDir, tmpDir, stateDir} {
-		if err := os.MkdirAll(d, 0755); err != nil {
-			t.Fatal(err)
-		}
-	}
+	app := newBareTestApp(t, func(c *Config) {
+		c.StorageBackend = "disk"
+		c.CacheMaxBytes = 1000
+		c.CacheMinDiskFreeBytes = 0
+		c.EvictionPolicy = "scored"
+		c.CacheRevalidateInterval = time.Hour
+	})
+	cfg := app.Config
+	cfg.StorageBackend = "hybrid"
+	cacheDir := cfg.CacheDir
+	tmpDir := cfg.TmpDir
+	stateDir := cfg.StateDir
 
 	local := NewLocalStorageBackend(cacheDir, tmpDir)
 	s3Backend, err := NewS3StorageBackend(S3Config{
@@ -584,34 +504,16 @@ func TestUnifiedL1Engine_PreEvictDelegatesToDemoterAndFallsBackOnS3Outage(t *tes
 		t.Fatalf("NewS3StorageBackend: %v", err)
 	}
 	tiered := NewTieredStorageBackend(local, s3Backend)
-	cfg := &Config{
-		StorageBackend:          "hybrid",
-		CacheDir:                cacheDir,
-		TmpDir:                  tmpDir,
-		StateDir:                stateDir,
-		CacheMaxBytes:           1000,
-		CacheMinDiskFreeBytes:   0,
-		EvictionPolicy:          "scored",
-		CacheRevalidateInterval: time.Hour,
-	}
 	hm := NewStorageHealthMonitor(cfg, tiered)
-	setGlobalStorageHealth(hm)
-	t.Cleanup(func() { hm.Stop() })
-
-	reg := &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-	}
+	reg := app.Registry
 	idx := NewCacheIndex(filepath.Join(stateDir, "cache_index.json"))
 	demoter := NewHybridDemoter(tiered, idx, reg, cfg)
-	t.Cleanup(demoter.Stop)
 
-	GlobalConfig = cfg
-	GlobalStorage = tiered
-	GlobalRegistry = reg
-	GlobalCacheIndex = idx
-	GlobalS3Index = idx
-	setGlobalHybridDemoter(demoter)
+	app.Storage = tiered
+	app.StorageHealth = hm
+	app.CacheIndex = idx
+	app.HybridDemoter = demoter
+	app.BindSubsystems()
 
 	ctx := context.Background()
 	seedLocal := func(key string, size int, age time.Duration, tier string) {
@@ -682,7 +584,7 @@ func TestUnifiedL1Engine_PreEvictDelegatesToDemoterAndFallsBackOnS3Outage(t *tes
 	atomic.StoreInt64(&reg.TotalCacheSize, 1200)
 
 	hm.RecordS3Failure(errors.New("503 down"))
-	if IsS3Healthy() {
+	if app.isS3Healthy() {
 		t.Fatalf("expected S3 circuit open")
 	}
 
@@ -738,9 +640,6 @@ func TestUnifiedL1Engine_PreEvictDelegatesToDemoterAndFallsBackOnS3Outage(t *tes
 }
 
 func TestUnifiedL1Engine_HardDeficitPreemptsPhase2PrestageAndAbortsMultipart(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	clearConfigEnv(t)
-
 	const bucket = "preempt-prestage-bucket"
 	mockS3 := NewMockS3Server(bucket)
 	t.Cleanup(mockS3.Close)
@@ -763,15 +662,18 @@ func TestUnifiedL1Engine_HardDeficitPreemptsPhase2PrestageAndAbortsMultipart(t *
 		return false
 	})
 
-	base := t.TempDir()
-	cacheDir := filepath.Join(base, "cache")
-	tmpDir := filepath.Join(base, "tmp")
-	stateDir := filepath.Join(base, "state")
-	for _, d := range []string{cacheDir, tmpDir, stateDir} {
-		if err := os.MkdirAll(d, 0755); err != nil {
-			t.Fatal(err)
-		}
-	}
+	app := newBareTestApp(t, func(c *Config) {
+		c.StorageBackend = "disk"
+		c.CacheMaxBytes = 10 * 1024 * 1024
+		c.CacheMinDiskFreeBytes = 0
+		c.EvictionPolicy = "scored"
+		c.CacheRevalidateInterval = time.Hour
+	})
+	cfg := app.Config
+	cfg.StorageBackend = "hybrid"
+	cacheDir := cfg.CacheDir
+	tmpDir := cfg.TmpDir
+	stateDir := cfg.StateDir
 
 	local := NewLocalStorageBackend(cacheDir, tmpDir)
 	s3Backend, err := NewS3StorageBackend(S3Config{
@@ -788,34 +690,16 @@ func TestUnifiedL1Engine_HardDeficitPreemptsPhase2PrestageAndAbortsMultipart(t *
 		t.Fatalf("NewS3StorageBackend: %v", err)
 	}
 	tiered := NewTieredStorageBackend(local, s3Backend)
-	cfg := &Config{
-		StorageBackend:          "hybrid",
-		CacheDir:                cacheDir,
-		TmpDir:                  tmpDir,
-		StateDir:                stateDir,
-		CacheMaxBytes:           10 * 1024 * 1024,
-		CacheMinDiskFreeBytes:   0,
-		EvictionPolicy:          "scored",
-		CacheRevalidateInterval: time.Hour,
-	}
 	hm := NewStorageHealthMonitor(cfg, tiered)
-	setGlobalStorageHealth(hm)
-	t.Cleanup(func() { hm.Stop() })
-
-	reg := &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-	}
+	reg := app.Registry
 	idx := NewCacheIndex(filepath.Join(stateDir, "cache_index.json"))
 	demoter := NewHybridDemoter(tiered, idx, reg, cfg)
-	t.Cleanup(demoter.Stop)
 
-	GlobalConfig = cfg
-	GlobalStorage = tiered
-	GlobalRegistry = reg
-	GlobalCacheIndex = idx
-	GlobalS3Index = idx
-	setGlobalHybridDemoter(demoter)
+	app.Storage = tiered
+	app.StorageHealth = hm
+	app.CacheIndex = idx
+	app.HybridDemoter = demoter
+	app.BindSubsystems()
 
 	ctx := context.Background()
 	// Seed a 128KB movie (> 64KB ChunkSize -> multipart upload) so Phase 2 pre-stages immediately.
@@ -866,7 +750,7 @@ func TestUnifiedL1Engine_HardDeficitPreemptsPhase2PrestageAndAbortsMultipart(t *
 		t.Fatalf("timed out waiting for preempted Phase 2 upload to exit")
 	}
 
-	if !IsS3Healthy() {
+	if !app.isS3Healthy() {
 		t.Fatalf("expected S3 circuit breaker to stay healthy after self-preemption")
 	}
 	if active := mockS3.ActiveUploads(); active != 0 {
@@ -887,39 +771,20 @@ func TestUnifiedL1Engine_HardDeficitPreemptsPhase2PrestageAndAbortsMultipart(t *
 }
 
 func TestEvictInactiveFilesCountsConcurrentExternalUnlinkWithoutOverEvicting(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	clearConfigEnv(t)
-
-	base := t.TempDir()
-	cacheDir := filepath.Join(base, "cache")
-	tmpDir := filepath.Join(base, "tmp")
-	stateDir := filepath.Join(base, "state")
-	for _, d := range []string{cacheDir, tmpDir, stateDir} {
-		if err := os.MkdirAll(d, 0755); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	local := NewLocalStorageBackend(cacheDir, tmpDir)
-	reg := &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-	}
-	cfg := &Config{
-		StorageBackend:          "disk",
-		CacheDir:                cacheDir,
-		TmpDir:                  tmpDir,
-		StateDir:                stateDir,
-		CacheMaxBytes:           0,
-		CacheMinDiskFreeBytes:   0,
-		EvictionPolicy:          "lru",
-		CacheRevalidateInterval: time.Hour,
-	}
-	GlobalConfig = cfg
-	GlobalStorage = local
-	GlobalRegistry = reg
-	GlobalCacheIndex = nil
-	GlobalS3Index = nil
+	app := newBareTestApp(t, func(c *Config) {
+		c.StorageBackend = "disk"
+		c.CacheMaxBytes = 0
+		c.CacheMinDiskFreeBytes = 0
+		c.EvictionPolicy = "lru"
+		c.CacheRevalidateInterval = time.Hour
+	})
+	app.CacheIndex = nil
+	app.BindSubsystems()
+	cfg := app.Config
+	cacheDir := cfg.CacheDir
+	tmpDir := cfg.TmpDir
+	local := app.Storage.(*LocalStorageBackend)
+	reg := app.Registry
 
 	ctx := context.Background()
 	now := time.Now()
@@ -968,9 +833,6 @@ func TestEvictInactiveFilesCountsConcurrentExternalUnlinkWithoutOverEvicting(t *
 }
 
 func TestSweepStaleChunksAbortsStaleMultipartUploads(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	clearConfigEnv(t)
-
 	const bucket = "stale-mpu-bucket"
 	mockS3 := NewMockS3Server(bucket)
 	t.Cleanup(mockS3.Close)
@@ -989,18 +851,20 @@ func TestSweepStaleChunksAbortsStaleMultipartUploads(t *testing.T) {
 		t.Fatalf("NewS3StorageBackend: %v", err)
 	}
 
-	reg := &CacheRegistry{
-		Files:       map[string]*FileCacheState{"active_reg.mkv": {Key: "active_reg.mkv"}},
-		Connections: make(map[string]*ClientConnection),
-	}
+	app := newBareTestApp(t)
+	activeReg := &FileCacheState{Key: "active_reg.mkv"}
+	activeReg.BindApp(app)
+	app.Registry.Files["active_reg.mkv"] = activeReg
 	demoter := &HybridDemoter{
 		activeTransfers: map[string]*ActiveDemotionTransfer{
 			"active_demote.mkv": {Key: "active_demote.mkv"},
 		},
 		cancel: func() {},
 	}
-	GlobalRegistry = reg
-	setGlobalHybridDemoter(demoter)
+	app.Storage = s3Backend
+	app.StorageHealth = NewStorageHealthMonitor(app.Config, s3Backend)
+	app.HybridDemoter = demoter
+	app.BindSubsystems()
 
 	ctx := context.Background()
 	staleTime := time.Now().Add(-25 * time.Hour)
@@ -1064,12 +928,24 @@ func TestReclaimL1ForTmpPressure_InstantTierBothAndDemoterFallback(t *testing.T)
 		}
 		return 1700, nil
 	})
-	saveAndRestoreRuntimeGlobals(t)
-	clearConfigEnv(t)
 
 	const bucket = "tmp-reclaim-bucket"
 	mockS3 := NewMockS3Server(bucket)
 	t.Cleanup(mockS3.Close)
+
+	app := newBareTestApp(t, func(c *Config) {
+		c.StorageBackend = "disk"
+		c.CacheDir = cacheDir
+		c.TmpDir = tmpDir
+		c.StateDir = stateDir
+		c.CacheMaxBytes = 0
+		c.CacheMinDiskFreeBytes = 1000
+		c.TmpMinDiskFreeBytes = 1000
+		c.TmpFileMaxBytes = 512
+		c.CacheRevalidateInterval = time.Hour
+	})
+	cfg := app.Config
+	cfg.StorageBackend = "hybrid"
 
 	local := NewLocalStorageBackend(cacheDir, tmpDir)
 	s3Backend, err := NewS3StorageBackend(S3Config{
@@ -1086,18 +962,7 @@ func TestReclaimL1ForTmpPressure_InstantTierBothAndDemoterFallback(t *testing.T)
 		t.Fatalf("NewS3StorageBackend: %v", err)
 	}
 	tiered := NewTieredStorageBackend(local, s3Backend)
-	cfg := &Config{
-		StorageBackend:          "hybrid",
-		CacheDir:                cacheDir,
-		TmpDir:                  tmpDir,
-		StateDir:                stateDir,
-		CacheMaxBytes:           0,
-		CacheMinDiskFreeBytes:   1000,
-		TmpMinDiskFreeBytes:     1000,
-		TmpFileMaxBytes:         512,
-		CacheRevalidateInterval: time.Hour,
-	}
-	SetStorageTopology(&StorageTopology{
+	app.setStorageTopology(&StorageTopology{
 		TmpDir:                tmpDir,
 		CacheDir:              cacheDir,
 		StateDir:              stateDir,
@@ -1108,20 +973,14 @@ func TestReclaimL1ForTmpPressure_InstantTierBothAndDemoterFallback(t *testing.T)
 		EffectiveCacheMinFree: 1512,
 	})
 
-	reg := &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-	}
+	reg := app.Registry
 	idx := NewCacheIndex(filepath.Join(stateDir, "cache_index.json"))
 	demoter := NewHybridDemoter(tiered, idx, reg, cfg)
-	t.Cleanup(demoter.Stop)
-
-	GlobalConfig = cfg
-	GlobalStorage = tiered
-	GlobalRegistry = reg
-	GlobalCacheIndex = idx
-	GlobalS3Index = idx
-	setGlobalHybridDemoter(demoter)
+	app.Storage = tiered
+	app.StorageHealth = NewStorageHealthMonitor(cfg, tiered)
+	app.CacheIndex = idx
+	app.HybridDemoter = demoter
+	app.BindSubsystems()
 
 	ctx := context.Background()
 	now := time.Now()
@@ -1204,41 +1063,26 @@ func TestReclaimL1ForTmpPressure_InstantTierBothAndDemoterFallback(t *testing.T)
 }
 
 func TestReclaimL1ForTmpPressure_NoOpOnSeparateFSAndUnhealthyNAS(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	clearConfigEnv(t)
+	app := newBareTestApp(t, func(c *Config) {
+		c.StorageBackend = "disk"
+		c.CacheMaxBytes = 10000
+		c.CacheMinDiskFreeBytes = 1000
+		c.TmpMinDiskFreeBytes = 1000
+		c.TmpFileMaxBytes = 512
+		c.CacheRevalidateInterval = time.Hour
+	})
+	cfg := app.Config
+	cfg.StorageBackend = "hybrid"
+	cacheDir := cfg.CacheDir
+	tmpDir := cfg.TmpDir
+	stateDir := cfg.StateDir
 
-	base := t.TempDir()
-	cacheDir := filepath.Join(base, "cache")
-	tmpDir := filepath.Join(base, "tmp")
-	stateDir := filepath.Join(base, "state")
-	for _, d := range []string{cacheDir, tmpDir, stateDir} {
-		if err := os.MkdirAll(d, 0755); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	local := NewLocalStorageBackend(cacheDir, tmpDir)
-	cfg := &Config{
-		StorageBackend:          "hybrid",
-		CacheDir:                cacheDir,
-		TmpDir:                  tmpDir,
-		StateDir:                stateDir,
-		CacheMaxBytes:           10000,
-		CacheMinDiskFreeBytes:   1000,
-		TmpMinDiskFreeBytes:     1000,
-		TmpFileMaxBytes:         512,
-		CacheRevalidateInterval: time.Hour,
-	}
-	reg := &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-	}
+	local := app.Storage.(*LocalStorageBackend)
+	reg := app.Registry
 	idx := NewCacheIndex(filepath.Join(stateDir, "cache_index.json"))
-	GlobalConfig = cfg
-	GlobalStorage = local
-	GlobalRegistry = reg
-	GlobalCacheIndex = idx
-	GlobalS3Index = idx
+	app.CacheIndex = idx
+	app.StorageHealth = NewStorageHealthMonitor(cfg, local)
+	app.BindSubsystems()
 
 	src := filepath.Join(tmpDir, "both.mkv.src")
 	if err := os.WriteFile(src, bytes.Repeat([]byte("S"), 1000), 0644); err != nil {
@@ -1257,7 +1101,7 @@ func TestReclaimL1ForTmpPressure_NoOpOnSeparateFSAndUnhealthyNAS(t *testing.T) {
 	atomic.StoreInt64(&reg.TotalCacheSize, 1000)
 
 	// Separate filesystems => strict no-op.
-	SetStorageTopology(&StorageTopology{
+	app.setStorageTopology(&StorageTopology{
 		TmpDir:         tmpDir,
 		CacheDir:       cacheDir,
 		StateDir:       stateDir,
@@ -1272,17 +1116,14 @@ func TestReclaimL1ForTmpPressure_NoOpOnSeparateFSAndUnhealthyNAS(t *testing.T) {
 	}
 
 	// Shared FS with unhealthy NAS => strict no-op.
-	SetStorageTopology(&StorageTopology{
+	app.setStorageTopology(&StorageTopology{
 		TmpDir:         tmpDir,
 		CacheDir:       cacheDir,
 		StateDir:       stateDir,
 		UsesCacheDir:   true,
 		SameFilesystem: true,
 	})
-	hm := NewStorageHealthMonitor(cfg, local)
-	t.Cleanup(hm.Stop)
-	setGlobalStorageHealth(hm)
-	hm.RecordNASFailure(errors.New("ESTALE"))
+	app.recordNASFailure(errors.New("ESTALE"))
 
 	if got := reg.ReclaimL1ForTmpPressure(1000, true); got != 0 {
 		t.Fatalf("expected 0 reclaimed with unhealthy NAS, got %d", got)
@@ -1311,12 +1152,24 @@ func TestScratchChunkManager_UnblocksOnSharedFSByReclaimingL1(t *testing.T) {
 		}
 		return 2000, nil
 	})
-	saveAndRestoreRuntimeGlobals(t)
-	clearConfigEnv(t)
 
 	const bucket = "tmp-unblock-bucket"
 	mockS3 := NewMockS3Server(bucket)
 	t.Cleanup(mockS3.Close)
+
+	app := newBareTestApp(t, func(c *Config) {
+		c.StorageBackend = "disk"
+		c.CacheDir = cacheDir
+		c.TmpDir = tmpDir
+		c.StateDir = stateDir
+		c.CacheMaxBytes = 10000
+		c.CacheMinDiskFreeBytes = 1000
+		c.TmpMinDiskFreeBytes = 1000
+		c.TmpFileMaxBytes = 512
+		c.CacheRevalidateInterval = time.Hour
+	})
+	cfg := app.Config
+	cfg.StorageBackend = "hybrid"
 
 	local := NewLocalStorageBackend(cacheDir, tmpDir)
 	s3Backend, err := NewS3StorageBackend(S3Config{
@@ -1333,18 +1186,7 @@ func TestScratchChunkManager_UnblocksOnSharedFSByReclaimingL1(t *testing.T) {
 		t.Fatalf("NewS3StorageBackend: %v", err)
 	}
 	tiered := NewTieredStorageBackend(local, s3Backend)
-	cfg := &Config{
-		StorageBackend:          "hybrid",
-		CacheDir:                cacheDir,
-		TmpDir:                  tmpDir,
-		StateDir:                stateDir,
-		CacheMaxBytes:           10000,
-		CacheMinDiskFreeBytes:   1000,
-		TmpMinDiskFreeBytes:     1000,
-		TmpFileMaxBytes:         512,
-		CacheRevalidateInterval: time.Hour,
-	}
-	SetStorageTopology(&StorageTopology{
+	app.setStorageTopology(&StorageTopology{
 		TmpDir:                tmpDir,
 		CacheDir:              cacheDir,
 		StateDir:              stateDir,
@@ -1355,16 +1197,12 @@ func TestScratchChunkManager_UnblocksOnSharedFSByReclaimingL1(t *testing.T) {
 		EffectiveCacheMinFree: 1512,
 	})
 
-	reg := &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-	}
+	reg := app.Registry
 	idx := NewCacheIndex(filepath.Join(stateDir, "cache_index.json"))
-	GlobalConfig = cfg
-	GlobalStorage = tiered
-	GlobalRegistry = reg
-	GlobalCacheIndex = idx
-	GlobalS3Index = idx
+	app.Storage = tiered
+	app.StorageHealth = NewStorageHealthMonitor(cfg, tiered)
+	app.CacheIndex = idx
+	app.BindSubsystems()
 
 	ctx := context.Background()
 	payload := bytes.Repeat([]byte("U"), 1000)
@@ -1406,6 +1244,7 @@ func TestScratchChunkManager_UnblocksOnSharedFSByReclaimingL1(t *testing.T) {
 		TargetTier:        TierS3,
 		UseScratchManager: true,
 	}
+	state.BindApp(app)
 	cm := NewScratchChunkManager(state, s3Backend, 64*1024)
 	t.Cleanup(cm.Close)
 
@@ -1441,12 +1280,24 @@ func TestHasScratchBudgetForOffset_ProactivelyReclaimsL1InCushion(t *testing.T) 
 	withMockDiskFreeSpace(t, func(path string) (uint64, error) {
 		return 1200, nil
 	})
-	saveAndRestoreRuntimeGlobals(t)
-	clearConfigEnv(t)
 
 	const bucket = "cushion-proactive-bucket"
 	mockS3 := NewMockS3Server(bucket)
 	t.Cleanup(mockS3.Close)
+
+	app := newBareTestApp(t, func(c *Config) {
+		c.StorageBackend = "disk"
+		c.CacheDir = cacheDir
+		c.TmpDir = tmpDir
+		c.StateDir = stateDir
+		c.CacheMaxBytes = 10000
+		c.CacheMinDiskFreeBytes = 1000
+		c.TmpMinDiskFreeBytes = 1000
+		c.TmpFileMaxBytes = 512
+		c.CacheRevalidateInterval = time.Hour
+	})
+	cfg := app.Config
+	cfg.StorageBackend = "hybrid"
 
 	local := NewLocalStorageBackend(cacheDir, tmpDir)
 	s3Backend, err := NewS3StorageBackend(S3Config{
@@ -1463,18 +1314,7 @@ func TestHasScratchBudgetForOffset_ProactivelyReclaimsL1InCushion(t *testing.T) 
 		t.Fatalf("NewS3StorageBackend: %v", err)
 	}
 	tiered := NewTieredStorageBackend(local, s3Backend)
-	cfg := &Config{
-		StorageBackend:          "hybrid",
-		CacheDir:                cacheDir,
-		TmpDir:                  tmpDir,
-		StateDir:                stateDir,
-		CacheMaxBytes:           10000,
-		CacheMinDiskFreeBytes:   1000,
-		TmpMinDiskFreeBytes:     1000,
-		TmpFileMaxBytes:         512,
-		CacheRevalidateInterval: time.Hour,
-	}
-	SetStorageTopology(&StorageTopology{
+	app.setStorageTopology(&StorageTopology{
 		TmpDir:                tmpDir,
 		CacheDir:              cacheDir,
 		StateDir:              stateDir,
@@ -1485,16 +1325,12 @@ func TestHasScratchBudgetForOffset_ProactivelyReclaimsL1InCushion(t *testing.T) 
 		EffectiveCacheMinFree: 1512,
 	})
 
-	reg := &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-	}
+	reg := app.Registry
 	idx := NewCacheIndex(filepath.Join(stateDir, "cache_index.json"))
-	GlobalConfig = cfg
-	GlobalStorage = tiered
-	GlobalRegistry = reg
-	GlobalCacheIndex = idx
-	GlobalS3Index = idx
+	app.Storage = tiered
+	app.StorageHealth = NewStorageHealthMonitor(cfg, tiered)
+	app.CacheIndex = idx
+	app.BindSubsystems()
 
 	ctx := context.Background()
 	payload := bytes.Repeat([]byte("P"), 1000)
@@ -1536,6 +1372,7 @@ func TestHasScratchBudgetForOffset_ProactivelyReclaimsL1InCushion(t *testing.T) 
 		TargetTier:        TierS3,
 		UseScratchManager: true,
 	}
+	state.BindApp(app)
 	cm := NewScratchChunkManager(state, s3Backend, 64*1024)
 	t.Cleanup(cm.Close)
 
@@ -1554,9 +1391,6 @@ func TestHasScratchBudgetForOffset_ProactivelyReclaimsL1InCushion(t *testing.T) 
 }
 
 func TestReclaimLocalL1_ContextCancelDoesNotDeleteUnbackedFile(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	clearConfigEnv(t)
-
 	const bucket = "cancel-safe-bucket"
 	mockS3 := NewMockS3Server(bucket)
 	t.Cleanup(mockS3.Close)
@@ -1584,15 +1418,18 @@ func TestReclaimLocalL1_ContextCancelDoesNotDeleteUnbackedFile(t *testing.T) {
 		mockS3.SetRawHook(nil)
 	})
 
-	base := t.TempDir()
-	cacheDir := filepath.Join(base, "cache")
-	tmpDir := filepath.Join(base, "tmp")
-	stateDir := filepath.Join(base, "state")
-	for _, d := range []string{cacheDir, tmpDir, stateDir} {
-		if err := os.MkdirAll(d, 0755); err != nil {
-			t.Fatal(err)
-		}
-	}
+	app := newBareTestApp(t, func(c *Config) {
+		c.StorageBackend = "disk"
+		c.CacheMaxBytes = 0
+		c.CacheMinDiskFreeBytes = 0
+		c.CacheRevalidateInterval = time.Hour
+	})
+	cfg := app.Config
+	cfg.StorageBackend = "hybrid"
+	cacheDir := cfg.CacheDir
+	tmpDir := cfg.TmpDir
+	stateDir := cfg.StateDir
+
 	local := NewLocalStorageBackend(cacheDir, tmpDir)
 	s3Backend, err := NewS3StorageBackend(S3Config{
 		Bucket:       bucket,
@@ -1608,29 +1445,13 @@ func TestReclaimLocalL1_ContextCancelDoesNotDeleteUnbackedFile(t *testing.T) {
 		t.Fatalf("NewS3StorageBackend: %v", err)
 	}
 	tiered := NewTieredStorageBackend(local, s3Backend)
-	cfg := &Config{
-		StorageBackend:          "hybrid",
-		CacheDir:                cacheDir,
-		TmpDir:                  tmpDir,
-		StateDir:                stateDir,
-		CacheMaxBytes:           0,
-		CacheMinDiskFreeBytes:   0,
-		CacheRevalidateInterval: time.Hour,
-	}
 	hm := NewStorageHealthMonitor(cfg, tiered)
-	t.Cleanup(hm.Stop)
-	setGlobalStorageHealth(hm)
-
-	reg := &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-	}
+	reg := app.Registry
 	idx := NewCacheIndex(filepath.Join(stateDir, "cache_index.json"))
-	GlobalConfig = cfg
-	GlobalStorage = tiered
-	GlobalRegistry = reg
-	GlobalCacheIndex = idx
-	GlobalS3Index = idx
+	app.Storage = tiered
+	app.StorageHealth = hm
+	app.CacheIndex = idx
+	app.BindSubsystems()
 
 	src := filepath.Join(tmpDir, "diskonly.mkv.src")
 	if err := os.WriteFile(src, bytes.Repeat([]byte("C"), 1000), 0644); err != nil {
@@ -1683,7 +1504,7 @@ func TestReclaimLocalL1_ContextCancelDoesNotDeleteUnbackedFile(t *testing.T) {
 	if got := reg.GetTotalSize(); got != 1000 {
 		t.Fatalf("expected TotalCacheSize unchanged at 1000, got %d", got)
 	}
-	if !IsS3Healthy() {
+	if !app.isS3Healthy() {
 		t.Fatalf("expected S3 health NOT tripped by context cancellation")
 	}
 }
@@ -1692,22 +1513,25 @@ func TestHybridDemoter_S3OutageHardCapStillEvictsWithoutExplicitDeficit(t *testi
 	withMockDiskFreeSpace(t, func(path string) (uint64, error) {
 		return 100000, nil
 	})
-	saveAndRestoreRuntimeGlobals(t)
-	clearConfigEnv(t)
 
 	const bucket = "outage-hardcap-bucket"
 	mockS3 := NewMockS3Server(bucket)
 	t.Cleanup(mockS3.Close)
 
-	base := t.TempDir()
-	cacheDir := filepath.Join(base, "cache")
-	tmpDir := filepath.Join(base, "tmp")
-	stateDir := filepath.Join(base, "state")
-	for _, d := range []string{cacheDir, tmpDir, stateDir} {
-		if err := os.MkdirAll(d, 0755); err != nil {
-			t.Fatal(err)
-		}
-	}
+	app := newBareTestApp(t, func(c *Config) {
+		c.StorageBackend = "disk"
+		c.CacheMaxBytes = 1500
+		c.CacheMinDiskFreeBytes = 0
+		c.TmpMinDiskFreeBytes = 0
+		c.TmpFileMaxBytes = 512
+		c.CacheRevalidateInterval = time.Hour
+	})
+	cfg := app.Config
+	cfg.StorageBackend = "hybrid"
+	cacheDir := cfg.CacheDir
+	tmpDir := cfg.TmpDir
+	stateDir := cfg.StateDir
+
 	local := NewLocalStorageBackend(cacheDir, tmpDir)
 	s3Backend, err := NewS3StorageBackend(S3Config{
 		Bucket:       bucket,
@@ -1723,36 +1547,17 @@ func TestHybridDemoter_S3OutageHardCapStillEvictsWithoutExplicitDeficit(t *testi
 		t.Fatalf("NewS3StorageBackend: %v", err)
 	}
 	tiered := NewTieredStorageBackend(local, s3Backend)
-	cfg := &Config{
-		StorageBackend:          "hybrid",
-		CacheDir:                cacheDir,
-		TmpDir:                  tmpDir,
-		StateDir:                stateDir,
-		CacheMaxBytes:           1500,
-		CacheMinDiskFreeBytes:   0,
-		TmpMinDiskFreeBytes:     0,
-		TmpFileMaxBytes:         512,
-		CacheRevalidateInterval: time.Hour,
-	}
 	hm := NewStorageHealthMonitor(cfg, tiered)
-	t.Cleanup(hm.Stop)
-	setGlobalStorageHealth(hm)
 	hm.RecordS3Failure(errors.New("503 down"))
 
-	reg := &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-	}
+	reg := app.Registry
 	idx := NewCacheIndex(filepath.Join(stateDir, "cache_index.json"))
 	demoter := NewHybridDemoter(tiered, idx, reg, cfg)
-	t.Cleanup(demoter.Stop)
-
-	GlobalConfig = cfg
-	GlobalStorage = tiered
-	GlobalRegistry = reg
-	GlobalCacheIndex = idx
-	GlobalS3Index = idx
-	setGlobalHybridDemoter(demoter)
+	app.Storage = tiered
+	app.StorageHealth = hm
+	app.CacheIndex = idx
+	app.HybridDemoter = demoter
+	app.BindSubsystems()
 
 	ctx := context.Background()
 	now := time.Now()
@@ -1795,24 +1600,19 @@ func TestPreEvict_HybridDoesNotDropConcurrentIncomingSize(t *testing.T) {
 	withMockDiskFreeSpace(t, func(path string) (uint64, error) {
 		return 100000, nil
 	})
-	saveAndRestoreRuntimeGlobals(t)
-	clearConfigEnv(t)
 
-	cfg := &Config{
-		StorageBackend:        "hybrid",
-		CacheDir:              t.TempDir(),
-		TmpDir:                t.TempDir(),
-		CacheMaxBytes:         5000,
-		CacheMinDiskFreeBytes: 0,
-		TmpMinDiskFreeBytes:   0,
-		TmpFileMaxBytes:       512,
-	}
-	reg := &CacheRegistry{
-		Files:          make(map[string]*FileCacheState),
-		Connections:    make(map[string]*ClientConnection),
-		TotalCacheSize: 3000,
-		Evicting:       true, // simulate overlapping PreEvict call
-	}
+	app := newBareTestApp(t, func(c *Config) {
+		c.StorageBackend = "disk"
+		c.CacheMaxBytes = 5000
+		c.CacheMinDiskFreeBytes = 0
+		c.TmpMinDiskFreeBytes = 0
+		c.TmpFileMaxBytes = 512
+	})
+	app.Config.StorageBackend = "hybrid"
+	reg := app.Registry
+	reg.TotalCacheSize = 3000
+	reg.Evicting = true // simulate overlapping PreEvict call
+
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	demoter := &HybridDemoter{
@@ -1821,9 +1621,8 @@ func TestPreEvict_HybridDoesNotDropConcurrentIncomingSize(t *testing.T) {
 		ctx:       ctx,
 		cancel:    cancel,
 	}
-	GlobalConfig = cfg
-	GlobalRegistry = reg
-	setGlobalHybridDemoter(demoter)
+	app.HybridDemoter = demoter
+	app.BindSubsystems()
 
 	reg.PreEvict(4000)
 
@@ -1836,6 +1635,7 @@ func TestPreEvict_HybridDoesNotDropConcurrentIncomingSize(t *testing.T) {
 
 	// Verify idle-probe byte accounting releases cleanly without leaking TotalCacheSize.
 	probeState := &FileCacheState{Key: "probe.mkv", TargetTier: TierDisk}
+	probeState.BindApp(app)
 	reg.AddAccountedDownloadBytes(probeState, 750)
 	if got := reg.GetTotalSize(); got != 3750 {
 		t.Fatalf("expected TotalCacheSize=3750 after probe download, got %d", got)

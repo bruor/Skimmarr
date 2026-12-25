@@ -225,10 +225,6 @@ var sensitiveUpstreamQueryParams = map[string]struct{}{
 	"session_token": {},
 }
 
-func isAllowedUpstreamURL(u *url.URL) bool {
-	return isAllowedUpstreamURLForConfig(GlobalConfig, u)
-}
-
 func isAllowedUpstreamURLForConfig(cfg *Config, u *url.URL) bool {
 	if u == nil {
 		return false
@@ -379,10 +375,6 @@ func redactUpstreamURLs(urls []string) []string {
 	return out
 }
 
-func upstreamCheckRedirect(req *http.Request, via []*http.Request) error {
-	return upstreamCheckRedirectForConfig(GlobalConfig, req, via)
-}
-
 func upstreamCheckRedirectForConfig(cfg *Config, req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
 		return errors.New("stopped after 10 redirects")
@@ -427,8 +419,6 @@ func upstreamCheckRedirectForConfig(cfg *Config, req *http.Request, via []*http.
 	return nil
 }
 
-var UpstreamHTTPClient *http.Client
-
 // NewHTTPClientForConfig constructs an isolated upstream HTTP client configured
 // with cfg's TLS verification and ALLOWED_HOSTS redirect policy.
 func NewHTTPClientForConfig(cfg *Config) *http.Client {
@@ -457,15 +447,6 @@ func NewHTTPClientForConfig(cfg *Config) *http.Client {
 			return upstreamCheckRedirectForConfig(cfg, req, via)
 		},
 	}
-}
-
-func InitHTTPClient() {
-	// Cookies are NOT stored in a shared process-wide jar; redirect cookies are
-	// propagated per-request inside upstreamCheckRedirect to prevent cross-user leakage.
-	client := NewHTTPClientForConfig(GlobalConfig)
-	// Preserve legacy GlobalConfig dynamic lookup for tests that mutate GlobalConfig after InitHTTPClient.
-	client.CheckRedirect = upstreamCheckRedirect
-	UpstreamHTTPClient = client
 }
 
 // readWithIdleTimeout reads from r while enforcing a per-read idle timeout via
@@ -554,10 +535,6 @@ func isThrottledUA(ua string) bool {
 		}
 	}
 	return false
-}
-
-func CopySafeHeaders(src, dst http.Header) {
-	CopySafeHeadersForConfig(GlobalConfig, src, dst)
 }
 
 func CopySafeHeadersForConfig(cfg *Config, src, dst http.Header) {

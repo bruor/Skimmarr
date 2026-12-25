@@ -1,7 +1,6 @@
 package main
 
 import (
-	"sync/atomic"
 	"time"
 
 	"skimmarr/internal/eviction"
@@ -70,10 +69,6 @@ func IsLifecycleReadyForS3Prestage(c EvictionCandidate, isBeingWatched bool, wei
 	return eviction.IsLifecycleReadyForS3Prestage(c, isBeingWatched, weights, now)
 }
 
-func currentEffectiveL1CapBytes() int64 {
-	return currentEffectiveL1CapBytesFor(nil)
-}
-
 func currentEffectiveL1CapBytesFor(app *App) int64 {
 	cfg := app.runtimeConfig()
 	if cfg == nil || !cfg.UsesCacheDir() {
@@ -93,8 +88,6 @@ func currentEffectiveL1CapBytesFor(app *App) int64 {
 	var free uint64
 	if reg != nil {
 		free = reg.DiskFreeBytes()
-	} else if app == nil || app.isGlobalView {
-		free = atomic.LoadUint64(&GlobalDiskFreeBytes)
 	}
 	hasFree := free > 0
 	minFree := EffectiveCacheMinDiskFreeBytes(cfg, app.runtimeStorageTopology())

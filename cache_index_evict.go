@@ -427,8 +427,7 @@ func (idx *CacheIndex) StartBackgroundLoops(storage StorageBackend, registry *Ca
 		return
 	}
 
-	// Capture config reference and parameters on the caller goroutine so background
-	// loops never race on GlobalConfig pointer reassignment in tests.
+	// Capture config reference and parameters on the caller goroutine for the loop lifetime.
 	cfg := idx.runtimeApp().runtimeConfig()
 	maxIdle := 720 * time.Hour
 	interval := 6 * time.Hour

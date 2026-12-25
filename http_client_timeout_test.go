@@ -12,24 +12,12 @@ import (
 )
 
 func TestUpstreamReadTimeoutPreservesHTTP11KeepAliveAndAbortsStalledRead(t *testing.T) {
-	origConfig := GlobalConfig
-	origClient := UpstreamHTTPClient
-	defer func() {
-		if UpstreamHTTPClient != nil && UpstreamHTTPClient != origClient {
-			UpstreamHTTPClient.CloseIdleConnections()
-		}
-		GlobalConfig = origConfig
-		UpstreamHTTPClient = origClient
-	}()
-
-	GlobalConfig = &Config{
+	cfg := &Config{
 		UpstreamReadTimeout: 120 * time.Millisecond,
 	}
-	InitHTTPClient()
+	client := NewHTTPClientForConfig(cfg)
 	t.Cleanup(func() {
-		if UpstreamHTTPClient != nil {
-			UpstreamHTTPClient.CloseIdleConnections()
-		}
+		client.CloseIdleConnections()
 	})
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -56,7 +44,7 @@ func TestUpstreamReadTimeoutPreservesHTTP11KeepAliveAndAbortsStalledRead(t *test
 	defer srv.Close()
 
 	t.Run("keepalive_survives_idle_beyond_read_timeout", func(t *testing.T) {
-		resp1, err := UpstreamHTTPClient.Get(srv.URL + "/fast")
+		resp1, err := client.Get(srv.URL + "/fast")
 		if err != nil {
 			t.Fatalf("first GET /fast failed: %v", err)
 		}
@@ -73,7 +61,7 @@ func TestUpstreamReadTimeoutPreservesHTTP11KeepAliveAndAbortsStalledRead(t *test
 		// Idle longer than 2x UpstreamReadTimeout (120ms).
 		time.Sleep(300 * time.Millisecond)
 
-		resp2, err := UpstreamHTTPClient.Get(srv.URL + "/fast")
+		resp2, err := client.Get(srv.URL + "/fast")
 		if err != nil {
 			t.Fatalf("second GET /fast failed: %v", err)
 		}
@@ -96,7 +84,7 @@ func TestUpstreamReadTimeoutPreservesHTTP11KeepAliveAndAbortsStalledRead(t *test
 			reqCancel()
 			t.Fatalf("creating GET /stall request failed: %v", err)
 		}
-		resp, err := UpstreamHTTPClient.Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
 			reqCancel()
 			t.Fatalf("GET /stall failed: %v", err)
@@ -107,7 +95,7 @@ func TestUpstreamReadTimeoutPreservesHTTP11KeepAliveAndAbortsStalledRead(t *test
 		}()
 
 		buf := make([]byte, 16)
-		n, err := readWithIdleTimeout(parentCtx, resp.Body, buf, GlobalConfig.GetUpstreamReadTimeout(), reqCancel)
+		n, err := readWithIdleTimeout(parentCtx, resp.Body, buf, cfg.GetUpstreamReadTimeout(), reqCancel)
 		if err != nil {
 			t.Fatalf("expected first readWithIdleTimeout to succeed, got err=%v", err)
 		}
@@ -116,7 +104,7 @@ func TestUpstreamReadTimeoutPreservesHTTP11KeepAliveAndAbortsStalledRead(t *test
 		}
 
 		start := time.Now()
-		_, err = readWithIdleTimeout(parentCtx, resp.Body, buf, GlobalConfig.GetUpstreamReadTimeout(), reqCancel)
+		_, err = readWithIdleTimeout(parentCtx, resp.Body, buf, cfg.GetUpstreamReadTimeout(), reqCancel)
 		elapsed := time.Since(start)
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("expected context.DeadlineExceeded on stalled read, got %v", err)
@@ -139,7 +127,7 @@ func TestUpstreamReadTimeoutPreservesHTTP11KeepAliveAndAbortsStalledRead(t *test
 				reqCancel()
 				t.Fatalf("creating GET /fast request failed: %v", err)
 			}
-			resp, err := UpstreamHTTPClient.Do(req)
+			resp, err := client.Do(req)
 			if err != nil {
 				reqCancel()
 				t.Fatalf("GET /fast failed: %v", err)
@@ -148,7 +136,7 @@ func TestUpstreamReadTimeoutPreservesHTTP11KeepAliveAndAbortsStalledRead(t *test
 			var out strings.Builder
 			buf := make([]byte, 64)
 			for {
-				n, rerr := readWithIdleTimeout(parentCtx, resp.Body, buf, GlobalConfig.GetUpstreamReadTimeout(), reqCancel)
+				n, rerr := readWithIdleTimeout(parentCtx, resp.Body, buf, cfg.GetUpstreamReadTimeout(), reqCancel)
 				if n > 0 {
 					out.Write(buf[:n])
 				}

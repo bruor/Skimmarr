@@ -51,10 +51,10 @@ type CacheRegistry struct {
 	deferredCacheDirScan      atomic.Bool
 	diskFreeBytes             atomic.Uint64
 	tmpDiskFreeBytes          atomic.Uint64
-	syncGlobalDiskFree        atomic.Bool
 	cfg                       *Config
 	boundCfg                  atomic.Pointer[Config]
 	app                       atomic.Pointer[App]
+	monitorsOnce              sync.Once
 	stopCh                    chan struct{}
 	stopOnce                  sync.Once
 	wg                        sync.WaitGroup
@@ -91,43 +91,29 @@ func (r *CacheRegistry) runtimeConfig() *Config {
 }
 
 func (r *CacheRegistry) DiskFreeBytes() uint64 {
-	if r != nil {
-		if v := r.diskFreeBytes.Load(); v > 0 || r.app.Load() != nil {
-			return v
-		}
+	if r == nil {
+		return 0
 	}
-	return atomic.LoadUint64(&GlobalDiskFreeBytes)
+	return r.diskFreeBytes.Load()
 }
 
 func (r *CacheRegistry) TmpDiskFreeBytes() uint64 {
-	if r != nil {
-		if v := r.tmpDiskFreeBytes.Load(); v > 0 || r.app.Load() != nil {
-			return v
-		}
+	if r == nil {
+		return 0
 	}
-	return atomic.LoadUint64(&GlobalTmpDiskFreeBytes)
+	return r.tmpDiskFreeBytes.Load()
 }
 
 func (r *CacheRegistry) setDiskFreeBytes(v uint64) {
 	if r != nil {
 		r.diskFreeBytes.Store(v)
-		if r.app.Load() == nil || r.syncGlobalDiskFree.Load() {
-			atomic.StoreUint64(&GlobalDiskFreeBytes, v)
-		}
-		return
 	}
-	atomic.StoreUint64(&GlobalDiskFreeBytes, v)
 }
 
 func (r *CacheRegistry) setTmpDiskFreeBytes(v uint64) {
 	if r != nil {
 		r.tmpDiskFreeBytes.Store(v)
-		if r.app.Load() == nil || r.syncGlobalDiskFree.Load() {
-			atomic.StoreUint64(&GlobalTmpDiskFreeBytes, v)
-		}
-		return
 	}
-	atomic.StoreUint64(&GlobalTmpDiskFreeBytes, v)
 }
 
 // Stop terminates background monitor goroutines owned by this CacheRegistry instance.
@@ -142,10 +128,6 @@ func (r *CacheRegistry) Stop() {
 	})
 	r.wg.Wait()
 }
-
-var GlobalRegistry *CacheRegistry
-var GlobalDiskFreeBytes uint64
-var GlobalTmpDiskFreeBytes uint64
 
 func (r *CacheRegistry) RecordProbeActivity() {
 	if r == nil {
@@ -214,17 +196,29 @@ func newCacheRegistryBase(cfg *Config) *CacheRegistry {
 	}
 }
 
-// initRegistryAndIndex initializes StorageHealth, StorageTopology, CacheRegistry,
-// CacheIndex, and HybridDemoter directly onto a in exact boot dependency order
-// without mutating package-level Global* variables.
-func (a *App) initRegistryAndIndex(customHM *StorageHealthMonitor) {
+func (r *CacheRegistry) startBackgroundMonitors(cfg *Config) {
+	if r == nil {
+		return
+	}
+	r.monitorsOnce.Do(func() {
+		r.wg.Add(2)
+		go r.startDiskFreeMonitor(cfg)
+		go r.startSpeedMonitor()
+	})
+}
+
+// prepareRegistryAndIndex constructs StorageHealth, StorageTopology, CacheRegistry,
+// CacheIndex, and HybridDemoter synchronously on a without spawning background loops.
+// Callers must follow with a.BindSubsystems() and a.startBackgroundSubsystems().
+func (a *App) prepareRegistryAndIndex(customHM *StorageHealthMonitor) {
 	if a == nil {
 		return
 	}
 	cfg := a.Config
 
-	// Start StorageHealthMonitor and run a bounded bootstrap probe BEFORE
-	// topology detection and LoadExistingCache so a hung/offline NAS cannot stall boot.
+	// Run a bounded NAS bootstrap probe BEFORE topology detection and LoadExistingCache
+	// so a hung/offline NAS cannot stall boot. Background health watchdogs start later
+	// in startBackgroundSubsystems() once all App fields are populated and bound.
 	if cfg != nil {
 		hm := customHM
 		if hm == nil {
@@ -233,7 +227,6 @@ func (a *App) initRegistryAndIndex(customHM *StorageHealthMonitor) {
 		a.StorageHealth = hm
 		hm.BindApp(a)
 		_ = hm.ProbeNASBootstrap(context.Background())
-		hm.Start()
 	}
 
 	if cfg != nil {
@@ -242,8 +235,12 @@ func (a *App) initRegistryAndIndex(customHM *StorageHealthMonitor) {
 
 	reg := newCacheRegistryBase(cfg)
 	a.Registry = reg
-	// Bind before LoadExistingCache and background monitors so every read resolves through a.
-	a.BindSubsystems()
+	reg.BindApp(a)
+	if a.Storage != nil {
+		if b, ok := a.Storage.(appBindable); ok {
+			b.BindApp(a)
+		}
+	}
 
 	reg.LoadExistingCache()
 
@@ -261,10 +258,6 @@ func (a *App) initRegistryAndIndex(customHM *StorageHealthMonitor) {
 			reg.setDiskFreeBytes(space)
 		}
 	}
-
-	reg.wg.Add(2)
-	go reg.startDiskFreeMonitor(cfg)
-	go reg.startSpeedMonitor()
 
 	if a.Storage != nil && a.Storage.Type() != "tmp" {
 		stateDir := ""
@@ -309,150 +302,47 @@ func (a *App) initRegistryAndIndex(customHM *StorageHealthMonitor) {
 			log.Printf("[CacheIndex] Warning: Failed to load %s: %v", indexPath, err)
 		}
 		a.CacheIndex = idx
-		idx.StartBackgroundLoops(a.Storage, reg)
 
 		if tb, ok := a.Storage.(*TieredStorageBackend); ok {
-			demoter := NewHybridDemoter(tb, idx, reg, cfg)
+			demoter := newHybridDemoterUnstarted(tb, idx, reg, cfg)
 			demoter.BindApp(a)
 			a.HybridDemoter = demoter
 		}
-		a.BindSubsystems()
 	}
 }
 
-func InitRegistry() {
-	initRegistryWithHealthMonitor(GlobalConfig, nil)
+// startBackgroundSubsystems launches all background watchdogs, monitors, index loops,
+// demotion workers, and prehydration loops after all App pointers are populated and bound.
+func (a *App) startBackgroundSubsystems() {
+	if a == nil {
+		return
+	}
+	if a.StorageHealth != nil {
+		a.StorageHealth.Start()
+	}
+	if a.Registry != nil {
+		a.Registry.startBackgroundMonitors(a.Config)
+	}
+	if a.CacheIndex != nil && a.Storage != nil {
+		a.CacheIndex.StartBackgroundLoops(a.Storage, a.Registry)
+	}
+	if a.HybridDemoter != nil {
+		a.HybridDemoter.Start()
+	}
+	if a.Prehydration != nil {
+		a.Prehydration.Start()
+	}
 }
 
-func initRegistryWithHealthMonitor(cfg *Config, customHM *StorageHealthMonitor) {
-	if GlobalRegistry != nil {
-		GlobalRegistry.Stop()
+// initRegistryAndIndex initializes StorageHealth, StorageTopology, CacheRegistry,
+// CacheIndex, and HybridDemoter directly onto a in exact boot dependency order.
+func (a *App) initRegistryAndIndex(customHM *StorageHealthMonitor) {
+	if a == nil {
+		return
 	}
-
-	if h := getGlobalStorageHealth(); h != nil && h != customHM {
-		h.Stop()
-		setGlobalStorageHealth(nil)
-	}
-
-	if d := getGlobalHybridDemoter(); d != nil {
-		d.Stop()
-		setGlobalHybridDemoter(nil)
-	}
-
-	if GlobalCacheIndex != nil {
-		GlobalCacheIndex.Stop()
-		if GlobalS3Index == GlobalCacheIndex {
-			GlobalS3Index = nil
-		}
-		GlobalCacheIndex = nil
-	}
-	if GlobalS3Index != nil {
-		GlobalS3Index.Stop()
-		GlobalS3Index = nil
-	}
-
-	if GlobalStorage == nil {
-		_ = InitStorage()
-	}
-
-	// Start StorageHealthMonitor and run a bounded bootstrap probe BEFORE
-	// InitStorageTopology and LoadExistingCache so a hung/offline NAS cannot stall boot.
-	if cfg != nil {
-		hm := customHM
-		if hm == nil {
-			hm = NewStorageHealthMonitor(cfg, GlobalStorage)
-		}
-		setGlobalStorageHealth(hm)
-		_ = hm.ProbeNASBootstrap(context.Background())
-		hm.Start()
-	}
-
-	if cfg != nil {
-		InitStorageTopology(cfg)
-	}
-
-	GlobalRegistry = &CacheRegistry{
-		Files:        make(map[string]*FileCacheState),
-		Connections:  make(map[string]*ClientConnection),
-		Sessions:     make(map[string]*ClientSession),
-		FailedProbes: make(map[string]failedProbeEntry),
-		probeLRU:     make([]string, 0, 128),
-		cfg:          cfg,
-		stopCh:       make(chan struct{}),
-	}
-	GlobalRegistry.syncGlobalDiskFree.Store(true)
-
-	GlobalRegistry.LoadExistingCache()
-
-	// Initial population of disk free space
-	if cfg != nil {
-		if tmpSpace, err := GetDiskFreeSpace(cfg.GetTmpDir()); err == nil {
-			GlobalRegistry.setTmpDiskFreeBytes(tmpSpace)
-		}
-		if cfg.UsesCacheDir() {
-			if IsNASHealthy() {
-				space, _ := GetDiskFreeSpace(cfg.GetCacheDir())
-				GlobalRegistry.setDiskFreeBytes(space)
-			}
-		} else {
-			space, _ := GetDiskFreeSpace(cfg.GetTmpDir())
-			GlobalRegistry.setDiskFreeBytes(space)
-		}
-	}
-
-	GlobalRegistry.wg.Add(2)
-	go GlobalRegistry.startDiskFreeMonitor(cfg)
-	go GlobalRegistry.startSpeedMonitor()
-
-	if GlobalStorage != nil && GlobalStorage.Type() != "tmp" {
-		stateDir := ""
-		legacyCacheDir := ""
-		if cfg != nil {
-			stateDir = cfg.GetStateDir()
-			if stateDir == "" {
-				stateDir = filepath.Join(cfg.GetTmpDir(), "state")
-			}
-			legacyCacheDir = cfg.GetCacheDir()
-		}
-		if stateDir != "" {
-			_ = os.MkdirAll(stateDir, 0755)
-		}
-		indexPath := filepath.Join(stateDir, "cache_index.json")
-
-		// Seamless upgrade migration: prefer STATE_DIR/s3_index.json (Phase 1/2), then legacy CACHE_DIR/s3_index.json.
-		if !FileExists(indexPath) {
-			var candidateSrcs []string
-			if stateDir != "" {
-				candidateSrcs = append(candidateSrcs, filepath.Join(stateDir, "s3_index.json"))
-			}
-			normLegacy := strings.ToLower(strings.TrimSpace(legacyCacheDir))
-			if normLegacy != "" && normLegacy != "none" && normLegacy != "off" && normLegacy != "disabled" && IsNASHealthy() {
-				candidateSrcs = append(candidateSrcs, filepath.Join(legacyCacheDir, "s3_index.json"))
-			}
-			for _, srcPath := range candidateSrcs {
-				if srcPath != indexPath && FileExists(srcPath) {
-					if err := moveFileCrossFS(srcPath, indexPath); err != nil {
-						log.Printf("[CacheIndex] Warning: Failed to migrate legacy %s to %s: %v", srcPath, indexPath, err)
-					} else {
-						log.Printf("[CacheIndex] Migrated legacy index %s -> %s", srcPath, indexPath)
-					}
-					break
-				}
-			}
-		}
-
-		idx := NewCacheIndex(indexPath)
-		if err := idx.Load(); err != nil {
-			log.Printf("[CacheIndex] Warning: Failed to load %s: %v", indexPath, err)
-		}
-		GlobalCacheIndex = idx
-		GlobalS3Index = idx
-		idx.StartBackgroundLoops(GlobalStorage, GlobalRegistry)
-
-		if tb, ok := GlobalStorage.(*TieredStorageBackend); ok {
-			setGlobalHybridDemoter(NewHybridDemoter(tb, idx, GlobalRegistry, cfg))
-		}
-	}
+	a.prepareRegistryAndIndex(customHM)
+	a.BindSubsystems()
+	a.startBackgroundSubsystems()
 }
 
 // IsKeyInUse reports whether key has an active FileCacheState or open client connection.

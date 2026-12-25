@@ -116,12 +116,7 @@ const (
 
 func (a *App) requireAdminAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var cfg *Config
-		if a != nil {
-			cfg = a.Config
-		} else {
-			cfg = GlobalConfig
-		}
+		cfg := a.runtimeConfig()
 		expected := cfg.GetAdminToken()
 		if expected == "" {
 			next(w, r)
@@ -148,15 +143,9 @@ func (a *App) requireAdminAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func requireAdminAuth(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		globalAppView().requireAdminAuth(next)(w, r)
-	}
-}
-
 func (a *App) newServerMux() *http.ServeMux {
 	if a == nil {
-		a = globalAppView()
+		a = &App{}
 	}
 	mux := http.NewServeMux()
 
@@ -192,45 +181,6 @@ func (a *App) newServerMux() *http.ServeMux {
 	mux.HandleFunc("/debug/pprof/profile", a.requireAdminAuth(pprof.Profile))
 	mux.HandleFunc("/debug/pprof/symbol", a.requireAdminAuth(pprof.Symbol))
 	mux.HandleFunc("/debug/pprof/trace", a.requireAdminAuth(pprof.Trace))
-
-	return mux
-}
-
-func newServerMux() *http.ServeMux {
-	mux := http.NewServeMux()
-
-	// Media streams proxy routes
-	mux.HandleFunc("/u/", handleMediaStream)
-	mux.HandleFunc("/stream", handleMediaStream)
-
-	// Admin / Dashboard static route
-	mux.HandleFunc("/", handleDashboardUI)
-	assetServer := http.StripPrefix("/assets/", http.FileServer(http.FS(webAssetsFS())))
-	mux.HandleFunc("/assets/", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-cache, must-revalidate")
-		w.Header().Set("ETag", fmt.Sprintf("\"%s\"", ServerInstanceID))
-		assetServer.ServeHTTP(w, r)
-	})
-	mux.HandleFunc("/dashboard/sse", handleSSE)
-	mux.HandleFunc("/api/version", handleAPIVersion)
-	mux.HandleFunc("/api/hydration/cancel", requireAdminAuth(handleCancelHydration))
-	mux.HandleFunc("/api/hydration/add-worker", requireAdminAuth(handleAddWorker))
-	mux.HandleFunc("/api/sessions", requireAdminAuth(handleAPISessions))
-	mux.HandleFunc("/api/cache/analytics", requireAdminAuth(handleAPICacheAnalytics))
-	mux.HandleFunc("/api/cache/simulate", requireAdminAuth(handleAPICacheSimulate))
-	mux.HandleFunc("/api/cache/simulate/sweep", requireAdminAuth(handleAPICacheSimulateSweep))
-	mux.HandleFunc("/api/cache/backfill-metadata", requireAdminAuth(handleAPICacheBackfillMetadata))
-
-	// Live Diagnostics Suite
-	mux.HandleFunc("/debug/state", requireAdminAuth(handleDebugState))
-	mux.HandleFunc("/debug/grace-telemetry/reset", requireAdminAuth(handleDebugGraceTelemetryReset))
-	mux.HandleFunc("/debug/dead-zone-telemetry/reset", requireAdminAuth(handleDebugDeadZoneTelemetryReset))
-	mux.HandleFunc("/debug/cache-analytics/reset", requireAdminAuth(handleDebugCacheAnalyticsReset))
-	mux.HandleFunc("/debug/pprof/", requireAdminAuth(pprof.Index))
-	mux.HandleFunc("/debug/pprof/cmdline", requireAdminAuth(pprof.Cmdline))
-	mux.HandleFunc("/debug/pprof/profile", requireAdminAuth(pprof.Profile))
-	mux.HandleFunc("/debug/pprof/symbol", requireAdminAuth(pprof.Symbol))
-	mux.HandleFunc("/debug/pprof/trace", requireAdminAuth(pprof.Trace))
 
 	return mux
 }
@@ -341,15 +291,6 @@ func waitForPendingCommits(timeout time.Duration) bool {
 	case <-timer.C:
 		return false
 	}
-}
-
-// ShutdownComponents delegates graceful shutdown to the package-level App view.
-func ShutdownComponents(commitTimeout time.Duration) {
-	globalAppView().Shutdown(commitTimeout)
-}
-
-func handleMediaStream(w http.ResponseWriter, r *http.Request) {
-	(*App)(nil).handleMediaStream(w, r)
 }
 
 func (a *App) handleMediaStream(w http.ResponseWriter, r *http.Request) {
@@ -944,14 +885,8 @@ func (a *App) handleDebugState(w http.ResponseWriter, r *http.Request) {
 	if s3b := extractS3Backend(a.Storage); s3b != nil && s3b.readBuffers != nil {
 		s3Live = s3b.readBuffers.StatsSnapshot()
 	}
-	gt := a.GraceTelemetry
-	if gt == nil && (a == nil || a.isGlobalView) {
-		gt = getGraceTelemetry()
-	}
-	dt := a.DeadZoneTelemetry
-	if dt == nil && (a == nil || a.isGlobalView) {
-		dt = getDeadZoneTelemetry()
-	}
+	gt := a.runtimeGraceTelemetry()
+	dt := a.runtimeDeadZoneTelemetry()
 	if gt != nil {
 		data["grace_telemetry"] = gt.Snapshot(s3Live)
 	} else {
@@ -968,10 +903,6 @@ func (a *App) handleDebugState(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(data)
-}
-
-func handleDebugState(w http.ResponseWriter, r *http.Request) {
-	globalAppView().handleDebugState(w, r)
 }
 
 func (a *App) handleAPICacheAnalytics(w http.ResponseWriter, r *http.Request) {
@@ -992,10 +923,6 @@ func (a *App) handleAPICacheAnalytics(w http.ResponseWriter, r *http.Request) {
 	resp := a.CacheAnalytics.BuildAnalyticsResponseWithRuntime(a.CacheIndex, a.Config, tier, queueLimit, loc)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
-}
-
-func handleAPICacheAnalytics(w http.ResponseWriter, r *http.Request) {
-	globalAppView().handleAPICacheAnalytics(w, r)
 }
 
 func (a *App) handleAPICacheBackfillMetadata(w http.ResponseWriter, r *http.Request) {
@@ -1019,10 +946,6 @@ func (a *App) handleAPICacheBackfillMetadata(w http.ResponseWriter, r *http.Requ
 	rep := idx.backfillMetadataWithCache(ctx, a.Storage, a.VODMetadata, force)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(rep)
-}
-
-func handleAPICacheBackfillMetadata(w http.ResponseWriter, r *http.Request) {
-	globalAppView().handleAPICacheBackfillMetadata(w, r)
 }
 
 func (a *App) handleAPICacheSimulate(w http.ResponseWriter, r *http.Request) {
@@ -1108,10 +1031,6 @@ func (a *App) handleAPICacheSimulate(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
-}
-
-func handleAPICacheSimulate(w http.ResponseWriter, r *http.Request) {
-	globalAppView().handleAPICacheSimulate(w, r)
 }
 
 func (a *App) handleAPICacheSimulateSweep(w http.ResponseWriter, r *http.Request) {
@@ -1201,10 +1120,6 @@ func (a *App) handleAPICacheSimulateSweep(w http.ResponseWriter, r *http.Request
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
-func handleAPICacheSimulateSweep(w http.ResponseWriter, r *http.Request) {
-	globalAppView().handleAPICacheSimulateSweep(w, r)
-}
-
 func (a *App) handleDebugCacheAnalyticsReset(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
@@ -1222,10 +1137,6 @@ func (a *App) handleDebugCacheAnalyticsReset(w http.ResponseWriter, r *http.Requ
 		"status":   "ok",
 		"reset_at": time.Now().UTC().Format(time.RFC3339),
 	})
-}
-
-func handleDebugCacheAnalyticsReset(w http.ResponseWriter, r *http.Request) {
-	globalAppView().handleDebugCacheAnalyticsReset(w, r)
 }
 
 func handleAPIVersion(w http.ResponseWriter, r *http.Request) {
@@ -1266,10 +1177,6 @@ func (a *App) handleAPISessions(w http.ResponseWriter, r *http.Request) {
 		"user":     userFilter,
 		"sessions": filtered,
 	})
-}
-
-func handleAPISessions(w http.ResponseWriter, r *http.Request) {
-	globalAppView().handleAPISessions(w, r)
 }
 
 func loadDashboardHTML() ([]byte, error) {
@@ -1463,10 +1370,6 @@ func (a *App) handleCancelHydration(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func handleCancelHydration(w http.ResponseWriter, r *http.Request) {
-	globalAppView().handleCancelHydration(w, r)
-}
-
 func (a *App) handleAddWorker(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
@@ -1542,10 +1445,6 @@ func (a *App) handleAddWorker(w http.ResponseWriter, r *http.Request) {
 		"key":      key,
 		"midpoint": mid,
 	})
-}
-
-func handleAddWorker(w http.ResponseWriter, r *http.Request) {
-	globalAppView().handleAddWorker(w, r)
 }
 
 func getMimeTypeByExt(ext string) string {

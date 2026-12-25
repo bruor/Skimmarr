@@ -884,7 +884,6 @@ func (c *Config) SetUpstreamTLSInsecureSkipVerify(val bool) {
 	c.UpstreamTLSInsecureSkipVerifySet = true
 }
 
-var GlobalConfig *Config
 
 func parseConfigFromEnv() *Config {
 	cacheMaxItemPct := getEnvPercent("CACHE_MAX_ITEM_PCT", 50)
@@ -1128,10 +1127,6 @@ func LoadConfigFromEnv() *Config {
 	cfg := parseConfigFromEnv()
 	logLoadedConfig(cfg)
 	return cfg
-}
-
-func LoadConfig() {
-	GlobalConfig = LoadConfigFromEnv()
 }
 
 func logLoadedConfig(cfg *Config) {

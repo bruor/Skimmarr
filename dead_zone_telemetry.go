@@ -312,11 +312,6 @@ type DeadZoneTelemetry struct {
 	wg       sync.WaitGroup
 }
 
-var (
-	globalDeadZoneTelemetryMu sync.Mutex
-	GlobalDeadZoneTelemetry   *DeadZoneTelemetry
-)
-
 // NewDeadZoneTelemetryForConfig constructs a DeadZoneTelemetry collector backed by
 // <STATE_DIR>/dead_zone_telemetry.json when configured in cfg, without mutating globals.
 func NewDeadZoneTelemetryForConfig(cfg *Config) *DeadZoneTelemetry {
@@ -334,34 +329,6 @@ func NewDeadZoneTelemetryForConfig(cfg *Config) *DeadZoneTelemetry {
 		persistPath = filepath.Join(stateDir, "dead_zone_telemetry.json")
 	}
 	return NewDeadZoneTelemetry(persistPath)
-}
-
-// InitDeadZoneTelemetry initializes the global DeadZoneTelemetry collector, loading persisted
-// metrics from <STATE_DIR>/dead_zone_telemetry.json when a state directory is configured.
-func InitDeadZoneTelemetry() {
-	globalDeadZoneTelemetryMu.Lock()
-	old := GlobalDeadZoneTelemetry
-	GlobalDeadZoneTelemetry = nil
-	globalDeadZoneTelemetryMu.Unlock()
-
-	if old != nil {
-		old.Stop()
-	}
-
-	dt := NewDeadZoneTelemetryForConfig(GlobalConfig)
-
-	globalDeadZoneTelemetryMu.Lock()
-	GlobalDeadZoneTelemetry = dt
-	globalDeadZoneTelemetryMu.Unlock()
-}
-
-func getDeadZoneTelemetry() *DeadZoneTelemetry {
-	globalDeadZoneTelemetryMu.Lock()
-	defer globalDeadZoneTelemetryMu.Unlock()
-	if GlobalDeadZoneTelemetry == nil {
-		GlobalDeadZoneTelemetry = NewDeadZoneTelemetry("")
-	}
-	return GlobalDeadZoneTelemetry
 }
 
 // NewDeadZoneTelemetry constructs a DeadZoneTelemetry collector optionally backed by persistPath.
@@ -694,10 +661,7 @@ func (a *App) handleDebugDeadZoneTelemetryReset(w http.ResponseWriter, r *http.R
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	dt := a.DeadZoneTelemetry
-	if dt == nil && (a == nil || a.isGlobalView) {
-		dt = getDeadZoneTelemetry()
-	}
+	dt := a.runtimeDeadZoneTelemetry()
 	if dt != nil {
 		if err := dt.Reset(); err != nil {
 			http.Error(w, fmt.Sprintf("Failed to reset dead-zone telemetry: %v", err), http.StatusInternalServerError)
@@ -709,8 +673,4 @@ func (a *App) handleDebugDeadZoneTelemetryReset(w http.ResponseWriter, r *http.R
 		"status":   "ok",
 		"reset_at": time.Now().UTC().Format(time.RFC3339),
 	})
-}
-
-func handleDebugDeadZoneTelemetryReset(w http.ResponseWriter, r *http.Request) {
-	globalAppView().handleDebugDeadZoneTelemetryReset(w, r)
 }

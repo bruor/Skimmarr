@@ -14,70 +14,29 @@ import (
 )
 
 func TestHandleMediaStreamIfRangeValidators(t *testing.T) {
-	origConfig := GlobalConfig
-	origStorage := GlobalStorage
-	origRegistry := GlobalRegistry
-	origCacheIndex := GlobalCacheIndex
-	origS3Index := GlobalS3Index
-	origPM := GlobalPrehydrationManager
-	origHTTPClient := UpstreamHTTPClient
-	defer func() {
-		WaitForPendingCommits()
-		GlobalConfig = origConfig
-		GlobalStorage = origStorage
-		GlobalRegistry = origRegistry
-		GlobalCacheIndex = origCacheIndex
-		GlobalS3Index = origS3Index
-		GlobalPrehydrationManager = origPM
-		UpstreamHTTPClient = origHTTPClient
-	}()
-
 	payload := make([]byte, 4096)
 	for i := range payload {
 		payload[i] = byte((i*31 + 17) % 256)
 	}
 
-	setupDiskEnv := func(t *testing.T) (string, string) {
+	setupDiskEnv := func(t *testing.T) (*App, string) {
 		t.Helper()
-		tmpRoot := t.TempDir()
-		cacheDir := filepath.Join(tmpRoot, "cache")
-		tmpDir := filepath.Join(tmpRoot, "tmp")
-		stateDir := filepath.Join(tmpRoot, "state")
-		for _, d := range []string{cacheDir, tmpDir, stateDir} {
-			if err := os.MkdirAll(d, 0755); err != nil {
-				t.Fatal(err)
-			}
-		}
-		GlobalConfig = &Config{
-			StorageBackend:        "disk",
-			CacheDir:              cacheDir,
-			TmpDir:                tmpDir,
-			StateDir:              stateDir,
-			CacheMaxBytes:         64 * 1024 * 1024,
-			CacheMaxItemPct:       100,
-			TmpFileMaxBytes:       64 * 1024 * 1024,
-			MaxUpstreamWorkers:      2,
-			MinReadThresholdBytes:   1024 * 1024,
-			CacheRevalidateInterval: 1 * time.Hour,
-		}
-		GlobalStorage = NewLocalStorageBackend(cacheDir, tmpDir)
-		GlobalRegistry = &CacheRegistry{
-			Files:        make(map[string]*FileCacheState),
-			Connections:  make(map[string]*ClientConnection),
-			Sessions:     make(map[string]*ClientSession),
-			FailedProbes: make(map[string]failedProbeEntry),
-			probeLRU:     make([]string, 0, 16),
-			stopCh:       make(chan struct{}),
-		}
-		GlobalCacheIndex = nil
-		GlobalS3Index = nil
-		GlobalPrehydrationManager = nil
-		UpstreamHTTPClient = &http.Client{Timeout: 10 * time.Second}
-		return cacheDir, tmpDir
+		app := newBareTestApp(t, func(cfg *Config) {
+			cfg.StorageBackend = "disk"
+			cfg.CacheMaxBytes = 64 * 1024 * 1024
+			cfg.CacheMaxItemPct = 100
+			cfg.TmpFileMaxBytes = 64 * 1024 * 1024
+			cfg.MaxUpstreamWorkers = 2
+			cfg.MinReadThresholdBytes = 1024 * 1024
+			cfg.CacheRevalidateInterval = 1 * time.Hour
+		})
+		app.HTTPClient = &http.Client{Timeout: 10 * time.Second}
+		app.BindSubsystems()
+		return app, app.Config.GetCacheDir()
 	}
 
 	t.Run("CacheHIT_IfRangeWithLastModifiedAndETag", func(t *testing.T) {
-		cacheDir, _ := setupDiskEnv(t)
+		app, cacheDir := setupDiskEnv(t)
 		const lastModStr = "Wed, 21 Oct 2015 07:28:00 GMT"
 		targetURL := "http://upstream.invalid/hit-validators.mp4"
 		key, ext := getCacheKeyAndExt(targetURL)
@@ -102,7 +61,7 @@ func TestHandleMediaStreamIfRangeValidators(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		srv := httptest.NewServer(newServerMux())
+		srv := httptest.NewServer(app.NewHandler())
 		defer srv.Close()
 		b64 := base64.RawURLEncoding.EncodeToString([]byte(targetURL))
 
@@ -165,7 +124,7 @@ func TestHandleMediaStreamIfRangeValidators(t *testing.T) {
 	})
 
 	t.Run("CacheHIT_FallbackToFileModTime", func(t *testing.T) {
-		cacheDir, _ := setupDiskEnv(t)
+		app, cacheDir := setupDiskEnv(t)
 		fixedTime := time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)
 		targetURL := "http://upstream.invalid/hit-modtime.mp4"
 		key, ext := getCacheKeyAndExt(targetURL)
@@ -189,7 +148,7 @@ func TestHandleMediaStreamIfRangeValidators(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		srv := httptest.NewServer(newServerMux())
+		srv := httptest.NewServer(app.NewHandler())
 		defer srv.Close()
 		b64 := base64.RawURLEncoding.EncodeToString([]byte(targetURL))
 
@@ -211,7 +170,7 @@ func TestHandleMediaStreamIfRangeValidators(t *testing.T) {
 	})
 
 	t.Run("CacheMISS_IfRangeWithLastModifiedAndETag", func(t *testing.T) {
-		setupDiskEnv(t)
+		app, _ := setupDiskEnv(t)
 		fixedModTime := time.Date(2015, 10, 21, 7, 28, 0, 0, time.UTC)
 		const lastModStr = "Wed, 21 Oct 2015 07:28:00 GMT"
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -222,7 +181,7 @@ func TestHandleMediaStreamIfRangeValidators(t *testing.T) {
 		}))
 		defer upstream.Close()
 
-		srv := httptest.NewServer(newServerMux())
+		srv := httptest.NewServer(app.NewHandler())
 		defer srv.Close()
 
 		urlA := upstream.URL + "/miss-a.mp4"

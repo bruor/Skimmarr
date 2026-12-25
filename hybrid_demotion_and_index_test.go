@@ -17,12 +17,10 @@ import (
 
 func TestPhase3ConfigHybridWatermarksAndEagerBackup(t *testing.T) {
 	clearConfigEnv(t)
-	origCfg := GlobalConfig
-	t.Cleanup(func() { GlobalConfig = origCfg })
 
 	// 1. Default CACHE_MAX_ITEM_PCT remains 50 (hard physical safety ceiling).
-	LoadConfig()
-	if got := GlobalConfig.GetCacheMaxItemPct(); got != 50 {
+	cfg := LoadConfigFromEnv()
+	if got := cfg.GetCacheMaxItemPct(); got != 50 {
 		t.Errorf("Expected default CACHE_MAX_ITEM_PCT=50, got %d", got)
 	}
 	if warnings := detectLegacyConfigWarnings(); len(warnings) != 0 {
@@ -48,12 +46,9 @@ func TestPhase3ConfigHybridWatermarksAndEagerBackup(t *testing.T) {
 }
 
 func TestPhase3RevalidateZeroCopyObjectAndSingleflight(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	clearConfigEnv(t)
-
 	const bucket = "test-bucket"
 	mockS3 := NewMockS3Server(bucket)
-	defer mockS3.Close()
+	t.Cleanup(mockS3.Close)
 
 	var copyCount atomic.Int32
 	mockS3.RequestHook = func(r *http.Request) int {
@@ -70,20 +65,7 @@ func TestPhase3RevalidateZeroCopyObjectAndSingleflight(t *testing.T) {
 		w.Header().Set("ETag", `"etag-v1"`)
 		w.WriteHeader(http.StatusNotModified)
 	}))
-	defer origin.Close()
-
-	tmpBase := t.TempDir()
-	stateDir := filepath.Join(tmpBase, "state")
-	_ = os.MkdirAll(stateDir, 0755)
-
-	GlobalConfig = &Config{
-		StorageBackend:          "s3",
-		TmpDir:                  filepath.Join(tmpBase, "tmp"),
-		StateDir:                stateDir,
-		CacheRevalidateInterval: 1 * time.Hour,
-		MaxUpstreamRetries:      2,
-	}
-	SetStorageTopology(InitStorageTopology(GlobalConfig))
+	t.Cleanup(origin.Close)
 
 	s3Cfg := S3Config{
 		Endpoint:     mockS3.URL(),
@@ -94,27 +76,22 @@ func TestPhase3RevalidateZeroCopyObjectAndSingleflight(t *testing.T) {
 		UsePathStyle: true,
 		DisableSSL:   true,
 	}
-	s3Backend, err := NewS3StorageBackend(s3Cfg)
-	if err != nil {
-		t.Fatalf("NewS3StorageBackend error: %v", err)
-	}
-	GlobalStorage = s3Backend
-	GlobalRegistry = &CacheRegistry{
-		Files:        make(map[string]*FileCacheState),
-		Connections:  make(map[string]*ClientConnection),
-		Sessions:     make(map[string]*ClientSession),
-		FailedProbes: make(map[string]failedProbeEntry),
-		stopCh:       make(chan struct{}),
-	}
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.StorageBackend = "s3"
+		cfg.CacheRevalidateInterval = 1 * time.Hour
+		cfg.MaxUpstreamRetries = 2
+		cfg.S3Config = s3Cfg
+	})
+	s3Backend := app.Storage.(*S3StorageBackend)
 
-	idxPath := filepath.Join(stateDir, "cache_index.json")
+	idxPath := filepath.Join(app.Config.GetStateDir(), "cache_index.json")
 	idx := NewCacheIndex(idxPath)
-	GlobalCacheIndex = idx
-	GlobalS3Index = idx
+	app.CacheIndex = idx
+	app.BindSubsystems()
 
 	key := "ep_singleflight.mp4"
 	payload := bytes.Repeat([]byte("S"), 4096)
-	localSrc := filepath.Join(tmpBase, "src.mp4")
+	localSrc := filepath.Join(t.TempDir(), "src.mp4")
 	if err := os.WriteFile(localSrc, payload, 0644); err != nil {
 		t.Fatalf("write src: %v", err)
 	}
@@ -161,7 +138,7 @@ func TestPhase3RevalidateZeroCopyObjectAndSingleflight(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			<-startCh
-			v, m, rerr := RevalidateWithMeta(key, targetURL, nil, nil, TierS3)
+			v, m, rerr := revalidateWithMetaForApp(app, key, targetURL, nil, nil, TierS3)
 			valids[i] = v
 			metas[i] = m
 			errs[i] = rerr
@@ -203,14 +180,14 @@ func TestPhase3RevalidateZeroCopyObjectAndSingleflight(t *testing.T) {
 	if err := reloadedIdx.Load(); err != nil {
 		t.Fatalf("reloadedIdx.Load error: %v", err)
 	}
-	GlobalCacheIndex = reloadedIdx
-	GlobalS3Index = reloadedIdx
 
 	freshS3, err := NewS3StorageBackend(s3Cfg)
 	if err != nil {
 		t.Fatalf("fresh NewS3StorageBackend error: %v", err)
 	}
-	GlobalStorage = freshS3
+	app.CacheIndex = reloadedIdx
+	app.Storage = freshS3
+	app.BindSubsystems()
 
 	stMeta, stTier, stExists, stErr := freshS3.StatWithTier(context.Background(), key)
 	if stErr != nil || !stExists || stTier != TierS3 || stMeta == nil {
@@ -220,7 +197,7 @@ func TestPhase3RevalidateZeroCopyObjectAndSingleflight(t *testing.T) {
 		t.Errorf("Expected fresh S3 backend StatWithTier to overlay persisted LastValidated > %d, got %d", expiredTime, stMeta.LastValidated)
 	}
 
-	valid2, _, err2 := RevalidateWithMeta(key, targetURL, nil, nil, TierS3)
+	valid2, _, err2 := revalidateWithMetaForApp(app, key, targetURL, nil, nil, TierS3)
 	if err2 != nil || !valid2 {
 		t.Fatalf("Expected post-restart Revalidate to succeed, got valid=%v err=%v", valid2, err2)
 	}
@@ -230,12 +207,9 @@ func TestPhase3RevalidateZeroCopyObjectAndSingleflight(t *testing.T) {
 }
 
 func TestPhase3UnifiedCacheIndexReconcileAndIdleEvictionBothTiers(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	clearConfigEnv(t)
-
 	ctx := context.Background()
 
-	// Part 1: Verify InitRegistry migrates STATE_DIR/s3_index.json -> STATE_DIR/cache_index.json
+	// Part 1: Verify app startup migrates STATE_DIR/s3_index.json -> STATE_DIR/cache_index.json
 	migBase := t.TempDir()
 	migCache := filepath.Join(migBase, "cache")
 	migTmp := filepath.Join(migBase, "tmp")
@@ -249,32 +223,30 @@ func TestPhase3UnifiedCacheIndexReconcileAndIdleEvictionBothTiers(t *testing.T) 
 	legacyIdx.RecordCommit("legacy.mkv", "http://origin/legacy.mkv", 11)
 	legacyIdx.Stop()
 
-	GlobalConfig = &Config{
-		StorageBackend:          "disk",
-		CacheDir:                migCache,
-		TmpDir:                  migTmp,
-		StateDir:                migState,
-		CacheMaxBytes:           10 * 1024 * 1024,
-		CacheMaxItemPct:         50,
-		CacheRevalidateInterval: 1 * time.Hour,
-		CacheMaxIdleAge:         0, // Disable auto idle sweep on startup
-	}
-	GlobalStorage = nil
-	SetStorageTopology(InitStorageTopology(GlobalConfig))
-	if err := InitStorage(); err != nil {
-		t.Fatalf("InitStorage disk error: %v", err)
-	}
-	InitRegistry()
+	app := newTestApp(t,
+		withTestConfig(func(cfg *Config) {
+			cfg.StorageBackend = "disk"
+			cfg.CacheDir = migCache
+			cfg.TmpDir = migTmp
+			cfg.StateDir = migState
+			cfg.CacheMaxBytes = 10 * 1024 * 1024
+			cfg.CacheMaxItemPct = 50
+			cfg.CacheRevalidateInterval = 1 * time.Hour
+			cfg.CacheMaxIdleAge = 0 // Disable auto idle sweep on startup
+		}),
+		withoutTestLogBroker(),
+		withoutTestPrehydration(),
+	)
 
 	migratedPath := filepath.Join(migState, "cache_index.json")
 	if !FileExists(migratedPath) {
-		t.Fatalf("Expected InitRegistry to migrate STATE_DIR/s3_index.json -> %s", migratedPath)
+		t.Fatalf("Expected app startup to migrate STATE_DIR/s3_index.json -> %s", migratedPath)
 	}
-	if GlobalCacheIndex == nil {
-		t.Fatalf("Expected GlobalCacheIndex to be initialized in disk mode")
+	if app.CacheIndex == nil {
+		t.Fatalf("Expected app.CacheIndex to be initialized in disk mode")
 	}
-	if entry, ok := GlobalCacheIndex.Get("legacy.mkv"); !ok || entry.Size != 11 {
-		t.Errorf("Expected migrated entry legacy.mkv in GlobalCacheIndex, got ok=%v entry=%+v", ok, entry)
+	if entry, ok := app.CacheIndex.Get("legacy.mkv"); !ok || entry.Size != 11 {
+		t.Errorf("Expected migrated entry legacy.mkv in app.CacheIndex, got ok=%v entry=%+v", ok, entry)
 	}
 
 	// Part 2: Unified Reconcile + SweepExpired across disk, s3, and both tiers
@@ -302,6 +274,15 @@ func TestPhase3UnifiedCacheIndexReconcileAndIdleEvictionBothTiers(t *testing.T) 
 		t.Fatalf("NewS3StorageBackend error: %v", err)
 	}
 	tiered := NewTieredStorageBackend(localBackend, s3Backend)
+	part2App := newBareTestApp(t, func(cfg *Config) {
+		cfg.CacheDir = localDir
+		cfg.TmpDir = tmpDir
+		cfg.StateDir = stateDir
+	})
+	part2App.Config.StorageBackend = "hybrid"
+	part2App.Storage = tiered
+	part2App.StorageHealth = nil
+	part2App.BindSubsystems()
 
 	writeLocal := func(key string, size int) {
 		p := localBackend.FilePath(key)
@@ -343,6 +324,8 @@ func TestPhase3UnifiedCacheIndexReconcileAndIdleEvictionBothTiers(t *testing.T) 
 	curNow := baseNow
 	idx := NewCacheIndex(filepath.Join(stateDir, "cache_index.json"))
 	idx.nowFn = func() time.Time { return curNow }
+	part2App.CacheIndex = idx
+	part2App.BindSubsystems()
 
 	if err := idx.Reconcile(ctx, tiered); err != nil {
 		t.Fatalf("Reconcile error: %v", err)
@@ -384,6 +367,8 @@ func TestPhase3UnifiedCacheIndexReconcileAndIdleEvictionBothTiers(t *testing.T) 
 		},
 		TotalCacheSize: 100 + 300 + 400 + 500, // local disk bytes = 1300
 	}
+	part2App.Registry = reg
+	part2App.BindSubsystems()
 
 	evicted, freed := idx.SweepExpired(ctx, tiered, reg, 30*24*time.Hour)
 	if evicted != 3 || freed != 600 {
@@ -420,14 +405,11 @@ func TestPhase3UnifiedCacheIndexReconcileAndIdleEvictionBothTiers(t *testing.T) 
 }
 
 func TestPhase3WatermarkDemotionEagerBackupAndPreEvictDemoteFirst(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	clearConfigEnv(t)
-
 	ctx := context.Background()
 
 	const bucket = "hybrid-bucket"
 	mockS3 := NewMockS3Server(bucket)
-	defer mockS3.Close()
+	t.Cleanup(mockS3.Close)
 
 	var failS3 atomic.Bool
 	var putMu sync.Mutex
@@ -548,6 +530,14 @@ func TestPhase3WatermarkDemotionEagerBackupAndPreEvictDemoteFirst(t *testing.T) 
 
 		demoter := NewHybridDemoter(tiered, idx, reg, cfg)
 		defer demoter.Stop()
+		app := newBareTestApp(t)
+		app.Config = cfg
+		app.Storage = tiered
+		app.StorageHealth = nil
+		app.Registry = reg
+		app.CacheIndex = idx
+		app.HybridDemoter = demoter
+		app.BindSubsystems()
 
 		demoter.mu.Lock()
 		demoter.pendingHeadroomBytes = 200
@@ -627,11 +617,13 @@ func TestPhase3WatermarkDemotionEagerBackupAndPreEvictDemoteFirst(t *testing.T) 
 		}
 		idx := NewCacheIndex(filepath.Join(stateDir, "cache_index.json"))
 
-		GlobalConfig = cfg
-		GlobalStorage = tiered
-		GlobalRegistry = reg
-		GlobalCacheIndex = idx
-		GlobalS3Index = idx
+		app := newBareTestApp(t)
+		app.Config = cfg
+		app.Storage = tiered
+		app.StorageHealth = nil
+		app.Registry = reg
+		app.CacheIndex = idx
+		app.BindSubsystems()
 
 		now := time.Now()
 		mOld := seedLocalFile(local, "old_unbacked.mp4", 450, now.Add(-5*time.Hour))
@@ -646,6 +638,8 @@ func TestPhase3WatermarkDemotionEagerBackupAndPreEvictDemoteFirst(t *testing.T) 
 		failS3.Store(true)
 		demoter := NewHybridDemoter(tiered, idx, reg, cfg)
 		defer demoter.Stop()
+		app.HybridDemoter = demoter
+		app.BindSubsystems()
 
 		demoter.mu.Lock()
 		demoter.pendingHeadroomBytes = 450
@@ -754,6 +748,14 @@ func TestPhase3WatermarkDemotionEagerBackupAndPreEvictDemoteFirst(t *testing.T) 
 
 		demoter := NewHybridDemoter(tiered, idx, reg, cfg)
 		defer demoter.Stop()
+		app := newBareTestApp(t)
+		app.Config = cfg
+		app.Storage = tiered
+		app.StorageHealth = nil
+		app.Registry = reg
+		app.CacheIndex = idx
+		app.HybridDemoter = demoter
+		app.BindSubsystems()
 
 		demoter.TriggerLifecycleScan()
 
@@ -790,10 +792,8 @@ func TestPhase3WatermarkDemotionEagerBackupAndPreEvictDemoteFirst(t *testing.T) 
 }
 
 func TestPhase3HybridInstantTierBothReclaimAndBoundedHeadroomNudge(t *testing.T) {
-	setupHybridEnv := func(t *testing.T, bucket string, maxBytes int64, maxItemPct int, preSeed func(tiered *TieredStorageBackend)) (*MockS3Server, *TieredStorageBackend, *CacheIndex, *HybridDemoter, string, string) {
+	setupHybridEnv := func(t *testing.T, bucket string, maxBytes int64, maxItemPct int, preSeed func(tiered *TieredStorageBackend), configure ...func(*Config)) (*App, *MockS3Server, *TieredStorageBackend, *CacheIndex, *HybridDemoter, string, string) {
 		t.Helper()
-		saveAndRestoreRuntimeGlobals(t)
-		clearConfigEnv(t)
 
 		mockS3 := NewMockS3Server(bucket)
 		t.Cleanup(mockS3.Close)
@@ -808,44 +808,57 @@ func TestPhase3HybridInstantTierBothReclaimAndBoundedHeadroomNudge(t *testing.T)
 			}
 		}
 
-		GlobalConfig = &Config{
-			StorageBackend:          "hybrid",
-			CacheDir:                cacheDir,
-			TmpDir:                  tmpDir,
-			StateDir:                stateDir,
-			CacheMaxBytes:           maxBytes,
-			CacheMaxItemPct:         maxItemPct,
-			CacheMinDiskFreeBytes:   0,
-			TmpFileMaxBytes:         512 * 1024 * 1024,
-			CacheRevalidateInterval: 1 * time.Hour,
-			S3Config: S3Config{
-				Endpoint:     mockS3.URL(),
-				Bucket:       bucket,
-				Region:       "us-east-1",
-				AccessKey:    "test",
-				SecretKey:    "test",
-				UsePathStyle: true,
-				DisableSSL:   true,
-				ChunkSize:    64 * 1024,
-			},
+		s3Cfg := S3Config{
+			Endpoint:     mockS3.URL(),
+			Bucket:       bucket,
+			Region:       "us-east-1",
+			AccessKey:    "test",
+			SecretKey:    "test",
+			UsePathStyle: true,
+			DisableSSL:   true,
+			ChunkSize:    64 * 1024,
 		}
-
-		GlobalStorage = nil
-		if err := InitStorage(); err != nil {
-			t.Fatalf("InitStorage hybrid error: %v", err)
+		local := NewLocalStorageBackend(cacheDir, tmpDir)
+		s3Backend, err := NewS3StorageBackend(s3Cfg)
+		if err != nil {
+			t.Fatalf("NewS3StorageBackend hybrid error: %v", err)
 		}
-		tiered := GlobalStorage.(*TieredStorageBackend)
+		tiered := NewTieredStorageBackend(local, s3Backend)
 		if preSeed != nil {
 			preSeed(tiered)
 		}
-		InitRegistry()
 
-		idx := getGlobalCacheIndex()
-		demoter := getGlobalHybridDemoter()
+		app := newTestApp(t,
+			withTestConfig(func(cfg *Config) {
+				cfg.StorageBackend = "hybrid"
+				cfg.EvictionPolicy = ""
+				cfg.CacheDir = cacheDir
+				cfg.TmpDir = tmpDir
+				cfg.StateDir = stateDir
+				cfg.CacheMaxBytes = maxBytes
+				cfg.CacheMaxItemPct = maxItemPct
+				cfg.CacheMinDiskFreeBytes = 0
+				cfg.CacheMaxIdleAge = 0
+				cfg.TmpFileMaxBytes = 512 * 1024 * 1024
+				cfg.CacheRevalidateInterval = 1 * time.Hour
+				cfg.S3Config = s3Cfg
+				for _, fn := range configure {
+					if fn != nil {
+						fn(cfg)
+					}
+				}
+			}),
+			withTestStorage(tiered),
+			withoutTestLogBroker(),
+			withoutTestPrehydration(),
+		)
+
+		idx := app.CacheIndex
+		demoter := app.HybridDemoter
 		if idx == nil || demoter == nil {
 			t.Fatalf("Expected initialized CacheIndex and HybridDemoter")
 		}
-		return mockS3, tiered, idx, demoter, cacheDir, tmpDir
+		return app, mockS3, tiered, idx, demoter, cacheDir, tmpDir
 	}
 
 	seedTieredFiles := func(t *testing.T, tiered *TieredStorageBackend, key string, size int, withS3 bool, accessTime time.Time) {
@@ -889,7 +902,7 @@ func TestPhase3HybridInstantTierBothReclaimAndBoundedHeadroomNudge(t *testing.T)
 
 	t.Run("InstantTierBothReclaim", func(t *testing.T) {
 		now := time.Now()
-		mockS3, tiered, idx, _, cacheDir, tmpDir := setupHybridEnv(t, "instant-reclaim-bucket", 4000, 50, func(tb *TieredStorageBackend) {
+		app, mockS3, tiered, idx, _, cacheDir, tmpDir := setupHybridEnv(t, "instant-reclaim-bucket", 4000, 50, func(tb *TieredStorageBackend) {
 			seedTieredFiles(t, tb, "backed_old.mp4", 2000, true, now.Add(-2*time.Hour))
 			seedTieredFiles(t, tb, "disk_only.mp4", 1800, false, now.Add(-1*time.Hour))
 		})
@@ -903,7 +916,7 @@ func TestPhase3HybridInstantTierBothReclaimAndBoundedHeadroomNudge(t *testing.T)
 
 		// Incoming 1500B item would exceed 4000B (3800 + 1500 = 5300), but backed_old.mp4 (2000B) is
 		// already safely on S3 so AdmitToHybridL1 unlinks it synchronously and admits directly to TierDisk.
-		s := NewFileCacheState("incoming_fit.mp4", "http://origin/incoming_fit.mp4",
+		s := app.NewFileCacheState("incoming_fit.mp4", "http://origin/incoming_fit.mp4",
 			filepath.Join(cacheDir, "incoming_fit.mp4"), filepath.Join(tmpDir, "incoming_fit.part"), "", "video/mp4", "", "", 1500)
 		defer cleanupState(s)
 
@@ -930,7 +943,7 @@ func TestPhase3HybridInstantTierBothReclaimAndBoundedHeadroomNudge(t *testing.T)
 
 	t.Run("BoundedReactiveHeadroomNudgeAt100Pct", func(t *testing.T) {
 		now := time.Now()
-		mockS3, tiered, idx, demoter, cacheDir, tmpDir := setupHybridEnv(t, "headroom-nudge-bucket", 4000, 50, func(tb *TieredStorageBackend) {
+		app, mockS3, tiered, idx, demoter, cacheDir, tmpDir := setupHybridEnv(t, "headroom-nudge-bucket", 4000, 50, func(tb *TieredStorageBackend) {
 			seedTieredFiles(t, tb, "cold_a.mp4", 1900, false, now.Add(-2*time.Hour))
 			seedTieredFiles(t, tb, "warm_b.mp4", 1900, false, now.Add(-10*time.Minute))
 		})
@@ -951,7 +964,7 @@ func TestPhase3HybridInstantTierBothReclaimAndBoundedHeadroomNudge(t *testing.T)
 		idx.mu.Unlock()
 
 		// 1. Oversized item (2500B > 2000B CACHE_MAX_ITEM_PCT limit) must bypass to S3 WITHOUT nudging Disk demotion.
-		sOversize := NewFileCacheState("oversize.mp4", "http://origin/oversize.mp4",
+		sOversize := app.NewFileCacheState("oversize.mp4", "http://origin/oversize.mp4",
 			filepath.Join(cacheDir, "oversize.mp4"), filepath.Join(tmpDir, "oversize.part"), "", "video/mp4", "", "", 2500)
 		defer cleanupState(sOversize)
 
@@ -970,7 +983,7 @@ func TestPhase3HybridInstantTierBothReclaimAndBoundedHeadroomNudge(t *testing.T)
 
 		// 2. Eligible item (1500B <= 2000B limit) cannot fit immediately (3800 + 1500 > 4000), so it routes cleanly
 		//    to TierS3 AND nudges HybridDemoter for 1500B of headroom (target = 4000 - 1500 = 2500B).
-		sEligible1 := NewFileCacheState("eligible_1.mp4", "http://origin/eligible_1.mp4",
+		sEligible1 := app.NewFileCacheState("eligible_1.mp4", "http://origin/eligible_1.mp4",
 			filepath.Join(cacheDir, "eligible_1.mp4"), filepath.Join(tmpDir, "eligible_1.part"), "", "video/mp4", "", "", 1500)
 		defer cleanupState(sEligible1)
 
@@ -994,7 +1007,7 @@ func TestPhase3HybridInstantTierBothReclaimAndBoundedHeadroomNudge(t *testing.T)
 		}
 
 		// 3. Subsequent eligible 1500B item now fits directly on L1 Disk (1900 + 1500 = 3400 <= 4000).
-		sEligible2 := NewFileCacheState("eligible_2.mp4", "http://origin/eligible_2.mp4",
+		sEligible2 := app.NewFileCacheState("eligible_2.mp4", "http://origin/eligible_2.mp4",
 			filepath.Join(cacheDir, "eligible_2.mp4"), filepath.Join(tmpDir, "eligible_2.part"), "", "video/mp4", "", "", 1500)
 		defer cleanupState(sEligible2)
 
@@ -1005,7 +1018,7 @@ func TestPhase3HybridInstantTierBothReclaimAndBoundedHeadroomNudge(t *testing.T)
 
 	t.Run("ReactiveNudgeCappedAt50PctWhenMaxItemPctDisabled", func(t *testing.T) {
 		now := time.Now()
-		mockS3, tiered, idx, _, cacheDir, tmpDir := setupHybridEnv(t, "nudge-cap-bucket", 4000, 0, func(tb *TieredStorageBackend) {
+		app, mockS3, tiered, idx, _, cacheDir, tmpDir := setupHybridEnv(t, "nudge-cap-bucket", 4000, 0, func(tb *TieredStorageBackend) {
 			seedTieredFiles(t, tb, "f1.mp4", 900, false, now.Add(-4*time.Hour))
 			seedTieredFiles(t, tb, "f2.mp4", 900, false, now.Add(-3*time.Hour))
 			seedTieredFiles(t, tb, "f3.mp4", 900, false, now.Add(-2*time.Hour))
@@ -1031,7 +1044,7 @@ func TestPhase3HybridInstantTierBothReclaimAndBoundedHeadroomNudge(t *testing.T)
 		// Incoming 3800B item (95% of 4000B) overflows L1 (3600 + 3800 > 4000), bypasses to S3,
 		// and nudges HybridDemoter; cap of 50% (2000B) means at most 2000B target (demote f1+f2 -> 1800B left),
 		// preserving f3 and f4 warm on Disk.
-		sBig := NewFileCacheState("big_95pct.mp4", "http://origin/big_95pct.mp4",
+		sBig := app.NewFileCacheState("big_95pct.mp4", "http://origin/big_95pct.mp4",
 			filepath.Join(cacheDir, "big_95pct.mp4"), filepath.Join(tmpDir, "big_95pct.part"), "", "video/mp4", "", "", 3800)
 		defer cleanupState(sBig)
 
@@ -1061,10 +1074,11 @@ func TestPhase3HybridInstantTierBothReclaimAndBoundedHeadroomNudge(t *testing.T)
 	t.Run("AdmitToHybridL1WithContext_FreeSpaceAndMarginalVictim", func(t *testing.T) {
 		const kb = int64(1024)
 		now := time.Now().UTC()
-		_, tiered, idx, demoter, _, _ := setupHybridEnv(t, "ctx-admit-bucket", 40*kb, 50, func(tb *TieredStorageBackend) {
+		app, _, tiered, idx, demoter, _, _ := setupHybridEnv(t, "ctx-admit-bucket", 40*kb, 50, func(tb *TieredStorageBackend) {
 			seedTieredFiles(t, tb, "seed.mp4", int(4*kb), false, now.Add(-1*time.Hour))
+		}, func(cfg *Config) {
+			cfg.EvictionPolicy = "scored"
 		})
-		GlobalConfig.EvictionPolicy = "scored"
 
 		if !waitForCondition(3*time.Second, func() bool {
 			return idx.GetTier("seed.mp4") == IndexTierDisk
@@ -1073,7 +1087,7 @@ func TestPhase3HybridInstantTierBothReclaimAndBoundedHeadroomNudge(t *testing.T)
 		}
 
 		// 1. Free-space admission: with only 4KB used (36KB free), a 16KB (40%) non-fresh movie admits directly.
-		if ok, reason := GlobalRegistry.AdmitToHybridL1WithContext(
+		if ok, reason := app.Registry.AdmitToHybridL1WithContext(
 			16*kb,
 			"movie_free.mkv",
 			"http://origin/movie_free.mkv",
@@ -1086,7 +1100,7 @@ func TestPhase3HybridInstantTierBothReclaimAndBoundedHeadroomNudge(t *testing.T)
 		// Remove seed.mp4 and fill L1 to 40KB with 10x 4KB Tier="both" paused-resume episodes (~+30 score each).
 		_ = tiered.DeleteLocal(context.Background(), "seed.mp4")
 		idx.MarkRemovedFromTier("seed.mp4", IndexTierDisk)
-		GlobalRegistry.UpdateSize(-4 * kb)
+		app.Registry.UpdateSize(-4 * kb)
 		seedBothEp := func(name string, idle time.Duration, comp float64, served int64) {
 			seedTieredFiles(t, tiered, name, int(4*kb), true, now.Add(-idle))
 			idx.mu.Lock()
@@ -1109,11 +1123,11 @@ func TestPhase3HybridInstantTierBothReclaimAndBoundedHeadroomNudge(t *testing.T)
 		for i := 0; i < 10; i++ {
 			seedBothEp(string(rune('a'+i))+"_ep.mp4", 2*time.Hour, 50, 2*kb)
 		}
-		GlobalRegistry.UpdateSize(40 * kb)
+		app.Registry.UpdateSize(40 * kb)
 
 		// 2a. Full L1 with warm victims: 16KB (40%) non-fresh movie (-86) loses to warm victims (+30 + 5),
 		//     bypasses straight to TierS3 without reclaiming any episode or nudging HybridDemoter.
-		admit, reason := GlobalRegistry.AdmitToHybridL1WithContext(
+		admit, reason := app.Registry.AdmitToHybridL1WithContext(
 			16*kb,
 			"movie_16k.mkv",
 			"http://origin/movie_16k.mkv",
@@ -1137,7 +1151,7 @@ func TestPhase3HybridInstantTierBothReclaimAndBoundedHeadroomNudge(t *testing.T)
 		}
 
 		// 2b. Full L1 with warm victims: 4KB (10%) binge prehydrate (+65 > 35) admits via instant Tier=both reclaim.
-		if ok, r := GlobalRegistry.AdmitToHybridL1WithContext(
+		if ok, r := app.Registry.AdmitToHybridL1WithContext(
 			4*kb,
 			"ep_binge.mkv",
 			"http://origin/ep_binge.mkv",
@@ -1170,9 +1184,9 @@ func TestPhase3HybridInstantTierBothReclaimAndBoundedHeadroomNudge(t *testing.T)
 		}
 		idx.mu.Unlock()
 		seedBothEp("z_stale.mp4", 10*time.Hour, 100, 4*kb)
-		GlobalRegistry.UpdateSize(4 * kb)
+		app.Registry.UpdateSize(4 * kb)
 
-		if ok, r := GlobalRegistry.AdmitToHybridL1WithContext(
+		if ok, r := app.Registry.AdmitToHybridL1WithContext(
 			4*kb,
 			"movie_4k.mkv",
 			"http://origin/movie_4k.mkv",
@@ -1254,10 +1268,8 @@ func TestPhase3DynamicDiskPoolHybridDemotionAndAdmission(t *testing.T) {
 		return total
 	}
 
-	setupDynamicHybridEnv := func(t *testing.T, bucket string, maxBytes int64, maxItemPct int, minFree int64, preSeed func(tiered *TieredStorageBackend)) (*MockS3Server, *TieredStorageBackend, *CacheIndex, *HybridDemoter, string, string) {
+	setupDynamicHybridEnv := func(t *testing.T, bucket string, maxBytes int64, maxItemPct int, minFree int64, preSeed func(tiered *TieredStorageBackend)) (*App, *MockS3Server, *TieredStorageBackend, *CacheIndex, *HybridDemoter, string, string) {
 		t.Helper()
-		saveAndRestoreRuntimeGlobals(t)
-		clearConfigEnv(t)
 
 		mockS3 := NewMockS3Server(bucket)
 		t.Cleanup(mockS3.Close)
@@ -1278,45 +1290,53 @@ func TestPhase3DynamicDiskPoolHybridDemotionAndAdmission(t *testing.T) {
 		if cfgCacheMin > 512 {
 			cfgCacheMin -= 512
 		}
-		GlobalConfig = &Config{
-			StorageBackend:          "hybrid",
-			CacheDir:                cacheDir,
-			TmpDir:                  tmpDir,
-			StateDir:                stateDir,
-			CacheMaxBytes:           maxBytes,
-			CacheMaxItemPct:         maxItemPct,
-			CacheMinDiskFreeBytes:   cfgCacheMin,
-			TmpMinDiskFreeBytes:     0,
-			TmpFileMaxBytes:         512,
-			CacheRevalidateInterval: 1 * time.Hour,
-			S3Config: S3Config{
-				Endpoint:     mockS3.URL(),
-				Bucket:       bucket,
-				Region:       "us-east-1",
-				AccessKey:    "test",
-				SecretKey:    "test",
-				UsePathStyle: true,
-				DisableSSL:   true,
-				ChunkSize:    64 * 1024,
-			},
+		s3Cfg := S3Config{
+			Endpoint:     mockS3.URL(),
+			Bucket:       bucket,
+			Region:       "us-east-1",
+			AccessKey:    "test",
+			SecretKey:    "test",
+			UsePathStyle: true,
+			DisableSSL:   true,
+			ChunkSize:    64 * 1024,
 		}
-
-		GlobalStorage = nil
-		if err := InitStorage(); err != nil {
-			t.Fatalf("InitStorage hybrid error: %v", err)
+		local := NewLocalStorageBackend(cacheDir, tmpDir)
+		s3Backend, err := NewS3StorageBackend(s3Cfg)
+		if err != nil {
+			t.Fatalf("NewS3StorageBackend hybrid error: %v", err)
 		}
-		tiered := GlobalStorage.(*TieredStorageBackend)
+		tiered := NewTieredStorageBackend(local, s3Backend)
 		if preSeed != nil {
 			preSeed(tiered)
 		}
-		InitRegistry()
 
-		idx := getGlobalCacheIndex()
-		demoter := getGlobalHybridDemoter()
+		app := newTestApp(t,
+			withTestConfig(func(cfg *Config) {
+				cfg.StorageBackend = "hybrid"
+				cfg.EvictionPolicy = ""
+				cfg.CacheDir = cacheDir
+				cfg.TmpDir = tmpDir
+				cfg.StateDir = stateDir
+				cfg.CacheMaxBytes = maxBytes
+				cfg.CacheMaxItemPct = maxItemPct
+				cfg.CacheMinDiskFreeBytes = cfgCacheMin
+				cfg.CacheMaxIdleAge = 0
+				cfg.TmpMinDiskFreeBytes = 0
+				cfg.TmpFileMaxBytes = 512
+				cfg.CacheRevalidateInterval = 1 * time.Hour
+				cfg.S3Config = s3Cfg
+			}),
+			withTestStorage(tiered),
+			withoutTestLogBroker(),
+			withoutTestPrehydration(),
+		)
+
+		idx := app.CacheIndex
+		demoter := app.HybridDemoter
 		if idx == nil || demoter == nil {
 			t.Fatalf("Expected initialized CacheIndex and HybridDemoter")
 		}
-		return mockS3, tiered, idx, demoter, cacheDir, tmpDir
+		return app, mockS3, tiered, idx, demoter, cacheDir, tmpDir
 	}
 
 	seedLocalDiskFiles := func(t *testing.T, tiered *TieredStorageBackend, key string, size int, accessTime time.Time) {
@@ -1348,12 +1368,12 @@ func TestPhase3DynamicDiskPoolHybridDemotionAndAdmission(t *testing.T) {
 
 	t.Run("UnlimitedCacheMaxBytes_HeadroomDemotesToDynamicPool", func(t *testing.T) {
 		now := time.Now()
-		// Register mock provider cleanup before setupDynamicHybridEnv so GlobalRegistry stops first in LIFO cleanup.
+		// Register mock provider cleanup before setupDynamicHybridEnv so app stops first in LIFO cleanup.
 		withMockDiskFreeSpace(t, func(path string) (uint64, error) {
 			return 1200, nil
 		})
 
-		mockS3, tiered, idx, demoter, _, _ := setupDynamicHybridEnv(t, "dyn-watermark-bucket", 0, 25, 1000, func(tb *TieredStorageBackend) {
+		_, mockS3, tiered, idx, demoter, _, _ := setupDynamicHybridEnv(t, "dyn-watermark-bucket", 0, 25, 1000, func(tb *TieredStorageBackend) {
 			seedLocalDiskFiles(t, tb, "f1.mp4", 950, now.Add(-4*time.Hour))
 			seedLocalDiskFiles(t, tb, "f2.mp4", 950, now.Add(-3*time.Hour))
 			seedLocalDiskFiles(t, tb, "f3.mp4", 950, now.Add(-2*time.Hour))
@@ -1429,7 +1449,7 @@ func TestPhase3DynamicDiskPoolHybridDemotionAndAdmission(t *testing.T) {
 			return uint64(5000 - used), nil
 		})
 
-		mockS3, tiered, idx, demoter, cacheDir, tmpDir := setupDynamicHybridEnv(t, "dyn-nudge-bucket", 0, 25, 1000, func(tb *TieredStorageBackend) {
+		app, mockS3, tiered, idx, demoter, cacheDir, tmpDir := setupDynamicHybridEnv(t, "dyn-nudge-bucket", 0, 25, 1000, func(tb *TieredStorageBackend) {
 			seedLocalDiskFiles(t, tb, "f1.mp4", 950, now.Add(-4*time.Hour))
 			seedLocalDiskFiles(t, tb, "f2.mp4", 950, now.Add(-3*time.Hour))
 			seedLocalDiskFiles(t, tb, "f3.mp4", 950, now.Add(-2*time.Hour))
@@ -1453,7 +1473,7 @@ func TestPhase3DynamicDiskPoolHybridDemotionAndAdmission(t *testing.T) {
 		idx.mu.Unlock()
 
 		// 1. Oversized item (1200B > 25% of 4000B = 1000B) bypasses to S3 without nudging demotion.
-		sOversize := NewFileCacheState("oversize_dyn.mp4", "http://origin/oversize_dyn.mp4",
+		sOversize := app.NewFileCacheState("oversize_dyn.mp4", "http://origin/oversize_dyn.mp4",
 			filepath.Join(cacheDir, "oversize_dyn.mp4"), filepath.Join(tmpDir, "oversize_dyn.part"), "", "video/mp4", "", "", 1200)
 		defer cleanupState(sOversize)
 		if sOversize.GetTargetTier() != TierS3 {
@@ -1467,7 +1487,7 @@ func TestPhase3DynamicDiskPoolHybridDemotionAndAdmission(t *testing.T) {
 		}
 
 		// 2. Eligible item (800B <= 1000B, avail=200B < 800B) bypasses to S3 and nudges demotion (target = 3200B).
-		sEligible1 := NewFileCacheState("eligible_dyn1.mp4", "http://origin/eligible_dyn1.mp4",
+		sEligible1 := app.NewFileCacheState("eligible_dyn1.mp4", "http://origin/eligible_dyn1.mp4",
 			filepath.Join(cacheDir, "eligible_dyn1.mp4"), filepath.Join(tmpDir, "eligible_dyn1.part"), "", "video/mp4", "", "", 800)
 		defer cleanupState(sEligible1)
 		if sEligible1.GetTargetTier() != TierS3 {
@@ -1488,7 +1508,7 @@ func TestPhase3DynamicDiskPoolHybridDemotionAndAdmission(t *testing.T) {
 		}
 
 		// 3. Next 800B item now fits directly on L1 Disk (avail = 1150B >= 800B).
-		sEligible2 := NewFileCacheState("eligible_dyn2.mp4", "http://origin/eligible_dyn2.mp4",
+		sEligible2 := app.NewFileCacheState("eligible_dyn2.mp4", "http://origin/eligible_dyn2.mp4",
 			filepath.Join(cacheDir, "eligible_dyn2.mp4"), filepath.Join(tmpDir, "eligible_dyn2.part"), "", "video/mp4", "", "", 800)
 		defer cleanupState(sEligible2)
 		if sEligible2.GetTargetTier() != TierDisk {
@@ -1502,7 +1522,7 @@ func TestPhase3DynamicDiskPoolHybridDemotionAndAdmission(t *testing.T) {
 			return 1200, nil
 		})
 
-		mockS3, tiered, idx, demoter, _, _ := setupDynamicHybridEnv(t, "dyn-diskbound-bucket", 10000, 25, 1000, func(tb *TieredStorageBackend) {
+		_, mockS3, tiered, idx, demoter, _, _ := setupDynamicHybridEnv(t, "dyn-diskbound-bucket", 10000, 25, 1000, func(tb *TieredStorageBackend) {
 			seedLocalDiskFiles(t, tb, "f1.mp4", 950, now.Add(-4*time.Hour))
 			seedLocalDiskFiles(t, tb, "f2.mp4", 950, now.Add(-3*time.Hour))
 			seedLocalDiskFiles(t, tb, "f3.mp4", 950, now.Add(-2*time.Hour))
@@ -1537,7 +1557,7 @@ func TestPhase3DynamicDiskPoolHybridDemotionAndAdmission(t *testing.T) {
 			return 1000, nil
 		})
 
-		mockS3, tiered, idx, demoter, _, _ := setupDynamicHybridEnv(t, "dyn-breach-bucket", 0, 25, 5000, func(tb *TieredStorageBackend) {
+		_, mockS3, tiered, idx, demoter, _, _ := setupDynamicHybridEnv(t, "dyn-breach-bucket", 0, 25, 5000, func(tb *TieredStorageBackend) {
 			seedLocalDiskFiles(t, tb, "f1.mp4", 1000, now.Add(-2*time.Hour))
 			seedLocalDiskFiles(t, tb, "f2.mp4", 1000, now.Add(-1*time.Hour))
 		})

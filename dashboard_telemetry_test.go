@@ -192,31 +192,9 @@ func TestVODMetadataCacheLookupAndBackoff(t *testing.T) {
 }
 
 func TestDashboardSnapshotIncludesTelemetryFields(t *testing.T) {
-	oldCfg := GlobalConfig
-	oldReg := GlobalRegistry
-	oldStorage := GlobalStorage
-	oldMeta := GlobalVODMetadataCache
-	oldPre := GlobalPrehydrationManager
-	t.Cleanup(func() {
-		GlobalConfig = oldCfg
-		GlobalRegistry = oldReg
-		GlobalStorage = oldStorage
-		GlobalVODMetadataCache = oldMeta
-		GlobalPrehydrationManager = oldPre
+	app := newBareTestApp(t, func(c *Config) {
+		c.StorageBackend = "tmp"
 	})
-
-	tmpDir := t.TempDir()
-	GlobalConfig = &Config{
-		TmpDir:         tmpDir,
-		CacheDir:       tmpDir,
-		StorageBackend: "tmp",
-	}
-	GlobalStorage = NewTmpStorageBackend(tmpDir)
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-		Sessions:    make(map[string]*ClientSession),
-	}
 
 	cache := NewVODMetadataCache()
 	cache.entries["movie:deadbeef-1234"] = VODMetadata{
@@ -224,7 +202,7 @@ func TestDashboardSnapshotIncludesTelemetryFields(t *testing.T) {
 		MediaType: "movie",
 		Year:      2017,
 	}
-	GlobalVODMetadataCache = cache
+	app.VODMetadata = cache
 
 	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
@@ -233,7 +211,8 @@ func TestDashboardSnapshotIncludesTelemetryFields(t *testing.T) {
 			{TargetURL: "http://dp:9191/proxy/vod/episode/ep-queued-1"},
 		},
 	}
-	GlobalPrehydrationManager = pm
+	app.Prehydration = pm
+	app.BindSubsystems()
 
 	movieURL := "http://dp:9191/proxy/vod/movie/deadbeef-1234"
 	key, ext := getCacheKeyAndExt(movieURL)
@@ -256,10 +235,11 @@ func TestDashboardSnapshotIncludesTelemetryFields(t *testing.T) {
 		TargetTier:       TierTmp,
 		UpstreamStatus:   "Downloading",
 	}
+	fs.BindApp(app)
 	fs.RangeSet.Add(0, 4096)
-	GlobalRegistry.Files[fullKey] = fs
+	app.Registry.Files[fullKey] = fs
 
-	GlobalRegistry.RegisterConnection("c1", &ClientConnection{
+	app.Registry.RegisterConnection("c1", &ClientConnection{
 		ID:             "c1",
 		Key:            fullKey,
 		URL:            movieURL,
@@ -272,7 +252,7 @@ func TestDashboardSnapshotIncludesTelemetryFields(t *testing.T) {
 		StarvingOffset: -1,
 	})
 
-	snap := collectDashboardSnapshot()
+	snap := app.collectDashboardSnapshot()
 	if len(snap.ActiveFiles) != 1 || snap.ActiveFiles[0].Title != "Blade Runner 2049 (2017)" || snap.ActiveFiles[0].MediaType != "movie" {
 		t.Fatalf("unexpected ActiveFiles metadata: %+v", snap.ActiveFiles)
 	}
@@ -378,38 +358,18 @@ func TestS3ReadBufferSnapshotForSession_GenericUAAndUsernameMatching(t *testing.
 }
 
 func TestDashboardSnapshot_ProbeLavfToUnknownPlaybackSession(t *testing.T) {
-	oldCfg := GlobalConfig
-	oldReg := GlobalRegistry
-	oldStorage := GlobalStorage
-	oldMeta := GlobalVODMetadataCache
-	oldPre := GlobalPrehydrationManager
-	t.Cleanup(func() {
-		GlobalConfig = oldCfg
-		GlobalRegistry = oldReg
-		GlobalStorage = oldStorage
-		GlobalVODMetadataCache = oldMeta
-		GlobalPrehydrationManager = oldPre
-	})
-	setupIsolatedGraceTelemetry(t, "")
-
-	tmpDir := t.TempDir()
-	GlobalConfig = &Config{
-		TmpDir:         tmpDir,
-		CacheDir:       tmpDir,
-		StorageBackend: "s3",
-	}
 	_, backend := newTestS3BackendWithMock(t, func(cfg *S3Config) {
 		cfg.ReadBufferSize = 128 * 1024 * 1024
 		cfg.ReadAheadSize = 32 * 1024 * 1024
 	})
-	GlobalStorage = backend
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-		Sessions:    make(map[string]*ClientSession),
-	}
-	GlobalVODMetadataCache = nil
-	GlobalPrehydrationManager = nil
+	app := newBareTestApp(t, func(c *Config) {
+		c.StorageBackend = "disk"
+	})
+	app.Config.StorageBackend = "s3"
+	app.Storage = backend
+	app.VODMetadata = nil
+	app.Prehydration = nil
+	app.BindSubsystems()
 
 	movieURL := "http://dp:9191/proxy/vod/episode/emby-s3-1"
 	key, ext := getCacheKeyAndExt(movieURL)
@@ -454,7 +414,7 @@ func TestDashboardSnapshot_ProbeLavfToUnknownPlaybackSession(t *testing.T) {
 	backend.readBuffers.mu.Unlock()
 
 	// 1. Lavf probe opens first as PendingProbe, then Unknown playback merges and graduates.
-	GlobalRegistry.RegisterConnection("probe-1", &ClientConnection{
+	app.Registry.RegisterConnection("probe-1", &ClientConnection{
 		ID:           "probe-1",
 		Key:          fullKey,
 		URL:          movieURL,
@@ -468,7 +428,7 @@ func TestDashboardSnapshot_ProbeLavfToUnknownPlaybackSession(t *testing.T) {
 		ReadSource:   "s3",
 		PendingProbe: true,
 	})
-	GlobalRegistry.RegisterConnection("play-1", &ClientConnection{
+	app.Registry.RegisterConnection("play-1", &ClientConnection{
 		ID:           "play-1",
 		Key:          fullKey,
 		URL:          movieURL,
@@ -482,11 +442,11 @@ func TestDashboardSnapshot_ProbeLavfToUnknownPlaybackSession(t *testing.T) {
 		ReadSource:   "s3",
 		PendingProbe: true,
 	})
-	GlobalRegistry.UnregisterConnectionWithProbe("probe-1", true)
-	GlobalRegistry.UpdateConnectionOffset("play-1", 10*1024*1024)
-	GlobalRegistry.MarkConnectionGraduated("play-1")
+	app.Registry.UnregisterConnectionWithProbe("probe-1", true)
+	app.Registry.UpdateConnectionOffset("play-1", 10*1024*1024)
+	app.Registry.MarkConnectionGraduated("play-1")
 
-	sessions := GlobalRegistry.GetActiveSessions()
+	sessions := app.Registry.GetActiveSessions()
 	if len(sessions) != 1 {
 		t.Fatalf("expected 1 active session, got %d", len(sessions))
 	}
@@ -494,7 +454,7 @@ func TestDashboardSnapshot_ProbeLavfToUnknownPlaybackSession(t *testing.T) {
 		t.Fatalf("expected graduated session UserAgent to update to Unknown, got %q", sessions[0].UserAgent)
 	}
 
-	snap := collectDashboardSnapshot()
+	snap := app.collectDashboardSnapshot()
 	if len(snap.ActiveSessions) != 1 {
 		t.Fatalf("expected 1 dashboard session, got %d", len(snap.ActiveSessions))
 	}
@@ -506,7 +466,7 @@ func TestDashboardSnapshot_ProbeLavfToUnknownPlaybackSession(t *testing.T) {
 	// 2. An already-active Lavf session does NOT lose its UA when a second Unknown connection
 	// briefly attaches (< 2s) and then splits off in GetActiveSessions().
 	otherKey := "other_split.mkv"
-	GlobalRegistry.RegisterConnection("orig-lavf", &ClientConnection{
+	app.Registry.RegisterConnection("orig-lavf", &ClientConnection{
 		ID:          "orig-lavf",
 		Key:         otherKey,
 		URL:         "http://dp:9191/proxy/vod/episode/emby-s3-2",
@@ -520,7 +480,7 @@ func TestDashboardSnapshot_ProbeLavfToUnknownPlaybackSession(t *testing.T) {
 		CacheSource: "s3",
 		ReadSource:  "s3",
 	})
-	GlobalRegistry.RegisterConnection("second-unknown", &ClientConnection{
+	app.Registry.RegisterConnection("second-unknown", &ClientConnection{
 		ID:          "second-unknown",
 		Key:         otherKey,
 		URL:         "http://dp:9191/proxy/vod/episode/emby-s3-2",
@@ -536,19 +496,19 @@ func TestDashboardSnapshot_ProbeLavfToUnknownPlaybackSession(t *testing.T) {
 	})
 
 	// While briefly attached (<2s), orig-lavf stays the oldest non-probe connection.
-	GlobalRegistry.Lock.RLock()
-	origSess := GlobalRegistry.Sessions["orig-lavf"]
+	app.Registry.Lock.RLock()
+	origSess := app.Registry.Sessions["orig-lavf"]
 	var uaWhileAttached string
 	if origSess != nil {
 		uaWhileAttached = origSess.UserAgent
 	}
-	GlobalRegistry.Lock.RUnlock()
+	app.Registry.Lock.RUnlock()
 	if uaWhileAttached != "Lavf/59.27.100" {
 		t.Fatalf("expected active Lavf session to retain UA while second conn briefly attached, got %q", uaWhileAttached)
 	}
 
 	// Backdate both connections (keeping orig-lavf oldest) so second-unknown exceeds the 2s split window.
-	GlobalRegistry.Lock.Lock()
+	app.Registry.Lock.Lock()
 	if origSess != nil {
 		if origSess.Conns["orig-lavf"] != nil {
 			origSess.Conns["orig-lavf"].Opened = time.Now().Add(-5 * time.Second)
@@ -557,9 +517,9 @@ func TestDashboardSnapshot_ProbeLavfToUnknownPlaybackSession(t *testing.T) {
 			origSess.Conns["second-unknown"].Opened = time.Now().Add(-3 * time.Second)
 		}
 	}
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Unlock()
 
-	splitSessions := GlobalRegistry.GetActiveSessions()
+	splitSessions := app.Registry.GetActiveSessions()
 	uaByID := make(map[string]string)
 	for _, s := range splitSessions {
 		uaByID[s.ID] = s.UserAgent
@@ -570,43 +530,20 @@ func TestDashboardSnapshot_ProbeLavfToUnknownPlaybackSession(t *testing.T) {
 }
 
 func TestDashboardSnapshotStorageTopologyFields(t *testing.T) {
-	oldCfg := GlobalConfig
-	oldReg := GlobalRegistry
-	oldStorage := GlobalStorage
-	oldCacheIdx := GlobalCacheIndex
-	oldS3Idx := GlobalS3Index
-	oldMeta := GlobalVODMetadataCache
-	oldPre := GlobalPrehydrationManager
-	oldTopo := GetStorageTopology()
-	t.Cleanup(func() {
-		GlobalConfig = oldCfg
-		GlobalRegistry = oldReg
-		GlobalStorage = oldStorage
-		GlobalCacheIndex = oldCacheIdx
-		GlobalS3Index = oldS3Idx
-		GlobalVODMetadataCache = oldMeta
-		GlobalPrehydrationManager = oldPre
-		SetStorageTopology(oldTopo)
-	})
-
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-		Sessions:    make(map[string]*ClientSession),
-	}
-	GlobalStorage = nil
-	GlobalCacheIndex = nil
-	GlobalS3Index = nil
-	GlobalVODMetadataCache = nil
-	GlobalPrehydrationManager = nil
+	app := newBareTestApp(t)
+	app.Storage = nil
+	app.CacheIndex = nil
+	app.VODMetadata = nil
+	app.Prehydration = nil
+	app.BindSubsystems()
 
 	// 1. Hybrid + SameFilesystem=true with local ext4 FS -> shared local DISK bar
-	GlobalConfig = &Config{
+	app.Config = &Config{
 		StorageBackend: "hybrid",
 		TmpDir:         "/var/cache/skimmarr/tmp",
 		CacheDir:       "/var/cache/skimmarr/files",
 	}
-	SetStorageTopology(&StorageTopology{
+	app.setStorageTopology(&StorageTopology{
 		TmpDir:         "/var/cache/skimmarr/tmp",
 		CacheDir:       "/var/cache/skimmarr/files",
 		UsesCacheDir:   true,
@@ -614,13 +551,13 @@ func TestDashboardSnapshotStorageTopologyFields(t *testing.T) {
 		TmpFSType:      "ext4",
 		CacheFSType:    "ext4",
 	})
-	snap1 := collectDashboardSnapshot()
+	snap1 := app.collectDashboardSnapshot()
 	if !snap1.Storage.SameFilesystem || snap1.Storage.CacheIsRemote || snap1.Storage.CacheFSType != "ext4" || snap1.Storage.TmpFSType != "ext4" {
 		t.Fatalf("case 1 (hybrid local shared): unexpected storage topology fields %+v", snap1.Storage)
 	}
 
 	// 2. Hybrid + SameFilesystem=false with remote nfs4 cache + tmpfs tmp -> separate NAS + TMP rows
-	SetStorageTopology(&StorageTopology{
+	app.setStorageTopology(&StorageTopology{
 		TmpDir:         "/tmp/skimmarr",
 		CacheDir:       "/mnt/nas/cache",
 		UsesCacheDir:   true,
@@ -628,23 +565,23 @@ func TestDashboardSnapshotStorageTopologyFields(t *testing.T) {
 		TmpFSType:      "tmpfs",
 		CacheFSType:    "nfs4",
 	})
-	GlobalConfig = &Config{
+	app.Config = &Config{
 		StorageBackend: "hybrid",
 		TmpDir:         "/tmp/skimmarr",
 		CacheDir:       "/mnt/nas/cache",
 	}
-	snap2 := collectDashboardSnapshot()
+	snap2 := app.collectDashboardSnapshot()
 	if snap2.Storage.SameFilesystem || !snap2.Storage.CacheIsRemote || snap2.Storage.CacheFSType != "nfs4" || snap2.Storage.TmpFSType != "tmpfs" {
 		t.Fatalf("case 2 (hybrid nfs4 separate): unexpected storage topology fields %+v", snap2.Storage)
 	}
 
 	// 3. Disk-only + SameFilesystem=false with remote cifs cache -> CacheIsRemote=true
-	GlobalConfig = &Config{
+	app.Config = &Config{
 		StorageBackend: "disk",
 		TmpDir:         "/tmp/skimmarr",
 		CacheDir:       "/mnt/smb/cache",
 	}
-	SetStorageTopology(&StorageTopology{
+	app.setStorageTopology(&StorageTopology{
 		TmpDir:         "/tmp/skimmarr",
 		CacheDir:       "/mnt/smb/cache",
 		UsesCacheDir:   true,
@@ -652,18 +589,18 @@ func TestDashboardSnapshotStorageTopologyFields(t *testing.T) {
 		TmpFSType:      "ext4",
 		CacheFSType:    "cifs",
 	})
-	snap3 := collectDashboardSnapshot()
+	snap3 := app.collectDashboardSnapshot()
 	if snap3.Storage.SameFilesystem || !snap3.Storage.CacheIsRemote || snap3.Storage.CacheFSType != "cifs" || snap3.Storage.TmpFSType != "ext4" {
 		t.Fatalf("case 3 (disk cifs separate): unexpected storage topology fields %+v", snap3.Storage)
 	}
 
 	// 4. S3-only (cache_enabled=false): force SameFilesystem=false, CacheIsRemote=false, CacheFSType=""
-	GlobalConfig = &Config{
+	app.Config = &Config{
 		StorageBackend: "s3",
 		TmpDir:         "/tmp/skimmarr",
 		CacheDir:       "/mnt/nas/cache",
 	}
-	SetStorageTopology(&StorageTopology{
+	app.setStorageTopology(&StorageTopology{
 		TmpDir:         "/tmp/skimmarr",
 		CacheDir:       "/mnt/nas/cache",
 		UsesCacheDir:   true,
@@ -671,7 +608,7 @@ func TestDashboardSnapshotStorageTopologyFields(t *testing.T) {
 		TmpFSType:      "tmpfs",
 		CacheFSType:    "nfs4",
 	})
-	snap4 := collectDashboardSnapshot()
+	snap4 := app.collectDashboardSnapshot()
 	if snap4.Storage.CacheEnabled || snap4.Storage.SameFilesystem || snap4.Storage.CacheIsRemote || snap4.Storage.CacheFSType != "" || snap4.Storage.TmpFSType != "tmpfs" {
 		t.Fatalf("case 4 (s3-only): unexpected storage topology fields %+v", snap4.Storage)
 	}

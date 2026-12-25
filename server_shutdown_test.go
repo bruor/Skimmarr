@@ -15,32 +15,9 @@ import (
 )
 
 func TestServeWithContextGracefulShutdownDrainsSSEAndInFlightRequests(t *testing.T) {
-	origConfig := GlobalConfig
-	origRegistry := GlobalRegistry
-	origLogBroker := GlobalLogBroker
-	defer func() {
-		GlobalConfig = origConfig
-		GlobalRegistry = origRegistry
-		GlobalLogBroker = origLogBroker
-	}()
-
-	tmpDir := t.TempDir()
-	GlobalConfig = &Config{
-		StorageBackend: "disk",
-		CacheDir:       filepath.Join(tmpDir, "cache"),
-		TmpDir:         filepath.Join(tmpDir, "tmp"),
-		StateDir:       filepath.Join(tmpDir, "state"),
-	}
-	GlobalRegistry = &CacheRegistry{
-		Files:        make(map[string]*FileCacheState),
-		Connections:  make(map[string]*ClientConnection),
-		Sessions:     make(map[string]*ClientSession),
-		FailedProbes: make(map[string]failedProbeEntry),
-		probeLRU:     make([]string, 0, 16),
-		stopCh:       make(chan struct{}),
-	}
-	GlobalLogBroker = NewLogBroker(io.Discard, "", 0, 16)
-	defer GlobalLogBroker.Stop()
+	app := newBareTestApp(t)
+	app.LogBroker = NewLogBroker(io.Discard, "", 0, 16)
+	app.BindSubsystems()
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -53,7 +30,7 @@ func TestServeWithContextGracefulShutdownDrainsSSEAndInFlightRequests(t *testing
 
 	serveDone := make(chan error, 1)
 	go func() {
-		serveDone <- ServeWithContext(ctx, ln, newServerMux(), 3*time.Second)
+		serveDone <- ServeWithContext(ctx, ln, app.NewHandler(), 3*time.Second)
 	}()
 
 	apiClient := &http.Client{
@@ -130,53 +107,18 @@ func TestServeWithContextGracefulShutdownDrainsSSEAndInFlightRequests(t *testing
 }
 
 func TestShutdownComponentsStopsWorkersDrainsCommitsAndFlushesPersistence(t *testing.T) {
-	origRegistry := GlobalRegistry
-	origPrehydration := GlobalPrehydrationManager
-	origDemoter := getGlobalHybridDemoter()
-	origHealth := getGlobalStorageHealth()
-	origCacheIndex := GlobalCacheIndex
-	origS3Index := GlobalS3Index
-	cacheAnalyticsMu.Lock()
-	origAnalytics := globalCacheAnalytics
-	cacheAnalyticsMu.Unlock()
-	globalGraceTelemetryMu.Lock()
-	origGrace := GlobalGraceTelemetry
-	globalGraceTelemetryMu.Unlock()
-	globalDeadZoneTelemetryMu.Lock()
-	origDeadZone := GlobalDeadZoneTelemetry
-	globalDeadZoneTelemetryMu.Unlock()
-	origLogBroker := GlobalLogBroker
-
-	defer func() {
-		GlobalRegistry = origRegistry
-		GlobalPrehydrationManager = origPrehydration
-		setGlobalHybridDemoter(origDemoter)
-		setGlobalStorageHealth(origHealth)
-		GlobalCacheIndex = origCacheIndex
-		GlobalS3Index = origS3Index
-		cacheAnalyticsMu.Lock()
-		globalCacheAnalytics = origAnalytics
-		cacheAnalyticsMu.Unlock()
-		globalGraceTelemetryMu.Lock()
-		GlobalGraceTelemetry = origGrace
-		globalGraceTelemetryMu.Unlock()
-		globalDeadZoneTelemetryMu.Lock()
-		GlobalDeadZoneTelemetry = origDeadZone
-		globalDeadZoneTelemetryMu.Unlock()
-		GlobalLogBroker = origLogBroker
-	}()
-
 	stateDir := t.TempDir()
 
 	var workerCancelled atomic.Bool
+	activeFS := &FileCacheState{
+		Key: "active-key",
+		Cancel: func() {
+			workerCancelled.Store(true)
+		},
+	}
 	reg := &CacheRegistry{
 		Files: map[string]*FileCacheState{
-			"active-key": {
-				Key: "active-key",
-				Cancel: func() {
-					workerCancelled.Store(true)
-				},
-			},
+			"active-key": activeFS,
 		},
 		Connections:  make(map[string]*ClientConnection),
 		Sessions:     make(map[string]*ClientSession),
@@ -184,37 +126,36 @@ func TestShutdownComponentsStopsWorkersDrainsCommitsAndFlushesPersistence(t *tes
 		probeLRU:     make([]string, 0, 16),
 		stopCh:       make(chan struct{}),
 	}
-	GlobalRegistry = reg
-	GlobalPrehydrationManager = nil
-	setGlobalHybridDemoter(nil)
-	setGlobalStorageHealth(nil)
 
 	idx := NewCacheIndex(filepath.Join(stateDir, "cache_index.json"))
 	idx.RecordCommit("k1", "http://example.invalid/movie.mp4", 12345)
-	GlobalCacheIndex = idx
-	GlobalS3Index = idx
 
 	ca := NewCacheAnalytics(stateDir, 1024*1024)
 	ca.RecordTransferDelta(1024, 512, 0)
-	cacheAnalyticsMu.Lock()
-	globalCacheAnalytics = ca
-	cacheAnalyticsMu.Unlock()
 
 	gt := NewGraceTelemetry(filepath.Join(stateDir, "grace_telemetry.json"))
 	gt.RecordSessionHoldStarted("test-ua", "alice")
-	globalGraceTelemetryMu.Lock()
-	GlobalGraceTelemetry = gt
-	globalGraceTelemetryMu.Unlock()
 
 	dt := NewDeadZoneTelemetry(filepath.Join(stateDir, "dead_zone_telemetry.json"))
 	dt.RecordGapQuarantined("http://example.invalid/video.mp4")
-	globalDeadZoneTelemetryMu.Lock()
-	GlobalDeadZoneTelemetry = dt
-	globalDeadZoneTelemetryMu.Unlock()
 
 	lb := NewLogBroker(io.Discard, filepath.Join(stateDir, "skimmarr.log"), 1024*1024, 50)
 	_, _ = lb.Write([]byte("shutdown-test-log-line\n"))
-	GlobalLogBroker = lb
+
+	app := &App{
+		Config:            newTestConfig(t, func(cfg *Config) { cfg.StateDir = stateDir }),
+		Registry:          reg,
+		CacheIndex:        idx,
+		CacheAnalytics:    ca,
+		GraceTelemetry:    gt,
+		DeadZoneTelemetry: dt,
+		LogBroker:         lb,
+	}
+	activeFS.BindApp(app)
+	app.BindSubsystems()
+	t.Cleanup(func() {
+		app.Shutdown(2 * time.Second)
+	})
 
 	var commitFinished atomic.Bool
 	finalizeCommitWg.Add(1)
@@ -224,13 +165,13 @@ func TestShutdownComponentsStopsWorkersDrainsCommitsAndFlushesPersistence(t *tes
 		commitFinished.Store(true)
 	}()
 
-	ShutdownComponents(2 * time.Second)
+	app.Shutdown(2 * time.Second)
 
 	if !workerCancelled.Load() {
 		t.Fatal("expected active coordinator worker cancel func to be invoked")
 	}
 	if !commitFinished.Load() {
-		t.Fatal("expected ShutdownComponents to wait for in-flight finalizeCommitWg commit")
+		t.Fatal("expected App.Shutdown to wait for in-flight finalizeCommitWg commit")
 	}
 
 	requiredFiles := []string{
@@ -260,5 +201,5 @@ func TestShutdownComponentsStopsWorkersDrainsCommitsAndFlushesPersistence(t *tes
 	}
 
 	// Verify second shutdown call is idempotent and does not panic.
-	ShutdownComponents(2 * time.Second)
+	app.Shutdown(2 * time.Second)
 }

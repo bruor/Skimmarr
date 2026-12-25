@@ -18,7 +18,6 @@ import (
 )
 
 func TestPhase2ConfigHybridMode(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
 	clearConfigEnv(t)
 
 	t.Setenv("STORAGE_BACKEND", "hybrid")
@@ -87,6 +86,9 @@ func TestPhase2S3UploadFromFileMultipartAndAbort(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewS3StorageBackend error: %v", err)
 	}
+	app := newBareTestApp(t)
+	app.StorageHealth = nil
+	s3Backend.BindApp(app)
 
 	// 1. Multipart single-pass UploadFromFileWithProgress (5 parts * 64KB = 320KB)
 	payload := make([]byte, 5*int(chunkSize))
@@ -161,6 +163,7 @@ func TestPhase2S3UploadFromFileMultipartAndAbort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	smallBackend.BindApp(app)
 	smallData := bytes.Repeat([]byte("SINGLE"), 1024)
 	smallPath := filepath.Join(tmpDir, "small.part")
 	_ = os.WriteFile(smallPath, smallData, 0644)
@@ -215,6 +218,9 @@ func TestPhase2TieredStorageBackendContractAndFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	tiered := NewTieredStorageBackend(local, s3Backend)
+	app := newBareTestApp(t)
+	app.Storage = tiered
+	app.BindSubsystems()
 
 	// Full StorageBackend interface contract check
 	runStorageContractTest(t, tiered, func(key string, data []byte) string {
@@ -307,10 +313,8 @@ func TestPhase2TieredStorageBackendContractAndFallback(t *testing.T) {
 }
 
 func TestPhase2HybridAdmissionBypassAndSingleStatHIT(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
 	mockS3 := NewMockS3Server("hybrid-bucket")
-	defer mockS3.Close()
+	t.Cleanup(mockS3.Close)
 
 	var headMu sync.Mutex
 	headCounts := make(map[string]int)
@@ -334,51 +338,42 @@ func TestPhase2HybridAdmissionBypassAndSingleStatHIT(t *testing.T) {
 		return 0
 	}
 
-	root := t.TempDir()
-	cacheDir := filepath.Join(root, "cache")
-	tmpDir := filepath.Join(root, "tmp")
-	stateDir := filepath.Join(root, "state")
-
-	cfg := &Config{
-		StorageBackend: "hybrid",
-		EvictionPolicy: "lru",
-		CacheDir:       cacheDir,
-		TmpDir:         tmpDir,
-		StateDir:       stateDir,
-		CacheMaxBytes:  300 * 1024, // 300KB L1 ceiling
-		CacheMaxItemPct: 50,        // 150KB max single L1 item
-		CacheMinDiskFreeBytes: 0,
-		TmpFileMaxBytes:       128 * 1024,
-		TmpMinDiskFreeBytes:   0,
-		MinReadThresholdBytes: 1024,
-		WritebackBufferSize:   16 * 1024 * 1024,
-		MaxUpstreamWorkers:    1,
-		MaxUpstreamRetries:    2,
-		SchedulerMinTime:      10 * time.Millisecond,
-		CacheRevalidateInterval: 1 * time.Millisecond,
-		EnableEpisodePrehydration: false,
-		S3Config: S3Config{
-			Endpoint:             mockS3.URL(),
-			Bucket:               "hybrid-bucket",
-			Region:               "us-east-1",
-			AccessKey:            "ak",
-			SecretKey:            "sk",
-			UsePathStyle:         true,
-			DisableSSL:           true,
-			ChunkSize:            64 * 1024,
-			UploadConcurrency:    2,
-			RecomposeConcurrency: 2,
-		},
-	}
-	GlobalConfig = cfg
-	GlobalPrehydrationManager = nil
-	GlobalStorage = nil
-	if err := InitStorage(); err != nil {
-		t.Fatalf("InitStorage hybrid error: %v", err)
-	}
-	InitRegistry()
-	if GlobalStorage.Type() != "hybrid" {
-		t.Fatalf("Expected hybrid storage backend, got %q", GlobalStorage.Type())
+	app := newTestApp(t,
+		withTestConfig(func(cfg *Config) {
+			cfg.StorageBackend = "hybrid"
+			cfg.EvictionPolicy = "lru"
+			cfg.CacheMaxBytes = 300 * 1024 // 300KB L1 ceiling
+			cfg.CacheMaxItemPct = 50       // 150KB max single L1 item
+			cfg.CacheMinDiskFreeBytes = 0
+			cfg.CacheMaxIdleAge = 0
+			cfg.TmpFileMaxBytes = 128 * 1024
+			cfg.TmpMinDiskFreeBytes = 0
+			cfg.MinReadThresholdBytes = 1024
+			cfg.WritebackBufferSize = 16 * 1024 * 1024
+			cfg.MaxUpstreamWorkers = 1
+			cfg.MaxUpstreamRetries = 2
+			cfg.SchedulerMinTime = 10 * time.Millisecond
+			cfg.CacheRevalidateInterval = 1 * time.Millisecond
+			cfg.EnableEpisodePrehydration = false
+			cfg.S3Config = S3Config{
+				Endpoint:             mockS3.URL(),
+				Bucket:               "hybrid-bucket",
+				Region:               "us-east-1",
+				AccessKey:            "ak",
+				SecretKey:            "sk",
+				UsePathStyle:         true,
+				DisableSSL:           true,
+				ChunkSize:            64 * 1024,
+				UploadConcurrency:    2,
+				RecomposeConcurrency: 2,
+			}
+		}),
+		withoutTestPrehydration(),
+		withoutTestLogBroker(),
+	)
+	cacheDir := app.Config.GetCacheDir()
+	if app.Storage.Type() != "hybrid" {
+		t.Fatalf("Expected hybrid storage backend, got %q", app.Storage.Type())
 	}
 
 	// Payloads:
@@ -409,7 +404,7 @@ func TestPhase2HybridAdmissionBypassAndSingleStatHIT(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	proxySrv := httptest.NewServer(http.HandlerFunc(handleMediaStream))
+	proxySrv := httptest.NewServer(http.HandlerFunc(app.handleMediaStream))
 	defer proxySrv.Close()
 
 	// 1. Small file admits to TierDisk L1 (NOT S3)
@@ -436,7 +431,7 @@ func TestPhase2HybridAdmissionBypassAndSingleStatHIT(t *testing.T) {
 
 	// Verify StatWithTier resolves smallKey from TierDisk with 0 S3 HEAD calls before graduation/pre-staging.
 	resetHeads()
-	if _, stTier, stExists, stErr := GlobalStorage.(*TieredStorageBackend).StatWithTier(context.Background(), smallKey); stErr != nil || !stExists || stTier != TierDisk {
+	if _, stTier, stExists, stErr := app.Storage.(*TieredStorageBackend).StatWithTier(context.Background(), smallKey); stErr != nil || !stExists || stTier != TierDisk {
 		t.Fatalf("Expected small.mp4 StatWithTier on TierDisk, got exists=%v tier=%q err=%v", stExists, stTier, stErr)
 	}
 	if got := headFor(smallKey); got != 0 {
@@ -458,7 +453,7 @@ func TestPhase2HybridAdmissionBypassAndSingleStatHIT(t *testing.T) {
 		t.Fatalf("small.mp4 HIT part1 mismatch: status=%d X-Cache=%q len=%d", hitSmallResp1.StatusCode, hitSmallResp1.Header.Get("X-Cache"), len(smallPart1))
 	}
 	var diskSourceSeen string
-	for _, s := range GlobalRegistry.GetActiveSessions() {
+	for _, s := range app.Registry.GetActiveSessions() {
 		if s.Key == smallKey {
 			diskSourceSeen = s.CacheSource
 		}
@@ -494,9 +489,9 @@ func TestPhase2HybridAdmissionBypassAndSingleStatHIT(t *testing.T) {
 	}
 
 	if !waitForCondition(5*time.Second, func() bool {
-		GlobalRegistry.Lock.RLock()
-		_, active := GlobalRegistry.Files[overKey]
-		GlobalRegistry.Lock.RUnlock()
+		app.Registry.Lock.RLock()
+		_, active := app.Registry.Files[overKey]
+		app.Registry.Lock.RUnlock()
 		return !active && mockS3.HasObject("hybrid-bucket", "vod/"+overKey)
 	}) {
 		t.Fatalf("Expected oversized.mp4 to commit to S3 vod/%s", overKey)
@@ -507,8 +502,8 @@ func TestPhase2HybridAdmissionBypassAndSingleStatHIT(t *testing.T) {
 	if !FileExists(filepath.Join(cacheDir, smallKey)) {
 		t.Errorf("Expected warm L1 small.mp4 to remain untouched when oversized.mp4 bypassed to S3")
 	}
-	if cnt, _ := GlobalS3Index.Stats(); cnt < 1 {
-		t.Errorf("Expected GlobalS3Index to track bypassed S3 commit in hybrid mode, got count=%d", cnt)
+	if cnt, _ := app.CacheIndex.Stats(); cnt < 1 {
+		t.Errorf("Expected app.CacheIndex to track bypassed S3 commit in hybrid mode, got count=%d", cnt)
 	}
 
 	// 3. Single-Stat S3 HIT verification (plus zero .json creation in CACHE_DIR on Revalidate)
@@ -529,7 +524,7 @@ func TestPhase2HybridAdmissionBypassAndSingleStatHIT(t *testing.T) {
 		t.Fatalf("oversized.mp4 S3 HIT part1 mismatch: status=%d X-Cache=%q len=%d", hitS3Resp1.StatusCode, hitS3Resp1.Header.Get("X-Cache"), len(overPart1))
 	}
 	var s3SourceSeen string
-	for _, s := range GlobalRegistry.GetActiveSessions() {
+	for _, s := range app.Registry.GetActiveSessions() {
 		if s.Key == overKey {
 			s3SourceSeen = s.CacheSource
 		}
@@ -596,9 +591,9 @@ func TestPhase2HybridAdmissionBypassAndSingleStatHIT(t *testing.T) {
 		t.Fatalf("overflow.mp4 stream mismatch: status=%d len=%d", resp3.StatusCode, len(gotOverflow))
 	}
 	if !waitForCondition(5*time.Second, func() bool {
-		GlobalRegistry.Lock.RLock()
-		_, active := GlobalRegistry.Files[overflowKey]
-		GlobalRegistry.Lock.RUnlock()
+		app.Registry.Lock.RLock()
+		_, active := app.Registry.Files[overflowKey]
+		app.Registry.Lock.RUnlock()
 		return !active && mockS3.HasObject("hybrid-bucket", "vod/"+overflowKey)
 	}) {
 		t.Fatalf("Expected unallocated-headroom overflow.mp4 to bypass to S3 vod/%s", overflowKey)

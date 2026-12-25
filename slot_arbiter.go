@@ -61,10 +61,6 @@ func maybeLogCapacityReservationWarning(view CapacityView) {
 		view.MaxSlots, view.Reservation)
 }
 
-func countActiveLocalUpstreamSlots() int {
-	return countActiveLocalUpstreamSlotsForApp(nil)
-}
-
 func countActiveLocalUpstreamSlotsForApp(app *App) int {
 	active := int(app.inFlightProbesCount())
 	if active < 0 {
@@ -92,18 +88,10 @@ func countActiveLocalUpstreamSlotsForApp(app *App) int {
 	return active
 }
 
-// SnapshotUpstreamCapacity builds a unified view of upstream capacity from Dispatcharr
+// SnapshotUpstreamCapacityForApp builds a unified view of upstream capacity from Dispatcharr
 // (when available), standalone MAX_UPSTREAM_CONNECTIONS, or blind optimistic mode.
-func SnapshotUpstreamCapacity(targetURL string) CapacityView {
-	return SnapshotUpstreamCapacityForApp(nil, targetURL)
-}
-
 func SnapshotUpstreamCapacityForApp(app *App, targetURL string) CapacityView {
 	return snapshotUpstreamCapacityForAppWithPM(app, targetURL, app.runtimePrehydration())
-}
-
-func snapshotUpstreamCapacityFromPM(targetURL string, pm *PrehydrationManager) CapacityView {
-	return snapshotUpstreamCapacityForAppWithPM(pm.runtimeApp(), targetURL, pm)
 }
 
 func snapshotUpstreamCapacityForAppWithPM(app *App, targetURL string, pm *PrehydrationManager) CapacityView {
@@ -206,17 +194,9 @@ func hasPrehydrationSlotHeadroom(view CapacityView) bool {
 	return view.Available >= view.Reservation+1
 }
 
-// CanAcquireUpstreamSlot evaluates whether work at `priority` may open an upstream connection.
-func CanAcquireUpstreamSlot(priority SlotPriority, targetURL string) bool {
-	return CanAcquireUpstreamSlotForApp(nil, priority, targetURL)
-}
-
+// CanAcquireUpstreamSlotForApp evaluates whether work at `priority` may open an upstream connection.
 func CanAcquireUpstreamSlotForApp(app *App, priority SlotPriority, targetURL string) bool {
 	return canAcquireUpstreamSlotForAppWithPM(app, priority, targetURL, app.runtimePrehydration())
-}
-
-func canAcquireUpstreamSlotWithPM(priority SlotPriority, targetURL string, pm *PrehydrationManager) bool {
-	return canAcquireUpstreamSlotForAppWithPM(pm.runtimeApp(), priority, targetURL, pm)
 }
 
 func canAcquireUpstreamSlotForAppWithPM(app *App, priority SlotPriority, targetURL string, pm *PrehydrationManager) bool {
@@ -248,31 +228,19 @@ func canAcquireUpstreamSlotForAppWithPM(app *App, priority SlotPriority, targetU
 	}
 }
 
-// CanContinuePrehydrationSlot reports whether an already-active background prehydration
+// CanContinuePrehydrationSlotForApp reports whether an already-active background prehydration
 // may open a retry/probe/heal connection without encroaching on reserved live headroom.
-// Unlike CanAcquireUpstreamSlot(SlotPriorityPrehydration, ...), unknown uncapped standalone
+// Unlike CanAcquireUpstreamSlotForApp(app, SlotPriorityPrehydration, ...), unknown uncapped standalone
 // mode remains allowed even while the prehydration itself is in activePrehydrations.
-func CanContinuePrehydrationSlot(targetURL string) bool {
-	return CanContinuePrehydrationSlotForApp(nil, targetURL)
-}
-
 func CanContinuePrehydrationSlotForApp(app *App, targetURL string) bool {
 	return canContinuePrehydrationSlotForAppWithPM(app, targetURL, app.runtimePrehydration())
-}
-
-func canContinuePrehydrationSlotWithPM(targetURL string, pm *PrehydrationManager) bool {
-	return canContinuePrehydrationSlotForAppWithPM(pm.runtimeApp(), targetURL, pm)
 }
 
 func canContinuePrehydrationSlotForAppWithPM(app *App, targetURL string, pm *PrehydrationManager) bool {
 	return hasPrehydrationSlotHeadroom(snapshotUpstreamCapacityForAppWithPM(app, targetURL, pm))
 }
 
-// EffectiveLiveSessionGrace caps LIVE_SESSION_GRACE to a short reconnect window when capacity is tight.
-func EffectiveLiveSessionGrace(targetURL string, configuredGrace time.Duration) time.Duration {
-	return EffectiveLiveSessionGraceForApp(nil, targetURL, configuredGrace)
-}
-
+// EffectiveLiveSessionGraceForApp caps LIVE_SESSION_GRACE to a short reconnect window when capacity is tight.
 func EffectiveLiveSessionGraceForApp(app *App, targetURL string, configuredGrace time.Duration) time.Duration {
 	if configuredGrace <= 0 {
 		return 0
@@ -324,10 +292,6 @@ func waitForWorkerDones(ctx context.Context, doneChs []chan struct{}, timeout ti
 			}
 		}
 	}
-}
-
-func yieldFileForArbiter(fs *FileCacheState, reason string) {
-	yieldFileForArbiterForApp(nil, fs, reason)
 }
 
 func yieldFileForArbiterForApp(app *App, fs *FileCacheState, reason string) {
@@ -421,12 +385,8 @@ func sortPreemptionP3Candidates(candidates []graceCandidate) {
 	})
 }
 
-// PreemptLowerPrioritySlot yields the lowest-priority active holder strictly below `requester`
+// PreemptLowerPrioritySlotForApp yields the lowest-priority active holder strictly below `requester`
 // and waits for its upstream socket(s) to close cleanly before returning true.
-func PreemptLowerPrioritySlot(ctx context.Context, requester SlotPriority, excludeKey string, reason string) bool {
-	return PreemptLowerPrioritySlotForApp(nil, ctx, requester, excludeKey, reason)
-}
-
 func PreemptLowerPrioritySlotForApp(app *App, ctx context.Context, requester SlotPriority, excludeKey string, reason string) bool {
 	reg := app.runtimeRegistry()
 	if requester >= SlotPriorityPrehydration || reg == nil {
@@ -557,12 +517,8 @@ func PreemptLowerPrioritySlotForApp(app *App, ctx context.Context, requester Slo
 	return false
 }
 
-// PrepareForLiveUpstreamRequest clears lower-priority background/boost work before an incoming
+// PrepareForLiveUpstreamRequestForApp clears lower-priority background/boost work before an incoming
 // live P1 VOD request probes or connects when known capacity headroom is exhausted.
-func PrepareForLiveUpstreamRequest(ctx context.Context, targetURL string, excludeKey string) bool {
-	return PrepareForLiveUpstreamRequestForApp(nil, ctx, targetURL, excludeKey)
-}
-
 func PrepareForLiveUpstreamRequestForApp(app *App, ctx context.Context, targetURL string, excludeKey string) bool {
 	view := SnapshotUpstreamCapacityForApp(app, targetURL)
 	if view.Known && view.MaxSlots > 0 && view.Available < 1 {

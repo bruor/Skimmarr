@@ -8,10 +8,6 @@ import (
 	"time"
 )
 
-func previewQueueForContext(idx *CacheIndex, tierFilter string, ctx EvictionContext, limit int, now time.Time) *EvictionPreviewBlock {
-	return previewQueueForContextFor(idx, GlobalConfig, tierFilter, ctx, limit, now)
-}
-
 func previewQueueForContextFor(idx *CacheIndex, cfg *Config, tierFilter string, ctx EvictionContext, limit int, now time.Time) *EvictionPreviewBlock {
 	if idx == nil {
 		return nil
@@ -27,18 +23,16 @@ func previewQueueForContextFor(idx *CacheIndex, cfg *Config, tierFilter string, 
 	if ctx != EvictCtxS3Evict {
 		if idxApp := idx.runtimeApp(); idxApp != nil {
 			if cfg != nil && cfg != idxApp.Config {
-				l1CapBytes = currentEffectiveL1CapBytesFor(&App{Config: cfg, Registry: idxApp.Registry, CacheIndex: idx})
+				tmpApp := &App{Config: cfg, Registry: idxApp.Registry, CacheIndex: idx}
+				if topo := idxApp.runtimeStorageTopology(); topo != nil {
+					tmpApp.setStorageTopology(topo)
+				}
+				l1CapBytes = currentEffectiveL1CapBytesFor(tmpApp)
 			} else {
 				l1CapBytes = currentEffectiveL1CapBytesFor(idxApp)
 			}
 		} else if cfg != nil {
-			if cfg == GlobalConfig {
-				l1CapBytes = currentEffectiveL1CapBytesFor(&App{Config: cfg, Registry: GlobalRegistry, CacheIndex: idx, isGlobalView: true})
-			} else {
-				l1CapBytes = currentEffectiveL1CapBytesFor(&App{Config: cfg, CacheIndex: idx})
-			}
-		} else {
-			l1CapBytes = currentEffectiveL1CapBytes()
+			l1CapBytes = currentEffectiveL1CapBytesFor(&App{Config: cfg, CacheIndex: idx})
 		}
 	}
 	cands := make([]EvictionCandidate, 0, len(entries))
@@ -163,12 +157,8 @@ func previewQueueForContextFor(idx *CacheIndex, cfg *Config, tierFilter string, 
 	return block
 }
 
-// PreviewEvictionQueue generates the side-by-side upcoming eviction comparison (live LRU vs Scored)
+// PreviewEvictionQueueFor generates the side-by-side upcoming eviction comparison (live LRU vs Scored)
 // surfaced by GET /api/cache/analytics.
-func PreviewEvictionQueue(idx *CacheIndex, tierFilter string, limit int, now time.Time) *EvictionPreviewBlock {
-	return PreviewEvictionQueueFor(idx, GlobalConfig, tierFilter, limit, now)
-}
-
 func PreviewEvictionQueueFor(idx *CacheIndex, cfg *Config, tierFilter string, limit int, now time.Time) *EvictionPreviewBlock {
 	tier := normalizeTierFilter(tierFilter)
 	ctx := EvictCtxL1Evict
@@ -178,11 +168,7 @@ func PreviewEvictionQueueFor(idx *CacheIndex, cfg *Config, tierFilter string, li
 	return previewQueueForContextFor(idx, cfg, tier, ctx, limit, now)
 }
 
-// PreviewTieredQueues returns separate L1 Disk and L2 S3 eviction queues, each scored with its own real context.
-func PreviewTieredQueues(idx *CacheIndex, limit int, now time.Time) *TieredEvictionQueues {
-	return PreviewTieredQueuesFor(idx, GlobalConfig, limit, now)
-}
-
+// PreviewTieredQueuesFor returns separate L1 Disk and L2 S3 eviction queues, each scored with its own real context.
 func PreviewTieredQueuesFor(idx *CacheIndex, cfg *Config, limit int, now time.Time) *TieredEvictionQueues {
 	if idx == nil {
 		return nil
@@ -196,10 +182,6 @@ func PreviewTieredQueuesFor(idx *CacheIndex, cfg *Config, limit int, now time.Ti
 		Disk:       previewQueueForContextFor(idx, cfg, "disk", l1Ctx, limit, now),
 		S3:         previewQueueForContextFor(idx, cfg, "s3", EvictCtxS3Evict, limit, now),
 	}
-}
-
-func buildAnalyticsRuntimeInfo() *AnalyticsRuntimeInfo {
-	return buildAnalyticsRuntimeInfoFor(GlobalConfig, getGlobalCacheIndex())
 }
 
 func buildAnalyticsRuntimeInfoFor(cfg *Config, idx *CacheIndex) *AnalyticsRuntimeInfo {
@@ -441,7 +423,11 @@ func (ca *CacheAnalytics) BuildAnalyticsResponseWithLimit(idx *CacheIndex, tierF
 
 // BuildAnalyticsResponseWithOptions builds /api/cache/analytics with queue limit and optional viewer timezone.
 func (ca *CacheAnalytics) BuildAnalyticsResponseWithOptions(idx *CacheIndex, tierFilter string, queueLimit int, loc *time.Location) CacheAnalyticsResponse {
-	return ca.BuildAnalyticsResponseWithRuntime(idx, GlobalConfig, tierFilter, queueLimit, loc)
+	var cfg *Config
+	if idx != nil {
+		cfg = idx.runtimeApp().runtimeConfig()
+	}
+	return ca.BuildAnalyticsResponseWithRuntime(idx, cfg, tierFilter, queueLimit, loc)
 }
 
 func (ca *CacheAnalytics) BuildAnalyticsResponseWithRuntime(idx *CacheIndex, cfg *Config, tierFilter string, queueLimit int, loc *time.Location) CacheAnalyticsResponse {

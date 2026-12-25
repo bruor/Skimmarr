@@ -149,16 +149,12 @@ func TestEvictionScorer_ScoredRetentionAndNeutralMissingMetadata(t *testing.T) {
 }
 
 func TestEvictionPolicy_ShadowCounterfactualsAndPreview(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
 	stateDir := t.TempDir()
 	now := time.Now().UTC()
 	ca := newCacheAnalyticsWithClock(stateDir, 0, func() time.Time { return now })
-	setGlobalCacheAnalytics(ca)
+	defer ca.Stop()
 
 	idx := NewCacheIndex(filepath.Join(stateDir, "cache_index.json"))
-	GlobalCacheIndex = idx
-	GlobalS3Index = idx
 
 	// Create 4 S3 items where hot.mkv happened to have the oldest LastAccessed (LRU would pick it first!)
 	// even though it has 6 plays and 3 distinct viewers.
@@ -229,11 +225,8 @@ func TestEvictionPolicy_ShadowCounterfactualsAndPreview(t *testing.T) {
 		t.Fatal("expected hot.mkv re-miss match")
 	}
 
-	origCfg := GlobalConfig
-	defer func() { GlobalConfig = origCfg }()
-	GlobalConfig = &Config{StateDir: stateDir, EvictionPolicy: "scored"}
-
-	resp := ca.BuildAnalyticsResponse(idx, "s3")
+	cfgScored := &Config{StateDir: stateDir, EvictionPolicy: "scored"}
+	resp := ca.BuildAnalyticsResponseWithRuntime(idx, cfgScored, "s3", 50, nil)
 	if resp.Remiss.ShadowEvaluatedCount != 1 || resp.Remiss.ShadowTop25Count != 1 || resp.Remiss.ShadowTop25Pct != 100 {
 		t.Fatalf("expected 100%% top-25 counterfactual proof, got %+v", resp.Remiss)
 	}
@@ -250,18 +243,16 @@ func TestEvictionPolicy_ShadowCounterfactualsAndPreview(t *testing.T) {
 		t.Fatalf("expected cold_unwatched.mkv as #1 evict-first under ScoredKeep, got %+v", firstScored)
 	}
 
-	GlobalConfig = &Config{StateDir: stateDir, EvictionPolicy: "lru"}
-	respLRU := ca.BuildAnalyticsResponse(idx, "s3")
+	cfgLRU := &Config{StateDir: stateDir, EvictionPolicy: "lru"}
+	respLRU := ca.BuildAnalyticsResponseWithRuntime(idx, cfgLRU, "s3", 50, nil)
 	if respLRU.EvictionPreview == nil || respLRU.EvictionPreview.LivePolicy != "lru" {
 		t.Fatalf("expected EVICTION_POLICY=lru override in preview, got %+v", respLRU.EvictionPreview)
 	}
 }
 
 func TestCacheSimulator_TraceReplayAcrossRotatedJSONLAndEndpoint(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
-	stateDir := t.TempDir()
-	GlobalConfig = &Config{StateDir: stateDir}
+	app := newBareTestApp(t)
+	stateDir := app.Config.GetStateDir()
 
 	t0 := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC).Unix()
 	const gb = int64(1024 * 1024 * 1024)
@@ -301,13 +292,13 @@ func TestCacheSimulator_TraceReplayAcrossRotatedJSONLAndEndpoint(t *testing.T) {
 	writeLines(filepath.Join(stateDir, "cache_events.jsonl.1"), olderEvents)
 	writeLines(filepath.Join(stateDir, "cache_events.jsonl"), newerEvents)
 
-	simResp, err := SimulateFromEventLog(stateDir, SimulateRequest{
+	simResp, err := SimulateFromEventLogFor(app.Config, stateDir, SimulateRequest{
 		Policy:        "scored",
 		Tier:          "disk",
 		CapacityBytes: 3 * gb,
 	})
 	if err != nil {
-		t.Fatalf("SimulateFromEventLog failed: %v", err)
+		t.Fatalf("SimulateFromEventLogFor failed: %v", err)
 	}
 	if simResp.EventsScanned != int64(len(olderEvents)+len(newerEvents)) {
 		t.Fatalf("expected %d scanned events across .1 and main log, got %d", len(olderEvents)+len(newerEvents), simResp.EventsScanned)
@@ -322,7 +313,7 @@ func TestCacheSimulator_TraceReplayAcrossRotatedJSONLAndEndpoint(t *testing.T) {
 	// Verify HTTP GET /api/cache/simulate
 	reqGet := httptest.NewRequest(http.MethodGet, "/api/cache/simulate?policy=scored&tier=disk&capacity_bytes=3221225472", nil)
 	recGet := httptest.NewRecorder()
-	handleAPICacheSimulate(recGet, reqGet)
+	app.handleAPICacheSimulate(recGet, reqGet)
 	if recGet.Code != http.StatusOK {
 		t.Fatalf("GET /api/cache/simulate status %d: %s", recGet.Code, recGet.Body.String())
 	}
@@ -335,12 +326,11 @@ func TestCacheSimulator_TraceReplayAcrossRotatedJSONLAndEndpoint(t *testing.T) {
 	}
 
 	// Verify HTTP POST /api/cache/simulate with empty trace returns helpful LowDataWarning
-	emptyDir := t.TempDir()
-	GlobalConfig = &Config{StateDir: emptyDir}
+	emptyApp := newBareTestApp(t)
 	postBody, _ := json.Marshal(SimulateRequest{Policy: "scored"})
 	reqPost := httptest.NewRequest(http.MethodPost, "/api/cache/simulate", bytes.NewReader(postBody))
 	recPost := httptest.NewRecorder()
-	handleAPICacheSimulate(recPost, reqPost)
+	emptyApp.handleAPICacheSimulate(recPost, reqPost)
 	if recPost.Code != http.StatusOK {
 		t.Fatalf("POST /api/cache/simulate status %d", recPost.Code)
 	}
@@ -484,10 +474,8 @@ func TestEvictionScorer_RecencyFallbackAndL1FinishedEpisodeLogic(t *testing.T) {
 }
 
 func TestCacheSimulator_ColdStartPreTraceHitsDoNotInflateRemisses(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
 	stateDir := t.TempDir()
-	GlobalConfig = &Config{StateDir: stateDir}
+	cfg := &Config{StateDir: stateDir}
 	const gb = int64(1024 * 1024 * 1024)
 	t0 := time.Date(2026, 12, 9, 22, 0, 0, 0, time.UTC).Unix()
 
@@ -507,13 +495,13 @@ func TestCacheSimulator_ColdStartPreTraceHitsDoNotInflateRemisses(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	simLarge, err := SimulateFromEventLog(stateDir, SimulateRequest{
+	simLarge, err := SimulateFromEventLogFor(cfg, stateDir, SimulateRequest{
 		Policy:        "scored",
 		Tier:          "s3",
 		CapacityBytes: 50 * gb,
 	})
 	if err != nil {
-		t.Fatalf("SimulateFromEventLog large failed: %v", err)
+		t.Fatalf("SimulateFromEventLogFor large failed: %v", err)
 	}
 	if simLarge.BaselineLRU.ColdStartHits != 1 || simLarge.BaselineLRU.CacheHits != 1 ||
 		simLarge.BaselineLRU.Remisses != 0 || simLarge.BaselineLRU.BytesDownloaded != 1*gb {
@@ -540,13 +528,13 @@ func TestCacheSimulator_ColdStartPreTraceHitsDoNotInflateRemisses(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	simTight, err := SimulateFromEventLog(stateDir, SimulateRequest{
+	simTight, err := SimulateFromEventLogFor(cfg, stateDir, SimulateRequest{
 		Policy:        "scored",
 		Tier:          "s3",
 		CapacityBytes: 3 * gb,
 	})
 	if err != nil {
-		t.Fatalf("SimulateFromEventLog tight failed: %v", err)
+		t.Fatalf("SimulateFromEventLogFor tight failed: %v", err)
 	}
 	if simTight.BaselineLRU.ColdStartHits != 1 || simTight.BaselineLRU.Remisses != 1 ||
 		simTight.Simulated.ColdStartHits != 1 || simTight.Simulated.Remisses != 1 {
@@ -724,9 +712,8 @@ func TestEvictionPolicy_ConfigDefaultsAndUnifiedV2Invariants(t *testing.T) {
 	})
 
 	t.Run("SimulatorUnbiasedL1HybridAndPartialWeightsPOST", func(t *testing.T) {
-		saveAndRestoreRuntimeGlobals(t)
-		stateDir := t.TempDir()
-		GlobalConfig = &Config{StateDir: stateDir}
+		app := newBareTestApp(t)
+		stateDir := app.Config.GetStateDir()
 		const gb = int64(1024 * 1024 * 1024)
 		t0 := now.Add(-48 * time.Hour).Unix()
 
@@ -749,7 +736,7 @@ func TestEvictionPolicy_ConfigDefaultsAndUnifiedV2Invariants(t *testing.T) {
 		}
 
 		// Unbiased disk L1 at 4GB cap: ep1 (2GB) + dud (2GB) both fit initially; when filler (1GB) arrives 5h later, LRU evicts ep1, v2 evicts dud and keeps ep1!
-		diskSim, err := SimulateFromEventLog(stateDir, SimulateRequest{Policy: "scored", Tier: "disk", CapacityBytes: 4 * gb})
+		diskSim, err := SimulateFromEventLogFor(app.Config, stateDir, SimulateRequest{Policy: "scored", Tier: "disk", CapacityBytes: 4 * gb})
 		if err != nil {
 			t.Fatalf("disk sim error: %v", err)
 		}
@@ -757,7 +744,7 @@ func TestEvictionPolicy_ConfigDefaultsAndUnifiedV2Invariants(t *testing.T) {
 			t.Fatalf("expected unbiased L1 v2 to avoid LRU L1 remiss, got base=%+v sim=%+v", diskSim.BaselineLRU, diskSim.Simulated)
 		}
 
-		hybSim, err := SimulateFromEventLog(stateDir, SimulateRequest{Policy: "scored", Tier: "hybrid", CapacityBytes: 4 * gb, S3CapacityBytes: 20 * gb})
+		hybSim, err := SimulateFromEventLogFor(app.Config, stateDir, SimulateRequest{Policy: "scored", Tier: "hybrid", CapacityBytes: 4 * gb, S3CapacityBytes: 20 * gb})
 		if err != nil {
 			t.Fatalf("hybrid sim error: %v", err)
 		}
@@ -768,7 +755,7 @@ func TestEvictionPolicy_ConfigDefaultsAndUnifiedV2Invariants(t *testing.T) {
 		body := `{"tier":"s3","capacity_bytes":21474836480,"weights":{"size_penalty_weight":4.5}}`
 		req := httptest.NewRequest(http.MethodPost, "/api/cache/simulate", bytes.NewBufferString(body))
 		rec := httptest.NewRecorder()
-		handleAPICacheSimulate(rec, req)
+		app.handleAPICacheSimulate(rec, req)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("POST /api/cache/simulate partial weights status %d: %s", rec.Code, rec.Body.String())
 		}
@@ -890,9 +877,8 @@ func TestExplainCandidateScoreParityAndTags(t *testing.T) {
 }
 
 func TestPreviewTieredQueuesAndLimits(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
 	stateDir := t.TempDir()
-	GlobalConfig = &Config{StateDir: stateDir, StorageBackend: "hybrid", EvictionPolicy: "scored"}
+	cfg := &Config{StateDir: stateDir, StorageBackend: "hybrid", EvictionPolicy: "scored"}
 	now := time.Now().UTC()
 	idx := NewCacheIndex(stateDir)
 
@@ -955,7 +941,7 @@ func TestPreviewTieredQueuesAndLimits(t *testing.T) {
 		idx.mu.Unlock()
 	}
 
-	tiered := PreviewTieredQueues(idx, 5, now)
+	tiered := PreviewTieredQueuesFor(idx, cfg, 5, now)
 	if tiered == nil || tiered.Disk == nil || tiered.S3 == nil {
 		t.Fatalf("expected non-nil disk and s3 queues, got %+v", tiered)
 	}
@@ -972,24 +958,22 @@ func TestPreviewTieredQueuesAndLimits(t *testing.T) {
 		t.Fatalf("expected MostProtected sorted descending: %+v", tiered.Disk.MostProtected)
 	}
 	// Limit clamping: <5 clamps to 5, >200 clamps to 200.
-	if clampedLo := PreviewTieredQueues(idx, 1, now); clampedLo.Disk.Limit != 5 {
+	if clampedLo := PreviewTieredQueuesFor(idx, cfg, 1, now); clampedLo.Disk.Limit != 5 {
 		t.Fatalf("expected lower clamp 5, got %d", clampedLo.Disk.Limit)
 	}
-	if clampedHi := PreviewTieredQueues(idx, 999, now); clampedHi.S3.Limit != 200 {
+	if clampedHi := PreviewTieredQueuesFor(idx, cfg, 999, now); clampedHi.S3.Limit != 200 {
 		t.Fatalf("expected upper clamp 200, got %d", clampedHi.S3.Limit)
 	}
 }
 
 func TestSimulateCapacitySweepAndHTTP(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	stateDir := t.TempDir()
 	const gb = int64(1024 * 1024 * 1024)
-	GlobalConfig = &Config{
-		StateDir:       stateDir,
-		StorageBackend: "hybrid",
-		CacheMaxBytes:  4 * gb,
-		S3Config:       S3Config{MaxBytes: 12 * gb},
-	}
+	app := newBareTestApp(t, func(c *Config) {
+		c.CacheMaxBytes = 4 * gb
+		c.S3Config.MaxBytes = 12 * gb
+	})
+	app.Config.StorageBackend = "hybrid"
+	stateDir := app.Config.GetStateDir()
 
 	base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC).Unix()
 	events := []CacheEvent{
@@ -1012,7 +996,7 @@ func TestSimulateCapacitySweepAndHTTP(t *testing.T) {
 	// GET sweep
 	reqGet := httptest.NewRequest(http.MethodGet, "/api/cache/simulate/sweep?tier=hybrid", nil)
 	recGet := httptest.NewRecorder()
-	handleAPICacheSimulateSweep(recGet, reqGet)
+	app.handleAPICacheSimulateSweep(recGet, reqGet)
 	if recGet.Code != http.StatusOK {
 		t.Fatalf("GET sweep status %d: %s", recGet.Code, recGet.Body.String())
 	}
@@ -1037,7 +1021,7 @@ func TestSimulateCapacitySweepAndHTTP(t *testing.T) {
 	postBody := `{"tier":"s3","s3_base_bytes":6442450944,"max_idle_hours":24,"weights":{"size_penalty_weight":3.5}}`
 	reqPost := httptest.NewRequest(http.MethodPost, "/api/cache/simulate/sweep", bytes.NewBufferString(postBody))
 	recPost := httptest.NewRecorder()
-	handleAPICacheSimulateSweep(recPost, reqPost)
+	app.handleAPICacheSimulateSweep(recPost, reqPost)
 	if recPost.Code != http.StatusOK {
 		t.Fatalf("POST sweep status %d: %s", recPost.Code, recPost.Body.String())
 	}

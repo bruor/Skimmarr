@@ -15,20 +15,8 @@ import (
 )
 
 func TestDeadZoneProbeClearsSessionURLOnFullTimeoutExhaustion(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	tmpDir := t.TempDir()
-	GlobalConfig = &Config{
-		CacheDir:       tmpDir,
-		TmpDir:         tmpDir,
-		StorageBackend: "disk",
-	}
-	GlobalStorage = NewLocalStorageBackend(tmpDir, tmpDir)
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-		Sessions:    make(map[string]*ClientSession),
-	}
-	InitHTTPClient()
+	app := newBareTestApp(t)
+	tmpDir := app.Config.TmpDir
 
 	const (
 		totalSize   = int64(20 * 1024 * 1024)
@@ -57,7 +45,7 @@ func TestDeadZoneProbeClearsSessionURLOnFullTimeoutExhaustion(t *testing.T) {
 
 	bareURL := srv.URL + barePath
 	sessURL := srv.URL + sessionPath
-	state := NewFileCacheState("probe_timeout_clear.mkv", bareURL, filepath.Join(tmpDir, "a.mkv"), filepath.Join(tmpDir, "a.mkv.part"), filepath.Join(tmpDir, "a.mkv.json"), "video/x-matroska", "", "", totalSize)
+	state := app.NewFileCacheState("probe_timeout_clear.mkv", bareURL, filepath.Join(tmpDir, "a.mkv"), filepath.Join(tmpDir, "a.mkv.part"), filepath.Join(tmpDir, "a.mkv.json"), "video/x-matroska", "", "", totalSize)
 	state.SetUpstreamSessionURL(sessURL, time.Hour)
 
 	_, rec, err := probeNextReadableOffsetWithOptions(context.Background(), bareURL, 0, totalSize, "TestUA", state.RangeSet, deadZoneProbeOptions{
@@ -81,15 +69,9 @@ func TestDeadZoneProbeClearsSessionURLOnFullTimeoutExhaustion(t *testing.T) {
 }
 
 func TestSkimmarrUpstreamHeadersScopedToDispatcharrProxyVodOnly(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	tmpDir := t.TempDir()
-	GlobalConfig = &Config{
-		CacheDir:               tmpDir,
-		TmpDir:                 tmpDir,
-		StorageBackend:         "disk",
-		StarvationStallTimeout: 10 * time.Second,
-	}
-	InitHTTPClient()
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.StarvationStallTimeout = 10 * time.Second
+	})
 
 	var mu sync.Mutex
 	var gotHeaders http.Header
@@ -106,9 +88,9 @@ func TestSkimmarrUpstreamHeadersScopedToDispatcharrProxyVodOnly(t *testing.T) {
 
 	// 1. Standalone non-/proxy/vod/ URL must NEVER receive X-Skimmarr-* headers
 	nonDPURL := srv.URL + "/movie/user/pass/12345.mkv"
-	_, _, _, _, _, err := tryRangeProbe(context.Background(), nonDPURL, http.Header{"User-Agent": {"TestUA"}}, nil)
+	_, err := executeProbeForApp(app, context.Background(), nonDPURL, http.Header{"User-Agent": {"TestUA"}}, nil, ProbeMethodRange, isDispatcharrVODURL(nonDPURL))
 	if err != nil {
-		t.Fatalf("tryRangeProbe non-DP failed: %v", err)
+		t.Fatalf("executeProbeForApp non-DP failed: %v", err)
 	}
 	mu.Lock()
 	for _, h := range []string{skimmarrHeaderUpstreamMode, skimmarrHeaderReadTimeout, skimmarrHeaderExcludeProfiles} {
@@ -123,9 +105,9 @@ func TestSkimmarrUpstreamHeadersScopedToDispatcharrProxyVodOnly(t *testing.T) {
 	dpURL := srv.URL + "/proxy/vod/movie/11111111-1111-1111-1111-111111111111"
 	probeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, _, _, _, _, err = tryRangeProbe(probeCtx, dpURL, http.Header{"User-Agent": {"TestUA"}}, nil)
+	_, err = executeProbeForApp(app, probeCtx, dpURL, http.Header{"User-Agent": {"TestUA"}}, nil, ProbeMethodRange, isDispatcharrVODURL(dpURL))
 	if err != nil {
-		t.Fatalf("tryRangeProbe DP failed: %v", err)
+		t.Fatalf("executeProbeForApp DP failed: %v", err)
 	}
 	mu.Lock()
 	if got := gotHeaders.Get(skimmarrHeaderUpstreamMode); got != "probe" {
@@ -155,21 +137,10 @@ func TestSkimmarrUpstreamHeadersScopedToDispatcharrProxyVodOnly(t *testing.T) {
 }
 
 func TestStatelessDispatcharrProxyWorkerAndProfileExclusionRotation(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	tmpDir := t.TempDir()
-	GlobalConfig = &Config{
-		CacheDir:               tmpDir,
-		TmpDir:                 tmpDir,
-		StorageBackend:         "disk",
-		StarvationStallTimeout: 10 * time.Second,
-	}
-	GlobalStorage = NewLocalStorageBackend(tmpDir, tmpDir)
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-		Sessions:    make(map[string]*ClientSession),
-	}
-	InitHTTPClient()
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.StarvationStallTimeout = 10 * time.Second
+	})
+	tmpDir := app.Config.TmpDir
 
 	const (
 		totalSize   = int64(512 * 1024)
@@ -227,7 +198,7 @@ func TestStatelessDispatcharrProxyWorkerAndProfileExclusionRotation(t *testing.T
 	}
 	defer partFile.Close()
 
-	state := NewFileCacheState("stateless_rot.mkv", bareURL, filepath.Join(tmpDir, "stateless_rot.mkv"), partPath, filepath.Join(tmpDir, "stateless_rot.mkv.json"), "video/x-matroska", "", "", totalSize)
+	state := app.NewFileCacheState("stateless_rot.mkv", bareURL, filepath.Join(tmpDir, "stateless_rot.mkv"), partPath, filepath.Join(tmpDir, "stateless_rot.mkv.json"), "video/x-matroska", "", "", totalSize)
 	state.DiskMaterialized = true
 	state.File = partFile
 	// Seed a stale session URL to verify stateless response clears it and never reuses it.
@@ -320,12 +291,11 @@ func TestStockDispatcharrAllTimeoutProbeAppliesLongerFallbackCooldown(t *testing
 	dpURL := "http://dispatcharr:9191/proxy/vod/movie/44444444-4444-4444-4444-444444444444"
 	nonDPURL := "http://provider.example/movie/user/pass/44444.mkv"
 
-	saveAndRestoreRuntimeGlobals(t)
-	GlobalConfig = &Config{
-		StallTeardownCooldown: 2 * time.Second,
-	}
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.StallTeardownCooldown = 2 * time.Second
+	})
 
-	stockState := NewFileCacheState("stock.mkv", dpURL, "", "", "", "video/x-matroska", "", "", 1024)
+	stockState := app.NewFileCacheState("stock.mkv", dpURL, "", "", "", "video/x-matroska", "", "", 1024)
 	if got := calcStallBreakoutCooldown(stockState, 1); got != 15*time.Second {
 		t.Fatalf("expected stock Dispatcharr consecutive #1 cooldown 15s, got %s", got)
 	}
@@ -336,7 +306,7 @@ func TestStockDispatcharrAllTimeoutProbeAppliesLongerFallbackCooldown(t *testing
 		t.Fatalf("expected stock Dispatcharr consecutive #4 cooldown capped at 30s, got %s", got)
 	}
 
-	statelessState := NewFileCacheState("stateless.mkv", dpURL, "", "", "", "video/x-matroska", "", "", 1024)
+	statelessState := app.NewFileCacheState("stateless.mkv", dpURL, "", "", "", "video/x-matroska", "", "", 1024)
 	statelessState.MarkStatelessDispatcharrProxy()
 	if got := calcStallBreakoutCooldown(statelessState, 1); got != 2*time.Second {
 		t.Fatalf("expected stateless Dispatcharr consecutive #1 cooldown 2s, got %s", got)
@@ -345,27 +315,15 @@ func TestStockDispatcharrAllTimeoutProbeAppliesLongerFallbackCooldown(t *testing
 		t.Fatalf("expected stateless Dispatcharr consecutive #4 cooldown 8s, got %s", got)
 	}
 
-	directState := NewFileCacheState("direct.mkv", nonDPURL, "", "", "", "video/x-matroska", "", "", 1024)
+	directState := app.NewFileCacheState("direct.mkv", nonDPURL, "", "", "", "video/x-matroska", "", "", 1024)
 	if got := calcStallBreakoutCooldown(directState, 1); got != 2*time.Second {
 		t.Fatalf("expected direct XC consecutive #1 cooldown 2s, got %s", got)
 	}
 }
 
 func TestStatelessProbeHeadroomReceives504WithoutEarlyCancelAndCountsTimeout(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	tmpDir := t.TempDir()
-	GlobalConfig = &Config{
-		CacheDir:       tmpDir,
-		TmpDir:         tmpDir,
-		StorageBackend: "disk",
-	}
-	GlobalStorage = NewLocalStorageBackend(tmpDir, tmpDir)
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-		Sessions:    make(map[string]*ClientSession),
-	}
-	InitHTTPClient()
+	app := newBareTestApp(t)
+	tmpDir := app.Config.TmpDir
 
 	const (
 		totalSize = int64(20 * 1024 * 1024)
@@ -395,7 +353,7 @@ func TestStatelessProbeHeadroomReceives504WithoutEarlyCancelAndCountsTimeout(t *
 	defer srv.Close()
 
 	dpURL := srv.URL + dpPath
-	state := NewFileCacheState("headroom_504.mkv", dpURL, filepath.Join(tmpDir, "h.mkv"), filepath.Join(tmpDir, "h.mkv.part"), filepath.Join(tmpDir, "h.mkv.json"), "video/x-matroska", "", "", totalSize)
+	state := app.NewFileCacheState("headroom_504.mkv", dpURL, filepath.Join(tmpDir, "h.mkv"), filepath.Join(tmpDir, "h.mkv.part"), filepath.Join(tmpDir, "h.mkv.json"), "video/x-matroska", "", "", totalSize)
 	state.MarkStatelessDispatcharrProxy()
 
 	_, rec, err := probeNextReadableOffsetWithOptions(context.Background(), dpURL, 0, totalSize, "TestUA", state.RangeSet, deadZoneProbeOptions{
@@ -419,21 +377,11 @@ func TestStatelessProbeHeadroomReceives504WithoutEarlyCancelAndCountsTimeout(t *
 }
 
 func TestStatelessPrehydrateWorkerCapsReadTimeoutTo25s(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	tmpDir := t.TempDir()
-	GlobalConfig = &Config{
-		CacheDir:               tmpDir,
-		TmpDir:                 tmpDir,
-		StorageBackend:         "disk",
-		StarvationStallTimeout: 10 * time.Second, // Prehydrate stall timeout = 30s
-	}
-	GlobalStorage = NewLocalStorageBackend(tmpDir, tmpDir)
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-		Sessions:    make(map[string]*ClientSession),
-	}
-	InitHTTPClient()
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.StarvationStallTimeout = 10 * time.Second // Prehydrate stall timeout = 30s
+		cfg.UpstreamReadTimeout = 0
+	})
+	tmpDir := app.Config.TmpDir
 
 	var gotTimeout atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -452,7 +400,7 @@ func TestStatelessPrehydrateWorkerCapsReadTimeoutTo25s(t *testing.T) {
 	}
 	defer partFile.Close()
 
-	state := NewFileCacheState("pre_timeout.mkv", srv.URL+"/proxy/vod/episode/66666666-6666-6666-6666-666666666666", filepath.Join(tmpDir, "p.mkv"), partPath, filepath.Join(tmpDir, "p.mkv.json"), "video/x-matroska", "", "", 1024)
+	state := app.NewFileCacheState("pre_timeout.mkv", srv.URL+"/proxy/vod/episode/66666666-6666-6666-6666-666666666666", filepath.Join(tmpDir, "p.mkv"), partPath, filepath.Join(tmpDir, "p.mkv.json"), "video/x-matroska", "", "", 1024)
 	state.DiskMaterialized = true
 	state.File = partFile
 	state.IsPrehydrating = true
@@ -477,21 +425,11 @@ func TestStatelessPrehydrateWorkerCapsReadTimeoutTo25s(t *testing.T) {
 }
 
 func TestLarge32MBDeadZoneSkipQuarantinesWithoutZeroFill(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	tmpDir := t.TempDir()
-	GlobalConfig = &Config{
-		CacheDir:               tmpDir,
-		TmpDir:                 tmpDir,
-		StorageBackend:         "disk",
-		StarvationStallTimeout: 10 * time.Second,
-		MaxUpstreamWorkers:     1,
-	}
-	GlobalStorage = NewLocalStorageBackend(tmpDir, tmpDir)
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-		Sessions:    make(map[string]*ClientSession),
-	}
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.StarvationStallTimeout = 10 * time.Second
+		cfg.MaxUpstreamWorkers = 1
+	})
+	tmpDir := app.Config.TmpDir
 
 	const totalSize = int64(80 * 1024 * 1024)
 	oldProbe := probeNextReadableOffsetWithStateFn
@@ -507,7 +445,7 @@ func TestLarge32MBDeadZoneSkipQuarantinesWithoutZeroFill(t *testing.T) {
 	}
 	defer partFile.Close()
 
-	state := NewFileCacheState("large_gap.mkv", "http://127.0.0.1:1/dead.mkv", filepath.Join(tmpDir, "l.mkv"), partPath, filepath.Join(tmpDir, "l.mkv.json"), "video/x-matroska", "", "", totalSize)
+	state := app.NewFileCacheState("large_gap.mkv", "http://127.0.0.1:1/dead.mkv", filepath.Join(tmpDir, "l.mkv"), partPath, filepath.Join(tmpDir, "l.mkv.json"), "video/x-matroska", "", "", totalSize)
 	state.DiskMaterialized = true
 	state.File = partFile
 	state.Lock.Lock()
@@ -544,8 +482,7 @@ func TestLarge32MBDeadZoneSkipQuarantinesWithoutZeroFill(t *testing.T) {
 }
 
 func TestProbeUpstreamDetailedPropagatesStatelessAndSkipsDispatcharrHostCache(t *testing.T) {
-	origClient := UpstreamHTTPClient
-	defer func() { UpstreamHTTPClient = origClient }()
+	app := newBareTestApp(t)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(skimmarrHeaderStatelessProxy, "1")
@@ -566,14 +503,14 @@ func TestProbeUpstreamDetailedPropagatesStatelessAndSkipsDispatcharrHostCache(t 
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
-	UpstreamHTTPClient = srv.Client()
+	app.HTTPClient = srv.Client()
 
 	host := GetCleanHost(srv.URL)
 	probeMethodsMu.Lock()
 	delete(probeMethods, host)
 	probeMethodsMu.Unlock()
 
-	res, err := probeUpstreamDetailed(context.Background(), srv.URL+"/proxy/vod/movie/no-range", http.Header{}, nil)
+	res, err := probeUpstreamDetailedForApp(app, context.Background(), srv.URL+"/proxy/vod/movie/no-range", http.Header{}, nil)
 	if err != nil {
 		t.Fatalf("expected standard fallback to succeed: %v", err)
 	}

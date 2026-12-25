@@ -521,11 +521,6 @@ func (gt *GraceTelemetry) runtimeApp() *App {
 	return gt.app.Load()
 }
 
-var (
-	globalGraceTelemetryMu sync.Mutex
-	GlobalGraceTelemetry   *GraceTelemetry
-)
-
 // NewGraceTelemetryForConfig constructs a GraceTelemetry collector backed by
 // <STATE_DIR>/grace_telemetry.json when configured in cfg, without mutating globals.
 func NewGraceTelemetryForConfig(cfg *Config) *GraceTelemetry {
@@ -543,34 +538,6 @@ func NewGraceTelemetryForConfig(cfg *Config) *GraceTelemetry {
 		persistPath = filepath.Join(stateDir, "grace_telemetry.json")
 	}
 	return NewGraceTelemetry(persistPath)
-}
-
-// InitGraceTelemetry initializes the global GraceTelemetry collector, loading persisted
-// metrics from <STATE_DIR>/grace_telemetry.json when a state directory is configured.
-func InitGraceTelemetry() {
-	globalGraceTelemetryMu.Lock()
-	old := GlobalGraceTelemetry
-	GlobalGraceTelemetry = nil
-	globalGraceTelemetryMu.Unlock()
-
-	if old != nil {
-		old.Stop()
-	}
-
-	gt := NewGraceTelemetryForConfig(GlobalConfig)
-
-	globalGraceTelemetryMu.Lock()
-	GlobalGraceTelemetry = gt
-	globalGraceTelemetryMu.Unlock()
-}
-
-func getGraceTelemetry() *GraceTelemetry {
-	globalGraceTelemetryMu.Lock()
-	defer globalGraceTelemetryMu.Unlock()
-	if GlobalGraceTelemetry == nil {
-		GlobalGraceTelemetry = NewGraceTelemetry("")
-	}
-	return GlobalGraceTelemetry
 }
 
 // NewGraceTelemetry constructs a GraceTelemetry collector optionally backed by persistPath.
@@ -1180,10 +1147,7 @@ func (a *App) handleDebugGraceTelemetryReset(w http.ResponseWriter, r *http.Requ
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	gt := a.GraceTelemetry
-	if gt == nil && (a == nil || a.isGlobalView) {
-		gt = getGraceTelemetry()
-	}
+	gt := a.runtimeGraceTelemetry()
 	if gt != nil {
 		if err := gt.Reset(); err != nil {
 			http.Error(w, fmt.Sprintf("Failed to reset grace telemetry: %v", err), http.StatusInternalServerError)
@@ -1195,8 +1159,4 @@ func (a *App) handleDebugGraceTelemetryReset(w http.ResponseWriter, r *http.Requ
 		"status":   "ok",
 		"reset_at": time.Now().UTC().Format(time.RFC3339),
 	})
-}
-
-func handleDebugGraceTelemetryReset(w http.ResponseWriter, r *http.Request) {
-	globalAppView().handleDebugGraceTelemetryReset(w, r)
 }

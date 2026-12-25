@@ -97,26 +97,13 @@ func TestLogBrokerSharedSSEBroadcasterBuildsOncePerTickForMultipleClients(t *tes
 }
 
 func TestCollectDashboardSnapshotDoesNotMutateRecentConnections(t *testing.T) {
-	origReg := GlobalRegistry
-	origConfig := GlobalConfig
-	origBroker := GlobalLogBroker
-	origPM := GlobalPrehydrationManager
-	defer func() {
-		GlobalRegistry = origReg
-		GlobalConfig = origConfig
-		GlobalLogBroker = origBroker
-		GlobalPrehydrationManager = origPM
-	}()
-
-	GlobalConfig = &Config{StorageBackend: "disk"}
-	GlobalLogBroker = nil
-	GlobalPrehydrationManager = nil
-	reg := &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-		Sessions:    make(map[string]*ClientSession),
-	}
-	GlobalRegistry = reg
+	app := newBareTestApp(t, func(c *Config) {
+		c.StorageBackend = "disk"
+	})
+	app.LogBroker = nil
+	app.Prehydration = nil
+	app.BindSubsystems()
+	reg := app.Registry
 
 	now := time.Now()
 	state := &FileCacheState{
@@ -133,9 +120,10 @@ func TestCollectDashboardSnapshotDoesNotMutateRecentConnections(t *testing.T) {
 			"old":    {ID: "old", Opened: now.Add(-3 * time.Minute), Closed: now.Add(-2 * time.Minute)},
 		},
 	}
+	state.BindApp(app)
 	reg.Files[state.Key] = state
 
-	snap := collectDashboardSnapshot()
+	snap := app.collectDashboardSnapshot()
 	if len(state.RecentConnections) != 3 || state.RecentConnections["old"] == nil {
 		t.Fatalf("expected collectDashboardSnapshot not to mutate RecentConnections, got %+v", state.RecentConnections)
 	}
@@ -155,6 +143,7 @@ func TestCollectDashboardSnapshotDoesNotMutateRecentConnections(t *testing.T) {
 		Key:               "bounded_recent_conns.mkv",
 		RecentConnections: make(map[string]*ConnectionInfo),
 	}
+	bounded.BindApp(app)
 	bounded.RecentConnections["still-active"] = &ConnectionInfo{
 		ID:     "still-active",
 		Opened: now.Add(-10 * time.Minute),
@@ -287,20 +276,10 @@ func TestFormatS3CopySourceAndRecomposeWithSpecialCharacters(t *testing.T) {
 }
 
 func TestStarvationDisplayGraceSuppressesHealthyLiveEdgeAndFlagsTrueStalls(t *testing.T) {
-	origReg := GlobalRegistry
-	origConfig := GlobalConfig
-	defer func() {
-		GlobalRegistry = origReg
-		GlobalConfig = origConfig
-	}()
-
-	GlobalConfig = &Config{StorageBackend: "disk"}
-	reg := &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-		Sessions:    make(map[string]*ClientSession),
-	}
-	GlobalRegistry = reg
+	app := newBareTestApp(t, func(c *Config) {
+		c.StorageBackend = "disk"
+	})
+	reg := app.Registry
 
 	now := time.Now()
 	const key = "starve_grace.mkv"
@@ -315,6 +294,7 @@ func TestStarvationDisplayGraceSuppressesHealthyLiveEdgeAndFlagsTrueStalls(t *te
 		Starving:         map[string]int64{"c1": 50000},
 		StarvingSince:    map[string]time.Time{"c1": now.Add(-100 * time.Millisecond)},
 	}
+	state.BindApp(app)
 	reg.Files[key] = state
 	reg.Connections["c1"] = &ClientConnection{
 		ID:             "c1",
@@ -339,7 +319,7 @@ func TestStarvationDisplayGraceSuppressesHealthyLiveEdgeAndFlagsTrueStalls(t *te
 	if len(sessions) != 1 || sessions[0].StarvingOffset != -1 {
 		t.Fatalf("expected brief wait on healthy upstream to suppress external StarvingOffset, got %+v", sessions)
 	}
-	snap := collectDashboardSnapshot()
+	snap := app.collectDashboardSnapshot()
 	if len(snap.ActiveFiles) != 1 || len(snap.ActiveFiles[0].StarvingQueue) != 0 || len(snap.ActiveFiles[0].StarvingList) != 0 {
 		t.Fatalf("expected empty dashboard starvation lists during grace window, got %+v", snap.ActiveFiles)
 	}
@@ -362,7 +342,7 @@ func TestStarvationDisplayGraceSuppressesHealthyLiveEdgeAndFlagsTrueStalls(t *te
 	if len(sessions) != 1 || sessions[0].StarvingOffset != 50000 {
 		t.Fatalf("expected >=2s wait to surface StarvingOffset=50000, got %+v", sessions)
 	}
-	snap = collectDashboardSnapshot()
+	snap = app.collectDashboardSnapshot()
 	if len(snap.ActiveFiles[0].StarvingQueue) != 1 || !snap.ActiveFiles[0].ClientPositions[0].IsStarving {
 		t.Fatalf("expected dashboard to report STARVING after >=2s wait, got %+v", snap.ActiveFiles[0])
 	}
@@ -381,7 +361,7 @@ func TestStarvationDisplayGraceSuppressesHealthyLiveEdgeAndFlagsTrueStalls(t *te
 	if len(sessions) != 1 || sessions[0].StarvingOffset != 50000 {
 		t.Fatalf("expected stalled upstream to flag StarvingOffset=50000 immediately, got %+v", sessions)
 	}
-	snap = collectDashboardSnapshot()
+	snap = app.collectDashboardSnapshot()
 	if len(snap.ActiveFiles[0].StarvingQueue) != 1 || !snap.ActiveFiles[0].ClientPositions[0].IsStarving {
 		t.Fatalf("expected dashboard to report STARVING when ZeroSpeedSec>=3, got %+v", snap.ActiveFiles[0])
 	}
@@ -400,14 +380,15 @@ func TestStarvationDisplayGraceSuppressesHealthyLiveEdgeAndFlagsTrueStalls(t *te
 	if len(sessions) != 1 || sessions[0].StarvingOffset != 50000 {
 		t.Fatalf("expected zero StarvingSince legacy fixture to remain STARVING, got %+v", sessions)
 	}
-	snap = collectDashboardSnapshot()
+	snap = app.collectDashboardSnapshot()
 	if len(snap.ActiveFiles[0].StarvingQueue) != 1 || !snap.ActiveFiles[0].ClientPositions[0].IsStarving {
 		t.Fatalf("expected dashboard to report STARVING for zero StarvingSince legacy fixture, got %+v", snap.ActiveFiles[0])
 	}
 }
 
 func TestEmbeddedDashboardAssetsServed(t *testing.T) {
-	mux := newServerMux()
+	app := newBareTestApp(t)
+	mux := app.newServerMux()
 
 	cases := []struct {
 		path        string
@@ -446,30 +427,17 @@ func TestEmbeddedDashboardAssetsServed(t *testing.T) {
 }
 
 func TestDashboardAddWorkerParityAndWorkerCount(t *testing.T) {
-	oldReg := GlobalRegistry
-	oldCfg := GlobalConfig
-	oldPM := GlobalPrehydrationManager
-	defer func() {
-		GlobalRegistry = oldReg
-		GlobalConfig = oldCfg
-		GlobalPrehydrationManager = oldPM
-	}()
-
-	GlobalConfig = &Config{
-		MaxUpstreamWorkers: 2,
-		StorageBackend:     "disk",
-	}
-	GlobalPrehydrationManager = nil
-	reg := &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-		Sessions:    make(map[string]*ClientSession),
-	}
-	GlobalRegistry = reg
+	app := newBareTestApp(t, func(c *Config) {
+		c.MaxUpstreamWorkers = 2
+		c.StorageBackend = "disk"
+	})
+	app.Prehydration = nil
+	app.BindSubsystems()
+	reg := app.Registry
 
 	key := "add_worker_parity.mkv"
 	totalSize := int64(10 * 1024 * 1024)
-	state := NewFileCacheState(key, "http://origin.example/video.mkv", "", "", "", "video/x-matroska", "", "", totalSize)
+	state := app.NewFileCacheState(key, "http://origin.example/video.mkv", "", "", "", "video/x-matroska", "", "", totalSize)
 	state.RangeSet.Add(0, 1*1024*1024)
 	state.DiskMaterialized = true
 	state.WriterActive = true
@@ -482,7 +450,7 @@ func TestDashboardAddWorkerParityAndWorkerCount(t *testing.T) {
 	state.StarvingSince["live-edge"] = time.Now()
 	reg.Files[key] = state
 
-	snap := collectDashboardSnapshot()
+	snap := app.collectDashboardSnapshot()
 	if len(snap.ActiveFiles) != 1 {
 		t.Fatalf("expected 1 active file, got %d", len(snap.ActiveFiles))
 	}
@@ -501,7 +469,7 @@ func TestDashboardAddWorkerParityAndWorkerCount(t *testing.T) {
 	state.Lock.Lock()
 	state.Starving["skip-client"] = 9 * 1024 * 1024
 	state.Lock.Unlock()
-	snap = collectDashboardSnapshot()
+	snap = app.collectDashboardSnapshot()
 	f = snap.ActiveFiles[0]
 	if f.CanAddWorker || f.AddWorkerBlockReason != "Cannot manually add worker while a player skip event is active" {
 		t.Fatalf("expected CanAddWorker=false with skip reason, got canAdd=%v reason=%q", f.CanAddWorker, f.AddWorkerBlockReason)
@@ -514,7 +482,7 @@ func TestDashboardAddWorkerParityAndWorkerCount(t *testing.T) {
 	state.WorkersLock.Lock()
 	state.ActiveWorkers = append(state.ActiveWorkers, &Worker{id: 2, currentOffset: 5 * 1024 * 1024, state: workerStateConnecting, done: make(chan struct{})})
 	state.WorkersLock.Unlock()
-	snap = collectDashboardSnapshot()
+	snap = app.collectDashboardSnapshot()
 	f = snap.ActiveFiles[0]
 	if f.ActiveWorkers != 2 || f.CanAddWorker || !strings.Contains(f.AddWorkerBlockReason, "Maximum upstream workers already active (2/2)") {
 		t.Fatalf("expected 2/2 workers to block CanAddWorker, got active=%d canAdd=%v reason=%q", f.ActiveWorkers, f.CanAddWorker, f.AddWorkerBlockReason)
@@ -522,51 +490,32 @@ func TestDashboardAddWorkerParityAndWorkerCount(t *testing.T) {
 }
 
 func TestCancelCoordinator_PrunesIdleGraceSessionsForUncommittedKey(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	origBroker := GlobalLogBroker
-	origGT := GlobalGraceTelemetry
-	t.Cleanup(func() {
-		GlobalLogBroker = origBroker
-		GlobalGraceTelemetry = origGT
+	app := newBareTestApp(t, func(c *Config) {
+		c.StorageBackend = "disk"
+		c.LiveSessionGrace = 2 * time.Minute
 	})
-
-	tmpDir := t.TempDir()
-	GlobalConfig = &Config{
-		StorageBackend:   "disk",
-		CacheDir:         filepath.Join(tmpDir, "cache"),
-		TmpDir:           filepath.Join(tmpDir, "tmp"),
-		StateDir:         filepath.Join(tmpDir, "state"),
-		LiveSessionGrace: 2 * time.Minute,
-	}
-	_ = os.MkdirAll(GlobalConfig.CacheDir, 0755)
-	_ = os.MkdirAll(GlobalConfig.TmpDir, 0755)
-	GlobalStorage = NewLocalStorageBackend(GlobalConfig.CacheDir, GlobalConfig.TmpDir)
-	GlobalLogBroker = nil
-	GlobalPrehydrationManager = nil
-	gt := NewGraceTelemetry("")
-	GlobalGraceTelemetry = gt
-	InitRegistry()
+	gt := app.GraceTelemetry
 
 	now := time.Now()
 	const key = "uncommitted_cancelled_idle.mkv"
 	const otherKey = "unrelated_idle.mkv"
 	const committedKey = "already_committed_idle.mkv"
 
-	partPath := filepath.Join(GlobalConfig.TmpDir, key+".part")
+	partPath := filepath.Join(app.Config.TmpDir, key+".part")
 	_ = os.WriteFile(partPath, make([]byte, 1024), 0644)
-	state := NewFileCacheState(key, "http://origin.example/"+key, filepath.Join(GlobalConfig.CacheDir, key), partPath, partPath+".json", "video/x-matroska", "", "", 10*1024*1024)
+	state := app.NewFileCacheState(key, "http://origin.example/"+key, filepath.Join(app.Config.CacheDir, key), partPath, partPath+".json", "video/x-matroska", "", "", 10*1024*1024)
 	state.DiskMaterialized = true
 	state.UpstreamStatus = "Downloading"
 
-	committedPath := filepath.Join(GlobalConfig.CacheDir, committedKey)
+	committedPath := filepath.Join(app.Config.CacheDir, committedKey)
 	_ = os.WriteFile(committedPath, make([]byte, 1024), 0644)
-	committedState := NewFileCacheState(committedKey, "http://origin.example/"+committedKey, committedPath, filepath.Join(GlobalConfig.TmpDir, committedKey+".part"), "", "video/x-matroska", "", "", 10*1024*1024)
+	committedState := app.NewFileCacheState(committedKey, "http://origin.example/"+committedKey, committedPath, filepath.Join(app.Config.TmpDir, committedKey+".part"), "", "video/x-matroska", "", "", 10*1024*1024)
 	committedState.UpstreamStatus = "Completed"
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Files[committedKey] = committedState
-	GlobalRegistry.Sessions["idle-cancelled"] = &ClientSession{
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Files[committedKey] = committedState
+	app.Registry.Sessions["idle-cancelled"] = &ClientSession{
 		ID:          "idle-cancelled",
 		Key:         key,
 		URL:         "http://origin.example/" + key,
@@ -583,7 +532,7 @@ func TestCancelCoordinator_PrunesIdleGraceSessionsForUncommittedKey(t *testing.T
 		ActiveConns: 0,
 		Conns:       map[string]*SessionConnInfo{},
 	}
-	GlobalRegistry.Sessions["idle-other"] = &ClientSession{
+	app.Registry.Sessions["idle-other"] = &ClientSession{
 		ID:          "idle-other",
 		Key:         otherKey,
 		URL:         "http://origin.example/" + otherKey,
@@ -600,7 +549,7 @@ func TestCancelCoordinator_PrunesIdleGraceSessionsForUncommittedKey(t *testing.T
 		ActiveConns: 0,
 		Conns:       map[string]*SessionConnInfo{},
 	}
-	GlobalRegistry.Sessions["idle-committed"] = &ClientSession{
+	app.Registry.Sessions["idle-committed"] = &ClientSession{
 		ID:          "idle-committed",
 		Key:         committedKey,
 		URL:         "http://origin.example/" + committedKey,
@@ -617,14 +566,14 @@ func TestCancelCoordinator_PrunesIdleGraceSessionsForUncommittedKey(t *testing.T
 		ActiveConns: 0,
 		Conns:       map[string]*SessionConnInfo{},
 	}
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Unlock()
 
 	CancelCoordinator(state)
 
-	GlobalRegistry.Lock.RLock()
-	_, cancelledStillExists := GlobalRegistry.Sessions["idle-cancelled"]
-	_, otherStillExists := GlobalRegistry.Sessions["idle-other"]
-	GlobalRegistry.Lock.RUnlock()
+	app.Registry.Lock.RLock()
+	_, cancelledStillExists := app.Registry.Sessions["idle-cancelled"]
+	_, otherStillExists := app.Registry.Sessions["idle-other"]
+	app.Registry.Lock.RUnlock()
 	if cancelledStillExists {
 		t.Fatalf("expected idle grace session for cancelled uncommitted key %s to be pruned", key)
 	}
@@ -632,7 +581,7 @@ func TestCancelCoordinator_PrunesIdleGraceSessionsForUncommittedKey(t *testing.T
 		t.Fatalf("expected unrelated idle session for %s to remain intact", otherKey)
 	}
 
-	snap := collectDashboardSnapshot()
+	snap := app.collectDashboardSnapshot()
 	for _, s := range snap.ActiveSessions {
 		if s.Key == key {
 			t.Fatalf("expected dashboard snapshot not to include cancelled key %s, got %+v", key, s)
@@ -646,58 +595,42 @@ func TestCancelCoordinator_PrunesIdleGraceSessionsForUncommittedKey(t *testing.T
 
 	// Already-committed file must keep its idle grace session on CancelCoordinator.
 	CancelCoordinator(committedState)
-	GlobalRegistry.Lock.RLock()
-	_, committedStillExists := GlobalRegistry.Sessions["idle-committed"]
-	GlobalRegistry.Lock.RUnlock()
+	app.Registry.Lock.RLock()
+	_, committedStillExists := app.Registry.Sessions["idle-committed"]
+	app.Registry.Lock.RUnlock()
 	if !committedStillExists {
 		t.Fatalf("expected idle grace session for already-committed key %s to be preserved", committedKey)
 	}
 }
 
 func TestForcedCancelWithActiveClient_PrunesSessionOnReaderClose(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	origBroker := GlobalLogBroker
-	t.Cleanup(func() {
-		GlobalLogBroker = origBroker
+	app := newBareTestApp(t, func(c *Config) {
+		c.StorageBackend = "disk"
+		c.LiveSessionGrace = 2 * time.Minute
 	})
-
-	tmpDir := t.TempDir()
-	GlobalConfig = &Config{
-		StorageBackend:   "disk",
-		CacheDir:         filepath.Join(tmpDir, "cache"),
-		TmpDir:           filepath.Join(tmpDir, "tmp"),
-		StateDir:         filepath.Join(tmpDir, "state"),
-		LiveSessionGrace: 2 * time.Minute,
-	}
-	_ = os.MkdirAll(GlobalConfig.CacheDir, 0755)
-	_ = os.MkdirAll(GlobalConfig.TmpDir, 0755)
-	GlobalStorage = NewLocalStorageBackend(GlobalConfig.CacheDir, GlobalConfig.TmpDir)
-	GlobalLogBroker = nil
-	GlobalPrehydrationManager = nil
-	InitRegistry()
 
 	const key = "forced_cancel_session_prune.mkv"
 	const totalSize = int64(10 * 1024 * 1024)
-	partPath := filepath.Join(GlobalConfig.TmpDir, key+".part")
+	partPath := filepath.Join(app.Config.TmpDir, key+".part")
 
 	_, coordCancel := context.WithCancel(context.Background())
-	state := NewFileCacheState(key, "http://origin.example/"+key, filepath.Join(GlobalConfig.CacheDir, key), partPath, partPath+".json", "video/x-matroska", "", "", totalSize)
+	state := app.NewFileCacheState(key, "http://origin.example/"+key, filepath.Join(app.Config.CacheDir, key), partPath, partPath+".json", "video/x-matroska", "", "", totalSize)
 	_ = os.WriteFile(state.PartPath, make([]byte, 128*1024), 0644)
 	state.DiskMaterialized = true
 	state.WriterActive = true
 	state.Cancel = coordCancel
 	state.RangeSet.Add(0, 64*1024)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
 	req := httptest.NewRequest(http.MethodGet, "/stream?url=http://origin.example/"+key, nil)
 	req.RemoteAddr = "172.20.0.7:51234"
 	req.Header.Set("User-Agent", "Lavf/59.27.100")
 	reader := NewCacheReader(context.Background(), state, req)
-	GlobalRegistry.MarkConnectionGraduated(reader.clientID)
-	GlobalRegistry.UpdateConnectionOffset(reader.clientID, 64*1024)
+	app.Registry.MarkConnectionGraduated(reader.clientID)
+	app.Registry.UpdateConnectionOffset(reader.clientID, 64*1024)
 
 	// Force-cancel while the client is active, then unwind reader.Close().
 	CancelCoordinator(state)
@@ -705,18 +638,18 @@ func TestForcedCancelWithActiveClient_PrunesSessionOnReaderClose(t *testing.T) {
 		t.Fatalf("reader.Close() failed after forced cancel: %v", err)
 	}
 
-	GlobalRegistry.Lock.RLock()
-	_, fileExists := GlobalRegistry.Files[key]
+	app.Registry.Lock.RLock()
+	_, fileExists := app.Registry.Files[key]
 	sessCount := 0
-	for _, s := range GlobalRegistry.Sessions {
+	for _, s := range app.Registry.Sessions {
 		if s != nil && s.Key == key {
 			sessCount++
 		}
 	}
-	GlobalRegistry.Lock.RUnlock()
+	app.Registry.Lock.RUnlock()
 
 	if fileExists {
-		t.Fatalf("expected %s to be removed from GlobalRegistry.Files", key)
+		t.Fatalf("expected %s to be removed from app.Registry.Files", key)
 	}
 	if FileExists(state.PartPath) {
 		t.Fatalf("expected partial file %s to be deleted", state.PartPath)
@@ -724,38 +657,21 @@ func TestForcedCancelWithActiveClient_PrunesSessionOnReaderClose(t *testing.T) {
 	if sessCount != 0 {
 		t.Fatalf("expected 0 sessions remaining for %s after forced cancel + reader.Close(), got %d", key, sessCount)
 	}
-	snap := collectDashboardSnapshot()
+	snap := app.collectDashboardSnapshot()
 	if len(snap.ActiveSessions) != 0 {
 		t.Fatalf("expected dashboard snapshot ActiveSessions to be empty, got %+v", snap.ActiveSessions)
 	}
 }
 
 func TestDashboardSnapshot_DoesNotClaimUncachedSessionIsOnDisk_AndEnrichesCommittedSession(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	origBroker := GlobalLogBroker
-	t.Cleanup(func() {
-		GlobalLogBroker = origBroker
+	app := newBareTestApp(t, func(c *Config) {
+		c.StorageBackend = "disk"
+		c.LiveSessionGrace = 2 * time.Minute
 	})
-
-	tmpDir := t.TempDir()
-	GlobalConfig = &Config{
-		StorageBackend:   "hybrid",
-		CacheDir:         filepath.Join(tmpDir, "cache"),
-		TmpDir:           filepath.Join(tmpDir, "tmp"),
-		StateDir:         filepath.Join(tmpDir, "state"),
-		LiveSessionGrace: 2 * time.Minute,
-	}
-	GlobalLogBroker = nil
-	GlobalPrehydrationManager = nil
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-		Sessions:    make(map[string]*ClientSession),
-	}
-
-	idx := NewCacheIndex(filepath.Join(tmpDir, "cache_index.json"))
-	GlobalCacheIndex = idx
-	GlobalS3Index = idx
+	app.Config.StorageBackend = "hybrid"
+	idx := NewCacheIndex(filepath.Join(app.Config.StateDir, "cache_index.json"))
+	app.CacheIndex = idx
+	app.BindSubsystems()
 
 	now := time.Now()
 	const uncachedKey = "uncached_orphaned.mkv"
@@ -765,8 +681,8 @@ func TestDashboardSnapshot_DoesNotClaimUncachedSessionIsOnDisk_AndEnrichesCommit
 	idx.RecordCommitForTier(diskKey, FileMeta{TotalSize: 4096}, IndexTierDisk)
 	idx.RecordCommitForTier(s3Key, FileMeta{TotalSize: 8192}, IndexTierS3)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Sessions["s-uncached"] = &ClientSession{
+	app.Registry.Lock.Lock()
+	app.Registry.Sessions["s-uncached"] = &ClientSession{
 		ID:          "s-uncached",
 		Key:         uncachedKey,
 		URL:         "http://origin.example/" + uncachedKey,
@@ -781,7 +697,7 @@ func TestDashboardSnapshot_DoesNotClaimUncachedSessionIsOnDisk_AndEnrichesCommit
 		ActiveConns: 0,
 		Conns:       map[string]*SessionConnInfo{},
 	}
-	GlobalRegistry.Sessions["s-disk"] = &ClientSession{
+	app.Registry.Sessions["s-disk"] = &ClientSession{
 		ID:          "s-disk",
 		Key:         diskKey,
 		URL:         "http://origin.example/" + diskKey,
@@ -795,7 +711,7 @@ func TestDashboardSnapshot_DoesNotClaimUncachedSessionIsOnDisk_AndEnrichesCommit
 		ActiveConns: 0,
 		Conns:       map[string]*SessionConnInfo{},
 	}
-	GlobalRegistry.Sessions["s-s3"] = &ClientSession{
+	app.Registry.Sessions["s-s3"] = &ClientSession{
 		ID:          "s-s3",
 		Key:         s3Key,
 		URL:         "http://origin.example/" + s3Key,
@@ -809,9 +725,9 @@ func TestDashboardSnapshot_DoesNotClaimUncachedSessionIsOnDisk_AndEnrichesCommit
 		ActiveConns: 0,
 		Conns:       map[string]*SessionConnInfo{},
 	}
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Unlock()
 
-	snap := collectDashboardSnapshot()
+	snap := app.collectDashboardSnapshot()
 	byID := make(map[string]dashboardSession, len(snap.ActiveSessions))
 	for _, s := range snap.ActiveSessions {
 		byID[s.ID] = s

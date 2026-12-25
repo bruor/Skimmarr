@@ -491,28 +491,6 @@ type CacheAnalytics struct {
 	wg       sync.WaitGroup
 }
 
-var (
-	cacheAnalyticsMu     sync.RWMutex
-	globalCacheAnalytics *CacheAnalytics
-)
-
-func getCacheAnalytics() *CacheAnalytics {
-	cacheAnalyticsMu.RLock()
-	ca := globalCacheAnalytics
-	cacheAnalyticsMu.RUnlock()
-	return ca
-}
-
-func setGlobalCacheAnalytics(ca *CacheAnalytics) {
-	cacheAnalyticsMu.Lock()
-	old := globalCacheAnalytics
-	globalCacheAnalytics = ca
-	cacheAnalyticsMu.Unlock()
-	if old != nil && old != ca {
-		old.Stop()
-	}
-}
-
 // NewCacheAnalyticsForConfig constructs a CacheAnalytics instance configured from cfg
 // without reading or mutating package-level globals.
 func NewCacheAnalyticsForConfig(cfg *Config) *CacheAnalytics {
@@ -529,13 +507,6 @@ func NewCacheAnalyticsForConfig(cfg *Config) *CacheAnalytics {
 			filepath.Join(stateDir, "cache_events.jsonl"),
 			formatLogMaxBytesLog(eventMaxBytes))
 	}
-	return ca
-}
-
-// InitCacheAnalytics initializes the process-wide CacheAnalytics singleton from GlobalConfig.
-func InitCacheAnalytics() *CacheAnalytics {
-	ca := NewCacheAnalyticsForConfig(GlobalConfig)
-	setGlobalCacheAnalytics(ca)
 	return ca
 }
 

@@ -31,7 +31,6 @@ type App struct {
 
 	storageTopology atomic.Pointer[StorageTopology]
 	inFlightProbes  atomic.Int32
-	isGlobalView    bool
 }
 
 type appBindable interface {
@@ -89,23 +88,27 @@ func (a *App) BindSubsystems() {
 }
 
 func (a *App) runtimeStorageTopology() *StorageTopology {
-	if a != nil && !a.isGlobalView {
-		return a.storageTopology.Load()
+	if a == nil {
+		return nil
 	}
-	return GetStorageTopology()
+	return a.storageTopology.Load()
 }
 
 func (a *App) setStorageTopology(t *StorageTopology) {
-	if a != nil && !a.isGlobalView {
-		a.storageTopology.Store(t)
+	if a == nil {
 		return
 	}
-	SetStorageTopology(t)
+	if t == nil {
+		a.storageTopology.Store(nil)
+		return
+	}
+	cp := *t
+	a.storageTopology.Store(&cp)
 }
 
 func (a *App) initStorageTopology() *StorageTopology {
-	if a == nil || a.isGlobalView {
-		return InitStorageTopology(a.runtimeConfig())
+	if a == nil {
+		return nil
 	}
 	topo := detectStorageTopology(a.Config, a.isNASHealthy())
 	a.setStorageTopology(topo)
@@ -116,15 +119,12 @@ func (a *App) runtimeConfig() *Config {
 	if a != nil {
 		return a.Config
 	}
-	return GlobalConfig
+	return nil
 }
 
 func (a *App) runtimeHTTPClient() *http.Client {
 	if a != nil && a.HTTPClient != nil {
 		return a.HTTPClient
-	}
-	if UpstreamHTTPClient != nil {
-		return UpstreamHTTPClient
 	}
 	return http.DefaultClient
 }
@@ -133,92 +133,90 @@ func (a *App) runtimeStorage() StorageBackend {
 	if a != nil {
 		return a.Storage
 	}
-	return GlobalStorage
+	return nil
 }
 
 func (a *App) runtimeRegistry() *CacheRegistry {
 	if a != nil {
 		return a.Registry
 	}
-	return GlobalRegistry
+	return nil
 }
 
 func (a *App) runtimeCacheIndex() *CacheIndex {
 	if a != nil {
 		return a.CacheIndex
 	}
-	return getGlobalCacheIndex()
+	return nil
 }
 
 func (a *App) runtimePrehydration() *PrehydrationManager {
 	if a != nil {
 		return a.Prehydration
 	}
-	return GlobalPrehydrationManager
+	return nil
 }
 
 func (a *App) runtimeHybridDemoter() *HybridDemoter {
 	if a != nil {
 		return a.HybridDemoter
 	}
-	return getGlobalHybridDemoter()
+	return nil
 }
 
 func (a *App) runtimeStorageHealth() *StorageHealthMonitor {
 	if a != nil {
 		return a.StorageHealth
 	}
-	return getGlobalStorageHealth()
+	return nil
 }
 
 func (a *App) runtimeLogBroker() *LogBroker {
 	if a != nil {
 		return a.LogBroker
 	}
-	return GlobalLogBroker
+	return nil
 }
 
 func (a *App) runtimeVODMetadata() *VODMetadataCache {
 	if a != nil {
 		return a.VODMetadata
 	}
-	return GlobalVODMetadataCache
+	return nil
 }
 
 func (a *App) runtimeGraceTelemetry() *GraceTelemetry {
 	if a != nil {
 		return a.GraceTelemetry
 	}
-	return getGraceTelemetry()
+	return nil
 }
 
 func (a *App) runtimeDeadZoneTelemetry() *DeadZoneTelemetry {
 	if a != nil {
 		return a.DeadZoneTelemetry
 	}
-	return getDeadZoneTelemetry()
+	return nil
 }
 
 func (a *App) runtimeCacheAnalytics() *CacheAnalytics {
 	if a != nil {
 		return a.CacheAnalytics
 	}
-	return getCacheAnalytics()
+	return nil
 }
 
 func (a *App) addInFlightProbe(delta int32) {
-	if a != nil && !a.isGlobalView {
+	if a != nil {
 		a.inFlightProbes.Add(delta)
-		return
 	}
-	GlobalInFlightProbes.Add(delta)
 }
 
 func (a *App) inFlightProbesCount() int32 {
-	if a != nil && !a.isGlobalView {
+	if a != nil {
 		return a.inFlightProbes.Load()
 	}
-	return GlobalInFlightProbes.Load()
+	return 0
 }
 
 func (a *App) isNASHealthy() bool {
@@ -297,44 +295,12 @@ type appFlightKey struct {
 }
 
 func normalizeAppFlightKey(app *App, key string) appFlightKey {
-	if app != nil && app.isGlobalView {
-		app = nil
-	}
 	return appFlightKey{app: app, key: key}
 }
 
 func (a *App) notifyStateUpdate() {
 	if lb := a.runtimeLogBroker(); lb != nil {
 		go lb.BroadcastStateUpdate()
-	}
-}
-
-// globalAppView returns an App view backed by the current package-level runtime
-// bindings so legacy package-level helper callers share the same implementation
-// path as an explicitly wired App instance.
-func globalAppView() *App {
-	globalGraceTelemetryMu.Lock()
-	gt := GlobalGraceTelemetry
-	globalGraceTelemetryMu.Unlock()
-	globalDeadZoneTelemetryMu.Lock()
-	dt := GlobalDeadZoneTelemetry
-	globalDeadZoneTelemetryMu.Unlock()
-
-	return &App{
-		Config:            GlobalConfig,
-		HTTPClient:        UpstreamHTTPClient,
-		LogBroker:         GlobalLogBroker,
-		Storage:           GlobalStorage,
-		StorageHealth:     getGlobalStorageHealth(),
-		Registry:          GlobalRegistry,
-		CacheIndex:        getGlobalCacheIndex(),
-		HybridDemoter:     getGlobalHybridDemoter(),
-		Prehydration:      GlobalPrehydrationManager,
-		GraceTelemetry:    gt,
-		DeadZoneTelemetry: dt,
-		CacheAnalytics:    getCacheAnalytics(),
-		VODMetadata:       GlobalVODMetadataCache,
-		isGlobalView:      true,
 	}
 }
 
@@ -404,6 +370,15 @@ func NewAppFromConfig(cfg *Config, opts ...AppOption) (*App, error) {
 		httpClient = NewHTTPClientForConfig(cfg)
 	}
 
+	storage := o.storage
+	if storage == nil {
+		var err error
+		storage, err = NewStorageBackendForConfig(cfg)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	var lb *LogBroker
 	if !o.disableLogBroker {
 		out := o.logOut
@@ -413,18 +388,6 @@ func NewAppFromConfig(cfg *Config, opts ...AppOption) (*App, error) {
 		lb = NewLogBrokerForConfig(cfg, out)
 		if o.attachStdLogger {
 			log.SetOutput(lb)
-		}
-	}
-
-	storage := o.storage
-	if storage == nil {
-		var err error
-		storage, err = NewStorageBackendForConfig(cfg)
-		if err != nil {
-			if lb != nil {
-				lb.Stop()
-			}
-			return nil, err
 		}
 	}
 
@@ -439,12 +402,14 @@ func NewAppFromConfig(cfg *Config, opts ...AppOption) (*App, error) {
 		VODMetadata:       NewVODMetadataCache(),
 	}
 
-	app.initRegistryAndIndex(o.storageHealth)
-
+	// Construct and populate all subsystems before wiring callbacks and starting
+	// background loops so every goroutine observes immutable App pointers.
+	app.prepareRegistryAndIndex(o.storageHealth)
 	if !o.disablePrehydration {
-		app.Prehydration = NewPrehydrationManager(app)
+		app.Prehydration = newPrehydrationManagerUnstarted(app)
 	}
 	app.BindSubsystems()
+	app.startBackgroundSubsystems()
 
 	return app, nil
 }
@@ -465,9 +430,9 @@ func (a *App) NewHandler() http.Handler {
 // ServeWithContext listens on the configured port and serves HTTP traffic until
 // ctx is canceled or the server exits.
 func (a *App) ServeWithContext(ctx context.Context, shutdownTimeout time.Duration) error {
-	cfg := a.Config
+	cfg := a.runtimeConfig()
 	if cfg == nil {
-		cfg = GlobalConfig
+		cfg = parseConfigFromEnv()
 	}
 	port := cfg.GetPort()
 	log.Printf("[Server] Starting HTTP Proxy Server on port %s", port)
@@ -482,7 +447,7 @@ func (a *App) ServeWithContext(ctx context.Context, shutdownTimeout time.Duratio
 // commits, flushes persistent stores, and closes the log broker.
 func (a *App) Shutdown(commitTimeout time.Duration) {
 	if a == nil {
-		a = globalAppView()
+		return
 	}
 
 	// 1. Cancel active coordinator worker contexts without destructive file deletion.
@@ -530,13 +495,6 @@ func (a *App) Shutdown(commitTimeout time.Duration) {
 		a.CacheIndex.Stop()
 		if err := a.CacheIndex.Flush(); err != nil {
 			log.Printf("[Main] Warning: failed to flush cache index during shutdown: %v", err)
-		}
-	}
-	if (a.isGlobalView || (a.CacheIndex != nil && a.CacheIndex == GlobalCacheIndex)) &&
-		GlobalS3Index != nil && GlobalS3Index != a.CacheIndex {
-		GlobalS3Index.Stop()
-		if err := GlobalS3Index.Flush(); err != nil {
-			log.Printf("[Main] Warning: failed to flush S3 index during shutdown: %v", err)
 		}
 	}
 	if a.CacheAnalytics != nil {

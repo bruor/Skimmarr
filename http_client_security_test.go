@@ -13,13 +13,6 @@ import (
 )
 
 func TestUpstreamCheckRedirectEnforcesAllowedHosts(t *testing.T) {
-	origConfig := GlobalConfig
-	origClient := UpstreamHTTPClient
-	defer func() {
-		GlobalConfig = origConfig
-		UpstreamHTTPClient = origClient
-	}()
-
 	var blockedHits atomic.Int32
 	blockedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		blockedHits.Add(1)
@@ -50,13 +43,13 @@ func TestUpstreamCheckRedirectEnforcesAllowedHosts(t *testing.T) {
 	uRedirect, _ := url.Parse(redirectSrv.URL)
 	uAllowedDest, _ := url.Parse(allowedDestSrv.URL)
 
-	GlobalConfig = &Config{
+	restrictedClient := NewHTTPClientForConfig(&Config{
 		AllowedHosts: []string{uRedirect.Host, uAllowedDest.Host},
-	}
-	InitHTTPClient()
+	})
+	defer restrictedClient.CloseIdleConnections()
 
 	// Blocked redirect host must fail before hitting blockedSrv.
-	resp, err := UpstreamHTTPClient.Get(redirectSrv.URL + "/to-blocked")
+	resp, err := restrictedClient.Get(redirectSrv.URL + "/to-blocked")
 	if resp != nil {
 		_ = resp.Body.Close()
 	}
@@ -68,7 +61,7 @@ func TestUpstreamCheckRedirectEnforcesAllowedHosts(t *testing.T) {
 	}
 
 	// Non-http(s) redirect scheme must be blocked.
-	respFile, errFile := UpstreamHTTPClient.Get(redirectSrv.URL + "/to-file")
+	respFile, errFile := restrictedClient.Get(redirectSrv.URL + "/to-file")
 	if respFile != nil {
 		_ = respFile.Body.Close()
 	}
@@ -77,7 +70,7 @@ func TestUpstreamCheckRedirectEnforcesAllowedHosts(t *testing.T) {
 	}
 
 	// Redirect to an allowed host succeeds.
-	respOk, errOk := UpstreamHTTPClient.Get(redirectSrv.URL + "/to-allowed")
+	respOk, errOk := restrictedClient.Get(redirectSrv.URL + "/to-allowed")
 	if errOk != nil {
 		t.Fatalf("expected redirect to allowed host to succeed, got %v", errOk)
 	}
@@ -88,8 +81,9 @@ func TestUpstreamCheckRedirectEnforcesAllowedHosts(t *testing.T) {
 	}
 
 	// Empty AllowedHosts permits any http(s) redirect.
-	GlobalConfig = &Config{}
-	respOpen, errOpen := UpstreamHTTPClient.Get(redirectSrv.URL + "/to-blocked")
+	openClient := NewHTTPClientForConfig(&Config{})
+	defer openClient.CloseIdleConnections()
+	respOpen, errOpen := openClient.Get(redirectSrv.URL + "/to-blocked")
 	if errOpen != nil {
 		t.Fatalf("expected redirect to succeed when AllowedHosts empty, got %v", errOpen)
 	}
@@ -100,23 +94,17 @@ func TestUpstreamCheckRedirectEnforcesAllowedHosts(t *testing.T) {
 }
 
 func TestUpstreamTLSInsecureSkipVerifyToggle(t *testing.T) {
-	origConfig := GlobalConfig
-	origClient := UpstreamHTTPClient
-	defer func() {
-		GlobalConfig = origConfig
-		UpstreamHTTPClient = origClient
-	}()
-
 	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer tlsSrv.Close()
 
 	// Strict TLS verification fails on self-signed cert.
-	GlobalConfig = &Config{}
-	GlobalConfig.SetUpstreamTLSInsecureSkipVerify(false)
-	InitHTTPClient()
-	respStrict, errStrict := UpstreamHTTPClient.Get(tlsSrv.URL)
+	strictCfg := &Config{}
+	strictCfg.SetUpstreamTLSInsecureSkipVerify(false)
+	strictClient := NewHTTPClientForConfig(strictCfg)
+	defer strictClient.CloseIdleConnections()
+	respStrict, errStrict := strictClient.Get(tlsSrv.URL)
 	if respStrict != nil {
 		_ = respStrict.Body.Close()
 	}
@@ -125,18 +113,20 @@ func TestUpstreamTLSInsecureSkipVerifyToggle(t *testing.T) {
 	}
 
 	// Default unset (legacy compat = true) succeeds.
-	GlobalConfig = &Config{}
-	InitHTTPClient()
-	respDefault, errDefault := UpstreamHTTPClient.Get(tlsSrv.URL)
+	defaultClient := NewHTTPClientForConfig(&Config{})
+	defer defaultClient.CloseIdleConnections()
+	respDefault, errDefault := defaultClient.Get(tlsSrv.URL)
 	if errDefault != nil {
 		t.Fatalf("expected default unset TLS skip-verify=true to succeed, got %v", errDefault)
 	}
 	_ = respDefault.Body.Close()
 
 	// Explicit true succeeds.
-	GlobalConfig.SetUpstreamTLSInsecureSkipVerify(true)
-	InitHTTPClient()
-	respSkip, errSkip := UpstreamHTTPClient.Get(tlsSrv.URL)
+	skipCfg := &Config{}
+	skipCfg.SetUpstreamTLSInsecureSkipVerify(true)
+	skipClient := NewHTTPClientForConfig(skipCfg)
+	defer skipClient.CloseIdleConnections()
+	respSkip, errSkip := skipClient.Get(tlsSrv.URL)
 	if errSkip != nil {
 		t.Fatalf("expected explicit TLS skip-verify=true to succeed, got %v", errSkip)
 	}
@@ -144,15 +134,8 @@ func TestUpstreamTLSInsecureSkipVerifyToggle(t *testing.T) {
 }
 
 func TestUpstreamPerRequestCookieIsolationAcrossUsers(t *testing.T) {
-	origConfig := GlobalConfig
-	origClient := UpstreamHTTPClient
-	defer func() {
-		GlobalConfig = origConfig
-		UpstreamHTTPClient = origClient
-	}()
-
-	GlobalConfig = &Config{}
-	InitHTTPClient()
+	client := NewHTTPClientForConfig(&Config{})
+	defer client.CloseIdleConnections()
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -173,7 +156,7 @@ func TestUpstreamPerRequestCookieIsolationAcrossUsers(t *testing.T) {
 	defer srv.Close()
 
 	// Request 1 propagates Set-Cookie within its own redirect chain.
-	resp1, err := UpstreamHTTPClient.Get(srv.URL + "/login-redirect")
+	resp1, err := client.Get(srv.URL + "/login-redirect")
 	if err != nil {
 		t.Fatalf("request 1 failed: %v", err)
 	}
@@ -184,7 +167,7 @@ func TestUpstreamPerRequestCookieIsolationAcrossUsers(t *testing.T) {
 	}
 
 	// Request 2 as another user must NOT inherit Request 1's cookie.
-	resp2, err := UpstreamHTTPClient.Get(srv.URL + "/target")
+	resp2, err := client.Get(srv.URL + "/target")
 	if err != nil {
 		t.Fatalf("request 2 failed: %v", err)
 	}
@@ -196,17 +179,6 @@ func TestUpstreamPerRequestCookieIsolationAcrossUsers(t *testing.T) {
 }
 
 func TestRedactUpstreamURLAndExternalBoundaries(t *testing.T) {
-	origConfig := GlobalConfig
-	origRegistry := GlobalRegistry
-	origPM := GlobalPrehydrationManager
-	origStorage := GlobalStorage
-	defer func() {
-		GlobalConfig = origConfig
-		GlobalRegistry = origRegistry
-		GlobalPrehydrationManager = origPM
-		GlobalStorage = origStorage
-	}()
-
 	cases := []struct {
 		name string
 		in   string
@@ -254,79 +226,69 @@ func TestRedactUpstreamURLAndExternalBoundaries(t *testing.T) {
 	}
 
 	// Dashboard snapshot & /api/sessions redact active files, probes, sessions, and queued prehydrations.
-	tmpDir := t.TempDir()
-	GlobalConfig = &Config{
-		StorageBackend: "disk",
-		CacheDir:       tmpDir,
-		TmpDir:         tmpDir,
-		StateDir:       tmpDir,
-	}
-	GlobalStorage = nil
+	app := newBareTestApp(t)
+	app.Storage = nil
 	const rawSecretURL = "http://iptv.host:8080/series/alice/hunter2/98765.mkv"
 	const rawNextURL = "http://iptv.host:8080/series/alice/hunter2/98766.mkv"
 	const wantSecretRedacted = "http://iptv.host:8080/series/REDACTED/REDACTED/98765.mkv"
 	const wantNextRedacted = "http://iptv.host:8080/series/REDACTED/REDACTED/98766.mkv"
 
-	GlobalRegistry = &CacheRegistry{
-		Files: map[string]*FileCacheState{
-			"active.mkv": {
-				Key:              "active.mkv",
-				URL:              rawSecretURL,
-				NextURLs:         []string{rawNextURL},
-				TotalSize:        1024,
-				DiskMaterialized: true,
-				WriterActive:     true,
-				RangeSet:         NewRangeSet(),
-				DiskRangeSet:     NewRangeSet(),
-				Gaps:             &GapTracker{},
-			},
-			"probe.mkv": {
-				Key:          "probe.mkv",
-				URL:          rawSecretURL,
-				NextURLs:     []string{rawNextURL},
-				TotalSize:    1024,
-				IsProbe:      true,
-				RangeSet:     NewRangeSet(),
-				DiskRangeSet: NewRangeSet(),
-				Gaps:         &GapTracker{},
-			},
-		},
-		Connections: map[string]*ClientConnection{
-			"c1": {
-				ID:        "c1",
-				Key:       "active.mkv",
-				URL:       rawSecretURL,
-				Username:  "bob",
-				Offset:    128,
-				TotalSize: 1024,
-			},
-		},
-		Sessions: map[string]*ClientSession{
-			"s1": {
-				ID:          "s1",
-				Key:         "active.mkv",
-				URL:         rawSecretURL,
-				Username:    "bob",
-				Offset:      128,
-				MaxOffset:   128,
-				TotalSize:   1024,
-				LastActive:  time.Now(),
-				ActiveConns: 1,
-				Conns:       map[string]*SessionConnInfo{"c1": {}},
-			},
-		},
-		FailedProbes: make(map[string]failedProbeEntry),
-		stopCh:       make(chan struct{}),
+	activeFS := &FileCacheState{
+		Key:              "active.mkv",
+		URL:              rawSecretURL,
+		NextURLs:         []string{rawNextURL},
+		TotalSize:        1024,
+		DiskMaterialized: true,
+		WriterActive:     true,
+		RangeSet:         NewRangeSet(),
+		DiskRangeSet:     NewRangeSet(),
+		Gaps:             &GapTracker{},
 	}
-	GlobalPrehydrationManager = &PrehydrationManager{
+	activeFS.BindApp(app)
+	probeFS := &FileCacheState{
+		Key:          "probe.mkv",
+		URL:          rawSecretURL,
+		NextURLs:     []string{rawNextURL},
+		TotalSize:    1024,
+		IsProbe:      true,
+		RangeSet:     NewRangeSet(),
+		DiskRangeSet: NewRangeSet(),
+		Gaps:         &GapTracker{},
+	}
+	probeFS.BindApp(app)
+
+	app.Registry.Files["active.mkv"] = activeFS
+	app.Registry.Files["probe.mkv"] = probeFS
+	app.Registry.Connections["c1"] = &ClientConnection{
+		ID:        "c1",
+		Key:       "active.mkv",
+		URL:       rawSecretURL,
+		Username:  "bob",
+		Offset:    128,
+		TotalSize: 1024,
+	}
+	app.Registry.Sessions["s1"] = &ClientSession{
+		ID:          "s1",
+		Key:         "active.mkv",
+		URL:         rawSecretURL,
+		Username:    "bob",
+		Offset:      128,
+		MaxOffset:   128,
+		TotalSize:   1024,
+		LastActive:  time.Now(),
+		ActiveConns: 1,
+		Conns:       map[string]*SessionConnInfo{"c1": {}},
+	}
+	app.Prehydration = &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		queue: []*PrehydrationTask{
 			{TargetURL: rawSecretURL, NextURLs: []string{rawNextURL}},
 		},
 		stopCh: make(chan struct{}),
 	}
+	app.BindSubsystems()
 
-	snap := collectDashboardSnapshot()
+	snap := app.collectDashboardSnapshot()
 	if len(snap.ActiveFiles) != 1 || snap.ActiveFiles[0].URL != wantSecretRedacted || snap.ActiveFiles[0].NextURLs[0] != wantNextRedacted {
 		t.Fatalf("expected active file URLs redacted, got %+v", snap.ActiveFiles)
 	}
@@ -340,12 +302,12 @@ func TestRedactUpstreamURLAndExternalBoundaries(t *testing.T) {
 		t.Fatalf("expected queued prehydration URLs redacted, got %+v", snap.QueuedPrehydrationsList)
 	}
 	// Ensure internal state was NOT mutated.
-	if GlobalRegistry.Files["active.mkv"].URL != rawSecretURL {
+	if app.Registry.Files["active.mkv"].URL != rawSecretURL {
 		t.Fatal("internal FileCacheState.URL must not be mutated by dashboard snapshot")
 	}
 
 	rec := httptest.NewRecorder()
-	handleAPISessions(rec, httptest.NewRequest(http.MethodGet, "/api/sessions", nil))
+	app.handleAPISessions(rec, httptest.NewRequest(http.MethodGet, "/api/sessions", nil))
 	var sessionsResp struct {
 		Sessions []ClientSession `json:"sessions"`
 	}

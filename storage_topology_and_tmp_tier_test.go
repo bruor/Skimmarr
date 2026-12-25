@@ -21,7 +21,6 @@ import (
 )
 
 func TestPhase1ConfigAndTopologyAutoDetection(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
 	clearConfigEnv(t)
 
 	cfg := parseConfigFromEnv()
@@ -168,7 +167,7 @@ func TestPhase1ConfigAndTopologyAutoDetection(t *testing.T) {
 		t.Errorf("Expected EffectiveCacheMinDiskFreeBytes=12GB with TmpMountTotalBytes=0 on shared FS, got %d", got)
 	}
 
-	// Live InitStorageTopology on temp dirs skips CACHE_DIR creation when backend=tmp
+	// Live detectStorageTopology on temp dirs skips CACHE_DIR creation when backend=tmp
 	root := t.TempDir()
 	tmpDir := filepath.Join(root, "tmp")
 	stateDir := filepath.Join(root, "state")
@@ -182,12 +181,12 @@ func TestPhase1ConfigAndTopologyAutoDetection(t *testing.T) {
 		TmpMinDiskFreeBytes:   16 * 1024 * 1024,
 		CacheMinDiskFreeBytes: 32 * 1024 * 1024,
 	}
-	topo := InitStorageTopology(tmpCfg)
+	topo := detectStorageTopology(tmpCfg, true)
 	if topo == nil || topo.UsesCacheDir {
 		t.Fatalf("Expected UsesCacheDir=false in tmp topology")
 	}
 	if FileExists(nonExistentCacheDir) {
-		t.Fatalf("Expected InitStorageTopology not to create CACHE_DIR in tmp mode")
+		t.Fatalf("Expected detectStorageTopology not to create CACHE_DIR in tmp mode")
 	}
 	diskCacheDir := filepath.Join(root, "disk_cache")
 	diskCfg := &Config{
@@ -199,7 +198,7 @@ func TestPhase1ConfigAndTopologyAutoDetection(t *testing.T) {
 		TmpMinDiskFreeBytes:   16 * 1024 * 1024,
 		CacheMinDiskFreeBytes: 32 * 1024 * 1024,
 	}
-	diskTopo := InitStorageTopology(diskCfg)
+	diskTopo := detectStorageTopology(diskCfg, true)
 	if diskTopo == nil || !diskTopo.SameFilesystem || diskTopo.CrossFSStaging {
 		t.Fatalf("Expected temp dirs under same root to detect SameFilesystem=true, CrossFSStaging=false, got %+v", diskTopo)
 	}
@@ -232,44 +231,36 @@ func TestIsRemoteFSType(t *testing.T) {
 }
 
 func TestPhase1ActiveFileSafeL1AdmissionAndBypass(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
-	root := t.TempDir()
-	cacheDir := filepath.Join(root, "cache")
-	tmpDir := filepath.Join(root, "tmp")
-	stateDir := filepath.Join(root, "state")
-
-	cfg := &Config{
-		StorageBackend:            "disk",
-		CacheDir:                  cacheDir,
-		TmpDir:                    tmpDir,
-		StateDir:                  stateDir,
-		CacheMaxBytes:             1000,
-		CacheMaxItemPct:           50,
-		CacheMinDiskFreeBytes:     0,
-		TmpFileMaxBytes:           64 * 1024 * 1024,
-		TmpMinDiskFreeBytes:       0,
-		MinReadThresholdBytes:     1024,
-		WritebackBufferSize:       16 * 1024 * 1024,
-		MaxUpstreamWorkers:        1,
-		MaxUpstreamRetries:        2,
-		SchedulerMinTime:          10 * time.Millisecond,
-		CacheRevalidateInterval:   1 * time.Hour,
-		EnableEpisodePrehydration: false,
-	}
-	GlobalConfig = cfg
-	GlobalPrehydrationManager = nil
-	GlobalStorage = nil
-	InitStorage()
-	InitRegistry()
+	app := newTestApp(t,
+		withTestConfig(func(cfg *Config) {
+			cfg.StorageBackend = "disk"
+			cfg.CacheMaxBytes = 1000
+			cfg.CacheMaxItemPct = 50
+			cfg.CacheMinDiskFreeBytes = 0
+			cfg.TmpFileMaxBytes = 64 * 1024 * 1024
+			cfg.TmpMinDiskFreeBytes = 0
+			cfg.MinReadThresholdBytes = 1024
+			cfg.WritebackBufferSize = 16 * 1024 * 1024
+			cfg.MaxUpstreamWorkers = 1
+			cfg.MaxUpstreamRetries = 2
+			cfg.SchedulerMinTime = 10 * time.Millisecond
+			cfg.CacheRevalidateInterval = 1 * time.Hour
+			cfg.EnableEpisodePrehydration = false
+		}),
+		withoutTestLogBroker(),
+		withoutTestPrehydration(),
+	)
+	cfg := app.Config
+	cacheDir := cfg.CacheDir
+	tmpDir := cfg.TmpDir
 
 	// 1. >50% item rejected by CACHE_MAX_ITEM_PCT
-	if admit, reason := GlobalRegistry.CanAdmitToDiskL1(501); admit {
+	if admit, reason := app.Registry.CanAdmitToDiskL1(501); admit {
 		t.Fatalf("Expected 501 bytes (>50%% of 1000) to be rejected from L1 disk")
 	} else if !strings.Contains(reason, "CACHE_MAX_ITEM_PCT") {
 		t.Errorf("Expected CACHE_MAX_ITEM_PCT reason, got %q", reason)
 	}
-	if admit, reason := GlobalRegistry.CanAdmitToDiskL1(500); !admit {
+	if admit, reason := app.Registry.CanAdmitToDiskL1(500); !admit {
 		t.Fatalf("Expected 500 bytes (<=50%% of 1000) to be admitted, got rejected: %s", reason)
 	}
 
@@ -283,21 +274,21 @@ func TestPhase1ActiveFileSafeL1AdmissionAndBypass(t *testing.T) {
 	if err := os.WriteFile(inactiveFile, bytes.Repeat([]byte("I"), 200), 0644); err != nil {
 		t.Fatal(err)
 	}
-	atomic.StoreInt64(&GlobalRegistry.TotalCacheSize, 900)
+	atomic.StoreInt64(&app.Registry.TotalCacheSize, 900)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Connections["c-active"] = &ClientConnection{
+	app.Registry.Lock.Lock()
+	app.Registry.Connections["c-active"] = &ClientConnection{
 		ID:  "c-active",
 		Key: "active_playing.mp4",
 	}
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Unlock()
 
 	// 300 bytes fits (pinned 700 + 300 == 1000 <= 1000 after evicting inactive 200)
-	if admit, reason := GlobalRegistry.CanAdmitToDiskL1(300); !admit {
+	if admit, reason := app.Registry.CanAdmitToDiskL1(300); !admit {
 		t.Fatalf("Expected 300 bytes to be admitted when pinned=700 & max=1000, got %s", reason)
 	}
 	// 400 bytes cannot fit without evicting active 700 (700 + 400 == 1100 > 1000)
-	if admit, _ := GlobalRegistry.CanAdmitToDiskL1(400); admit {
+	if admit, _ := app.Registry.CanAdmitToDiskL1(400); admit {
 		t.Fatalf("Expected 400 bytes to bypass L1 when pinned=700 & max=1000")
 	}
 
@@ -315,9 +306,9 @@ func TestPhase1ActiveFileSafeL1AdmissionAndBypass(t *testing.T) {
 	cfg.CacheMaxBytes = 300 * 1024
 	cfg.CacheMaxItemPct = 50
 	cfg.Unlock()
-	SetStorageTopology(InitStorageTopology(cfg))
+	app.initStorageTopology()
 
-	proxySrv := httptest.NewServer(http.HandlerFunc(handleMediaStream))
+	proxySrv := httptest.NewServer(http.HandlerFunc(app.handleMediaStream))
 	defer proxySrv.Close()
 
 	streamURL := proxySrv.URL + "/stream?url=" + url.QueryEscape(upstream.URL+"/oversized.mp4")
@@ -343,9 +334,9 @@ func TestPhase1ActiveFileSafeL1AdmissionAndBypass(t *testing.T) {
 
 	// Wait for post-close cleanup
 	ok := waitForCondition(3*time.Second, func() bool {
-		GlobalRegistry.Lock.RLock()
-		_, inReg := GlobalRegistry.Files[cacheKey]
-		GlobalRegistry.Lock.RUnlock()
+		app.Registry.Lock.RLock()
+		_, inReg := app.Registry.Files[cacheKey]
+		app.Registry.Lock.RUnlock()
 		return !inReg && !FileExists(partPath)
 	})
 	if !ok {
@@ -362,8 +353,6 @@ func TestPhase1ActiveFileSafeL1AdmissionAndBypass(t *testing.T) {
 }
 
 func TestPhase1TmpAndS3ModesSkipCacheDirAndMetadata(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
 	// --- Part A: Pure TMP mode + prehydration disabled + STATE_DIR preservation ---
 	rootTmp := t.TempDir()
 	tmpDir := filepath.Join(rootTmp, "tmp")
@@ -386,15 +375,16 @@ func TestPhase1TmpAndS3ModesSkipCacheDirAndMetadata(t *testing.T) {
 		CacheRevalidateInterval:   1 * time.Hour,
 		EnableEpisodePrehydration: true,
 	}
-	GlobalConfig = cfgTmp
-	GlobalStorage = nil
-	InitStorage()
-	if GlobalStorage == nil || GlobalStorage.Type() != "tmp" {
-		t.Fatalf("Expected TmpStorageBackend in tmp mode, got %v", GlobalStorage)
+	appTmp, err := NewAppFromConfig(cfgTmp, WithoutLogBroker(), WithoutPrehydration())
+	if err != nil {
+		t.Fatalf("NewAppFromConfig(tmp) failed: %v", err)
 	}
-	InitRegistry()
+	t.Cleanup(func() { appTmp.Shutdown(5 * time.Second) })
+	if appTmp.Storage == nil || appTmp.Storage.Type() != "tmp" {
+		t.Fatalf("Expected TmpStorageBackend in tmp mode, got %v", appTmp.Storage)
+	}
 	if FileExists(unusedCacheDir) {
-		t.Fatalf("Expected InitRegistry in tmp mode not to create CACHE_DIR")
+		t.Fatalf("Expected tmp mode initialization not to create CACHE_DIR")
 	}
 	if !FileExists(stateDir) {
 		t.Fatalf("Expected STATE_DIR %s to be created and preserved across LoadExistingCache", stateDir)
@@ -406,7 +396,7 @@ func TestPhase1TmpAndS3ModesSkipCacheDirAndMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = os.WriteFile(filepath.Join(tmpDir, "stale.part"), []byte("123"), 0644)
-	GlobalRegistry.LoadExistingCache()
+	appTmp.Registry.LoadExistingCache()
 	if !FileExists(markerFile) {
 		t.Errorf("Expected LoadExistingCache to preserve nested STATE_DIR inside TMP_DIR")
 	}
@@ -416,6 +406,7 @@ func TestPhase1TmpAndS3ModesSkipCacheDirAndMetadata(t *testing.T) {
 
 	// Prehydration must be completely disabled in tmp mode
 	pm := &PrehydrationManager{activePrehydrations: make(map[string]bool)}
+	pm.BindApp(appTmp)
 	pm.latestCapacity = &ProviderCapacityReport{Status: "ok", TargetAvailableStreams: 10}
 	if pm.CanStartPrehydration("http://example.com/ep1.mp4") {
 		t.Errorf("Expected CanStartPrehydration=false in tmp mode")
@@ -431,7 +422,7 @@ func TestPhase1TmpAndS3ModesSkipCacheDirAndMetadata(t *testing.T) {
 	upstream := newRangeSeekUpstream(payload)
 	defer upstream.Close()
 
-	proxySrv := httptest.NewServer(http.HandlerFunc(handleMediaStream))
+	proxySrv := httptest.NewServer(http.HandlerFunc(appTmp.handleMediaStream))
 	defer proxySrv.Close()
 
 	resp, err := http.Get(proxySrv.URL + "/stream?url=" + url.QueryEscape(upstream.URL+"/ep1.mp4"))
@@ -452,8 +443,6 @@ func TestPhase1TmpAndS3ModesSkipCacheDirAndMetadata(t *testing.T) {
 	if !waitForCondition(3*time.Second, func() bool { return !FileExists(tmpPart) }) {
 		t.Errorf("Expected %s to be deleted after tmp stream completion/close", tmpPart)
 	}
-	// Drain all Part A HTTP handler goroutines (including deferred CacheReader.Close)
-	// before Part B reassigns GlobalConfig and GlobalStorage.
 	proxySrv.Close()
 
 	// --- Part B: S3 mode does NOT create CACHE_DIR, migrates legacy s3_index.json -> STATE_DIR ---
@@ -466,20 +455,20 @@ func TestPhase1TmpAndS3ModesSkipCacheDirAndMetadata(t *testing.T) {
 	if err := os.MkdirAll(legacyCacheDir, 0755); err != nil {
 		t.Fatal(err)
 	}
-	// Seed a valid legacy s3_index.json in legacyCacheDir and verify InitRegistry migrates it to STATE_DIR
+	// Seed a valid legacy s3_index.json in legacyCacheDir and verify NewAppFromConfig migrates it to STATE_DIR
 	legacyIdx := NewS3AccessIndex(filepath.Join(legacyCacheDir, "s3_index.json"))
 	legacyIdx.RecordCommit("migrated.mkv", "http://example.com/migrated.mkv", 42)
 	if err := legacyIdx.Flush(); err != nil {
 		t.Fatal(err)
 	}
 	if !FileExists(filepath.Join(legacyCacheDir, "s3_index.json")) {
-		t.Fatalf("Expected legacy s3_index.json to be written before InitRegistry")
+		t.Fatalf("Expected legacy s3_index.json to be written before app initialization")
 	}
 
 	mockS3 := NewMockS3Server("test-bucket")
 	defer mockS3.Close()
 
-	GlobalConfig = &Config{
+	cfgS3 := &Config{
 		StorageBackend: "s3",
 		CacheDir:       legacyCacheDir,
 		TmpDir:         s3TmpDir,
@@ -500,31 +489,33 @@ func TestPhase1TmpAndS3ModesSkipCacheDirAndMetadata(t *testing.T) {
 		WritebackBufferSize:     16 * 1024 * 1024,
 		CacheRevalidateInterval: 1 * time.Second,
 	}
-	GlobalStorage = nil
-	InitStorage()
-	InitRegistry()
+	appS3, err := NewAppFromConfig(cfgS3, WithoutLogBroker(), WithoutPrehydration())
+	if err != nil {
+		t.Fatalf("NewAppFromConfig(s3) failed: %v", err)
+	}
+	t.Cleanup(func() { appS3.Shutdown(5 * time.Second) })
 
 	newIdxPath := filepath.Join(s3StateDir, "cache_index.json")
 	if !FileExists(newIdxPath) {
 		t.Fatalf("Expected s3_index.json to be migrated into STATE_DIR %s", newIdxPath)
 	}
-	count, _ := GlobalCacheIndex.Stats()
-	if GlobalCacheIndex == nil || count != 1 {
-		t.Errorf("Expected migrated GlobalCacheIndex to retain 1 entry, got count=%d (%+v)", count, GlobalCacheIndex)
+	count, _ := appS3.CacheIndex.Stats()
+	if appS3.CacheIndex == nil || count != 1 {
+		t.Errorf("Expected migrated app.CacheIndex to retain 1 entry, got count=%d (%+v)", count, appS3.CacheIndex)
 	}
 
 	// Verify S3 MaterializeDiskFile and Revalidate never create .json in CACHE_DIR
-	GlobalConfig.Lock()
-	GlobalConfig.CacheDir = s3UnusedCacheDir
-	GlobalConfig.Unlock()
-	GlobalConfig.SetStorageBackend("s3")
-	SetStorageTopology(InitStorageTopology(GlobalConfig))
+	appS3.Config.Lock()
+	appS3.Config.CacheDir = s3UnusedCacheDir
+	appS3.Config.Unlock()
+	appS3.Config.SetStorageBackend("s3")
+	appS3.initStorageTopology()
 	if FileExists(s3UnusedCacheDir) {
-		t.Fatalf("Expected S3 mode InitStorageTopology not to create CACHE_DIR %s", s3UnusedCacheDir)
+		t.Fatalf("Expected S3 mode initStorageTopology not to create CACHE_DIR %s", s3UnusedCacheDir)
 	}
 
 	s3Key := "s3_meta_test.mp4"
-	if err := GlobalStorage.CommitLocalFile(context.Background(), s3Key, func() string {
+	if err := appS3.Storage.CommitLocalFile(context.Background(), s3Key, func() string {
 		p := filepath.Join(s3TmpDir, "seed.part")
 		_ = os.WriteFile(p, []byte("hello"), 0644)
 		return p
@@ -538,10 +529,10 @@ func TestPhase1TmpAndS3ModesSkipCacheDirAndMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := Revalidate(s3Key, upstream.URL+"/s3.mp4", nil); err != nil {
+	if _, err := appS3.Revalidate(s3Key, upstream.URL+"/s3.mp4", nil); err != nil {
 		t.Fatalf("S3 Revalidate error: %v", err)
 	}
-	s3State := NewFileCacheState(s3Key, upstream.URL+"/s3.mp4",
+	s3State := appS3.NewFileCacheState(s3Key, upstream.URL+"/s3.mp4",
 		filepath.Join(s3UnusedCacheDir, s3Key),
 		filepath.Join(s3TmpDir, s3Key+".part"),
 		filepath.Join(s3UnusedCacheDir, s3Key+".json"),
@@ -610,7 +601,7 @@ func (r *recordingChunkTarget) ReadCommittedChunk(ctx context.Context, key strin
 func (r *recordingChunkTarget) Cleanup(ctx context.Context, key string) error { return nil }
 
 func TestPhase1CrossFSNASStagingHolePunchAndSequentialOrder(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
+	unitApp := newBareTestApp(t)
 
 	// 1. Test moveFileCrossFS EXDEV fallback via injectable renameFileFn
 	exdevDir := t.TempDir()
@@ -658,6 +649,7 @@ func TestPhase1CrossFSNASStagingHolePunchAndSequentialOrder(t *testing.T) {
 		PartPath:  seqPart,
 		RangeSet:  NewRangeSet(),
 	}
+	seqState.BindApp(unitApp)
 	seqTarget := &recordingChunkTarget{sequential: true}
 	cmSeq := NewScratchChunkManagerWithTarget(seqState, seqTarget, chunkSize)
 
@@ -707,6 +699,7 @@ func TestPhase1CrossFSNASStagingHolePunchAndSequentialOrder(t *testing.T) {
 		PartPath:  parPart,
 		RangeSet:  NewRangeSet(),
 	}
+	parState.BindApp(unitApp)
 	parTarget := &recordingChunkTarget{sequential: false}
 	cmPar := NewScratchChunkManagerWithTarget(parState, parTarget, chunkSize)
 	parState.RangeSet.Add(2*chunkSize, 3*chunkSize)
@@ -748,12 +741,12 @@ func TestPhase1CrossFSNASStagingHolePunchAndSequentialOrder(t *testing.T) {
 			ChunkSize: 64 * 1024,
 		},
 	}
-	GlobalConfig = cfgNAS
-	GlobalPrehydrationManager = nil
-	GlobalStorage = nil
-	InitStorage()
-	InitRegistry()
-	SetStorageTopology(&StorageTopology{
+	appNAS, err := NewAppFromConfig(cfgNAS, WithoutLogBroker(), WithoutPrehydration())
+	if err != nil {
+		t.Fatalf("NewAppFromConfig(nas) failed: %v", err)
+	}
+	t.Cleanup(func() { appNAS.Shutdown(5 * time.Second) })
+	appNAS.setStorageTopology(&StorageTopology{
 		TmpDir:                nasTmpDir,
 		CacheDir:              nasCacheDir,
 		StateDir:              nasStateDir,
@@ -771,7 +764,7 @@ func TestPhase1CrossFSNASStagingHolePunchAndSequentialOrder(t *testing.T) {
 	upstream := newRangeSeekUpstream(payload)
 	defer upstream.Close()
 
-	proxySrv := httptest.NewServer(http.HandlerFunc(handleMediaStream))
+	proxySrv := httptest.NewServer(http.HandlerFunc(appNAS.handleMediaStream))
 	defer proxySrv.Close()
 
 	// Live stream request
@@ -792,9 +785,9 @@ func TestPhase1CrossFSNASStagingHolePunchAndSequentialOrder(t *testing.T) {
 	partPath := filepath.Join(nasTmpDir, finalKey+".part")
 
 	if !waitForCondition(5*time.Second, func() bool {
-		GlobalRegistry.Lock.RLock()
-		_, active := GlobalRegistry.Files[finalKey]
-		GlobalRegistry.Lock.RUnlock()
+		appNAS.Registry.Lock.RLock()
+		_, active := appNAS.Registry.Files[finalKey]
+		appNAS.Registry.Lock.RUnlock()
 		return !active && FileExists(finalPath) && FileExists(finalPath+".json") && !FileExists(stagingPath) && !FileExists(partPath)
 	}) {
 		t.Fatalf("Timed out waiting for cross-FS NAS staging commit (final=%v json=%v staging=%v part=%v)",
@@ -821,7 +814,7 @@ func TestPhase1CrossFSNASStagingHolePunchAndSequentialOrder(t *testing.T) {
 
 	// 4. Test ReadCommittedChunk + CacheReader Tier 2b read while .staging is incomplete, and cancellation cleans up .staging
 	cancelKey := "nas_cancel_test.mp4"
-	cancelState := NewFileCacheState(cancelKey, "http://example.com/"+cancelKey,
+	cancelState := appNAS.NewFileCacheState(cancelKey, "http://example.com/"+cancelKey,
 		filepath.Join(nasCacheDir, cancelKey),
 		filepath.Join(nasTmpDir, cancelKey+".part"),
 		filepath.Join(nasCacheDir, cancelKey+".json"),
@@ -870,9 +863,9 @@ func TestPhase1CrossFSNASStagingHolePunchAndSequentialOrder(t *testing.T) {
 	_ = cr.Close()
 
 	// Verify CancelCoordinator removes both .part and .staging
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[cancelKey] = cancelState
-	GlobalRegistry.Lock.Unlock()
+	appNAS.Registry.Lock.Lock()
+	appNAS.Registry.Files[cancelKey] = cancelState
+	appNAS.Registry.Lock.Unlock()
 	CancelCoordinator(cancelState)
 
 	if !waitForCondition(3*time.Second, func() bool {

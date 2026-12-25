@@ -11,29 +11,8 @@ import (
 )
 
 func TestAdminTokenMiddlewareOpenAndEnforced(t *testing.T) {
-	origConfig := GlobalConfig
-	origRegistry := GlobalRegistry
-	defer func() {
-		GlobalConfig = origConfig
-		GlobalRegistry = origRegistry
-	}()
-
-	tmpDir := t.TempDir()
-	GlobalConfig = &Config{
-		StorageBackend: "disk",
-		CacheDir:       tmpDir,
-		TmpDir:         tmpDir,
-		StateDir:       tmpDir,
-	}
-	GlobalRegistry = &CacheRegistry{
-		Files:        make(map[string]*FileCacheState),
-		Connections:  make(map[string]*ClientConnection),
-		Sessions:     make(map[string]*ClientSession),
-		FailedProbes: make(map[string]failedProbeEntry),
-		stopCh:       make(chan struct{}),
-	}
-
-	mux := newServerMux()
+	app := newBareTestApp(t)
+	mux := app.NewHandler()
 
 	guarded := []struct {
 		method string
@@ -64,7 +43,7 @@ func TestAdminTokenMiddlewareOpenAndEnforced(t *testing.T) {
 	}
 
 	// 2. Enforced mode rejects missing/wrong token on all guarded routes while /api/version stays open.
-	GlobalConfig.SetAdminToken("s3cr3t-token")
+	app.Config.SetAdminToken("s3cr3t-token")
 
 	verReq := httptest.NewRequest(http.MethodGet, "/api/version", nil)
 	verRec := httptest.NewRecorder()
@@ -111,38 +90,16 @@ func TestAdminTokenMiddlewareOpenAndEnforced(t *testing.T) {
 }
 
 func TestSSEOmitsWildcardCORSHeader(t *testing.T) {
-	origConfig := GlobalConfig
-	origRegistry := GlobalRegistry
-	origBroker := GlobalLogBroker
-	defer func() {
-		GlobalConfig = origConfig
-		GlobalRegistry = origRegistry
-		GlobalLogBroker = origBroker
-	}()
-
-	tmpDir := t.TempDir()
-	GlobalConfig = &Config{
-		StorageBackend: "disk",
-		CacheDir:       tmpDir,
-		TmpDir:         tmpDir,
-		StateDir:       tmpDir,
-	}
-	GlobalRegistry = &CacheRegistry{
-		Files:        make(map[string]*FileCacheState),
-		Connections:  make(map[string]*ClientConnection),
-		Sessions:     make(map[string]*ClientSession),
-		FailedProbes: make(map[string]failedProbeEntry),
-		stopCh:       make(chan struct{}),
-	}
-	GlobalLogBroker = NewLogBroker(io.Discard, "", 0, 16)
-	defer GlobalLogBroker.Stop()
+	app := newBareTestApp(t)
+	app.LogBroker = NewLogBroker(io.Discard, "", 0, 16)
+	app.BindSubsystems()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	req := httptest.NewRequest(http.MethodGet, "/dashboard/sse", nil).WithContext(ctx)
 	rec := httptest.NewRecorder()
 
-	newServerMux().ServeHTTP(rec, req)
+	app.NewHandler().ServeHTTP(rec, req)
 
 	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
 		t.Fatalf("expected empty Access-Control-Allow-Origin header on /dashboard/sse, got %q", got)
@@ -150,11 +107,11 @@ func TestSSEOmitsWildcardCORSHeader(t *testing.T) {
 }
 
 func TestAdminJSONPostEndpointsRejectOversizedBodies(t *testing.T) {
-	origConfig := GlobalConfig
-	defer func() { GlobalConfig = origConfig }()
-	GlobalConfig = &Config{AdminToken: ""}
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.AdminToken = ""
+	})
 
-	mux := newServerMux()
+	mux := app.NewHandler()
 	oversized := make([]byte, 0, int(maxAdminJSONBodyBytes)+1024)
 	oversized = append(oversized, `{"key":"`...)
 	oversized = append(oversized, bytes.Repeat([]byte("a"), int(maxAdminJSONBodyBytes)+1000)...)
@@ -178,9 +135,6 @@ func TestAdminJSONPostEndpointsRejectOversizedBodies(t *testing.T) {
 }
 
 func TestPollCapacityOnceBoundsOversizedResponseBody(t *testing.T) {
-	origConfig := GlobalConfig
-	defer func() { GlobalConfig = origConfig }()
-
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/plugins/skimmarr/provider-capacity" {
 			http.NotFound(w, r)
@@ -191,13 +145,17 @@ func TestPollCapacityOnceBoundsOversizedResponseBody(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	GlobalConfig = &Config{DispatcharrURL: srv.URL}
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.DispatcharrURL = srv.URL
+	})
 	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		stopCh:              make(chan struct{}),
 		notifyCh:            make(chan struct{}, 1),
 		pollCh:              make(chan struct{}, 1),
 	}
+	app.Prehydration = pm
+	app.BindSubsystems()
 	pm.pollCapacityOnce()
 
 	capReport := pm.GetLatestCapacity()

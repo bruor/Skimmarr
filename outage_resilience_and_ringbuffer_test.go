@@ -97,55 +97,43 @@ func TestPhase4RangeSetRemoveAndLiveBufferRemove(t *testing.T) {
 }
 
 func TestPhase4NonBlockingNASWatchdogDStateProtection(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	clearConfigEnv(t)
-
-	base := t.TempDir()
-	cacheDir := filepath.Join(base, "cache")
-	tmpDir := filepath.Join(base, "tmp")
-	stateDir := filepath.Join(base, "state")
-	_ = os.MkdirAll(cacheDir, 0755)
-	_ = os.MkdirAll(tmpDir, 0755)
-	_ = os.MkdirAll(stateDir, 0755)
-
 	payload := makeDeterministicPayload(256 * 1024)
 	upstream := newRangeSeekUpstream(payload)
 	defer upstream.Close()
 
-	GlobalConfig = &Config{
-		StorageBackend:                "disk",
-		CacheDir:                      cacheDir,
-		TmpDir:                        tmpDir,
-		StateDir:                      stateDir,
-		CacheMaxBytes:                 10 * 1024 * 1024,
-		CacheMaxItemPct:               50,
-		TmpFileMaxBytes:               128 * 1024,
-		TmpMinDiskFreeBytes:           0,
-		CacheMinDiskFreeBytes:         0,
-		WritebackBufferSize:           64 * 1024,
-		MinReadThresholdBytes:         1024,
-		MaxUpstreamWorkers:            1,
-		MaxUpstreamRetries:            2,
-		SchedulerMinTime:              10 * time.Millisecond,
-		CacheRevalidateInterval:       1 * time.Hour,
-		EnableEpisodePrehydration:     true,
-		PrehydrateCapacityReservation: 1,
-	}
-	GlobalPrehydrationManager = &PrehydrationManager{
+	app := newTestApp(t,
+		withTestConfig(func(cfg *Config) {
+			cfg.StorageBackend = "disk"
+			cfg.CacheMaxBytes = 10 * 1024 * 1024
+			cfg.CacheMaxItemPct = 50
+			cfg.TmpFileMaxBytes = 128 * 1024
+			cfg.TmpMinDiskFreeBytes = 0
+			cfg.CacheMinDiskFreeBytes = 0
+			cfg.WritebackBufferSize = 64 * 1024
+			cfg.MinReadThresholdBytes = 1024
+			cfg.MaxUpstreamWorkers = 1
+			cfg.MaxUpstreamRetries = 2
+			cfg.SchedulerMinTime = 10 * time.Millisecond
+			cfg.CacheRevalidateInterval = 1 * time.Hour
+			cfg.EnableEpisodePrehydration = true
+			cfg.PrehydrateCapacityReservation = 1
+		}),
+		withoutTestLogBroker(),
+		withoutTestPrehydration(),
+	)
+	cacheDir := app.Config.GetCacheDir()
+	tmpDir := app.Config.GetTmpDir()
+	app.Prehydration = &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		stopCh:              make(chan struct{}),
 		notifyCh:            make(chan struct{}, 10),
 		pollCh:              make(chan struct{}, 1),
 	}
-	GlobalStorage = nil
-	if err := InitStorage(); err != nil {
-		t.Fatalf("InitStorage error: %v", err)
-	}
-	InitRegistry()
+	app.BindSubsystems()
 
-	hm := getGlobalStorageHealth()
+	hm := app.StorageHealth
 	if hm == nil {
-		t.Fatalf("Expected GlobalStorageHealth to be initialized")
+		t.Fatalf("Expected StorageHealth to be initialized")
 	}
 
 	var probeCalls atomic.Int32
@@ -176,10 +164,10 @@ func TestPhase4NonBlockingNASWatchdogDStateProtection(t *testing.T) {
 	if elapsed >= 500*time.Millisecond {
 		t.Errorf("Expected D-state NAS timeout in <500ms, took %s", elapsed)
 	}
-	if IsNASHealthy() {
-		t.Errorf("Expected IsNASHealthy()=false after D-state timeout")
+	if app.isNASHealthy() {
+		t.Errorf("Expected isNASHealthy()=false after D-state timeout")
 	}
-	if GlobalPrehydrationManager.CanStartPrehydration(upstream.URL + "/next.mp4") {
+	if app.Prehydration.CanStartPrehydration(upstream.URL + "/next.mp4") {
 		t.Errorf("Expected CanStartPrehydration=false while only persistent tier (NAS) is offline")
 	}
 
@@ -191,7 +179,7 @@ func TestPhase4NonBlockingNASWatchdogDStateProtection(t *testing.T) {
 		t.Errorf("Expected no duplicate D-state probe goroutines while hung; probeCalls=%d", got)
 	}
 
-	proxySrv := httptest.NewServer(http.HandlerFunc(handleMediaStream))
+	proxySrv := httptest.NewServer(http.HandlerFunc(app.handleMediaStream))
 	defer proxySrv.Close()
 
 	// Playback during NAS outage must degrade immediately to TierTmp without stalling or touching CACHE_DIR
@@ -209,9 +197,9 @@ func TestPhase4NonBlockingNASWatchdogDStateProtection(t *testing.T) {
 	k1, ext1 := getCacheKeyAndExt(ep1URL)
 	ck1 := k1 + ext1
 	waitForCondition(3*time.Second, func() bool {
-		GlobalRegistry.Lock.RLock()
-		_, exists := GlobalRegistry.Files[ck1]
-		GlobalRegistry.Lock.RUnlock()
+		app.Registry.Lock.RLock()
+		_, exists := app.Registry.Files[ck1]
+		app.Registry.Lock.RUnlock()
 		return !exists && !FileExists(filepath.Join(tmpDir, ck1+".part"))
 	})
 	if FileExists(filepath.Join(cacheDir, ck1)) || FileExists(filepath.Join(cacheDir, ck1+".json")) {
@@ -220,10 +208,10 @@ func TestPhase4NonBlockingNASWatchdogDStateProtection(t *testing.T) {
 
 	// Unblock hung probe -> NAS recovers automatically
 	releaseHang()
-	if !waitForCondition(2*time.Second, IsNASHealthy) {
+	if !waitForCondition(2*time.Second, app.isNASHealthy) {
 		t.Fatalf("Timed out waiting for NAS circuit breaker to close after D-state probe unblocked")
 	}
-	if !GlobalPrehydrationManager.CanStartPrehydration(upstream.URL + "/next.mp4") {
+	if !app.Prehydration.CanStartPrehydration(upstream.URL + "/next.mp4") {
 		t.Errorf("Expected CanStartPrehydration=true after NAS recovery")
 	}
 
@@ -242,9 +230,9 @@ func TestPhase4NonBlockingNASWatchdogDStateProtection(t *testing.T) {
 	k2, ext2 := getCacheKeyAndExt(ep2URL)
 	ck2 := k2 + ext2
 	if !waitForCondition(3*time.Second, func() bool {
-		GlobalRegistry.Lock.RLock()
-		_, inReg := GlobalRegistry.Files[ck2]
-		GlobalRegistry.Lock.RUnlock()
+		app.Registry.Lock.RLock()
+		_, inReg := app.Registry.Files[ck2]
+		app.Registry.Lock.RUnlock()
 		return !inReg && FileExists(filepath.Join(cacheDir, ck2))
 	}) {
 		t.Errorf("Expected ep2 to commit into CACHE_DIR and unregister after NAS recovery")
@@ -252,15 +240,6 @@ func TestPhase4NonBlockingNASWatchdogDStateProtection(t *testing.T) {
 }
 
 func TestPhase4RingBufferOverTmpMaxForwardNoRefetchAndBackwardSeek(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	clearConfigEnv(t)
-
-	base := t.TempDir()
-	tmpDir := filepath.Join(base, "tmp")
-	stateDir := filepath.Join(base, "state")
-	_ = os.MkdirAll(tmpDir, 0755)
-	_ = os.MkdirAll(stateDir, 0755)
-
 	const totalSize = 512 * 1024 // 4x TMP_FILE_MAX_BYTES (128KB)
 	payload := makeDeterministicPayload(totalSize)
 
@@ -292,31 +271,29 @@ func TestPhase4RingBufferOverTmpMaxForwardNoRefetchAndBackwardSeek(t *testing.T)
 	}))
 	defer origin.Close()
 
-	GlobalConfig = &Config{
-		StorageBackend:          "tmp",
-		TmpDir:                  tmpDir,
-		StateDir:                stateDir,
-		TmpFileMaxBytes:         128 * 1024,
-		TmpMinDiskFreeBytes:     0,
-		WritebackBufferSize:     64 * 1024,
-		MinReadThresholdBytes:   1024,
-		MaxUpstreamWorkers:      1,
-		MaxUpstreamRetries:      2,
-		SchedulerMinTime:        10 * time.Millisecond,
-		CacheRevalidateInterval: 1 * time.Hour,
-	}
-	GlobalStorage = nil
-	if err := InitStorage(); err != nil {
-		t.Fatalf("InitStorage tmp error: %v", err)
-	}
-	InitRegistry()
+	app := newTestApp(t,
+		withTestConfig(func(cfg *Config) {
+			cfg.StorageBackend = "tmp"
+			cfg.TmpFileMaxBytes = 128 * 1024
+			cfg.TmpMinDiskFreeBytes = 0
+			cfg.WritebackBufferSize = 64 * 1024
+			cfg.MinReadThresholdBytes = 1024
+			cfg.MaxUpstreamWorkers = 1
+			cfg.MaxUpstreamRetries = 2
+			cfg.SchedulerMinTime = 10 * time.Millisecond
+			cfg.CacheRevalidateInterval = 1 * time.Hour
+		}),
+		withoutTestLogBroker(),
+		withoutTestPrehydration(),
+	)
+	tmpDir := app.Config.GetTmpDir()
 
 	targetURL := origin.URL + "/ring_512k.mp4"
 	key, ext := getCacheKeyAndExt(targetURL)
 	cacheKey := key + ext
 	partPath := filepath.Join(tmpDir, cacheKey+".part")
 
-	state := NewFileCacheState(cacheKey, targetURL, "", partPath, "", "video/mp4", "", "", totalSize)
+	state := app.NewFileCacheState(cacheKey, targetURL, "", partPath, "", "video/mp4", "", "", totalSize)
 	cm := state.GetChunkManager()
 	if cm == nil || !cm.IsRingBufferMode() {
 		t.Fatalf("Expected TierTmp state to attach RingBuffer ScratchChunkManager")
@@ -325,9 +302,9 @@ func TestPhase4RingBufferOverTmpMaxForwardNoRefetchAndBackwardSeek(t *testing.T)
 		t.Fatalf("Expected 32KB ring chunkSize for 128KB TMP_FILE_MAX_BYTES, got %d", cm.ChunkSize())
 	}
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[cacheKey] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[cacheKey] = state
+	app.Registry.Lock.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -395,9 +372,9 @@ func TestPhase4RingBufferOverTmpMaxForwardNoRefetchAndBackwardSeek(t *testing.T)
 	state.coordMu.Lock()
 	state.coordMu.Unlock()
 	if !waitForCondition(3*time.Second, func() bool {
-		GlobalRegistry.Lock.RLock()
-		_, stillReg := GlobalRegistry.Files[cacheKey]
-		GlobalRegistry.Lock.RUnlock()
+		app.Registry.Lock.RLock()
+		_, stillReg := app.Registry.Files[cacheKey]
+		app.Registry.Lock.RUnlock()
 		return !stillReg && !FileExists(partPath)
 	}) {
 		t.Errorf("Expected TierTmp ring-buffer .part file and registry entry to clean up after client close")
@@ -405,9 +382,6 @@ func TestPhase4RingBufferOverTmpMaxForwardNoRefetchAndBackwardSeek(t *testing.T)
 }
 
 func TestPhase4MidStreamS3OutageDegradesToRingBufferAndRecovers(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	clearConfigEnv(t)
-
 	const bucket = "midstream-s3-bucket"
 	mockS3 := NewMockS3Server(bucket)
 	defer mockS3.Close()
@@ -432,65 +406,58 @@ func TestPhase4MidStreamS3OutageDegradesToRingBufferAndRecovers(t *testing.T) {
 	origin := newRangeSeekUpstream(payload)
 	defer origin.Close()
 
-	base := t.TempDir()
-	tmpDir := filepath.Join(base, "tmp")
-	stateDir := filepath.Join(base, "state")
-	_ = os.MkdirAll(tmpDir, 0755)
-	_ = os.MkdirAll(stateDir, 0755)
-
-	GlobalConfig = &Config{
-		StorageBackend: "s3",
-		TmpDir:         tmpDir,
-		StateDir:       stateDir,
-		S3Config: S3Config{
-			Endpoint:             mockS3.URL(),
-			Bucket:               bucket,
-			Region:               "us-east-1",
-			AccessKey:            "test",
-			SecretKey:            "test",
-			UsePathStyle:         true,
-			DisableSSL:           true,
-			ChunkSize:            32 * 1024,
-			UploadConcurrency:    1,
-			RecomposeConcurrency: 2,
-		},
-		TmpFileMaxBytes:               128 * 1024,
-		TmpMinDiskFreeBytes:           0,
-		WritebackBufferSize:           64 * 1024,
-		MinReadThresholdBytes:         1024,
-		MaxUpstreamWorkers:            1,
-		MaxUpstreamRetries:            2,
-		SchedulerMinTime:              10 * time.Millisecond,
-		CacheRevalidateInterval:       1 * time.Hour,
-		EnableEpisodePrehydration:     true,
-		PrehydrateCapacityReservation: 1,
-	}
-	GlobalPrehydrationManager = &PrehydrationManager{
+	app := newTestApp(t,
+		withTestConfig(func(cfg *Config) {
+			cfg.StorageBackend = "s3"
+			cfg.S3Config = S3Config{
+				Endpoint:             mockS3.URL(),
+				Bucket:               bucket,
+				Region:               "us-east-1",
+				AccessKey:            "test",
+				SecretKey:            "test",
+				UsePathStyle:         true,
+				DisableSSL:           true,
+				ChunkSize:            32 * 1024,
+				UploadConcurrency:    1,
+				RecomposeConcurrency: 2,
+			}
+			cfg.TmpFileMaxBytes = 128 * 1024
+			cfg.TmpMinDiskFreeBytes = 0
+			cfg.WritebackBufferSize = 64 * 1024
+			cfg.MinReadThresholdBytes = 1024
+			cfg.MaxUpstreamWorkers = 1
+			cfg.MaxUpstreamRetries = 2
+			cfg.SchedulerMinTime = 10 * time.Millisecond
+			cfg.CacheRevalidateInterval = 1 * time.Hour
+			cfg.EnableEpisodePrehydration = true
+			cfg.PrehydrateCapacityReservation = 1
+		}),
+		withoutTestLogBroker(),
+		withoutTestPrehydration(),
+	)
+	tmpDir := app.Config.GetTmpDir()
+	app.Prehydration = &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		stopCh:              make(chan struct{}),
 		notifyCh:            make(chan struct{}, 10),
 		pollCh:              make(chan struct{}, 1),
 	}
-	GlobalStorage = nil
-	if err := InitStorage(); err != nil {
-		t.Fatalf("InitStorage s3 error: %v", err)
-	}
-	InitRegistry()
+	app.BindSubsystems()
 
 	targetURL := origin.URL + "/s3_midstream.mp4"
 	key, ext := getCacheKeyAndExt(targetURL)
 	cacheKey := key + ext
 	partPath := filepath.Join(tmpDir, cacheKey+".part")
 
-	state := NewFileCacheState(cacheKey, targetURL, "", partPath, "", "video/mp4", "", "", totalSize)
+	state := app.NewFileCacheState(cacheKey, targetURL, "", partPath, "", "video/mp4", "", "", totalSize)
 	cm := state.GetChunkManager()
 	if cm == nil || cm.TargetName() != "s3" {
 		t.Fatalf("Expected S3 ScratchChunkManager")
 	}
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[cacheKey] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[cacheKey] = state
+	app.Registry.Lock.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
@@ -515,12 +482,12 @@ func TestPhase4MidStreamS3OutageDegradesToRingBufferAndRecovers(t *testing.T) {
 		t.Fatalf("Mid-stream S3 failover payload mismatch")
 	}
 	if !waitForCondition(10*time.Second, func() bool {
-		return cm.IsRingBufferMode() && !IsS3Healthy()
+		return cm.IsRingBufferMode() && !app.isS3Healthy()
 	}) {
 		t.Fatalf("Expected ScratchChunkManager to enter ring-buffer mode (%v) and open S3 breaker (%v)",
-			cm.IsRingBufferMode(), !IsS3Healthy())
+			cm.IsRingBufferMode(), !app.isS3Healthy())
 	}
-	if GlobalPrehydrationManager.CanStartPrehydration(origin.URL + "/next.mp4") {
+	if app.Prehydration.CanStartPrehydration(origin.URL + "/next.mp4") {
 		t.Errorf("Expected CanStartPrehydration=false while S3 is unhealthy in s3 mode")
 	}
 
@@ -537,26 +504,26 @@ func TestPhase4MidStreamS3OutageDegradesToRingBufferAndRecovers(t *testing.T) {
 	state.coordMu.Lock()
 	state.coordMu.Unlock()
 	waitForCondition(3*time.Second, func() bool {
-		GlobalRegistry.Lock.RLock()
-		_, inReg := GlobalRegistry.Files[cacheKey]
-		GlobalRegistry.Lock.RUnlock()
+		app.Registry.Lock.RLock()
+		_, inReg := app.Registry.Files[cacheKey]
+		app.Registry.Lock.RUnlock()
 		return !inReg
 	})
 
 	// Clear S3 503 outage -> watchdog probe recovers and new stream commits cleanly to S3
 	injectMidStreamFail.Store(false)
 	failS3.Store(false)
-	if err := getGlobalStorageHealth().ProbeS3Once(ctx); err != nil {
+	if err := app.StorageHealth.ProbeS3Once(ctx); err != nil {
 		t.Fatalf("ProbeS3Once after recovery error: %v", err)
 	}
-	if !IsS3Healthy() {
-		t.Fatalf("Expected IsS3Healthy()=true after S3 recovery probe")
+	if !app.isS3Healthy() {
+		t.Fatalf("Expected isS3Healthy()=true after S3 recovery probe")
 	}
-	if !GlobalPrehydrationManager.CanStartPrehydration(origin.URL + "/next.mp4") {
+	if !app.Prehydration.CanStartPrehydration(origin.URL + "/next.mp4") {
 		t.Errorf("Expected CanStartPrehydration=true after S3 recovery")
 	}
 
-	proxySrv := httptest.NewServer(http.HandlerFunc(handleMediaStream))
+	proxySrv := httptest.NewServer(http.HandlerFunc(app.handleMediaStream))
 	defer proxySrv.Close()
 
 	recURL := origin.URL + "/s3_recovered.mp4"
@@ -573,10 +540,10 @@ func TestPhase4MidStreamS3OutageDegradesToRingBufferAndRecovers(t *testing.T) {
 	rk, rext := getCacheKeyAndExt(recURL)
 	recKey := rk + rext
 	if !waitForCondition(10*time.Second, func() bool {
-		GlobalRegistry.Lock.RLock()
-		_, inReg := GlobalRegistry.Files[recKey]
-		GlobalRegistry.Lock.RUnlock()
-		_, exists, _ := GlobalStorage.Stat(ctx, recKey)
+		app.Registry.Lock.RLock()
+		_, inReg := app.Registry.Files[recKey]
+		app.Registry.Lock.RUnlock()
+		_, exists, _ := app.Storage.Stat(ctx, recKey)
 		return !inReg && exists
 	}) {
 		t.Errorf("Expected post-recovery stream %s to commit cleanly to S3 and unregister", recKey)
@@ -584,9 +551,6 @@ func TestPhase4MidStreamS3OutageDegradesToRingBufferAndRecovers(t *testing.T) {
 }
 
 func TestPhase4HybridOutageRoutingMatrix(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	clearConfigEnv(t)
-
 	ctx := context.Background()
 	const bucket = "hybrid-outage-bucket"
 	mockS3 := NewMockS3Server(bucket)
@@ -600,48 +564,47 @@ func TestPhase4HybridOutageRoutingMatrix(t *testing.T) {
 	_ = os.MkdirAll(tmpDir, 0755)
 	_ = os.MkdirAll(stateDir, 0755)
 
-	GlobalConfig = &Config{
-		StorageBackend:        "hybrid",
-		CacheDir:              cacheDir,
-		TmpDir:                tmpDir,
-		StateDir:              stateDir,
-		CacheMaxBytes:         4096,
-		CacheMaxItemPct:       50,
-		CacheMinDiskFreeBytes: 0,
-		TmpFileMaxBytes:       128 * 1024,
-		TmpMinDiskFreeBytes:   0,
-		S3Config: S3Config{
-			Endpoint:     mockS3.URL(),
-			Bucket:       bucket,
-			Region:       "us-east-1",
-			AccessKey:    "test",
-			SecretKey:    "test",
-			UsePathStyle: true,
-			DisableSSL:   true,
-			ChunkSize:    64 * 1024,
-		},
-		EnableEpisodePrehydration:     true,
-		PrehydrateCapacityReservation: 1,
-	}
-	GlobalPrehydrationManager = &PrehydrationManager{
-		activePrehydrations: make(map[string]bool),
-		stopCh:              make(chan struct{}),
-		notifyCh:            make(chan struct{}, 10),
-		pollCh:              make(chan struct{}, 1),
-	}
-
 	// Seed an inactive local file (3000B of 4096B) so CanAdmitToHybridL1 rejects 1500B while CanAdmitToDiskL1 allows it
 	if err := os.WriteFile(filepath.Join(cacheDir, "local_lru.mp4"), bytes.Repeat([]byte("L"), 3000), 0644); err != nil {
 		t.Fatal(err)
 	}
 
-	GlobalStorage = nil
-	if err := InitStorage(); err != nil {
-		t.Fatalf("InitStorage hybrid error: %v", err)
+	app := newTestApp(t,
+		withTestConfig(func(cfg *Config) {
+			cfg.StorageBackend = "hybrid"
+			cfg.CacheDir = cacheDir
+			cfg.TmpDir = tmpDir
+			cfg.StateDir = stateDir
+			cfg.CacheMaxBytes = 4096
+			cfg.CacheMaxItemPct = 50
+			cfg.CacheMinDiskFreeBytes = 0
+			cfg.TmpFileMaxBytes = 128 * 1024
+			cfg.TmpMinDiskFreeBytes = 0
+			cfg.S3Config = S3Config{
+				Endpoint:     mockS3.URL(),
+				Bucket:       bucket,
+				Region:       "us-east-1",
+				AccessKey:    "test",
+				SecretKey:    "test",
+				UsePathStyle: true,
+				DisableSSL:   true,
+				ChunkSize:    64 * 1024,
+			}
+			cfg.EnableEpisodePrehydration = true
+			cfg.PrehydrateCapacityReservation = 1
+		}),
+		withoutTestLogBroker(),
+		withoutTestPrehydration(),
+	)
+	app.Prehydration = &PrehydrationManager{
+		activePrehydrations: make(map[string]bool),
+		stopCh:              make(chan struct{}),
+		notifyCh:            make(chan struct{}, 10),
+		pollCh:              make(chan struct{}, 1),
 	}
-	InitRegistry()
+	app.BindSubsystems()
 
-	tiered := GlobalStorage.(*TieredStorageBackend)
+	tiered := app.Storage.(*TieredStorageBackend)
 	s3Src := filepath.Join(tmpDir, "s3_seed.src")
 	_ = os.WriteFile(s3Src, bytes.Repeat([]byte("S"), 512), 0644)
 	if err := tiered.S3().CommitLocalFile(ctx, "s3_cached.mp4", s3Src, FileMeta{
@@ -653,8 +616,8 @@ func TestPhase4HybridOutageRoutingMatrix(t *testing.T) {
 	}
 	_ = os.Remove(s3Src)
 
-	hm := getGlobalStorageHealth()
-	demoter := getGlobalHybridDemoter()
+	hm := app.StorageHealth
+	demoter := app.HybridDemoter
 	if hm == nil || demoter == nil {
 		t.Fatalf("Expected StorageHealthMonitor and HybridDemoter in hybrid mode")
 	}
@@ -667,13 +630,13 @@ func TestPhase4HybridOutageRoutingMatrix(t *testing.T) {
 
 	// (a) NAS offline + S3 healthy -> route straight to TierS3, S3 HIT works, demoter pauses, prehydration enabled
 	hm.RecordNASFailure(errors.New("EHOSTDOWN"))
-	if IsNASHealthy() || !IsS3Healthy() {
+	if app.isNASHealthy() || !app.isS3Healthy() {
 		t.Fatalf("Expected NAS=false, S3=true")
 	}
-	if !GlobalPrehydrationManager.CanStartPrehydration("http://origin/next.mp4") {
+	if !app.Prehydration.CanStartPrehydration("http://origin/next.mp4") {
 		t.Errorf("Expected prehydration enabled when S3 is healthy despite NAS outage")
 	}
-	sA := NewFileCacheState("nas_down.mp4", "http://origin/nas_down.mp4", filepath.Join(cacheDir, "nas_down.mp4"), filepath.Join(tmpDir, "nas_down.part"), "", "video/mp4", "", "", 1000)
+	sA := app.NewFileCacheState("nas_down.mp4", "http://origin/nas_down.mp4", filepath.Join(cacheDir, "nas_down.mp4"), filepath.Join(tmpDir, "nas_down.part"), "", "video/mp4", "", "", 1000)
 	cleanupState(sA)
 	if sA.GetTargetTier() != TierS3 {
 		t.Errorf("Expected hybrid with NAS offline to route 1000B stream to TierS3, got %s", sA.GetTargetTier())
@@ -688,18 +651,18 @@ func TestPhase4HybridOutageRoutingMatrix(t *testing.T) {
 	// (b) NAS recovered + S3 offline -> 1500B fits L1 with eviction (TierDisk), 3000B (>50% pct) falls back to TierTmp ring, demoter pauses
 	hm.RecordNASSuccess()
 	hm.RecordS3Failure(errors.New("503 service unavailable"))
-	if !IsNASHealthy() || IsS3Healthy() {
+	if !app.isNASHealthy() || app.isS3Healthy() {
 		t.Fatalf("Expected NAS=true, S3=false")
 	}
-	if !GlobalPrehydrationManager.CanStartPrehydration("http://origin/next.mp4") {
+	if !app.Prehydration.CanStartPrehydration("http://origin/next.mp4") {
 		t.Errorf("Expected prehydration enabled when NAS is healthy despite S3 outage")
 	}
-	sB1 := NewFileCacheState("s3_down_fit.mp4", "http://origin/s3_down_fit.mp4", filepath.Join(cacheDir, "s3_down_fit.mp4"), filepath.Join(tmpDir, "s3_down_fit.part"), "", "video/mp4", "", "", 1500)
+	sB1 := app.NewFileCacheState("s3_down_fit.mp4", "http://origin/s3_down_fit.mp4", filepath.Join(cacheDir, "s3_down_fit.mp4"), filepath.Join(tmpDir, "s3_down_fit.part"), "", "video/mp4", "", "", 1500)
 	cleanupState(sB1)
 	if sB1.GetTargetTier() != TierDisk {
 		t.Errorf("Expected hybrid with S3 offline and evictable L1 headroom to admit 1500B to TierDisk, got %s", sB1.GetTargetTier())
 	}
-	sB2 := NewFileCacheState("s3_down_oversize.mp4", "http://origin/s3_down_oversize.mp4", filepath.Join(cacheDir, "s3_down_oversize.mp4"), filepath.Join(tmpDir, "s3_down_oversize.part"), "", "video/mp4", "", "", 3000)
+	sB2 := app.NewFileCacheState("s3_down_oversize.mp4", "http://origin/s3_down_oversize.mp4", filepath.Join(cacheDir, "s3_down_oversize.mp4"), filepath.Join(tmpDir, "s3_down_oversize.part"), "", "video/mp4", "", "", 3000)
 	cleanupState(sB2)
 	if sB2.GetTargetTier() != TierTmp || sB2.GetChunkManager() == nil || !sB2.GetChunkManager().IsRingBufferMode() {
 		t.Errorf("Expected oversized item while S3 offline to route to TierTmp ring buffer, got tier=%s", sB2.GetTargetTier())
@@ -710,13 +673,13 @@ func TestPhase4HybridOutageRoutingMatrix(t *testing.T) {
 
 	// (c) Both NAS and S3 offline -> TierTmp ring buffer + prehydration paused
 	hm.RecordNASFailure(errors.New("ESTALE"))
-	if HasHealthyPersistentTier(GlobalConfig, GlobalStorage) {
-		t.Errorf("Expected HasHealthyPersistentTier=false when both NAS and S3 offline")
+	if app.hasHealthyPersistentTierWith(app.Config, app.Storage) {
+		t.Errorf("Expected hasHealthyPersistentTier=false when both NAS and S3 offline")
 	}
-	if GlobalPrehydrationManager.CanStartPrehydration("http://origin/next.mp4") {
+	if app.Prehydration.CanStartPrehydration("http://origin/next.mp4") {
 		t.Errorf("Expected prehydration paused when both NAS and S3 are offline")
 	}
-	sC := NewFileCacheState("both_down.mp4", "http://origin/both_down.mp4", filepath.Join(cacheDir, "both_down.mp4"), filepath.Join(tmpDir, "both_down.part"), "", "video/mp4", "", "", 500)
+	sC := app.NewFileCacheState("both_down.mp4", "http://origin/both_down.mp4", filepath.Join(cacheDir, "both_down.mp4"), filepath.Join(tmpDir, "both_down.part"), "", "video/mp4", "", "", 500)
 	cleanupState(sC)
 	if sC.GetTargetTier() != TierTmp || sC.GetChunkManager() == nil || !sC.GetChunkManager().IsRingBufferMode() {
 		t.Errorf("Expected TierTmp ring buffer when both tiers offline, got tier=%s", sC.GetTargetTier())

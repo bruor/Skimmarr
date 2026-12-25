@@ -56,6 +56,25 @@ func newTestS3BackendWithMock(t *testing.T, modifyCfg func(*S3Config)) (*MockS3S
 	return mockS3, backend
 }
 
+func newTestS3AppWithMock(t *testing.T, modifyCfg func(*S3Config), configure ...func(*Config)) (*App, *MockS3Server, *S3StorageBackend) {
+	t.Helper()
+	var s3Cfg S3Config
+	mockS3, backend := newTestS3BackendWithMock(t, func(c *S3Config) {
+		if modifyCfg != nil {
+			modifyCfg(c)
+		}
+		s3Cfg = *c
+	})
+	app := newBareTestApp(t, configure...)
+	app.Config.StorageBackend = "s3"
+	app.Config.S3Config = s3Cfg
+	app.Storage = backend
+	app.StorageHealth = NewStorageHealthMonitor(app.Config, backend)
+	app.initStorageTopology()
+	app.BindSubsystems()
+	return app, mockS3, backend
+}
+
 func putMockObjectFromBytes(t *testing.T, backend *S3StorageBackend, key string, data []byte) {
 	t.Helper()
 	tmpFile := filepath.Join(t.TempDir(), filepath.Base(key))
@@ -99,8 +118,7 @@ func assertNoPrefetchGoroutinesLeaked(t *testing.T) {
 }
 
 func TestS3SegregatedHTTP11Transports(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	mockS3, backend := newTestS3BackendWithMock(t, nil)
+	_, mockS3, backend := newTestS3AppWithMock(t, nil)
 
 	if backend.readTransport == nil || backend.writeTransport == nil || backend.controlTransport == nil {
 		t.Fatalf("Expected read/write/control transports to all be non-nil")
@@ -186,11 +204,9 @@ func TestS3SegregatedHTTP11Transports(t *testing.T) {
 }
 
 func TestS3SlidingBufferStreamingDeliveryAndReadAhead(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
 	totalSize := int64(8 * 1024 * 1024)
 	payload := makeDeterministicPayload(int(totalSize))
-	mockS3, backend := newTestS3BackendWithMock(t, func(cfg *S3Config) {
+	_, mockS3, backend := newTestS3AppWithMock(t, func(cfg *S3Config) {
 		cfg.ReadBufferSize = 16 * 1024 * 1024
 		cfg.ReadAheadSize = 4 * 1024 * 1024
 		cfg.ReadBufferMaxBytes = 64 * 1024 * 1024
@@ -318,11 +334,9 @@ func TestS3SlidingBufferStreamingDeliveryAndReadAhead(t *testing.T) {
 }
 
 func TestS3SlidingBufferSkipBackLookbackAndAheadRetention(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
 	totalSize := int64(12 * 1024 * 1024)
 	payload := makeDeterministicPayload(int(totalSize))
-	mockS3, backend := newTestS3BackendWithMock(t, func(cfg *S3Config) {
+	_, mockS3, backend := newTestS3AppWithMock(t, func(cfg *S3Config) {
 		cfg.ReadBufferSize = 12 * 1024 * 1024
 		cfg.ReadAheadSize = 3 * 1024 * 1024 // lookback = 9 MB
 		cfg.ReadBufferMaxBytes = 64 * 1024 * 1024
@@ -432,12 +446,10 @@ func TestS3SlidingBufferSkipBackLookbackAndAheadRetention(t *testing.T) {
 }
 
 func TestS3SlidingBufferProbeGatingScrubbingJumpEvictionAndDisabled(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
 	t.Run("ProbeGating", func(t *testing.T) {
 		totalSize := int64(4 * 1024 * 1024)
 		payload := makeDeterministicPayload(int(totalSize))
-		mockS3, backend := newTestS3BackendWithMock(t, func(cfg *S3Config) {
+		_, mockS3, backend := newTestS3AppWithMock(t, func(cfg *S3Config) {
 			cfg.ReadBufferSize = 8 * 1024 * 1024
 			cfg.ReadAheadSize = 2 * 1024 * 1024
 		})
@@ -501,7 +513,7 @@ func TestS3SlidingBufferProbeGatingScrubbingJumpEvictionAndDisabled(t *testing.T
 	t.Run("ScrubBelowThresholdDroppedOnClose", func(t *testing.T) {
 		totalSize := int64(8 * 1024 * 1024)
 		payload := makeDeterministicPayload(int(totalSize))
-		_, backend := newTestS3BackendWithMock(t, func(cfg *S3Config) {
+		_, _, backend := newTestS3AppWithMock(t, func(cfg *S3Config) {
 			cfg.ReadBufferSize = 8 * 1024 * 1024
 			cfg.ReadAheadSize = 2 * 1024 * 1024
 		})
@@ -534,7 +546,7 @@ func TestS3SlidingBufferProbeGatingScrubbingJumpEvictionAndDisabled(t *testing.T
 	t.Run("JumpOutsideWindowCancelsAndEvicts", func(t *testing.T) {
 		totalSize := int64(24 * 1024 * 1024)
 		payload := makeDeterministicPayload(int(totalSize))
-		mockS3, backend := newTestS3BackendWithMock(t, func(cfg *S3Config) {
+		_, mockS3, backend := newTestS3AppWithMock(t, func(cfg *S3Config) {
 			cfg.ReadBufferSize = 8 * 1024 * 1024
 			cfg.ReadAheadSize = 2 * 1024 * 1024 // lookback = 6 MB
 			cfg.ReadBufferMaxBytes = 64 * 1024 * 1024
@@ -610,7 +622,7 @@ func TestS3SlidingBufferProbeGatingScrubbingJumpEvictionAndDisabled(t *testing.T
 	t.Run("UncappedGlobalMaxBytesKeepsSlidingBufferActive", func(t *testing.T) {
 		totalSize := int64(4 * 1024 * 1024)
 		payload := makeDeterministicPayload(int(totalSize))
-		_, backend := newTestS3BackendWithMock(t, func(cfg *S3Config) {
+		app, _, backend := newTestS3AppWithMock(t, func(cfg *S3Config) {
 			cfg.ReadBufferMaxBytes = 0
 			cfg.ReadBufferMaxBytesSet = true
 		})
@@ -655,6 +667,7 @@ func TestS3SlidingBufferProbeGatingScrubbingJumpEvictionAndDisabled(t *testing.T
 		_ = r.Close()
 
 		zeroSizeMgr := &s3ReadBufferManager{bufSize: 0}
+		zeroSizeMgr.BindApp(app)
 		ephemeralBuf := zeroSizeMgr.Acquire(context.Background(), "zero-buf.mkv", totalSize, 1024*1024, S3ReadClientInfo{
 			ClientIP:  "10.0.0.5",
 			UserAgent: "VLC/3.0",
@@ -668,11 +681,9 @@ func TestS3SlidingBufferProbeGatingScrubbingJumpEvictionAndDisabled(t *testing.T
 }
 
 func TestS3SlidingBufferMultiHeadAndShallowSharing(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
 	totalSize := int64(24 * 1024 * 1024)
 	payload := makeDeterministicPayload(int(totalSize))
-	mockS3, backend := newTestS3BackendWithMock(t, func(cfg *S3Config) {
+	_, mockS3, backend := newTestS3AppWithMock(t, func(cfg *S3Config) {
 		cfg.ReadBufferSize = 12 * 1024 * 1024
 		cfg.ReadAheadSize = 4 * 1024 * 1024
 		cfg.ReadBufferMaxBytes = 128 * 1024 * 1024
@@ -808,23 +819,14 @@ func TestS3SlidingBufferMultiHeadAndShallowSharing(t *testing.T) {
 }
 
 func TestS3SlidingBufferTransientRetriesAndCircuitBreaker(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
-	setupHealth := func(cfg *Config, b StorageBackend) *StorageHealthMonitor {
-		hm := NewStorageHealthMonitor(cfg, b)
-		setGlobalStorageHealth(hm)
-		return hm
-	}
-
 	t.Run("Transient503RetriesRecoverCleanly", func(t *testing.T) {
 		totalSize := int64(512 * 1024)
 		payload := makeDeterministicPayload(int(totalSize))
-		mockS3, backend := newTestS3BackendWithMock(t, func(cfg *S3Config) {
+		app, mockS3, backend := newTestS3AppWithMock(t, func(cfg *S3Config) {
 			cfg.ReadBufferSize = 4 * 1024 * 1024
 			cfg.ReadAheadSize = 1 * 1024 * 1024
 		})
 		putMockObjectFromBytes(t, backend, "retry-503.mkv", payload)
-		hm := setupHealth(&Config{StorageBackend: "s3"}, backend)
 
 		var attempts atomic.Int32
 		mockS3.RequestHook = func(r *http.Request) int {
@@ -848,7 +850,7 @@ func TestS3SlidingBufferTransientRetriesAndCircuitBreaker(t *testing.T) {
 		if attempts.Load() < 3 {
 			t.Fatalf("Expected >= 3 attempts (2 retries), got %d", attempts.Load())
 		}
-		if !hm.IsS3Healthy() {
+		if !app.isS3Healthy() {
 			t.Fatalf("Expected S3 circuit breaker to remain healthy after transient retry recovery")
 		}
 		assertNoPrefetchGoroutinesLeaked(t)
@@ -857,14 +859,13 @@ func TestS3SlidingBufferTransientRetriesAndCircuitBreaker(t *testing.T) {
 	t.Run("MidBodyIdleTimeoutRetryRecovers", func(t *testing.T) {
 		totalSize := int64(512 * 1024)
 		payload := makeDeterministicPayload(int(totalSize))
-		mockS3, backend := newTestS3BackendWithMock(t, func(cfg *S3Config) {
+		app, mockS3, backend := newTestS3AppWithMock(t, func(cfg *S3Config) {
 			cfg.RequestTimeout = 120 * time.Millisecond
 			cfg.ResponseHeaderTimeout = 120 * time.Millisecond
 			cfg.ReadBufferSize = 4 * 1024 * 1024
 			cfg.ReadAheadSize = 1 * 1024 * 1024
 		})
 		putMockObjectFromBytes(t, backend, "stall-body.mkv", payload)
-		hm := setupHealth(&Config{StorageBackend: "s3"}, backend)
 
 		var attempts atomic.Int32
 		mockS3.RawHook = func(w http.ResponseWriter, r *http.Request) bool {
@@ -907,7 +908,7 @@ func TestS3SlidingBufferTransientRetriesAndCircuitBreaker(t *testing.T) {
 		if attempts.Load() < 2 {
 			t.Fatalf("Expected >= 2 attempts after idle timeout, got %d", attempts.Load())
 		}
-		if !hm.IsS3Healthy() {
+		if !app.isS3Healthy() {
 			t.Fatalf("Expected S3 circuit breaker to stay healthy after mid-body timeout recovery")
 		}
 		assertNoPrefetchGoroutinesLeaked(t)
@@ -916,12 +917,11 @@ func TestS3SlidingBufferTransientRetriesAndCircuitBreaker(t *testing.T) {
 	t.Run("Persistent500OpensCircuitBreaker", func(t *testing.T) {
 		totalSize := int64(512 * 1024)
 		payload := makeDeterministicPayload(int(totalSize))
-		mockS3, backend := newTestS3BackendWithMock(t, func(cfg *S3Config) {
+		app, mockS3, backend := newTestS3AppWithMock(t, func(cfg *S3Config) {
 			cfg.ReadBufferSize = 4 * 1024 * 1024
 			cfg.ReadAheadSize = 1 * 1024 * 1024
 		})
 		putMockObjectFromBytes(t, backend, "fail-500.mkv", payload)
-		hm := setupHealth(&Config{StorageBackend: "s3"}, backend)
 
 		mockS3.FailureCodes["/test-bucket/vod/fail-500.mkv"] = http.StatusInternalServerError
 
@@ -935,7 +935,7 @@ func TestS3SlidingBufferTransientRetriesAndCircuitBreaker(t *testing.T) {
 			t.Fatalf("Expected persistent 500 error from ReadAt")
 		}
 		_ = r.Close()
-		if hm.IsS3Healthy() {
+		if app.isS3Healthy() {
 			t.Fatalf("Expected S3 circuit breaker to open after exhausted retries on persistent 500")
 		}
 		assertNoPrefetchGoroutinesLeaked(t)
@@ -943,12 +943,10 @@ func TestS3SlidingBufferTransientRetriesAndCircuitBreaker(t *testing.T) {
 }
 
 func TestS3SlidingBufferGlobalCapGraceExpiryAndGoroutineLeaks(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
 	totalSize := int64(12 * 1024 * 1024)
 	payload1 := makeDeterministicPayload(int(totalSize))
 	payload2 := makeDeterministicPayload(int(totalSize))
-	_, backend := newTestS3BackendWithMock(t, func(cfg *S3Config) {
+	_, _, backend := newTestS3AppWithMock(t, func(cfg *S3Config) {
 		cfg.ReadBufferSize = 8 * 1024 * 1024
 		cfg.ReadAheadSize = 2 * 1024 * 1024
 		cfg.ReadBufferMaxBytes = 9 * 1024 * 1024
@@ -1094,38 +1092,20 @@ func TestS3SlidingBufferGlobalCapGraceExpiryAndGoroutineLeaks(t *testing.T) {
 }
 
 func TestCacheReaderS3ChunkBufferAndFallback(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
-	tempDir := t.TempDir()
-	GlobalConfig = &Config{
-		CacheDir:      filepath.Join(tempDir, "cache"),
-		TmpDir:        filepath.Join(tempDir, "tmp"),
-		CacheMaxBytes: 512 * 1024 * 1024,
-	}
-	_ = os.MkdirAll(GlobalConfig.CacheDir, 0755)
-	_ = os.MkdirAll(GlobalConfig.TmpDir, 0755)
-	GlobalRegistry = &CacheRegistry{
-		Files:        make(map[string]*FileCacheState),
-		Connections:  make(map[string]*ClientConnection),
-		Sessions:     make(map[string]*ClientSession),
-		FailedProbes: make(map[string]failedProbeEntry),
-	}
-
 	chunkSize := int64(1 * 1024 * 1024)
 	totalSize := 4 * chunkSize
 	payload := makeDeterministicPayload(int(totalSize))
 
-	_, backend := newTestS3BackendWithMock(t, func(cfg *S3Config) {
+	app, _, backend := newTestS3AppWithMock(t, func(cfg *S3Config) {
 		cfg.ChunkSize = chunkSize
 		cfg.ReadBufferSize = 8 * 1024 * 1024
 		cfg.ReadAheadSize = 2 * 1024 * 1024
+	}, func(c *Config) {
+		c.CacheMaxBytes = 512 * 1024 * 1024
 	})
-	GlobalStorage = backend
-	hm := NewStorageHealthMonitor(&Config{StorageBackend: "s3"}, backend)
-	setGlobalStorageHealth(hm)
 
 	key := "inflight_sliding.mkv"
-	partPath := filepath.Join(GlobalConfig.TmpDir, key+".part")
+	partPath := filepath.Join(app.Config.GetTmpDir(), key+".part")
 	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0644)
 	if err != nil {
 		t.Fatalf("OpenFile failed: %v", err)
@@ -1138,9 +1118,9 @@ func TestCacheReaderS3ChunkBufferAndFallback(t *testing.T) {
 
 	state := &FileCacheState{
 		Key:         key,
-		Path:        filepath.Join(GlobalConfig.CacheDir, key),
+		Path:        filepath.Join(app.Config.GetCacheDir(), key),
 		PartPath:    partPath,
-		MetaPath:    filepath.Join(GlobalConfig.CacheDir, key+".meta"),
+		MetaPath:    filepath.Join(app.Config.GetCacheDir(), key+".meta"),
 		TotalSize:   totalSize,
 		RangeSet:    NewRangeSet(),
 		Clients:     make(map[string]chan struct{}),
@@ -1148,6 +1128,7 @@ func TestCacheReaderS3ChunkBufferAndFallback(t *testing.T) {
 		NotifyChan:  make(chan struct{}, 10),
 		ContentType: "video/x-matroska",
 	}
+	state.BindApp(app)
 	state.RangeSet.Add(0, 2*chunkSize)
 	cm := NewScratchChunkManager(state, backend, chunkSize)
 	state.ChunkManager = cm
@@ -1164,7 +1145,7 @@ func TestCacheReaderS3ChunkBufferAndFallback(t *testing.T) {
 	defer reader.Close()
 
 	// Read chunks 0 and 1 via CacheReader sliding S3 chunk buffer.
-	// Prefetch trying chunk 2 receives errS3SpanUnavailable and must NOT trip IsS3Healthy().
+	// Prefetch trying chunk 2 receives errS3SpanUnavailable and must NOT trip S3 health.
 	out := make([]byte, 2*chunkSize)
 	if _, err := io.ReadFull(io.NewSectionReader(reader, 0, int64(len(out))), out); err != nil {
 		t.Fatalf("ReadFull chunks 0..1 failed: %v", err)
@@ -1179,7 +1160,7 @@ func TestCacheReaderS3ChunkBufferAndFallback(t *testing.T) {
 	if !hasBuf {
 		t.Fatalf("Expected CacheReader.s3ChunkBuf to buffer chunk 0")
 	}
-	if !hm.IsS3Healthy() {
+	if !app.isS3Healthy() {
 		t.Fatalf("Expected errS3SpanUnavailable on un-uploaded chunk 2 not to open S3 circuit breaker")
 	}
 
@@ -1227,42 +1208,24 @@ func TestCacheReaderS3ChunkBufferAndFallback(t *testing.T) {
 }
 
 func TestCacheReaderChunkToMonolithicDiscardsChunkBuffer(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	gt := setupIsolatedGraceTelemetry(t, "")
-
-	tempDir := t.TempDir()
-	GlobalConfig = &Config{
-		CacheDir:              filepath.Join(tempDir, "cache"),
-		TmpDir:                filepath.Join(tempDir, "tmp"),
-		CacheMaxBytes:         512 * 1024 * 1024,
-		MinReadThresholdBytes: 5 * 1024 * 1024,
-		LiveSessionGrace:      2 * time.Minute,
-	}
-	_ = os.MkdirAll(GlobalConfig.CacheDir, 0755)
-	_ = os.MkdirAll(GlobalConfig.TmpDir, 0755)
-	GlobalRegistry = &CacheRegistry{
-		Files:        make(map[string]*FileCacheState),
-		Connections:  make(map[string]*ClientConnection),
-		Sessions:     make(map[string]*ClientSession),
-		FailedProbes: make(map[string]failedProbeEntry),
-	}
-
 	chunkSize := int64(2 * 1024 * 1024)
 	totalChunks := 5 // 10 MB total so initial read > 5 MB MinReadThresholdBytes
 	totalSize := int64(totalChunks) * chunkSize
 	payload := makeDeterministicPayload(int(totalSize))
 
-	_, backend := newTestS3BackendWithMock(t, func(cfg *S3Config) {
+	app, _, backend := newTestS3AppWithMock(t, func(cfg *S3Config) {
 		cfg.ChunkSize = chunkSize
 		cfg.ReadBufferSize = 16 * 1024 * 1024
 		cfg.ReadAheadSize = 4 * 1024 * 1024
+	}, func(c *Config) {
+		c.CacheMaxBytes = 512 * 1024 * 1024
+		c.MinReadThresholdBytes = 5 * 1024 * 1024
+		c.LiveSessionGrace = 2 * time.Minute
 	})
-	GlobalStorage = backend
-	hm := NewStorageHealthMonitor(&Config{StorageBackend: "s3"}, backend)
-	setGlobalStorageHealth(hm)
+	gt := app.GraceTelemetry
 
 	key := "chunk_to_mono_discard.mkv"
-	partPath := filepath.Join(GlobalConfig.TmpDir, key+".part")
+	partPath := filepath.Join(app.Config.GetTmpDir(), key+".part")
 	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0644)
 	if err != nil {
 		t.Fatalf("OpenFile failed: %v", err)
@@ -1275,9 +1238,9 @@ func TestCacheReaderChunkToMonolithicDiscardsChunkBuffer(t *testing.T) {
 
 	state := &FileCacheState{
 		Key:              key,
-		Path:             filepath.Join(GlobalConfig.CacheDir, key),
+		Path:             filepath.Join(app.Config.GetCacheDir(), key),
 		PartPath:         partPath,
-		MetaPath:         filepath.Join(GlobalConfig.CacheDir, key+".meta"),
+		MetaPath:         filepath.Join(app.Config.GetCacheDir(), key+".meta"),
 		TotalSize:        totalSize,
 		RangeSet:         NewRangeSet(),
 		DiskRangeSet:     NewRangeSet(),
@@ -1289,6 +1252,7 @@ func TestCacheReaderChunkToMonolithicDiscardsChunkBuffer(t *testing.T) {
 		TargetTier:       TierS3,
 		DiskMaterialized: true,
 	}
+	state.BindApp(app)
 	state.RangeSet.Add(0, 3*chunkSize)
 	cm := NewScratchChunkManager(state, backend, chunkSize)
 	state.ChunkManager = cm
@@ -1395,17 +1359,17 @@ func TestCacheReaderChunkToMonolithicDiscardsChunkBuffer(t *testing.T) {
 }
 
 func TestNASStagingTargetFDReuseAndCommitDrain(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
-	hm := NewStorageHealthMonitor(&Config{StorageBackend: "nas", CacheDir: t.TempDir()}, nil)
-	setGlobalStorageHealth(hm)
-
 	cacheDir := t.TempDir()
+	app := newBareTestApp(t)
+	app.StorageHealth = NewStorageHealthMonitor(&Config{StorageBackend: "nas", CacheDir: cacheDir}, nil)
+	app.BindSubsystems()
+
 	chunkSize := int64(64 * 1024)
 	totalChunks := 4
 	payload := makeDeterministicPayload(int(chunkSize) * totalChunks)
 
 	target := NewNASStagingTarget(cacheDir, "nas_movie.mkv", true)
+	target.BindApp(app)
 	for i := 0; i < totalChunks; i++ {
 		off := int64(i) * chunkSize
 		chunk := payload[off : off+chunkSize]
@@ -1489,6 +1453,7 @@ func TestNASStagingTargetFDReuseAndCommitDrain(t *testing.T) {
 
 	// Verify Cleanup also drains open borrowed reader before closing & removing stagingPath.
 	target2 := NewNASStagingTarget(cacheDir, "nas_cleanup.mkv", true)
+	target2.BindApp(app)
 	if err := target2.PushChunk(context.Background(), target2.key, 0, 0, bytes.NewReader(payload[:chunkSize]), chunkSize); err != nil {
 		t.Fatalf("target2 PushChunk failed: %v", err)
 	}

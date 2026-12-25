@@ -113,19 +113,6 @@ func TestLocalStorageBackendAtomicMetadataAndNoLockDuringCommit(t *testing.T) {
 }
 
 func TestPreEvictUsesCacheIndexAndSkipsUnhealthyNAS(t *testing.T) {
-	origConfig := GlobalConfig
-	origReg := GlobalRegistry
-	origHealth := getGlobalStorageHealth()
-	origIdx := GlobalCacheIndex
-	origS3Idx := GlobalS3Index
-	defer func() {
-		GlobalConfig = origConfig
-		GlobalRegistry = origReg
-		setGlobalStorageHealth(origHealth)
-		GlobalCacheIndex = origIdx
-		GlobalS3Index = origS3Idx
-	}()
-
 	waitEvictorIdle := func(reg *CacheRegistry) {
 		t.Helper()
 		deadline := time.Now().Add(2 * time.Second)
@@ -143,24 +130,26 @@ func TestPreEvictUsesCacheIndexAndSkipsUnhealthyNAS(t *testing.T) {
 
 	t.Run("skips_when_nas_unhealthy", func(t *testing.T) {
 		cacheDir := filepath.Join(t.TempDir(), "missing-nas")
-		GlobalConfig = &Config{
+		cfg := &Config{
 			StorageBackend:        "disk",
 			CacheDir:              cacheDir,
 			CacheMaxBytes:         100,
 			CacheMinDiskFreeBytes: 0,
 		}
-		hm := NewStorageHealthMonitor(GlobalConfig, nil)
+		hm := NewStorageHealthMonitor(cfg, nil)
 		hm.SetNASOpen(true, "test outage")
-		setGlobalStorageHealth(hm)
-
-		reg := &CacheRegistry{
-			Files:       make(map[string]*FileCacheState),
-			Connections: make(map[string]*ClientConnection),
-		}
+		reg := newCacheRegistryBase(cfg)
 		atomic.StoreInt64(&reg.TotalCacheSize, 500)
-		GlobalRegistry = reg
-		GlobalCacheIndex = nil
-		GlobalS3Index = nil
+
+		app := &App{
+			Config:        cfg,
+			StorageHealth: hm,
+			Registry:      reg,
+		}
+		app.BindSubsystems()
+		t.Cleanup(func() {
+			app.Shutdown(2 * time.Second)
+		})
 
 		reg.PreEvict(200)
 		reg.Lock.RLock()
@@ -174,14 +163,13 @@ func TestPreEvictUsesCacheIndexAndSkipsUnhealthyNAS(t *testing.T) {
 	t.Run("missing_cache_dir_does_not_block_with_cache_index", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		missingDir := filepath.Join(tmpDir, "unreadable-cache")
-		GlobalConfig = &Config{
+		cfg := &Config{
 			StorageBackend:        "disk",
 			CacheDir:              missingDir,
 			CacheMaxBytes:         100,
 			CacheMinDiskFreeBytes: 0,
 		}
-		hm := NewStorageHealthMonitor(GlobalConfig, nil)
-		setGlobalStorageHealth(hm)
+		hm := NewStorageHealthMonitor(cfg, nil)
 
 		idx := NewCacheIndex(filepath.Join(tmpDir, "cache_index.json"))
 		idx.RecordCommitWithContext("indexed.mkv", FileMeta{
@@ -190,15 +178,20 @@ func TestPreEvictUsesCacheIndexAndSkipsUnhealthyNAS(t *testing.T) {
 			Completed:     true,
 			LastValidated: time.Now().Add(-time.Hour).Unix(),
 		}, IndexTierDisk, "", VODMetadata{}, 0, nil)
-		GlobalCacheIndex = idx
-		GlobalS3Index = idx
 
-		reg := &CacheRegistry{
-			Files:       make(map[string]*FileCacheState),
-			Connections: make(map[string]*ClientConnection),
-		}
+		reg := newCacheRegistryBase(cfg)
 		atomic.StoreInt64(&reg.TotalCacheSize, 200)
-		GlobalRegistry = reg
+
+		app := &App{
+			Config:        cfg,
+			StorageHealth: hm,
+			Registry:      reg,
+			CacheIndex:    idx,
+		}
+		app.BindSubsystems()
+		t.Cleanup(func() {
+			app.Shutdown(2 * time.Second)
+		})
 
 		start := time.Now()
 		reg.PreEvict(100)
@@ -214,14 +207,13 @@ func TestPreEvictUsesCacheIndexAndSkipsUnhealthyNAS(t *testing.T) {
 		if err := os.MkdirAll(cacheDir, 0755); err != nil {
 			t.Fatal(err)
 		}
-		GlobalConfig = &Config{
+		cfg := &Config{
 			StorageBackend:        "disk",
 			CacheDir:              cacheDir,
 			CacheMaxBytes:         150,
 			CacheMinDiskFreeBytes: 0,
 		}
-		hm := NewStorageHealthMonitor(GlobalConfig, nil)
-		setGlobalStorageHealth(hm)
+		hm := NewStorageHealthMonitor(cfg, nil)
 
 		idx := NewCacheIndex(filepath.Join(tmpDir, "cache_index.json"))
 		writeItem := func(name string, age time.Duration) {
@@ -243,13 +235,8 @@ func TestPreEvictUsesCacheIndexAndSkipsUnhealthyNAS(t *testing.T) {
 		}
 		writeItem("active.mkv", 2*time.Hour)
 		writeItem("idle.mkv", 1*time.Hour)
-		GlobalCacheIndex = idx
-		GlobalS3Index = idx
 
-		reg := &CacheRegistry{
-			Files:       make(map[string]*FileCacheState),
-			Connections: make(map[string]*ClientConnection),
-		}
+		reg := newCacheRegistryBase(cfg)
 		reg.RegisterConnection("conn-active", &ClientConnection{
 			ID:          "conn-active",
 			Key:         "active.mkv",
@@ -257,7 +244,17 @@ func TestPreEvictUsesCacheIndexAndSkipsUnhealthyNAS(t *testing.T) {
 			CacheSource: string(TierDisk),
 		})
 		atomic.StoreInt64(&reg.TotalCacheSize, 200)
-		GlobalRegistry = reg
+
+		app := &App{
+			Config:        cfg,
+			StorageHealth: hm,
+			Registry:      reg,
+			CacheIndex:    idx,
+		}
+		app.BindSubsystems()
+		t.Cleanup(func() {
+			app.Shutdown(2 * time.Second)
+		})
 
 		reg.PreEvict(100)
 		waitEvictorIdle(reg)
@@ -272,28 +269,11 @@ func TestPreEvictUsesCacheIndexAndSkipsUnhealthyNAS(t *testing.T) {
 }
 
 func TestCacheReaderGuardsFinalPathChecksBehindIsNASHealthy(t *testing.T) {
-	origHealth := getGlobalStorageHealth()
-	origConfig := GlobalConfig
-	defer func() {
-		setGlobalStorageHealth(origHealth)
-		GlobalConfig = origConfig
-	}()
-
-	base := t.TempDir()
-	cacheDir := filepath.Join(base, "cache")
-	tmpDir := filepath.Join(base, "tmp")
-	if err := os.MkdirAll(cacheDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(tmpDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-
-	GlobalConfig = &Config{
-		StorageBackend: "disk",
-		CacheDir:       cacheDir,
-		TmpDir:         tmpDir,
-	}
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.StorageBackend = "disk"
+	})
+	cacheDir := app.Config.GetCacheDir()
+	tmpDir := app.Config.GetTmpDir()
 
 	finalPath := filepath.Join(cacheDir, "video.mkv")
 	partPath := filepath.Join(tmpDir, "video.mkv.part")
@@ -304,7 +284,7 @@ func TestCacheReaderGuardsFinalPathChecksBehindIsNASHealthy(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	state := NewFileCacheState("video.mkv", "http://origin.example/video.mkv", finalPath, partPath, finalPath+".json", "video/x-matroska", "", "", 10)
+	state := app.NewFileCacheState("video.mkv", "http://origin.example/video.mkv", finalPath, partPath, finalPath+".json", "video/x-matroska", "", "", 10)
 	state.PartPath = partPath
 	state.TargetTier = TierDisk
 	state.DiskMaterialized = true
@@ -322,12 +302,11 @@ func TestCacheReaderGuardsFinalPathChecksBehindIsNASHealthy(t *testing.T) {
 		reader.fileMu.Unlock()
 	}()
 
-	hm := NewStorageHealthMonitor(GlobalConfig, nil)
+	hm := app.StorageHealth
 	hm.SetNASOpen(true, "test outage")
-	setGlobalStorageHealth(hm)
 
-	if finalCachePathExists(finalPath) {
-		t.Fatalf("expected finalCachePathExists to return false while NAS circuit breaker is open")
+	if finalCachePathExistsFor(app, finalPath) {
+		t.Fatalf("expected finalCachePathExistsFor to return false while NAS circuit breaker is open")
 	}
 	_, fromPart, err := reader.getFileWithOrigin()
 	if err != nil {
@@ -339,8 +318,8 @@ func TestCacheReaderGuardsFinalPathChecksBehindIsNASHealthy(t *testing.T) {
 
 	hm.SetNASOpen(false, "")
 
-	if !finalCachePathExists(finalPath) {
-		t.Fatalf("expected finalCachePathExists to return true when NAS circuit breaker is closed")
+	if !finalCachePathExistsFor(app, finalPath) {
+		t.Fatalf("expected finalCachePathExistsFor to return true when NAS circuit breaker is closed")
 	}
 	_, fromPart, err = reader.getFileWithOrigin()
 	if err != nil {
@@ -352,16 +331,6 @@ func TestCacheReaderGuardsFinalPathChecksBehindIsNASHealthy(t *testing.T) {
 }
 
 func TestInitRegistryStartsHealthMonitorBeforeLoadExistingCacheWithoutHangingBoot(t *testing.T) {
-	origConfig := GlobalConfig
-	origStorage := GlobalStorage
-	origReg := GlobalRegistry
-	origHealth := getGlobalStorageHealth()
-	origDemoter := getGlobalHybridDemoter()
-	origIdx := GlobalCacheIndex
-	origS3Idx := GlobalS3Index
-	origTopo := GetStorageTopology()
-	origPM := GlobalPrehydrationManager
-
 	base := t.TempDir()
 	cacheDir := filepath.Join(base, "cache")
 	tmpDir := filepath.Join(base, "tmp")
@@ -407,53 +376,30 @@ func TestInitRegistryStartsHealthMonitorBeforeLoadExistingCacheWithoutHangingBoo
 		return nil
 	})
 
-	GlobalPrehydrationManager = nil
-	GlobalConfig = cfg
-	GlobalStorage = localStore
-	// Detach previous globals before calling initRegistryWithHealthMonitor so we don't stop caller's fixtures.
-	GlobalRegistry = nil
-	setGlobalStorageHealth(nil)
-	setGlobalHybridDemoter(nil)
-	GlobalCacheIndex = nil
-	GlobalS3Index = nil
-
+	app := &App{
+		Config:  cfg,
+		Storage: localStore,
+	}
 	defer func() {
 		hm.Stop()
 		releaseHang()
-		if GlobalRegistry != nil {
-			GlobalRegistry.Stop()
-		}
-		if d := getGlobalHybridDemoter(); d != nil {
-			d.Stop()
-		}
-		if GlobalCacheIndex != nil {
-			GlobalCacheIndex.Stop()
-		}
-		GlobalConfig = origConfig
-		GlobalStorage = origStorage
-		GlobalRegistry = origReg
-		setGlobalStorageHealth(origHealth)
-		setGlobalHybridDemoter(origDemoter)
-		GlobalCacheIndex = origIdx
-		GlobalS3Index = origS3Idx
-		SetStorageTopology(origTopo)
-		GlobalPrehydrationManager = origPM
+		app.Shutdown(2 * time.Second)
 	}()
 
 	start := time.Now()
-	initRegistryWithHealthMonitor(cfg, hm)
+	app.initRegistryAndIndex(hm)
 	elapsed := time.Since(start)
 	if elapsed >= 500*time.Millisecond {
-		t.Fatalf("expected initRegistryWithHealthMonitor not to hang on offline NAS at boot, took %s", elapsed)
+		t.Fatalf("expected initRegistryAndIndex not to hang on offline NAS at boot, took %s", elapsed)
 	}
 
-	if IsNASHealthy() {
-		t.Fatalf("expected IsNASHealthy()=false after bootstrap NAS probe timeout")
+	if app.isNASHealthy() {
+		t.Fatalf("expected isNASHealthy()=false after bootstrap NAS probe timeout")
 	}
-	if !GlobalRegistry.deferredCacheDirScan.Load() {
+	if !app.Registry.deferredCacheDirScan.Load() {
 		t.Fatalf("expected deferredCacheDirScan=true when NAS was offline at boot")
 	}
-	if got := GlobalRegistry.GetTotalCacheSize(); got != 0 {
+	if got := app.Registry.GetTotalCacheSize(); got != 0 {
 		t.Fatalf("expected TotalCacheSize=0 before deferred recovery scan, got %d", got)
 	}
 	if FileExists(stalePart) {
@@ -464,22 +410,26 @@ func TestInitRegistryStartsHealthMonitorBeforeLoadExistingCacheWithoutHangingBoo
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if IsNASHealthy() && GlobalRegistry.GetTotalCacheSize() == 4096 && !GlobalRegistry.deferredCacheDirScan.Load() {
+		if app.isNASHealthy() && app.Registry.GetTotalCacheSize() == 4096 && !app.Registry.deferredCacheDirScan.Load() {
 			return
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for deferred CACHE_DIR scan after NAS recovery (healthy=%v total=%d deferred=%v)",
-		IsNASHealthy(), GlobalRegistry.GetTotalCacheSize(), GlobalRegistry.deferredCacheDirScan.Load())
+		app.isNASHealthy(), app.Registry.GetTotalCacheSize(), app.Registry.deferredCacheDirScan.Load())
 }
 
 func TestS3UploadFromFileLocalOpenErrorDoesNotTripS3Circuit(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
+	cfg := &Config{StorageBackend: "s3"}
 	s3b := &S3StorageBackend{bucket: "test-bucket"}
-	hm := NewStorageHealthMonitor(&Config{StorageBackend: "s3"}, s3b)
-	setGlobalStorageHealth(hm)
-	defer hm.Stop()
+	hm := NewStorageHealthMonitor(cfg, s3b)
+	app := &App{
+		Config:        cfg,
+		Storage:       s3b,
+		StorageHealth: hm,
+	}
+	app.BindSubsystems()
+	defer app.Shutdown(2 * time.Second)
 
 	// Trigger a non-NotExist local filesystem error (cannot upload a directory via os.Open/Stat or unreadable path).
 	// Passing a subdirectory to a file path that fails open with EACCES/ENOTDIR avoids health.Monitor's os.IsNotExist ignore.
@@ -497,25 +447,29 @@ func TestS3UploadFromFileLocalOpenErrorDoesNotTripS3Circuit(t *testing.T) {
 	}
 
 	// Negative control: confirm S3 monitoring IS enabled and a real S3 failure flips IsS3Healthy() to false.
-	RecordS3Failure(errors.New("503 service unavailable"))
+	app.recordS3Failure(errors.New("503 service unavailable"))
 	if hm.IsS3Healthy() {
 		t.Fatalf("expected S3 circuit breaker to open on real S3 failure")
 	}
 }
 
 func TestLocalStorageStatNotExistDoesNotCloseOpenNASCircuit(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
 	cacheDir := t.TempDir()
 	tmpDir := t.TempDir()
-	local := NewLocalStorageBackend(cacheDir, tmpDir)
-	hm := NewStorageHealthMonitor(&Config{
+	cfg := &Config{
 		StorageBackend: "disk",
 		CacheDir:       cacheDir,
 		TmpDir:         tmpDir,
-	}, local)
-	setGlobalStorageHealth(hm)
-	defer hm.Stop()
+	}
+	local := NewLocalStorageBackend(cacheDir, tmpDir)
+	hm := NewStorageHealthMonitor(cfg, local)
+	app := &App{
+		Config:        cfg,
+		Storage:       local,
+		StorageHealth: hm,
+	}
+	app.BindSubsystems()
+	defer app.Shutdown(2 * time.Second)
 
 	// Open the NAS circuit breaker (simulating an unmounted or failed NAS share).
 	hm.RecordNASFailure(errors.New("ESTALE stale file handle"))

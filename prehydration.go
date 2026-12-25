@@ -75,6 +75,7 @@ type PrehydrationManager struct {
 	stopCh                            chan struct{}
 	notifyCh                          chan struct{}
 	pollCh                            chan struct{}
+	startOnce                         sync.Once
 	bgWg                              sync.WaitGroup
 	app                               atomic.Pointer[App]
 }
@@ -112,12 +113,7 @@ func (pm *PrehydrationManager) activePrehydrationCount() int {
 	return len(pm.activePrehydrations)
 }
 
-var GlobalPrehydrationManager *PrehydrationManager
-var prehydrationOnce sync.Once
-
-// NewPrehydrationManager constructs and starts an independent PrehydrationManager
-// optionally bound to app.
-func NewPrehydrationManager(app *App) *PrehydrationManager {
+func newPrehydrationManagerUnstarted(app *App) *PrehydrationManager {
 	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		tierContentionUntil: make(map[string]time.Time),
@@ -128,22 +124,33 @@ func NewPrehydrationManager(app *App) *PrehydrationManager {
 	if app != nil {
 		pm.app.Store(app)
 	}
-	pm.bgWg.Add(2)
-	go func() {
-		defer pm.bgWg.Done()
-		pm.pollLoop()
-	}()
-	go func() {
-		defer pm.bgWg.Done()
-		pm.schedulerLoop()
-	}()
 	return pm
 }
 
-func InitPrehydrationManager() {
-	prehydrationOnce.Do(func() {
-		GlobalPrehydrationManager = NewPrehydrationManager(nil)
+// Start launches the capacity poll and prehydration scheduler goroutines at most once.
+func (pm *PrehydrationManager) Start() {
+	if pm == nil {
+		return
+	}
+	pm.startOnce.Do(func() {
+		pm.bgWg.Add(2)
+		go func() {
+			defer pm.bgWg.Done()
+			pm.pollLoop()
+		}()
+		go func() {
+			defer pm.bgWg.Done()
+			pm.schedulerLoop()
+		}()
 	})
+}
+
+// NewPrehydrationManager constructs and starts an independent PrehydrationManager
+// optionally bound to app.
+func NewPrehydrationManager(app *App) *PrehydrationManager {
+	pm := newPrehydrationManagerUnstarted(app)
+	pm.Start()
+	return pm
 }
 
 func (pm *PrehydrationManager) TriggerCapacityPoll() {
@@ -390,11 +397,7 @@ func (pm *PrehydrationManager) PauseForStorageOutageWith(cfg *Config, storage St
 	if pm == nil {
 		return
 	}
-	if app := pm.runtimeApp(); app != nil {
-		if app.hasHealthyPersistentTierWith(cfg, storage) {
-			return
-		}
-	} else if HasHealthyPersistentTier(cfg, storage) {
+	if pm.runtimeApp().hasHealthyPersistentTierWith(cfg, storage) {
 		return
 	}
 	pm.mu.RLock()
@@ -568,14 +571,14 @@ func (pm *PrehydrationManager) CanStartPrehydration(targetURL string) bool {
 		}
 	}
 
-	return canAcquireUpstreamSlotWithPM(SlotPriorityPrehydration, targetURL, pm)
+	return canAcquireUpstreamSlotForAppWithPM(pm.runtimeApp(), SlotPriorityPrehydration, targetURL, pm)
 }
 
 // ShouldYieldPrehydration checks if live streams have encroached on the capacity reservation.
 // Because the running prehydration worker is already counted in active_streams, available represents
 // the remaining live headroom. Yield when available < reservation AND active human playback exists.
 func (pm *PrehydrationManager) ShouldYieldPrehydration(targetURL string) bool {
-	view := snapshotUpstreamCapacityFromPM(targetURL, pm)
+	view := snapshotUpstreamCapacityForAppWithPM(pm.runtimeApp(), targetURL, pm)
 	if !view.Known || view.MaxSlots == 0 || view.Available >= view.Reservation {
 		return false
 	}
@@ -621,7 +624,7 @@ func (pm *PrehydrationManager) ShouldYieldPrehydration(targetURL string) bool {
 
 // checkYieldConditions is called on every capacity poll to yield active prehydration workers if live streams started.
 func (pm *PrehydrationManager) checkYieldConditions() {
-	view := snapshotUpstreamCapacityFromPM("", pm)
+	view := snapshotUpstreamCapacityForAppWithPM(pm.runtimeApp(), "", pm)
 	if !view.Known || view.MaxSlots == 0 || view.Available >= view.Reservation {
 		return
 	}

@@ -439,19 +439,6 @@ func (idx *CacheIndex) runtimeApp() *App {
 // S3AccessIndex preserves backwards-compatible naming for legacy callers/tests.
 type S3AccessIndex = CacheIndex
 
-// GlobalCacheIndex and GlobalS3Index track persistent assets on host-local STATE_DIR storage.
-var (
-	GlobalCacheIndex *CacheIndex
-	GlobalS3Index    *S3AccessIndex
-)
-
-func getGlobalCacheIndex() *CacheIndex {
-	if GlobalCacheIndex != nil {
-		return GlobalCacheIndex
-	}
-	return GlobalS3Index
-}
-
 // NewCacheIndex constructs a unified CacheIndex persisted at indexPath.
 func NewCacheIndex(indexPath string) *CacheIndex {
 	return &CacheIndex{

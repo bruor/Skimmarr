@@ -111,21 +111,14 @@ func TestGapTrackerLifecycleAndInvariants(t *testing.T) {
 }
 
 func TestWorkerHeader206ZeroByteHangEscalatesToProbe(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
 	tmpDir := t.TempDir()
-	GlobalConfig = &Config{
-		CacheDir:           tmpDir,
-		TmpDir:             tmpDir,
-		MaxUpstreamWorkers: 1,
-		MaxUpstreamRetries: 8,
-		StorageBackend:     "disk",
-	}
-	GlobalStorage = NewLocalStorageBackend(tmpDir, tmpDir)
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-		Sessions:    make(map[string]*ClientSession),
-	}
+	app := newBareTestApp(t, func(c *Config) {
+		c.CacheDir = tmpDir
+		c.TmpDir = tmpDir
+		c.MaxUpstreamWorkers = 1
+		c.MaxUpstreamRetries = 8
+		c.StorageBackend = "disk"
+	})
 
 	coordinatorSleepMu.Lock()
 	oldSleep := coordinatorSleepFn
@@ -173,10 +166,10 @@ func TestWorkerHeader206ZeroByteHangEscalatesToProbe(t *testing.T) {
 	defer func() { probeNextReadableOffsetFn = oldProbeFn }()
 
 	key := "header206_zero_bytes.mkv"
-	state := NewFileCacheState(key, ts.URL, filepath.Join(tmpDir, key), filepath.Join(tmpDir, key+".part"), filepath.Join(tmpDir, key+".json"), "video/x-matroska", "", "", totalSize)
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	state := app.NewFileCacheState(key, ts.URL, filepath.Join(tmpDir, key), filepath.Join(tmpDir, key+".part"), filepath.Join(tmpDir, key+".json"), "video/x-matroska", "", "", totalSize)
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 	defer func() {
 		stopTestCoordinator(t, state)
 		dl := time.Now().Add(2 * time.Second)
@@ -219,24 +212,17 @@ func TestWorkerHeader206ZeroByteHangEscalatesToProbe(t *testing.T) {
 }
 
 func TestProactiveBufferedStallQuarantinesAndHealsBeforeReader(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
 	tmpDir := t.TempDir()
-	GlobalConfig = &Config{
-		CacheDir:               tmpDir,
-		TmpDir:                 tmpDir,
-		MaxUpstreamWorkers:     1,
-		MaxUpstreamRetries:     8,
-		StarvationStallTimeout: 75 * time.Millisecond, // Proactive = 2x = 150ms
-		StallTeardownCooldown:  10 * time.Millisecond,
-		ClientHydrationWait:    2 * time.Second,
-		StorageBackend:         "disk",
-	}
-	GlobalStorage = NewLocalStorageBackend(tmpDir, tmpDir)
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-		Sessions:    make(map[string]*ClientSession),
-	}
+	app := newBareTestApp(t, func(c *Config) {
+		c.CacheDir = tmpDir
+		c.TmpDir = tmpDir
+		c.MaxUpstreamWorkers = 1
+		c.MaxUpstreamRetries = 8
+		c.StarvationStallTimeout = 75 * time.Millisecond // Proactive = 2x = 150ms
+		c.StallTeardownCooldown = 10 * time.Millisecond
+		c.ClientHydrationWait = 2 * time.Second
+		c.StorageBackend = "disk"
+	})
 
 	oldBase := gaptracker.RetryBaseInterval
 	gaptracker.RetryBaseInterval = 150 * time.Millisecond
@@ -317,7 +303,7 @@ func TestProactiveBufferedStallQuarantinesAndHealsBeforeReader(t *testing.T) {
 	key := "proactive_quarantine_heal.mkv"
 	partPath := filepath.Join(tmpDir, key+".part")
 	finalPath := filepath.Join(tmpDir, key)
-	state := NewFileCacheState(key, ts.URL, finalPath, partPath, filepath.Join(tmpDir, key+".json"), "video/x-matroska", "", "", totalSize)
+	state := app.NewFileCacheState(key, ts.URL, finalPath, partPath, filepath.Join(tmpDir, key+".json"), "video/x-matroska", "", "", totalSize)
 	f, err := os.Create(partPath)
 	if err != nil {
 		t.Fatalf("Create partPath failed: %v", err)
@@ -336,9 +322,9 @@ func TestProactiveBufferedStallQuarantinesAndHealsBeforeReader(t *testing.T) {
 	state.RangeSet.Add(0, preBuffered)
 	state.DiskRangeSet.Add(0, preBuffered)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 	defer func() {
 		stopTestCoordinator(t, state)
 		dl := time.Now().Add(2 * time.Second)
@@ -400,23 +386,16 @@ func TestProactiveBufferedStallQuarantinesAndHealsBeforeReader(t *testing.T) {
 }
 
 func TestSingleWorkerRunwayOvertakeAndEOFBackfill(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
 	tmpDir := t.TempDir()
-	GlobalConfig = &Config{
-		CacheDir:               tmpDir,
-		TmpDir:                 tmpDir,
-		MaxUpstreamWorkers:     1,
-		MaxUpstreamRetries:     8,
-		StarvationStallTimeout: 75 * time.Millisecond,
-		StallTeardownCooldown:  10 * time.Millisecond,
-		StorageBackend:         "disk",
-	}
-	GlobalStorage = NewLocalStorageBackend(tmpDir, tmpDir)
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-		Sessions:    make(map[string]*ClientSession),
-	}
+	app := newBareTestApp(t, func(c *Config) {
+		c.CacheDir = tmpDir
+		c.TmpDir = tmpDir
+		c.MaxUpstreamWorkers = 1
+		c.MaxUpstreamRetries = 8
+		c.StarvationStallTimeout = 75 * time.Millisecond
+		c.StallTeardownCooldown = 10 * time.Millisecond
+		c.StorageBackend = "disk"
+	})
 
 	oldBase := gaptracker.RetryBaseInterval
 	gaptracker.RetryBaseInterval = 120 * time.Millisecond
@@ -474,10 +453,10 @@ func TestSingleWorkerRunwayOvertakeAndEOFBackfill(t *testing.T) {
 
 	key := "single_worker_eof_backfill.mkv"
 	finalPath := filepath.Join(tmpDir, key)
-	state := NewFileCacheState(key, ts.URL, finalPath, filepath.Join(tmpDir, key+".part"), filepath.Join(tmpDir, key+".json"), "video/x-matroska", "", "", totalSize)
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	state := app.NewFileCacheState(key, ts.URL, finalPath, filepath.Join(tmpDir, key+".part"), filepath.Join(tmpDir, key+".json"), "video/x-matroska", "", "", totalSize)
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 	defer func() {
 		stopTestCoordinator(t, state)
 		dl := time.Now().Add(2 * time.Second)
@@ -538,23 +517,16 @@ func TestSingleWorkerRunwayOvertakeAndEOFBackfill(t *testing.T) {
 }
 
 func TestMultiWorkerScoutAndParallelHealer(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
 	tmpDir := t.TempDir()
-	GlobalConfig = &Config{
-		CacheDir:               tmpDir,
-		TmpDir:                 tmpDir,
-		MaxUpstreamWorkers:     2,
-		MaxUpstreamRetries:     8,
-		StarvationStallTimeout: 75 * time.Millisecond,
-		StallTeardownCooldown:  10 * time.Millisecond,
-		StorageBackend:         "disk",
-	}
-	GlobalStorage = NewLocalStorageBackend(tmpDir, tmpDir)
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-		Sessions:    make(map[string]*ClientSession),
-	}
+	app := newBareTestApp(t, func(c *Config) {
+		c.CacheDir = tmpDir
+		c.TmpDir = tmpDir
+		c.MaxUpstreamWorkers = 2
+		c.MaxUpstreamRetries = 8
+		c.StarvationStallTimeout = 75 * time.Millisecond
+		c.StallTeardownCooldown = 10 * time.Millisecond
+		c.StorageBackend = "disk"
+	})
 
 	oldBase := gaptracker.RetryBaseInterval
 	gaptracker.RetryBaseInterval = 150 * time.Millisecond
@@ -638,7 +610,7 @@ func TestMultiWorkerScoutAndParallelHealer(t *testing.T) {
 	key := "multiworker_scout_healer.mkv"
 	partPath := filepath.Join(tmpDir, key+".part")
 	finalPath := filepath.Join(tmpDir, key)
-	state := NewFileCacheState(key, ts.URL, finalPath, partPath, filepath.Join(tmpDir, key+".json"), "video/x-matroska", "", "", totalSize)
+	state := app.NewFileCacheState(key, ts.URL, finalPath, partPath, filepath.Join(tmpDir, key+".json"), "video/x-matroska", "", "", totalSize)
 	f, _ := os.Create(partPath)
 	_ = f.Truncate(totalSize)
 	_ = f.Close()
@@ -646,9 +618,9 @@ func TestMultiWorkerScoutAndParallelHealer(t *testing.T) {
 	state.RangeSet.Add(0, gapStart)
 	state.DiskRangeSet.Add(0, gapStart)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 	defer func() {
 		stopTestCoordinator(t, state)
 		dl := time.Now().Add(2 * time.Second)
@@ -700,10 +672,20 @@ func TestMultiWorkerScoutAndParallelHealer(t *testing.T) {
 }
 
 func TestDeadZeroFillStaysAliveInGraceAndAbandonsOnTimeout(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
 	tmpDir := t.TempDir()
 	deletedCh := make(chan string, 1)
-	GlobalStorage = &mockChunkCleanupStorage{
+	app := newBareTestApp(t, func(c *Config) {
+		c.CacheDir = tmpDir
+		c.TmpDir = tmpDir
+		c.MaxUpstreamWorkers = 1
+		c.LiveSessionGrace = 200 * time.Millisecond
+		c.StallAbandonTimeout = 120 * time.Millisecond
+		c.EnableEpisodePrehydration = true
+		c.EvictYieldedParts = true // Even with EvictYieldedParts=true, gapped live grace must stay alive!
+		c.MinReadThresholdBytes = 64
+		c.StorageBackend = "disk"
+	})
+	app.Storage = &mockChunkCleanupStorage{
 		StorageBackend: NewLocalStorageBackend(tmpDir, tmpDir),
 		onDeleteChunks: func(key string) {
 			select {
@@ -713,33 +695,17 @@ func TestDeadZeroFillStaysAliveInGraceAndAbandonsOnTimeout(t *testing.T) {
 		},
 	}
 
-	GlobalConfig = &Config{
-		CacheDir:                  tmpDir,
-		TmpDir:                    tmpDir,
-		MaxUpstreamWorkers:        1,
-		LiveSessionGrace:          200 * time.Millisecond,
-		StallAbandonTimeout:       120 * time.Millisecond,
-		EnableEpisodePrehydration: true,
-		EvictYieldedParts:         true, // Even with EvictYieldedParts=true, gapped live grace must stay alive!
-		MinReadThresholdBytes:     64,
-		StorageBackend:            "disk",
-	}
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-		Sessions:    make(map[string]*ClientSession),
-	}
-
 	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		tierContentionUntil: make(map[string]time.Time),
 		stopCh:              make(chan struct{}),
 		notifyCh:            make(chan struct{}, 10),
 	}
-	GlobalPrehydrationManager = pm
+	app.Prehydration = pm
+	app.BindSubsystems()
 
 	oldAbandon := zeroProgressSuspensionTimeout
-	zeroProgressSuspensionTimeout = defaultStallAbandonTimeout // Let GlobalConfig.GetStallAbandonTimeout() drive 120ms!
+	zeroProgressSuspensionTimeout = defaultStallAbandonTimeout // Let app.Config.GetStallAbandonTimeout() drive 120ms!
 	defer func() { zeroProgressSuspensionTimeout = oldAbandon }()
 
 	key := "grace_gapped_abandon.mkv"
@@ -748,7 +714,7 @@ func TestDeadZeroFillStaysAliveInGraceAndAbandonsOnTimeout(t *testing.T) {
 	_ = os.WriteFile(partPath, make([]byte, 4096), 0644)
 	_ = os.WriteFile(metaPath, []byte("{}"), 0644)
 
-	state := NewFileCacheState(key, "http://cdn.test.local/ep1.mkv", filepath.Join(tmpDir, key), partPath, metaPath, "video/x-matroska", "", "", 10000)
+	state := app.NewFileCacheState(key, "http://cdn.test.local/ep1.mkv", filepath.Join(tmpDir, key), partPath, metaPath, "video/x-matroska", "", "", 10000)
 	state.DiskMaterialized = true
 	state.WriterActive = true
 	state.RangeSet.Add(0, 1000)
@@ -756,9 +722,9 @@ func TestDeadZeroFillStaysAliveInGraceAndAbandonsOnTimeout(t *testing.T) {
 	state.RecordStalledGap(1000, 2000)
 	state.NextURLs = []string{"http://cdn.test.local/ep2.mkv"}
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
 	reader := NewCacheReader(context.Background(), state, nil)
 	buf := make([]byte, 128)
@@ -803,11 +769,11 @@ func TestDeadZeroFillStaysAliveInGraceAndAbandonsOnTimeout(t *testing.T) {
 	if FileExists(partPath) || FileExists(metaPath) {
 		t.Fatalf("Expected Option 2 abandonment to purge .part and .json")
 	}
-	GlobalRegistry.Lock.RLock()
-	_, inReg := GlobalRegistry.Files[key]
-	GlobalRegistry.Lock.RUnlock()
+	app.Registry.Lock.RLock()
+	_, inReg := app.Registry.Files[key]
+	app.Registry.Lock.RUnlock()
 	if inReg {
-		t.Fatalf("Expected abandoned asset to be deleted from GlobalRegistry.Files")
+		t.Fatalf("Expected abandoned asset to be deleted from app.Registry.Files")
 	}
 	select {
 	case delKey := <-deletedCh:
@@ -830,33 +796,26 @@ func TestDeadZeroFillStaysAliveInGraceAndAbandonsOnTimeout(t *testing.T) {
 }
 
 func TestDashboardFileSerializesTrackedGaps(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
 	tmpDir := t.TempDir()
-	GlobalConfig = &Config{
-		CacheDir:       tmpDir,
-		TmpDir:         tmpDir,
-		StorageBackend: "disk",
-	}
-	GlobalStorage = NewLocalStorageBackend(tmpDir, tmpDir)
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-		Sessions:    make(map[string]*ClientSession),
-	}
+	app := newBareTestApp(t, func(c *Config) {
+		c.CacheDir = tmpDir
+		c.TmpDir = tmpDir
+		c.StorageBackend = "disk"
+	})
 
 	key := "dash_gaps_test.mkv"
-	state := NewFileCacheState(key, "http://cdn.test.local/dash.mkv", filepath.Join(tmpDir, key), filepath.Join(tmpDir, key+".part"), filepath.Join(tmpDir, key+".json"), "video/x-matroska", "", "", 100*1024*1024)
+	state := app.NewFileCacheState(key, "http://cdn.test.local/dash.mkv", filepath.Join(tmpDir, key), filepath.Join(tmpDir, key+".part"), filepath.Join(tmpDir, key+".json"), "video/x-matroska", "", "", 100*1024*1024)
 	state.DiskMaterialized = true
 	state.WriterActive = true
 	state.RangeSet.Add(0, 10*1024*1024)
 	state.RecordQuarantinedGap(10*1024*1024, 11*1024*1024)
 	state.RecordStalledGap(20*1024*1024, 22*1024*1024)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
-	payloadBytes, err := buildStatePayload()
+	payloadBytes, err := app.buildStatePayload()
 	if err != nil {
 		t.Fatalf("buildStatePayload error: %v", err)
 	}
@@ -882,20 +841,12 @@ func TestDashboardFileSerializesTrackedGaps(t *testing.T) {
 }
 
 func TestDispatcharr301SessionURLCaptureReuseAndInvalidation(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
 	tmpDir := t.TempDir()
-	GlobalConfig = &Config{
-		CacheDir:       tmpDir,
-		TmpDir:         tmpDir,
-		StorageBackend: "disk",
-	}
-	GlobalStorage = NewLocalStorageBackend(tmpDir, tmpDir)
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-		Sessions:    make(map[string]*ClientSession),
-	}
-	InitHTTPClient()
+	app := newBareTestApp(t, func(c *Config) {
+		c.CacheDir = tmpDir
+		c.TmpDir = tmpDir
+		c.StorageBackend = "disk"
+	})
 
 	oldLiveTimeout := liveDeadZoneProbeHopTimeout
 	liveDeadZoneProbeHopTimeout = 150 * time.Millisecond
@@ -989,7 +940,7 @@ func TestDispatcharr301SessionURLCaptureReuseAndInvalidation(t *testing.T) {
 
 	bareURL := srv.URL + barePath
 	expectedSessionURL := srv.URL + sessionPath
-	state := NewFileCacheState("sess_reuse.mkv", bareURL, filepath.Join(tmpDir, "sess_reuse.mkv"), filepath.Join(tmpDir, "sess_reuse.mkv.part"), filepath.Join(tmpDir, "sess_reuse.mkv.json"), "video/x-matroska", "", "", totalSize)
+	state := app.NewFileCacheState("sess_reuse.mkv", bareURL, filepath.Join(tmpDir, "sess_reuse.mkv"), filepath.Join(tmpDir, "sess_reuse.mkv.part"), filepath.Join(tmpDir, "sess_reuse.mkv.json"), "video/x-matroska", "", "", totalSize)
 	state.DiskMaterialized = true
 	partFile, err := os.Create(state.PartPath)
 	if err != nil {
@@ -1006,14 +957,14 @@ func TestDispatcharr301SessionURLCaptureReuseAndInvalidation(t *testing.T) {
 		state.SetUpstreamSessionURL(u, ttl)
 	})
 	req, _ := http.NewRequestWithContext(obsCtx, "GET", bareURL, nil)
-	if resp, err := UpstreamHTTPClient.Do(req); err == nil {
+	if resp, err := app.HTTPClient.Do(req); err == nil {
 		_ = resp.Body.Close()
 	}
 	if got := state.GetUpstreamSessionURL(); got != "" {
 		t.Fatalf("Expected no-store 301 NOT to be cached, got %q", got)
 	}
 	req302, _ := http.NewRequestWithContext(obsCtx, "GET", red302.URL+barePath, nil)
-	if resp, err := UpstreamHTTPClient.Do(req302); err == nil {
+	if resp, err := app.HTTPClient.Do(req302); err == nil {
 		_ = resp.Body.Close()
 	}
 	if got := state.GetUpstreamSessionURL(); got != "" {
@@ -1117,6 +1068,7 @@ func TestDispatcharr301SessionURLCaptureReuseAndInvalidation(t *testing.T) {
 	// 6. YieldState clears cached session URL
 	state.SetUpstreamSessionURL(expectedSessionURL, time.Hour)
 	pm := &PrehydrationManager{activePrehydrations: map[string]bool{state.Key: true}}
+	pm.BindApp(app)
 	pm.YieldState(state, "test yield")
 	if got := state.GetUpstreamSessionURL(); got != "" {
 		t.Fatalf("Expected YieldState to clear cached session URL, got %q", got)
@@ -1124,20 +1076,12 @@ func TestDispatcharr301SessionURLCaptureReuseAndInvalidation(t *testing.T) {
 }
 
 func TestPrehydrateDeadZoneProbeProfile(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
 	tmpDir := t.TempDir()
-	GlobalConfig = &Config{
-		CacheDir:       tmpDir,
-		TmpDir:         tmpDir,
-		StorageBackend: "disk",
-	}
-	GlobalStorage = NewLocalStorageBackend(tmpDir, tmpDir)
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-		Sessions:    make(map[string]*ClientSession),
-	}
-	InitHTTPClient()
+	app := newBareTestApp(t, func(c *Config) {
+		c.CacheDir = tmpDir
+		c.TmpDir = tmpDir
+		c.StorageBackend = "disk"
+	})
 
 	oldPreTimeout := prehydrateDeadZoneProbeHopTimeout
 	oldLiveTimeout := liveDeadZoneProbeHopTimeout
@@ -1171,7 +1115,7 @@ func TestPrehydrateDeadZoneProbeProfile(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	state := NewFileCacheState("probe_profile.mkv", srv.URL+"/ep.mkv", filepath.Join(tmpDir, "p.mkv"), filepath.Join(tmpDir, "p.mkv.part"), filepath.Join(tmpDir, "p.mkv.json"), "video/x-matroska", "", "", totalSize)
+	state := app.NewFileCacheState("probe_profile.mkv", srv.URL+"/ep.mkv", filepath.Join(tmpDir, "p.mkv"), filepath.Join(tmpDir, "p.mkv.part"), filepath.Join(tmpDir, "p.mkv.json"), "video/x-matroska", "", "", totalSize)
 	state.IsPrehydrating = true
 
 	// Background prehydrate: probes 1MB, 4MB (hits 4MB, skips refinement -> 2 requests total)
@@ -1225,24 +1169,16 @@ func TestPrehydrateDeadZoneProbeProfile(t *testing.T) {
 }
 
 func TestPrehydrateGapHealingBackoffCooldownAndLivePromotion(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
 	tmpDir := t.TempDir()
-	GlobalConfig = &Config{
-		CacheDir:              tmpDir,
-		TmpDir:                tmpDir,
-		MaxUpstreamWorkers:    1,
-		MaxUpstreamRetries:    2,
-		StarvationStallTimeout: 120 * time.Millisecond,
-		StallTeardownCooldown: 20 * time.Millisecond,
-		StorageBackend:        "disk",
-	}
-	GlobalStorage = NewLocalStorageBackend(tmpDir, tmpDir)
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-		Sessions:    make(map[string]*ClientSession),
-	}
-	InitHTTPClient()
+	app := newBareTestApp(t, func(c *Config) {
+		c.CacheDir = tmpDir
+		c.TmpDir = tmpDir
+		c.MaxUpstreamWorkers = 1
+		c.MaxUpstreamRetries = 2
+		c.StarvationStallTimeout = 120 * time.Millisecond
+		c.StallTeardownCooldown = 20 * time.Millisecond
+		c.StorageBackend = "disk"
+	})
 
 	oldLiveBase := gaptracker.RetryBaseInterval
 	oldPreBase := gaptracker.PrehydrateRetryBaseInterval
@@ -1278,7 +1214,7 @@ func TestPrehydrateGapHealingBackoffCooldownAndLivePromotion(t *testing.T) {
 
 	// 2. Background prehydrate RecordQuarantinedGap uses 45s initial backoff
 	const totalSize = int64(4 * 1024 * 1024)
-	state := NewFileCacheState("pre_heal.mkv", "http://unused.invalid/ep.mkv", filepath.Join(tmpDir, "ph.mkv"), filepath.Join(tmpDir, "ph.mkv.part"), filepath.Join(tmpDir, "ph.mkv.json"), "video/x-matroska", "", "", totalSize)
+	state := app.NewFileCacheState("pre_heal.mkv", "http://unused.invalid/ep.mkv", filepath.Join(tmpDir, "ph.mkv"), filepath.Join(tmpDir, "ph.mkv.part"), filepath.Join(tmpDir, "ph.mkv.json"), "video/x-matroska", "", "", totalSize)
 	state.IsPrehydrating = true
 	state.DiskMaterialized = true
 	state.RangeSet.Add(0, 1024*1024)
@@ -1362,7 +1298,7 @@ func TestPrehydrateGapHealingBackoffCooldownAndLivePromotion(t *testing.T) {
 	}
 
 	// 5. Background prehydrate healing worker uses prehydrateStallTimeout (3x = 360ms), NOT baseStallTimeout (120ms)
-	stallState := NewFileCacheState("pre_stall.mkv", "", filepath.Join(tmpDir, "ps.mkv"), filepath.Join(tmpDir, "ps.mkv.part"), filepath.Join(tmpDir, "ps.mkv.json"), "video/x-matroska", "", "", totalSize)
+	stallState := app.NewFileCacheState("pre_stall.mkv", "", filepath.Join(tmpDir, "ps.mkv"), filepath.Join(tmpDir, "ps.mkv.part"), filepath.Join(tmpDir, "ps.mkv.json"), "video/x-matroska", "", "", totalSize)
 	stallState.IsPrehydrating = true
 	stallState.DiskMaterialized = true
 	psFile, err := os.Create(stallState.PartPath)
@@ -1394,9 +1330,9 @@ func TestPrehydrateGapHealingBackoffCooldownAndLivePromotion(t *testing.T) {
 	}))
 	defer stallSrv.Close()
 	stallState.URL = stallSrv.URL + "/ep.mkv"
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[stallState.Key] = stallState
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[stallState.Key] = stallState
+	app.Registry.Lock.Unlock()
 
 	StartCoordinator(stallState, make(http.Header))
 	defer stopTestCoordinator(t, stallState)
@@ -1437,31 +1373,18 @@ func TestPrehydrateGapHealingBackoffCooldownAndLivePromotion(t *testing.T) {
 }
 
 func TestCoordinatorSkipsStaleStarvingOffsetBeforePreemption(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	tmpDir := t.TempDir()
-
-	GlobalConfig = &Config{
-		StorageBackend:          "disk",
-		CacheDir:                filepath.Join(tmpDir, "cache"),
-		TmpDir:                  filepath.Join(tmpDir, "tmp"),
-		StateDir:                filepath.Join(tmpDir, "state"),
-		TmpFileMaxBytes:         16 * 1024 * 1024,
-		CacheMaxBytes:           64 * 1024 * 1024,
-		CacheMaxItemPct:         90,
-		MaxUpstreamWorkers:      1,
-		SchedulerMinTime:        0,
-		ClientHydrationWait:     100 * time.Millisecond,
-		StarvationStallTimeout:  10 * time.Second,
-		WritebackBufferSize:     64 * 1024,
-		CacheRevalidateInterval: 1 * time.Hour,
-	}
-	_ = os.MkdirAll(GlobalConfig.CacheDir, 0755)
-	_ = os.MkdirAll(GlobalConfig.TmpDir, 0755)
-	InitHTTPClient()
-	GlobalStorage = NewLocalStorageBackend(GlobalConfig.CacheDir, GlobalConfig.TmpDir)
-	InitRegistry()
-	GlobalPrehydrationManager = nil
-	GlobalLogBroker = nil
+	app := newBareTestApp(t, func(c *Config) {
+		c.StorageBackend = "disk"
+		c.TmpFileMaxBytes = 16 * 1024 * 1024
+		c.CacheMaxBytes = 64 * 1024 * 1024
+		c.CacheMaxItemPct = 90
+		c.MaxUpstreamWorkers = 1
+		c.SchedulerMinTime = 0
+		c.ClientHydrationWait = 100 * time.Millisecond
+		c.StarvationStallTimeout = 10 * time.Second
+		c.WritebackBufferSize = 64 * 1024
+		c.CacheRevalidateInterval = 1 * time.Hour
+	})
 
 	const totalSize = int64(2 * 1024 * 1024)
 	payload := make([]byte, totalSize)
@@ -1492,13 +1415,13 @@ func TestCoordinatorSkipsStaleStarvingOffsetBeforePreemption(t *testing.T) {
 	defer srv.Close()
 
 	key := "stale_sb_preempt.mkv"
-	state := NewFileCacheState(key, srv.URL+"/movie.mkv", filepath.Join(GlobalConfig.CacheDir, key), filepath.Join(GlobalConfig.TmpDir, key+".part"), filepath.Join(GlobalConfig.CacheDir, key+".json"), "video/x-matroska", "", "", totalSize)
+	state := app.NewFileCacheState(key, srv.URL+"/movie.mkv", filepath.Join(app.Config.CacheDir, key), filepath.Join(app.Config.TmpDir, key+".part"), filepath.Join(app.Config.CacheDir, key+".json"), "video/x-matroska", "", "", totalSize)
 	state.RangeSet.Add(0, 512*1024)
 	state.RangeSet.Add(1024*1024, 1024*1024+4096)
 	state.DiskMaterialized = true
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
 	StartCoordinator(state, nil)
 	defer stopTestCoordinator(t, state)

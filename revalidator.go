@@ -76,23 +76,10 @@ func overlayMetaFromIndex(meta *FileMeta, entry *CacheIndexEntry, tier StorageTi
 
 var contentRangeRegex = regexp.MustCompile(`/(\d+)\s*$`)
 
-// GlobalInFlightProbes tracks active metadata probe HTTP requests in probeUpstream.
-var GlobalInFlightProbes atomic.Int32
-
-// Revalidate checks if a cached VOD has expired and probes the origin
-// to see if the file changed on the CDN.
-// Returns:
-//   - bool: true if cache is valid (serve it), false if cache is invalid/evicted (must re-download)
-//   - error: error if critical validation pipeline fails
-func Revalidate(key string, url string, playerHeader http.Header) (bool, error) {
-	valid, _, err := RevalidateWithMeta(key, url, playerHeader, nil, "")
+// Revalidate checks if a cached VOD has expired and probes the origin using a's runtime dependencies.
+func (a *App) Revalidate(key string, url string, playerHeader http.Header) (bool, error) {
+	valid, _, err := revalidateWithMetaForApp(a, key, url, playerHeader, nil, "")
 	return valid, err
-}
-
-// RevalidateWithMeta validates a cached item while reusing already-fetched metadata
-// and resolved tier info (avoiding redundant storage Stat/HeadObject round-trips).
-func RevalidateWithMeta(key string, url string, playerHeader http.Header, prefetchedMeta *FileMeta, tier StorageTier) (bool, *FileMeta, error) {
-	return revalidateWithMetaForApp(nil, key, url, playerHeader, prefetchedMeta, tier)
 }
 
 func revalidateWithMetaForApp(app *App, key string, url string, playerHeader http.Header, prefetchedMeta *FileMeta, tier StorageTier) (bool, *FileMeta, error) {
@@ -319,10 +306,6 @@ func writeMetaFileAtomic(metaPath string, data []byte) error {
 	return nil
 }
 
-func evictCachedFile(path, metaPath string) {
-	evictCachedFileForApp(nil, path, metaPath)
-}
-
 func evictCachedFileForApp(app *App, path, metaPath string) {
 	key := filepath.Base(path)
 
@@ -419,13 +402,9 @@ type probeResult struct {
 	ProfileID        int64
 }
 
-func probeUpstream(ctx context.Context, targetURL string, playerHeader http.Header, meta *FileMeta) (int64, string, string, string, bool, error) {
-	res, err := probeUpstreamDetailedForApp(nil, ctx, targetURL, playerHeader, meta)
+func (a *App) probeUpstream(ctx context.Context, targetURL string, playerHeader http.Header, meta *FileMeta) (int64, string, string, string, bool, error) {
+	res, err := probeUpstreamDetailedForApp(a, ctx, targetURL, playerHeader, meta)
 	return res.TotalSize, res.ContentType, res.ETag, res.LastModified, res.NotModified, err
-}
-
-func probeUpstreamDetailed(ctx context.Context, targetURL string, playerHeader http.Header, meta *FileMeta) (probeResult, error) {
-	return probeUpstreamDetailedForApp(nil, ctx, targetURL, playerHeader, meta)
 }
 
 func probeUpstreamDetailedForApp(app *App, ctx context.Context, targetURL string, playerHeader http.Header, meta *FileMeta) (probeResult, error) {
@@ -521,16 +500,6 @@ func probeTimeoutFromContext(ctx context.Context) time.Duration {
 		}
 	}
 	return 10 * time.Second
-}
-
-func tryRangeProbe(ctx context.Context, targetURL string, playerHeader http.Header, meta *FileMeta) (int64, string, string, string, bool, error) {
-	res, err := executeProbeForApp(nil, ctx, targetURL, playerHeader, meta, ProbeMethodRange, isDispatcharrVODURL(targetURL))
-	return res.TotalSize, res.ContentType, res.ETag, res.LastModified, res.NotModified, err
-}
-
-func tryStandardProbe(ctx context.Context, targetURL string, playerHeader http.Header, meta *FileMeta) (int64, string, string, string, bool, error) {
-	res, err := executeProbeForApp(nil, ctx, targetURL, playerHeader, meta, ProbeMethodStandard, isDispatcharrVODURL(targetURL))
-	return res.TotalSize, res.ContentType, res.ETag, res.LastModified, res.NotModified, err
 }
 
 func executeProbeForApp(app *App, ctx context.Context, targetURL string, playerHeader http.Header, meta *FileMeta, method ProbeMethod, isDispatcharr bool) (probeResult, error) {

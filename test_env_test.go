@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"io"
-	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,103 +11,6 @@ import (
 	"testing"
 	"time"
 )
-
-// saveAndRestoreRuntimeGlobals snapshots all package-level runtime singletons
-// and restores them on test cleanup, stopping any newly created background
-// subsystems so tests leave no leaked goroutines or cross-test global state.
-func saveAndRestoreRuntimeGlobals(t *testing.T) {
-	t.Helper()
-	oldCfg := GlobalConfig
-	oldReg := GlobalRegistry
-	oldStorage := GlobalStorage
-	oldCacheIdx := GlobalCacheIndex
-	oldS3Idx := GlobalS3Index
-	oldDemoter := getGlobalHybridDemoter()
-	oldHealth := getGlobalStorageHealth()
-	oldPM := GlobalPrehydrationManager
-	oldBroker := GlobalLogBroker
-	oldMeta := GlobalVODMetadataCache
-	oldAnalytics := getCacheAnalytics()
-	globalGraceTelemetryMu.Lock()
-	oldGrace := GlobalGraceTelemetry
-	globalGraceTelemetryMu.Unlock()
-	globalDeadZoneTelemetryMu.Lock()
-	oldDeadZone := GlobalDeadZoneTelemetry
-	globalDeadZoneTelemetryMu.Unlock()
-	oldTopo := GetStorageTopology()
-	oldProbes := GlobalInFlightProbes.Load()
-	oldClient := UpstreamHTTPClient
-	oldLogOut := log.Writer()
-
-	t.Cleanup(func() {
-		// Stop active workers/pollers before draining pending commits and stopping stores
-		// (matching App.Shutdown ordering).
-		if h := getGlobalStorageHealth(); h != nil && h != oldHealth {
-			h.Stop()
-		}
-		if d := getGlobalHybridDemoter(); d != nil && d != oldDemoter {
-			d.Stop()
-		}
-		if GlobalPrehydrationManager != nil && GlobalPrehydrationManager != oldPM {
-			GlobalPrehydrationManager.Stop()
-		}
-		if GlobalRegistry != nil && GlobalRegistry != oldReg {
-			GlobalRegistry.Stop()
-		}
-		WaitForPendingCommits()
-		if GlobalCacheIndex != nil && GlobalCacheIndex != oldCacheIdx {
-			GlobalCacheIndex.Stop()
-		}
-		if GlobalS3Index != nil && GlobalS3Index != oldS3Idx && GlobalS3Index != GlobalCacheIndex {
-			GlobalS3Index.Stop()
-		}
-		if cur := getCacheAnalytics(); cur != nil && cur != oldAnalytics {
-			setGlobalCacheAnalytics(oldAnalytics)
-		} else {
-			cacheAnalyticsMu.Lock()
-			globalCacheAnalytics = oldAnalytics
-			cacheAnalyticsMu.Unlock()
-		}
-		globalGraceTelemetryMu.Lock()
-		curGrace := GlobalGraceTelemetry
-		GlobalGraceTelemetry = oldGrace
-		globalGraceTelemetryMu.Unlock()
-		if curGrace != nil && curGrace != oldGrace {
-			curGrace.Stop()
-		}
-		globalDeadZoneTelemetryMu.Lock()
-		curDeadZone := GlobalDeadZoneTelemetry
-		GlobalDeadZoneTelemetry = oldDeadZone
-		globalDeadZoneTelemetryMu.Unlock()
-		if curDeadZone != nil && curDeadZone != oldDeadZone {
-			curDeadZone.Stop()
-		}
-		if GlobalLogBroker != nil && GlobalLogBroker != oldBroker {
-			GlobalLogBroker.Stop()
-		}
-
-		GlobalConfig = oldCfg
-		GlobalRegistry = oldReg
-		GlobalStorage = oldStorage
-		GlobalCacheIndex = oldCacheIdx
-		GlobalS3Index = oldS3Idx
-		setGlobalHybridDemoter(oldDemoter)
-		setGlobalStorageHealth(oldHealth)
-		GlobalPrehydrationManager = oldPM
-		GlobalLogBroker = oldBroker
-		if GlobalVODMetadataCache != oldMeta {
-			GlobalVODMetadataCache = oldMeta
-		}
-		SetStorageTopology(oldTopo)
-		GlobalInFlightProbes.Store(oldProbes)
-		if UpstreamHTTPClient != oldClient {
-			UpstreamHTTPClient = oldClient
-		}
-		if log.Writer() != oldLogOut {
-			log.SetOutput(oldLogOut)
-		}
-	})
-}
 
 // clearConfigEnv unsets Skimmarr config environment variables for deterministic config parsing tests.
 func clearConfigEnv(t *testing.T) {
@@ -198,6 +100,60 @@ func withTestAppOpts(opts ...AppOption) testAppOption {
 	return func(o *testAppOptions) {
 		o.appOpts = append(o.appOpts, opts...)
 	}
+}
+
+func withTestStorage(storage StorageBackend) testAppOption {
+	return withTestAppOpts(WithStorageBackend(storage))
+}
+
+func withTestStorageHealth(hm *StorageHealthMonitor) testAppOption {
+	return withTestAppOpts(WithStorageHealthMonitor(hm))
+}
+
+func withTestHTTPClient(c *http.Client) testAppOption {
+	return withTestAppOpts(WithHTTPClient(c))
+}
+
+func withoutTestLogBroker() testAppOption {
+	return withTestAppOpts(WithoutLogBroker())
+}
+
+func withoutTestPrehydration() testAppOption {
+	return withTestAppOpts(WithoutPrehydration())
+}
+
+// newBareTestApp creates an isolated *App with initialized maps/config/storage/
+// telemetry and zero background goroutines (no disk/speed monitors, no index
+// loops, no prehydration poller, no log broker) for fast deterministic unit tests.
+func newBareTestApp(t *testing.T, configure ...func(*Config)) *App {
+	t.Helper()
+	cfg := newTestConfig(t, configure...)
+	_ = os.MkdirAll(cfg.GetTmpDir(), 0755)
+	_ = os.MkdirAll(cfg.GetStateDir(), 0755)
+	if cfg.UsesCacheDir() && cfg.GetCacheDir() != "" {
+		_ = os.MkdirAll(cfg.GetCacheDir(), 0755)
+	}
+	storage, err := NewStorageBackendForConfig(cfg)
+	if err != nil {
+		t.Fatalf("NewStorageBackendForConfig failed: %v", err)
+	}
+	app := &App{
+		Config:            cfg,
+		HTTPClient:        NewHTTPClientForConfig(cfg),
+		Storage:           storage,
+		StorageHealth:     NewStorageHealthMonitor(cfg, storage),
+		Registry:          newCacheRegistryBase(cfg),
+		GraceTelemetry:    NewGraceTelemetry(""),
+		DeadZoneTelemetry: NewDeadZoneTelemetry(""),
+		CacheAnalytics:    NewCacheAnalytics("", 0),
+		VODMetadata:       NewVODMetadataCache(),
+	}
+	app.initStorageTopology()
+	app.BindSubsystems()
+	t.Cleanup(func() {
+		app.Shutdown(5 * time.Second)
+	})
+	return app
 }
 
 // newTestConfig creates an isolated disk-backed Config rooted in t.TempDir()

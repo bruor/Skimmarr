@@ -195,9 +195,6 @@ func s3ReadClientInfoFromContext(ctx context.Context) (S3ReadClientInfo, bool) {
 	return info, ok
 }
 
-// GlobalStorage holds the active singleton storage backend
-var GlobalStorage StorageBackend
-
 // NewStorageBackendForConfig constructs a StorageBackend according to cfg
 // without reading or mutating package-level globals.
 func NewStorageBackendForConfig(cfg *Config) (StorageBackend, error) {
@@ -219,14 +216,4 @@ func NewStorageBackendForConfig(cfg *Config) (StorageBackend, error) {
 	default:
 		return NewLocalStorageBackend(cfg.GetCacheDir(), cfg.GetTmpDir()), nil
 	}
-}
-
-// InitStorage initializes the global storage backend according to configuration
-func InitStorage() error {
-	backend, err := NewStorageBackendForConfig(GlobalConfig)
-	if err != nil {
-		return err
-	}
-	GlobalStorage = backend
-	return nil
 }

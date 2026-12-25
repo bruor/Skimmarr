@@ -12,102 +12,8 @@ import (
 // ErrStorageCircuitOpen indicates the requested persistent storage tier circuit breaker is open.
 var ErrStorageCircuitOpen = health.ErrCircuitOpen
 
-// GlobalStorageHealth tracks host NAS and S3 tier availability using non-blocking watchdogs.
-var GlobalStorageHealth *StorageHealthMonitor
-
-var globalStorageHealthMu sync.RWMutex
-
-func getGlobalStorageHealth() *StorageHealthMonitor {
-	globalStorageHealthMu.RLock()
-	defer globalStorageHealthMu.RUnlock()
-	return GlobalStorageHealth
-}
-
-func setGlobalStorageHealth(m *StorageHealthMonitor) {
-	globalStorageHealthMu.Lock()
-	defer globalStorageHealthMu.Unlock()
-	GlobalStorageHealth = m
-}
-
 // StorageHealthSnapshot describes current circuit-breaker status for dashboard and diagnostics.
 type StorageHealthSnapshot = health.Snapshot
-
-// IsNASHealthy reports whether local/NAS CACHE_DIR storage is currently healthy.
-func IsNASHealthy() bool {
-	if m := getGlobalStorageHealth(); m != nil {
-		return m.IsNASHealthy()
-	}
-	return true
-}
-
-// IsS3Healthy reports whether S3 storage is currently healthy.
-func IsS3Healthy() bool {
-	if m := getGlobalStorageHealth(); m != nil {
-		return m.IsS3Healthy()
-	}
-	return true
-}
-
-// RecordNASFailure marks the NAS circuit open on unexpected I/O errors.
-func RecordNASFailure(err error) {
-	if m := getGlobalStorageHealth(); m != nil {
-		m.RecordNASFailure(err)
-	}
-}
-
-// RecordNASSuccess clears any open NAS circuit breaker state.
-func RecordNASSuccess() {
-	if m := getGlobalStorageHealth(); m != nil {
-		m.RecordNASSuccess()
-	}
-}
-
-// RecordS3Failure marks the S3 circuit open on unexpected backend errors.
-func RecordS3Failure(err error) {
-	if m := getGlobalStorageHealth(); m != nil {
-		m.RecordS3Failure(err)
-	}
-}
-
-// RecordS3Success clears any open S3 circuit breaker state.
-func RecordS3Success() {
-	if m := getGlobalStorageHealth(); m != nil {
-		m.RecordS3Success()
-	}
-}
-
-// HasHealthyPersistentTier reports whether at least one persistent destination tier can accept data.
-func HasHealthyPersistentTier(cfg *Config, storage StorageBackend) bool {
-	mode := ""
-	if storage != nil {
-		mode = storage.Type()
-	} else if cfg != nil {
-		mode = cfg.EffectiveStorageBackend()
-	}
-
-	switch mode {
-	case "tmp":
-		return false
-	case "disk":
-		if cfg != nil && !cfg.UsesCacheDir() {
-			return false
-		}
-		return IsNASHealthy()
-	case "s3":
-		return IsS3Healthy()
-	case "hybrid":
-		nasOK := IsNASHealthy()
-		if cfg != nil && !cfg.UsesCacheDir() {
-			nasOK = false
-		}
-		return nasOK || IsS3Healthy()
-	default:
-		if cfg != nil && !cfg.UsesCacheDir() {
-			return false
-		}
-		return IsNASHealthy()
-	}
-}
 
 // StorageHealthMonitor wraps health.Monitor with Skimmarr runtime recovery callbacks.
 type StorageHealthMonitor struct {
@@ -116,7 +22,6 @@ type StorageHealthMonitor struct {
 	storage       StorageBackend
 	app           atomic.Pointer[App]
 	depsMu        sync.RWMutex
-	depsWired     bool
 	registry      *CacheRegistry
 	prehydration  *PrehydrationManager
 	hybridDemoter *HybridDemoter
@@ -145,7 +50,6 @@ func (m *StorageHealthMonitor) SetRuntimeDeps(
 		return
 	}
 	m.depsMu.Lock()
-	m.depsWired = true
 	m.registry = reg
 	m.prehydration = pm
 	m.hybridDemoter = demoter
@@ -222,32 +126,12 @@ func NewStorageHealthMonitor(cfg *Config, storage StorageBackend) *StorageHealth
 
 func (m *StorageHealthMonitor) runtimeDeps() (*CacheRegistry, *PrehydrationManager, *HybridDemoter, *CacheIndex, *LogBroker) {
 	m.depsMu.RLock()
-	wired := m.depsWired
 	reg := m.registry
 	pm := m.prehydration
 	demoter := m.hybridDemoter
 	idx := m.cacheIndex
 	broker := m.logBroker
 	m.depsMu.RUnlock()
-
-	if wired {
-		return reg, pm, demoter, idx, broker
-	}
-	if reg == nil {
-		reg = GlobalRegistry
-	}
-	if pm == nil {
-		pm = GlobalPrehydrationManager
-	}
-	if demoter == nil {
-		demoter = getGlobalHybridDemoter()
-	}
-	if idx == nil {
-		idx = getGlobalCacheIndex()
-	}
-	if broker == nil {
-		broker = GlobalLogBroker
-	}
 	return reg, pm, demoter, idx, broker
 }
 
@@ -286,12 +170,8 @@ func (m *StorageHealthMonitor) notifyRecovery(tier string) {
 	reg, pm, demoter, idx, broker := m.runtimeDeps()
 	if tier == "nas" {
 		if reg != nil && reg.deferredCacheDirScan.CompareAndSwap(true, false) {
-			if m.cfg != nil {
-				if app := m.app.Load(); app != nil {
-					app.initStorageTopology()
-				} else {
-					InitStorageTopology(m.cfg)
-				}
+			if app := m.app.Load(); app != nil {
+				app.initStorageTopology()
 			}
 			reg.ScanCacheDirOnRecovery()
 		}

@@ -84,8 +84,6 @@ func (c *VODMetadataCache) runtimeApp() *App {
 	return c.app.Load()
 }
 
-var GlobalVODMetadataCache = NewVODMetadataCache()
-
 // NewVODMetadataCache creates a ready-to-use VODMetadataCache.
 func NewVODMetadataCache() *VODMetadataCache {
 	return &VODMetadataCache{

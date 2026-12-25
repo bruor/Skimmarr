@@ -218,10 +218,6 @@ func (s *FileCacheState) SetTailMetaOffset(off int64) {
 	atomic.StoreInt64(&s.TailMetaOffset, off)
 }
 
-func minReadThresholdBytes() int64 {
-	return minReadThresholdBytesFor(GlobalConfig)
-}
-
 func minReadThresholdBytesFor(cfg *Config) int64 {
 	if cfg != nil {
 		return cfg.GetMinReadThresholdBytes()
@@ -296,10 +292,6 @@ func effectiveConnTailMeta(conn *ClientConnection, session *ClientSession) int64
 	return 0
 }
 
-func isTailProbeConn(conn *ClientConnection, session *ClientSession, currentOffset int64) bool {
-	return isTailProbeConnFor(GlobalConfig, conn, session, currentOffset)
-}
-
 func isTailProbeConnFor(cfg *Config, conn *ClientConnection, session *ClientSession, currentOffset int64) bool {
 	if conn == nil {
 		return false
@@ -314,20 +306,19 @@ func isTailProbeConnFor(cfg *Config, conn *ClientConnection, session *ClientSess
 	return (currentOffset - conn.StartOffset) < minReadThresholdBytesFor(cfg)
 }
 
-// NewFileCacheState constructs a FileCacheState and evaluates L1 disk admission via GlobalRegistry.
-// Callers must NOT hold GlobalRegistry.Lock when calling this function.
-func NewFileCacheState(key, targetURL, cacheFilePath, partPath, metaPath, contentType, etag, lastMod string, totalSize int64) *FileCacheState {
-	return NewFileCacheStateWithMeta(key, targetURL, cacheFilePath, partPath, metaPath, contentType, etag, lastMod, totalSize, "", VODMetadata{})
+// NewFileCacheState constructs a FileCacheState wired to a.
+// Callers must NOT hold registry.Lock when calling this function.
+func (a *App) NewFileCacheState(key, targetURL, cacheFilePath, partPath, metaPath, contentType, etag, lastMod string, totalSize int64) *FileCacheState {
+	return NewFileCacheStateForApp(a, key, targetURL, cacheFilePath, partPath, metaPath, contentType, etag, lastMod, totalSize, "", VODMetadata{})
 }
 
-// NewFileCacheStateWithMeta constructs a FileCacheState with explicit origin and VOD metadata context
-// so hybrid L1 admission scoring can evaluate size-share, movie/series, and binge-chain signals at t=0.
-// Callers must NOT hold GlobalRegistry.Lock when calling this function.
-func NewFileCacheStateWithMeta(key, targetURL, cacheFilePath, partPath, metaPath, contentType, etag, lastMod string, totalSize int64, origin string, meta VODMetadata) *FileCacheState {
-	return NewFileCacheStateForApp(nil, key, targetURL, cacheFilePath, partPath, metaPath, contentType, etag, lastMod, totalSize, origin, meta)
+// NewFileCacheStateWithMeta constructs a FileCacheState wired to a with explicit origin and VOD metadata.
+// Callers must NOT hold registry.Lock when calling this function.
+func (a *App) NewFileCacheStateWithMeta(key, targetURL, cacheFilePath, partPath, metaPath, contentType, etag, lastMod string, totalSize int64, origin string, meta VODMetadata) *FileCacheState {
+	return NewFileCacheStateForApp(a, key, targetURL, cacheFilePath, partPath, metaPath, contentType, etag, lastMod, totalSize, origin, meta)
 }
 
-// NewFileCacheStateForApp constructs a FileCacheState wired to app (or package globals when app is nil).
+// NewFileCacheStateForApp constructs a FileCacheState wired to app.
 // Callers must NOT hold registry.Lock when calling this function.
 func NewFileCacheStateForApp(app *App, key, targetURL, cacheFilePath, partPath, metaPath, contentType, etag, lastMod string, totalSize int64, origin string, meta VODMetadata) *FileCacheState {
 	cfg := app.runtimeConfig()

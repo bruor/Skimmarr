@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -40,8 +39,8 @@ type LogBroker struct {
 	activityWake        chan struct{}
 	stateActiveInterval time.Duration
 	stateIdleInterval   time.Duration
-	statePayloadBuilder func() ([]byte, error) // nil defaults to buildStatePayload
-	activityCheck       func() bool            // nil falls back to GlobalRegistry / GlobalHybridDemoter
+	statePayloadBuilder func() ([]byte, error) // no-op when nil
+	activityCheck       func() bool            // returns false when nil
 }
 
 // SetStatePayloadBuilder wires the SSE state payload builder for this LogBroker.
@@ -64,7 +63,6 @@ func (lb *LogBroker) SetActivityCheck(fn func() bool) {
 	lb.lock.Unlock()
 }
 
-var GlobalLogBroker *LogBroker
 var ServerInstanceID = fmt.Sprintf("%d", time.Now().UnixNano())
 
 // NewLogBroker initializes a LogBroker with an in-memory tail ring buffer and optional
@@ -111,7 +109,7 @@ func NewLogBroker(stdout io.Writer, logPath string, maxBytes int64, maxHistory i
 }
 
 // NewLogBrokerForConfig constructs a LogBroker configured from cfg without
-// touching package-level globals or redirecting the global standard logger.
+// redirecting the global standard logger.
 func NewLogBrokerForConfig(cfg *Config, out io.Writer) *LogBroker {
 	var logPath string
 	var maxBytes int64
@@ -122,15 +120,6 @@ func NewLogBrokerForConfig(cfg *Config, out io.Writer) *LogBroker {
 		}
 	}
 	return NewLogBroker(out, logPath, maxBytes, 500)
-}
-
-func InitLogBroker() {
-	if old := GlobalLogBroker; old != nil {
-		old.Stop()
-	}
-	GlobalLogBroker = NewLogBrokerForConfig(GlobalConfig, os.Stderr)
-	// Direct all Go log output to our broker
-	log.SetOutput(GlobalLogBroker)
 }
 
 // Stop flushes queued log lines to disk and stops the background file writer.
@@ -393,13 +382,6 @@ func (lb *LogBroker) stateBroadcasterLoop() {
 		var hasActivity bool
 		if actCheck != nil {
 			hasActivity = actCheck()
-		} else {
-			hasActivity = GlobalRegistry != nil && GlobalRegistry.HasActiveActivity()
-			if !hasActivity {
-				if d := getGlobalHybridDemoter(); d != nil && d.HasActiveTransfers() {
-					hasActivity = true
-				}
-			}
 		}
 		if hasActivity {
 			interval = activeInterval
@@ -479,10 +461,6 @@ func (a *App) handleSSE(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func handleSSE(w http.ResponseWriter, r *http.Request) {
-	globalAppView().handleSSE(w, r)
-}
-
 func (lb *LogBroker) BroadcastStateUpdate() {
 	lb.broadcastStateUpdate(true)
 }
@@ -513,7 +491,7 @@ func (lb *LogBroker) broadcastStateUpdate(wakeLoop bool) {
 		}
 	}
 	if builder == nil {
-		builder = buildStatePayload
+		return
 	}
 
 	lb.broadcastPending.Store(1)
@@ -567,10 +545,6 @@ func (a *App) sendStateUpdate(w http.ResponseWriter, flusher http.Flusher) error
 	}
 	flusher.Flush()
 	return nil
-}
-
-func sendStateUpdate(w http.ResponseWriter, flusher http.Flusher) error {
-	return globalAppView().sendStateUpdate(w, flusher)
 }
 
 type dashboardClientPos struct {
@@ -775,10 +749,6 @@ func (s dashboardSnapshot) toBaseMap() map[string]interface{} {
 	return data
 }
 
-func resolveMetadataForDashboard(cacheKey, rawURL string, fallbackHint *VODMetadata, missingURLs *[]string) (title, mediaType string) {
-	return resolveMetadataForDashboardWith(GlobalVODMetadataCache, getGlobalCacheIndex(), cacheKey, rawURL, fallbackHint, missingURLs)
-}
-
 func resolveMetadataForDashboardWith(metaCache *VODMetadataCache, idx *CacheIndex, cacheKey, rawURL string, fallbackHint *VODMetadata, missingURLs *[]string) (title, mediaType string) {
 	mediaType = inferFallbackMediaType(rawURL)
 	var resolved VODMetadata
@@ -831,13 +801,9 @@ func resolveMetadataForDashboardWith(metaCache *VODMetadataCache, idx *CacheInde
 	return "", mediaType
 }
 
-func collectDashboardSnapshot() dashboardSnapshot {
-	return globalAppView().collectDashboardSnapshot()
-}
-
 func (a *App) collectDashboardSnapshot() dashboardSnapshot {
 	if a == nil {
-		a = globalAppView()
+		return dashboardSnapshot{}
 	}
 	cfg := a.Config
 	reg := a.Registry
@@ -1456,9 +1422,6 @@ func (a *App) collectDashboardSnapshot() dashboardSnapshot {
 	if reg != nil {
 		tmpFreeBytes = reg.TmpDiskFreeBytes()
 		diskFreeBytes = reg.DiskFreeBytes()
-	} else if a == nil || a.isGlobalView {
-		tmpFreeBytes = atomic.LoadUint64(&GlobalTmpDiskFreeBytes)
-		diskFreeBytes = atomic.LoadUint64(&GlobalDiskFreeBytes)
 	}
 
 	storageInfo := dashboardStorageInfo{
@@ -1552,8 +1515,4 @@ func (a *App) buildStatePayload() ([]byte, error) {
 	data["max_observed_speed"] = snap.MaxObservedSpeed
 	data["min_disk_free_bytes"] = snap.MinDiskFreeBytes
 	return json.Marshal(data)
-}
-
-func buildStatePayload() ([]byte, error) {
-	return globalAppView().buildStatePayload()
 }

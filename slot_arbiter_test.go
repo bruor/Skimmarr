@@ -20,50 +20,30 @@ import (
 	"time"
 )
 
-func setupIsolatedArbiterEnv(t *testing.T) string {
+func newArbiterTestApp(t *testing.T, configure ...func(*Config)) *App {
 	t.Helper()
-	saveAndRestoreRuntimeGlobals(t)
 	t.Cleanup(resetArbiterWarningStateForTest)
 	resetArbiterWarningStateForTest()
 
-	tmpDir := t.TempDir()
-	cfg := &Config{
-		Port:                     ":0",
-		CacheDir:                 filepath.Join(tmpDir, "cache"),
-		TmpDir:                   filepath.Join(tmpDir, "tmp"),
-		StateDir:                 filepath.Join(tmpDir, "state"),
-		StorageBackend:           "disk",
-		CacheMaxBytes:            512 * 1024 * 1024,
-		CacheMaxItemPct:          100,
-		CacheMinDiskFreeBytes:    1,
-		TmpFileMaxBytes:          8 * 1024 * 1024,
-		TmpMinDiskFreeBytes:      1,
-		CacheRevalidateInterval:  1 * time.Second,
-		SchedulerMinTime:         10 * time.Millisecond,
-		ClientHydrationWait:      0,
-		MinReadThresholdBytes:    5 * 1024 * 1024,
-		MaxUpstreamWorkers:       2,
-		MaxUpstreamRetries:       4,
-		ProbeFailureCooldown:     5 * time.Second,
-		PrehydrateYieldBackoff:   30 * time.Second,
-		EnableEpisodePrehydration: true,
-		LiveSessionGrace:         5 * time.Minute,
-	}
-	_ = os.MkdirAll(cfg.CacheDir, 0755)
-	_ = os.MkdirAll(cfg.TmpDir, 0755)
-	_ = os.MkdirAll(cfg.StateDir, 0755)
-
-	GlobalConfig = cfg
-	GlobalStorage = NewLocalStorageBackend(cfg.CacheDir, cfg.TmpDir)
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-	}
-	GlobalPrehydrationManager = nil
-	GlobalInFlightProbes.Store(0)
-	setGlobalStorageHealth(nil)
-
-	return tmpDir
+	return newBareTestApp(t, append([]func(*Config){func(cfg *Config) {
+		cfg.Port = ":0"
+		cfg.StorageBackend = "disk"
+		cfg.CacheMaxBytes = 512 * 1024 * 1024
+		cfg.CacheMaxItemPct = 100
+		cfg.CacheMinDiskFreeBytes = 1
+		cfg.TmpFileMaxBytes = 8 * 1024 * 1024
+		cfg.TmpMinDiskFreeBytes = 1
+		cfg.CacheRevalidateInterval = 1 * time.Second
+		cfg.SchedulerMinTime = 10 * time.Millisecond
+		cfg.ClientHydrationWait = 0
+		cfg.MinReadThresholdBytes = 5 * 1024 * 1024
+		cfg.MaxUpstreamWorkers = 2
+		cfg.MaxUpstreamRetries = 4
+		cfg.ProbeFailureCooldown = 5 * time.Second
+		cfg.PrehydrateYieldBackoff = 30 * time.Second
+		cfg.EnableEpisodePrehydration = true
+		cfg.LiveSessionGrace = 5 * time.Minute
+	}}, configure...)...)
 }
 
 func TestSlotArbiterReservationDefaultsAndExplicitZero(t *testing.T) {
@@ -116,13 +96,15 @@ func TestSlotArbiterReservationDefaultsAndExplicitZero(t *testing.T) {
 }
 
 func TestSlotArbiterCapacityReservationWarningLog(t *testing.T) {
-	setupIsolatedArbiterEnv(t)
+	app := newArbiterTestApp(t)
 
 	var buf bytes.Buffer
+	oldLogOut := log.Writer()
 	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(oldLogOut) })
 
 	// Dispatcharr 1-slot with default reservation=1
-	GlobalPrehydrationManager = &PrehydrationManager{
+	app.Prehydration = &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		latestCapacity: &ProviderCapacityReport{
 			Status:                 "ok",
@@ -132,9 +114,10 @@ func TestSlotArbiterCapacityReservationWarningLog(t *testing.T) {
 			TargetAvailableStreams: 1,
 		},
 	}
+	app.BindSubsystems()
 
-	_ = SnapshotUpstreamCapacity("http://dispatcharr:9191/proxy/vod/episode/1")
-	_ = SnapshotUpstreamCapacity("http://dispatcharr:9191/proxy/vod/episode/1")
+	_ = SnapshotUpstreamCapacityForApp(app, "http://dispatcharr:9191/proxy/vod/episode/1")
+	_ = SnapshotUpstreamCapacityForApp(app, "http://dispatcharr:9191/proxy/vod/episode/1")
 
 	logged := buf.String()
 	if cnt := strings.Count(logged, "[Arbiter] WARNING:"); cnt != 1 {
@@ -145,14 +128,15 @@ func TestSlotArbiterCapacityReservationWarningLog(t *testing.T) {
 	}
 
 	// Standalone MAX_UPSTREAM_CONNECTIONS=1 + explicit PREHYDRATE_CAPACITY_RESERVATION=1
-	GlobalPrehydrationManager = nil
+	app.Prehydration = nil
+	app.BindSubsystems()
 	resetArbiterWarningStateForTest()
 	buf.Reset()
-	GlobalConfig.SetMaxUpstreamConnections(1)
-	GlobalConfig.SetPrehydrateCapacityReservation(1)
+	app.Config.SetMaxUpstreamConnections(1)
+	app.Config.SetPrehydrateCapacityReservation(1)
 
-	_ = SnapshotUpstreamCapacity("http://origin.example/video.mkv")
-	_ = SnapshotUpstreamCapacity("http://origin.example/video.mkv")
+	_ = SnapshotUpstreamCapacityForApp(app, "http://origin.example/video.mkv")
+	_ = SnapshotUpstreamCapacityForApp(app, "http://origin.example/video.mkv")
 
 	standaloneLogged := buf.String()
 	if cnt := strings.Count(standaloneLogged, "[Arbiter] WARNING:"); cnt != 1 {
@@ -164,12 +148,11 @@ func TestSlotArbiterCapacityReservationWarningLog(t *testing.T) {
 }
 
 func TestSlotArbiterSingleSlotDispatcharrDefaults(t *testing.T) {
-	tmpDir := setupIsolatedArbiterEnv(t)
-	GlobalConfig.Lock()
-	GlobalConfig.DispatcharrURL = "http://dispatcharr:9191"
-	GlobalConfig.PrehydrateCapacityReservation = 1
-	GlobalConfig.PrehydrateCapacityReservationSet = false
-	GlobalConfig.Unlock()
+	app := newArbiterTestApp(t, func(cfg *Config) {
+		cfg.DispatcharrURL = "http://dispatcharr:9191"
+		cfg.PrehydrateCapacityReservation = 1
+		cfg.PrehydrateCapacityReservationSet = false
+	})
 
 	liveZero := 0
 	pm := &PrehydrationManager{
@@ -184,13 +167,14 @@ func TestSlotArbiterSingleSlotDispatcharrDefaults(t *testing.T) {
 			LiveClients:            0,
 		},
 	}
-	GlobalPrehydrationManager = pm
+	app.Prehydration = pm
+	app.BindSubsystems()
 
 	// 1-slot Dispatcharr default (Reservation=1): idle P4 blocked, idle P2 boost allowed
-	if CanAcquireUpstreamSlot(SlotPriorityPrehydration, "http://dispatcharr:9191/proxy/vod/episode/ep2") {
+	if CanAcquireUpstreamSlotForApp(app, SlotPriorityPrehydration, "http://dispatcharr:9191/proxy/vod/episode/ep2") {
 		t.Fatalf("Expected P4 prehydration to be blocked on 1-slot Dispatcharr when Reservation=1")
 	}
-	if !CanAcquireUpstreamSlot(SlotPriorityBoost, "http://dispatcharr:9191/proxy/vod/movie/m1") {
+	if !CanAcquireUpstreamSlotForApp(app, SlotPriorityBoost, "http://dispatcharr:9191/proxy/vod/movie/m1") {
 		t.Fatalf("Expected P2 boost to be allowed when 1-slot Dispatcharr has Available=1")
 	}
 
@@ -208,12 +192,12 @@ func TestSlotArbiterSingleSlotDispatcharrDefaults(t *testing.T) {
 	}
 	pm.mu.Unlock()
 
-	if CanAcquireUpstreamSlot(SlotPriorityBoost, "http://dispatcharr:9191/proxy/vod/movie/m1") {
+	if CanAcquireUpstreamSlotForApp(app, SlotPriorityBoost, "http://dispatcharr:9191/proxy/vod/movie/m1") {
 		t.Fatalf("Expected P2 boost to be denied on 1-slot Dispatcharr when Available=0")
 	}
 
 	// EffectiveLiveSessionGrace caps 5m -> 3s when capacity is tight
-	if effGrace := EffectiveLiveSessionGrace("http://dispatcharr:9191/proxy/vod/movie/m1", 5*time.Minute); effGrace != 3*time.Second {
+	if effGrace := EffectiveLiveSessionGraceForApp(app, "http://dispatcharr:9191/proxy/vod/movie/m1", 5*time.Minute); effGrace != 3*time.Second {
 		t.Fatalf("Expected EffectiveLiveSessionGrace=3s under tight capacity, got %v", effGrace)
 	}
 
@@ -226,7 +210,7 @@ func TestSlotArbiterSingleSlotDispatcharrDefaults(t *testing.T) {
 	defer srv.Close()
 
 	revalKey := "expired_cached.mp4"
-	revalPath := filepath.Join(GlobalConfig.CacheDir, revalKey)
+	revalPath := filepath.Join(app.Config.CacheDir, revalKey)
 	_ = os.WriteFile(revalPath, make([]byte, 64), 0644)
 	metaBytes, _ := json.Marshal(FileMeta{
 		URL:           srv.URL,
@@ -237,7 +221,7 @@ func TestSlotArbiterSingleSlotDispatcharrDefaults(t *testing.T) {
 	})
 	_ = os.WriteFile(revalPath+".json", metaBytes, 0644)
 
-	valid, err := Revalidate(revalKey, srv.URL, nil)
+	valid, err := app.Revalidate(revalKey, srv.URL, nil)
 	if err != nil || !valid {
 		t.Fatalf("Expected deferred Revalidate to succeed with valid=true, got valid=%v err=%v", valid, err)
 	}
@@ -246,12 +230,12 @@ func TestSlotArbiterSingleSlotDispatcharrDefaults(t *testing.T) {
 	}
 
 	// Manual +Worker (POST /add-worker) must be rejected with 409 Conflict when Available=0
-	activeFS := NewFileCacheState(
+	activeFS := app.NewFileCacheState(
 		"active_vod.mkv",
 		"http://dispatcharr:9191/proxy/vod/movie/m1",
-		filepath.Join(GlobalConfig.CacheDir, "active_vod.mkv"),
-		filepath.Join(tmpDir, "tmp", "active_vod.mkv.part"),
-		filepath.Join(GlobalConfig.CacheDir, "active_vod.mkv.json"),
+		filepath.Join(app.Config.CacheDir, "active_vod.mkv"),
+		filepath.Join(app.Config.TmpDir, "active_vod.mkv.part"),
+		filepath.Join(app.Config.CacheDir, "active_vod.mkv.json"),
 		"video/mp4",
 		"",
 		"",
@@ -264,24 +248,23 @@ func TestSlotArbiterSingleSlotDispatcharrDefaults(t *testing.T) {
 	activeFS.ActiveWorkers = []*Worker{{id: 1, done: make(chan struct{})}}
 	activeFS.WorkersLock.Unlock()
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[activeFS.Key] = activeFS
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[activeFS.Key] = activeFS
+	app.Registry.Lock.Unlock()
 
 	req := httptest.NewRequest(http.MethodPost, "/add-worker?key="+url.QueryEscape(activeFS.Key), nil)
 	rec := httptest.NewRecorder()
-	handleAddWorker(rec, req)
+	app.handleAddWorker(rec, req)
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("Expected handleAddWorker to return 409 Conflict when no spare slot exists, got %d (%s)", rec.Code, rec.Body.String())
 	}
 }
 
 func TestSlotArbiterSingleSlotDispatcharrExplicitZeroAndLivePreemption(t *testing.T) {
-	tmpDir := setupIsolatedArbiterEnv(t)
-	GlobalConfig.Lock()
-	GlobalConfig.DispatcharrURL = "http://dispatcharr:9191"
-	GlobalConfig.Unlock()
-	GlobalConfig.SetPrehydrateCapacityReservation(0)
+	app := newArbiterTestApp(t, func(cfg *Config) {
+		cfg.DispatcharrURL = "http://dispatcharr:9191"
+	})
+	app.Config.SetPrehydrateCapacityReservation(0)
 
 	liveZero := 0
 	pm := &PrehydrationManager{
@@ -296,9 +279,10 @@ func TestSlotArbiterSingleSlotDispatcharrExplicitZeroAndLivePreemption(t *testin
 			LiveClients:            0,
 		},
 	}
-	GlobalPrehydrationManager = pm
+	app.Prehydration = pm
+	app.BindSubsystems()
 
-	if !CanAcquireUpstreamSlot(SlotPriorityPrehydration, "http://dispatcharr:9191/proxy/vod/episode/ep2") {
+	if !CanAcquireUpstreamSlotForApp(app, SlotPriorityPrehydration, "http://dispatcharr:9191/proxy/vod/episode/ep2") {
 		t.Fatalf("Expected P4 prehydration allowed when Reservation=0 and 1-slot account is idle")
 	}
 
@@ -306,7 +290,7 @@ func TestSlotArbiterSingleSlotDispatcharrExplicitZeroAndLivePreemption(t *testin
 	pm.mu.Lock()
 	pm.latestCapacity.LiveClients = 1
 	pm.mu.Unlock()
-	if CanAcquireUpstreamSlot(SlotPriorityPrehydration, "http://dispatcharr:9191/proxy/vod/episode/ep2") {
+	if CanAcquireUpstreamSlotForApp(app, SlotPriorityPrehydration, "http://dispatcharr:9191/proxy/vod/episode/ep2") {
 		t.Fatalf("Expected P4 blocked when LiveClients=1 and Available<=1 even with Reservation=0")
 	}
 
@@ -319,12 +303,12 @@ func TestSlotArbiterSingleSlotDispatcharrExplicitZeroAndLivePreemption(t *testin
 	pm.mu.Unlock()
 
 	makeMockFile := func(key string, totalSize int64, isPrehydrating bool, holdUntil time.Time, clients int, workerOffsets []int64) (*FileCacheState, []*atomic.Bool) {
-		fs := NewFileCacheState(
+		fs := app.NewFileCacheState(
 			key,
 			"http://dispatcharr:9191/proxy/vod/"+key,
-			filepath.Join(tmpDir, "cache", key),
-			filepath.Join(tmpDir, "tmp", key+".part"),
-			filepath.Join(tmpDir, "cache", key+".json"),
+			filepath.Join(app.Config.CacheDir, key),
+			filepath.Join(app.Config.TmpDir, key+".part"),
+			filepath.Join(app.Config.CacheDir, key+".json"),
 			"video/mp4",
 			"",
 			"",
@@ -391,14 +375,14 @@ func TestSlotArbiterSingleSlotDispatcharrExplicitZeroAndLivePreemption(t *testin
 	p3FS, p3Closed := makeMockFile("p3_grace.mkv", 10*1024*1024, false, time.Now().Add(2*time.Minute), 0, []int64{0})
 	p2FS, _ := makeMockFile("p2_boost.mkv", 10*1024*1024, false, time.Time{}, 1, []int64{0, 8 * 1024 * 1024})
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[p4FS.Key] = p4FS
-	GlobalRegistry.Files[p3FS.Key] = p3FS
-	GlobalRegistry.Files[p2FS.Key] = p2FS
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[p4FS.Key] = p4FS
+	app.Registry.Files[p3FS.Key] = p3FS
+	app.Registry.Files[p2FS.Key] = p2FS
+	app.Registry.Lock.Unlock()
 
 	// 1. P1 incoming playback preempts P4 first and waits synchronously until P4's w.done closes
-	if !PrepareForLiveUpstreamRequest(context.Background(), "http://dispatcharr:9191/proxy/vod/incoming.mkv", "incoming.mkv") {
+	if !PrepareForLiveUpstreamRequestForApp(app, context.Background(), "http://dispatcharr:9191/proxy/vod/incoming.mkv", "incoming.mkv") {
 		t.Fatalf("Expected PrepareForLiveUpstreamRequest to preempt P4")
 	}
 	if !p4Closed[0].Load() {
@@ -412,7 +396,7 @@ func TestSlotArbiterSingleSlotDispatcharrExplicitZeroAndLivePreemption(t *testin
 	}
 
 	// 2. Next preemption yields P3 (grace hold) before trimming P2 boost
-	if !PreemptLowerPrioritySlot(context.Background(), SlotPriorityLivePrimary, "incoming.mkv", "live request 2") {
+	if !PreemptLowerPrioritySlotForApp(app, context.Background(), SlotPriorityLivePrimary, "incoming.mkv", "live request 2") {
 		t.Fatalf("Expected P3 grace hold to be preempted second")
 	}
 	if !p3Closed[0].Load() {
@@ -420,7 +404,7 @@ func TestSlotArbiterSingleSlotDispatcharrExplicitZeroAndLivePreemption(t *testin
 	}
 
 	// 3. Next preemption trims P2 secondary boost worker (leaving primary P1 worker running)
-	if !PreemptLowerPrioritySlot(context.Background(), SlotPriorityLivePrimary, "incoming.mkv", "live request 3") {
+	if !PreemptLowerPrioritySlotForApp(app, context.Background(), SlotPriorityLivePrimary, "incoming.mkv", "live request 3") {
 		t.Fatalf("Expected P2 secondary worker on active file to be preempted third")
 	}
 	p2FS.WorkersLock.Lock()
@@ -435,56 +419,55 @@ func TestSlotArbiterSingleSlotDispatcharrExplicitZeroAndLivePreemption(t *testin
 	}
 
 	// 4. Subsequent preemption refuses to kill the sole P1 live primary worker
-	if PreemptLowerPrioritySlot(context.Background(), SlotPriorityLivePrimary, "incoming.mkv", "should not kill P1") {
+	if PreemptLowerPrioritySlotForApp(app, context.Background(), SlotPriorityLivePrimary, "incoming.mkv", "should not kill P1") {
 		t.Fatalf("Expected PreemptLowerPrioritySlot NOT to preempt sole remaining P1 live primary worker")
 	}
 }
 
 func TestSlotArbiterStandaloneMaxUpstreamConnections(t *testing.T) {
-	tmpDir := setupIsolatedArbiterEnv(t)
-	GlobalConfig.Lock()
-	GlobalConfig.DispatcharrURL = ""
-	GlobalConfig.PrehydrateCapacityReservation = 1
-	GlobalConfig.PrehydrateCapacityReservationSet = false
-	GlobalConfig.MaxUpstreamWorkers = 2
-	GlobalConfig.EnableTailPrefetch = true
-	GlobalConfig.Unlock()
-	GlobalConfig.SetMaxUpstreamConnections(1)
+	app := newArbiterTestApp(t, func(cfg *Config) {
+		cfg.DispatcharrURL = ""
+		cfg.PrehydrateCapacityReservation = 1
+		cfg.PrehydrateCapacityReservationSet = false
+		cfg.MaxUpstreamWorkers = 2
+		cfg.EnableTailPrefetch = true
+	})
+	app.Config.SetMaxUpstreamConnections(1)
 
 	// Idle standalone (MAX_UPSTREAM_CONNECTIONS=1, unset reservation -> effective 0): P4 allowed
-	if !CanAcquireUpstreamSlot(SlotPriorityPrehydration, "http://origin.example/ep2.mkv") {
+	if !CanAcquireUpstreamSlotForApp(app, SlotPriorityPrehydration, "http://origin.example/ep2.mkv") {
 		t.Fatalf("Expected idle P4 allowed when MAX_UPSTREAM_CONNECTIONS=1 and reservation is unset (effective=0)")
 	}
 
 	// Simulate 1 active worker -> P2 boost & P4 blocked
-	dummyFS := NewFileCacheState("occupied.mkv", "http://origin.example/occupied.mkv", filepath.Join(tmpDir, "cache", "occupied.mkv"), filepath.Join(tmpDir, "tmp", "occupied.mkv.part"), filepath.Join(tmpDir, "cache", "occupied.mkv.json"), "video/mp4", "", "", 1024)
+	dummyFS := app.NewFileCacheState("occupied.mkv", "http://origin.example/occupied.mkv", filepath.Join(app.Config.CacheDir, "occupied.mkv"), filepath.Join(app.Config.TmpDir, "occupied.mkv.part"), filepath.Join(app.Config.CacheDir, "occupied.mkv.json"), "video/mp4", "", "", 1024)
 	dummyFS.WorkersLock.Lock()
 	dummyFS.ActiveWorkers = []*Worker{{id: 1, done: make(chan struct{})}}
 	dummyFS.WorkersLock.Unlock()
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[dummyFS.Key] = dummyFS
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[dummyFS.Key] = dummyFS
+	app.Registry.Lock.Unlock()
 
-	if CanAcquireUpstreamSlot(SlotPriorityBoost, "http://origin.example/occupied.mkv") {
+	if CanAcquireUpstreamSlotForApp(app, SlotPriorityBoost, "http://origin.example/occupied.mkv") {
 		t.Fatalf("Expected P2 boost denied when MAX_UPSTREAM_CONNECTIONS=1 and 1 worker is active")
 	}
-	if CanAcquireUpstreamSlot(SlotPriorityPrehydration, "http://origin.example/ep2.mkv") {
+	if CanAcquireUpstreamSlotForApp(app, SlotPriorityPrehydration, "http://origin.example/ep2.mkv") {
 		t.Fatalf("Expected P4 denied when MAX_UPSTREAM_CONNECTIONS=1 and 1 worker is active")
 	}
 
 	// Remove dummy file and verify explicit SetPrehydrateCapacityReservation(1) blocks idle P4
-	GlobalRegistry.Lock.Lock()
-	delete(GlobalRegistry.Files, dummyFS.Key)
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	delete(app.Registry.Files, dummyFS.Key)
+	app.Registry.Lock.Unlock()
 
-	GlobalConfig.SetPrehydrateCapacityReservation(1)
-	if CanAcquireUpstreamSlot(SlotPriorityPrehydration, "http://origin.example/ep2.mkv") {
+	app.Config.SetPrehydrateCapacityReservation(1)
+	if CanAcquireUpstreamSlotForApp(app, SlotPriorityPrehydration, "http://origin.example/ep2.mkv") {
 		t.Fatalf("Expected P4 blocked when MAX_UPSTREAM_CONNECTIONS=1 and Reservation explicitly set to 1")
 	}
 
 	// End-to-end seek + non-faststart MP4 under MAX_UPSTREAM_CONNECTIONS=1:
 	// Verify TailPrefetch does NOT open a 2nd concurrent connection and seek preempts cleanly with <= 1 active request.
-	GlobalConfig.SetPrehydrateCapacityReservation(0)
+	app.Config.SetPrehydrateCapacityReservation(0)
 
 	const mdatSize = int64(1536 * 1024)
 	ftyp := buildMp4Box("ftyp", 16, 8)
@@ -538,10 +521,10 @@ func TestSlotArbiterStandaloneMaxUpstreamConnections(t *testing.T) {
 	defer ts.Close()
 
 	key := "single_conn_seek.mp4"
-	state := NewFileCacheState(key, ts.URL, filepath.Join(GlobalConfig.CacheDir, key), filepath.Join(GlobalConfig.TmpDir, key+".part"), filepath.Join(GlobalConfig.CacheDir, key+".json"), "video/mp4", "", "", totalSize)
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	state := app.NewFileCacheState(key, ts.URL, filepath.Join(app.Config.CacheDir, key), filepath.Join(app.Config.TmpDir, key+".part"), filepath.Join(app.Config.CacheDir, key+".json"), "video/mp4", "", "", totalSize)
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 	defer stopTestCoordinator(t, state)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -608,21 +591,20 @@ func TestSlotArbiterBlindStandaloneReactivePreemption(t *testing.T) {
 		t.Fatalf("Expected isCapacityBackpressureError to reject 404, 500, and nil")
 	}
 
-	tmpDir := setupIsolatedArbiterEnv(t)
-	GlobalConfig.Lock()
-	GlobalConfig.DispatcharrURL = ""
-	GlobalConfig.Unlock()
-	GlobalConfig.SetMaxUpstreamConnections(0)
+	app := newArbiterTestApp(t, func(cfg *Config) {
+		cfg.DispatcharrURL = ""
+	})
+	app.Config.SetMaxUpstreamConnections(0)
 
 	// Setup an active P4 prehydration worker in blind standalone mode
 	var p4Canceled atomic.Bool
 	p4Done := make(chan struct{})
-	p4FS := NewFileCacheState(
+	p4FS := app.NewFileCacheState(
 		"blind_p4.mkv",
 		"http://origin.example/blind_p4.mkv",
-		filepath.Join(tmpDir, "cache", "blind_p4.mkv"),
-		filepath.Join(tmpDir, "tmp", "blind_p4.mkv.part"),
-		filepath.Join(tmpDir, "cache", "blind_p4.mkv.json"),
+		filepath.Join(app.Config.CacheDir, "blind_p4.mkv"),
+		filepath.Join(app.Config.TmpDir, "blind_p4.mkv.part"),
+		filepath.Join(app.Config.CacheDir, "blind_p4.mkv.json"),
 		"video/mp4",
 		"",
 		"",
@@ -649,9 +631,9 @@ func TestSlotArbiterBlindStandaloneReactivePreemption(t *testing.T) {
 		p4Worker.signalDone()
 	}()
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[p4FS.Key] = p4FS
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[p4FS.Key] = p4FS
+	app.Registry.Lock.Unlock()
 
 	payload := bytes.Repeat([]byte("A"), 1024)
 	var probeAttempts atomic.Int32
@@ -665,8 +647,8 @@ func TestSlotArbiterBlindStandaloneReactivePreemption(t *testing.T) {
 			return
 		}
 		if rng != "bytes=0-0" {
-			GlobalRegistry.Lock.RLock()
-			for _, fs := range GlobalRegistry.Files {
+			app.Registry.Lock.RLock()
+			for _, fs := range app.Registry.Files {
 				if fs != nil && fs.Key != p4FS.Key {
 					capMu.Lock()
 					capturedLiveFS = fs
@@ -674,7 +656,7 @@ func TestSlotArbiterBlindStandaloneReactivePreemption(t *testing.T) {
 					break
 				}
 			}
-			GlobalRegistry.Lock.RUnlock()
+			app.Registry.Lock.RUnlock()
 		}
 		w.Header().Set("Content-Type", "video/mp4")
 		w.Header().Set("ETag", "\"ok-etag\"")
@@ -704,7 +686,7 @@ func TestSlotArbiterBlindStandaloneReactivePreemption(t *testing.T) {
 	req = req.WithContext(ctx)
 	rec := httptest.NewRecorder()
 
-	handleMediaStream(rec, req)
+	app.handleMediaStream(rec, req)
 
 	if rec.Code != http.StatusOK && rec.Code != http.StatusPartialContent {
 		t.Fatalf("Expected handleMediaStream to recover after preempting P4 on 503, got HTTP %d (%s)", rec.Code, rec.Body.String())
@@ -726,14 +708,14 @@ func TestSlotArbiterBlindStandaloneReactivePreemption(t *testing.T) {
 		seenFS[capturedLiveFS] = true
 	}
 	capMu.Unlock()
-	GlobalRegistry.Lock.RLock()
-	for _, fs := range GlobalRegistry.Files {
+	app.Registry.Lock.RLock()
+	for _, fs := range app.Registry.Files {
 		if fs != nil && fs.Key != p4FS.Key {
 			seenFS[fs] = true
 		}
 	}
-	GlobalRegistry.Lock.RUnlock()
-	// Wait for coordinator/commit goroutines started by handleMediaStream to finish before cleanup restores globals
+	app.Registry.Lock.RUnlock()
+	// Wait for coordinator/commit goroutines started by handleMediaStream to finish before cleanup
 	for fs := range seenFS {
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
@@ -750,39 +732,32 @@ func TestSlotArbiterBlindStandaloneReactivePreemption(t *testing.T) {
 }
 
 func TestCanContinuePrehydrationSlot(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
 	t.Cleanup(resetArbiterWarningStateForTest)
-	tmpDir := t.TempDir()
-	GlobalConfig = &Config{
-		CacheDir:           tmpDir,
-		TmpDir:             tmpDir,
-		MaxUpstreamWorkers: 1,
-		StorageBackend:     "disk",
-	}
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-		Sessions:    make(map[string]*ClientSession),
-	}
+	resetArbiterWarningStateForTest()
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.MaxUpstreamWorkers = 1
+		cfg.StorageBackend = "disk"
+	})
 
 	// 1. Standalone uncapped (!Known): activePrehydrations non-empty blocks new P4,
 	//    but CanContinuePrehydrationSlot allows the active prehydration to continue.
 	pm := &PrehydrationManager{
 		activePrehydrations: map[string]bool{"ep1.mkv": true},
 	}
+	pm.BindApp(app)
 	target := "http://origin.example/ep1.mkv"
-	if canAcquireUpstreamSlotWithPM(SlotPriorityPrehydration, target, pm) {
+	if canAcquireUpstreamSlotForAppWithPM(app, SlotPriorityPrehydration, target, pm) {
 		t.Fatalf("Expected CanAcquireUpstreamSlot(P4) to return false when !Known and activePrehydrations is non-empty")
 	}
-	if !canContinuePrehydrationSlotWithPM(target, pm) {
+	if !canContinuePrehydrationSlotForAppWithPM(app, target, pm) {
 		t.Fatalf("Expected CanContinuePrehydrationSlot to allow continuation in uncapped standalone mode")
 	}
 
 	// 2. Dispatcharr known capacity: enforces Available >= Reservation + 1
-	GlobalConfig.Lock()
-	GlobalConfig.DispatcharrURL = "http://dispatcharr:9191"
-	GlobalConfig.Unlock()
-	GlobalConfig.SetPrehydrateCapacityReservation(1)
+	app.Config.Lock()
+	app.Config.DispatcharrURL = "http://dispatcharr:9191"
+	app.Config.Unlock()
+	app.Config.SetPrehydrateCapacityReservation(1)
 
 	pm.mu.Lock()
 	pm.latestCapacity = &ProviderCapacityReport{
@@ -793,7 +768,7 @@ func TestCanContinuePrehydrationSlot(t *testing.T) {
 		TargetAvailableStreams: 1,
 	}
 	pm.mu.Unlock()
-	if canContinuePrehydrationSlotWithPM("http://dispatcharr:9191/proxy/vod/episode/ep1", pm) {
+	if canContinuePrehydrationSlotForAppWithPM(app, "http://dispatcharr:9191/proxy/vod/episode/ep1", pm) {
 		t.Fatalf("Expected CanContinuePrehydrationSlot false when Available=1 <= Reservation=1")
 	}
 
@@ -802,19 +777,19 @@ func TestCanContinuePrehydrationSlot(t *testing.T) {
 	pm.latestCapacity.TotalAvailableStreams = 2
 	pm.latestCapacity.TargetAvailableStreams = 2
 	pm.mu.Unlock()
-	if !canContinuePrehydrationSlotWithPM("http://dispatcharr:9191/proxy/vod/episode/ep1", pm) {
+	if !canContinuePrehydrationSlotForAppWithPM(app, "http://dispatcharr:9191/proxy/vod/episode/ep1", pm) {
 		t.Fatalf("Expected CanContinuePrehydrationSlot true when Available=2 >= Reservation+1=2")
 	}
 
 	// 3. Explicit Reservation=0 with active LiveClients and Available=1 blocks continuation
-	GlobalConfig.SetPrehydrateCapacityReservation(0)
+	app.Config.SetPrehydrateCapacityReservation(0)
 	pm.mu.Lock()
 	pm.latestCapacity.TotalActiveStreams = 2
 	pm.latestCapacity.TotalAvailableStreams = 1
 	pm.latestCapacity.TargetAvailableStreams = 1
 	pm.latestCapacity.LiveClients = 1
 	pm.mu.Unlock()
-	if canContinuePrehydrationSlotWithPM("http://dispatcharr:9191/proxy/vod/episode/ep1", pm) {
+	if canContinuePrehydrationSlotForAppWithPM(app, "http://dispatcharr:9191/proxy/vod/episode/ep1", pm) {
 		t.Fatalf("Expected CanContinuePrehydrationSlot false when Reservation=0, LiveClients=1, Available=1")
 	}
 }

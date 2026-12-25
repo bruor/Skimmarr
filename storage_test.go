@@ -346,22 +346,14 @@ func TestS3MultiViewerDisparateOffsets(t *testing.T) {
 		t.Fatalf("NewS3StorageBackend error: %v", err)
 	}
 
-	oldStorage := GlobalStorage
-	GlobalStorage = backend
-	defer func() { GlobalStorage = oldStorage }()
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.StorageBackend = "s3"
+		cfg.S3Config = s3Config
+	})
+	app.Storage = backend
+	app.BindSubsystems()
 
-	GlobalRegistry = &CacheRegistry{
-		Files:        make(map[string]*FileCacheState),
-		Connections:  make(map[string]*ClientConnection),
-		Sessions:     make(map[string]*ClientSession),
-		FailedProbes: make(map[string]failedProbeEntry),
-	}
-
-	tempDir, err := os.MkdirTemp("", "skimmarr_multiviewer_*")
-	if err != nil {
-		t.Fatalf("MkdirTemp error: %v", err)
-	}
-	defer os.RemoveAll(tempDir)
+	tempDir := t.TempDir()
 
 	key := "4k_avatar.mkv"
 	totalSize := int64(128 * 1024) // 128KB (4 chunks of 32KB)
@@ -374,8 +366,8 @@ func TestS3MultiViewerDisparateOffsets(t *testing.T) {
 	}
 	metaPath := filepath.Join(tempDir, key+".json")
 
-	state := NewFileCacheState(key, "http://example.com/avatar.mkv", filepath.Join(tempDir, key), partPath, metaPath, "video/x-matroska", "avatar-etag", "now", totalSize)
-	GlobalRegistry.Files[key] = state
+	state := app.NewFileCacheState(key, "http://example.com/avatar.mkv", filepath.Join(tempDir, key), partPath, metaPath, "video/x-matroska", "avatar-etag", "now", totalSize)
+	app.Registry.Files[key] = state
 
 	// Pre-upload chunks 0 and 1 to S3 (representing chunks finished by Viewer 1)
 	ctx := context.Background()
@@ -448,16 +440,13 @@ func TestS3RevalidationWithOrigin(t *testing.T) {
 		t.Fatalf("NewS3StorageBackend error: %v", err)
 	}
 
-	oldStorage := GlobalStorage
-	GlobalStorage = backend
-	defer func() { GlobalStorage = oldStorage }()
-
-	GlobalRegistry = &CacheRegistry{
-		Files:        make(map[string]*FileCacheState),
-		Connections:  make(map[string]*ClientConnection),
-		Sessions:     make(map[string]*ClientSession),
-		FailedProbes: make(map[string]failedProbeEntry),
-	}
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.StorageBackend = "s3"
+		cfg.S3Config = s3Config
+		cfg.CacheRevalidateInterval = 1 * time.Hour
+	})
+	app.Storage = backend
+	app.BindSubsystems()
 
 	key := "movie_reval.mp4"
 	testData := []byte("hello skimmarr s3 revalidation")
@@ -501,7 +490,7 @@ func TestS3RevalidationWithOrigin(t *testing.T) {
 	}))
 	defer originServer304.Close()
 
-	valid, err := Revalidate(key, originServer304.URL, nil)
+	valid, err := app.Revalidate(key, originServer304.URL, nil)
 	if err != nil {
 		t.Fatalf("Revalidate error: %v", err)
 	}
@@ -531,7 +520,7 @@ func TestS3RevalidationWithOrigin(t *testing.T) {
 	updatedMeta.LastValidated = time.Now().Add(-2 * time.Hour).Unix()
 	_ = backend.UpdateMetadata(context.Background(), key, *updatedMeta)
 
-	valid, err = Revalidate(key, originServerModified.URL, nil)
+	valid, err = app.Revalidate(key, originServerModified.URL, nil)
 	if err != nil {
 		t.Fatalf("Revalidate modified error: %v", err)
 	}
@@ -567,16 +556,12 @@ func TestS3ViewerTransitionAcrossRecomposition(t *testing.T) {
 		t.Fatalf("NewS3StorageBackend error: %v", err)
 	}
 
-	oldStorage := GlobalStorage
-	GlobalStorage = backend
-	defer func() { GlobalStorage = oldStorage }()
-
-	GlobalRegistry = &CacheRegistry{
-		Files:        make(map[string]*FileCacheState),
-		Connections:  make(map[string]*ClientConnection),
-		Sessions:     make(map[string]*ClientSession),
-		FailedProbes: make(map[string]failedProbeEntry),
-	}
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.StorageBackend = "s3"
+		cfg.S3Config = s3Config
+	})
+	app.Storage = backend
+	app.BindSubsystems()
 
 	key := "4k_transition_movie.mkv"
 	totalSize := int64(128 * 1024) // 128 KB -> 4 chunks
@@ -585,11 +570,7 @@ func TestS3ViewerTransitionAcrossRecomposition(t *testing.T) {
 		fullData[i] = byte((i * 17) % 256)
 	}
 
-	tempDir, err := os.MkdirTemp("", "skimmarr_transition_*")
-	if err != nil {
-		t.Fatalf("MkdirTemp error: %v", err)
-	}
-	defer os.RemoveAll(tempDir)
+	tempDir := t.TempDir()
 
 	partPath := filepath.Join(tempDir, key+".part")
 	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_RDWR, 0644)
@@ -617,6 +598,7 @@ func TestS3ViewerTransitionAcrossRecomposition(t *testing.T) {
 		NotifyChan:  make(chan struct{}, 10),
 		ContentType: "video/x-matroska",
 	}
+	state.BindApp(app)
 	state.RangeSet.Add(0, 64*1024)
 
 	chunkMgr := NewScratchChunkManager(state, backend, chunkSize)
@@ -785,16 +767,12 @@ func TestS3SmallFileSinglePutObject(t *testing.T) {
 		t.Fatalf("NewS3StorageBackend error: %v", err)
 	}
 
-	oldStorage := GlobalStorage
-	GlobalStorage = backend
-	defer func() { GlobalStorage = oldStorage }()
-
-	GlobalRegistry = &CacheRegistry{
-		Files:        make(map[string]*FileCacheState),
-		Connections:  make(map[string]*ClientConnection),
-		Sessions:     make(map[string]*ClientSession),
-		FailedProbes: make(map[string]failedProbeEntry),
-	}
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.StorageBackend = "s3"
+		cfg.S3Config = s3Config
+	})
+	app.Storage = backend
+	app.BindSubsystems()
 
 	key := "small_sample.mp4"
 	totalSize := int64(2 * 1024 * 1024) // 2 MB (< 5 MB)
@@ -803,11 +781,7 @@ func TestS3SmallFileSinglePutObject(t *testing.T) {
 		data[i] = byte(i % 256)
 	}
 
-	tempDir, err := os.MkdirTemp("", "skimmarr_small_*")
-	if err != nil {
-		t.Fatalf("MkdirTemp error: %v", err)
-	}
-	defer os.RemoveAll(tempDir)
+	tempDir := t.TempDir()
 
 	partPath := filepath.Join(tempDir, key+".part")
 	if err := os.WriteFile(partPath, data, 0644); err != nil {
@@ -826,6 +800,7 @@ func TestS3SmallFileSinglePutObject(t *testing.T) {
 		NotifyChan:  make(chan struct{}, 10),
 		ContentType: "video/mp4",
 	}
+	state.BindApp(app)
 
 	chunkMgr := NewScratchChunkManager(state, backend, s3Config.ChunkSize)
 	state.ChunkManager = chunkMgr
@@ -932,11 +907,14 @@ func TestS3BackpressureScratchBudget(t *testing.T) {
 		t.Fatalf("NewS3StorageBackend error: %v", err)
 	}
 
-	tempDir, err := os.MkdirTemp("", "skimmarr_bp_*")
-	if err != nil {
-		t.Fatalf("MkdirTemp error: %v", err)
-	}
-	defer os.RemoveAll(tempDir)
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.StorageBackend = "s3"
+		cfg.S3Config = s3Config
+	})
+	app.Storage = backend
+	app.BindSubsystems()
+
+	tempDir := t.TempDir()
 
 	state := &FileCacheState{
 		Key:       "bp_test.mkv",
@@ -945,6 +923,7 @@ func TestS3BackpressureScratchBudget(t *testing.T) {
 		RangeSet:  NewRangeSet(),
 		Clients:   make(map[string]chan struct{}),
 	}
+	state.BindApp(app)
 
 	chunkMgr := NewScratchChunkManager(state, backend, s3Config.ChunkSize)
 	chunkMgr.maxInFlightBytes = 64 * 1024 // 64 KB cap
@@ -1039,28 +1018,10 @@ func TestS3RecompositionAbortOnFailure(t *testing.T) {
 }
 
 func TestS3PrehydrationSkipsAlreadyCachedInS3(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
 	mockS3 := NewMockS3Server("prehydrate-s3-bucket")
 	defer mockS3.Close()
 
-	tempDir, err := os.MkdirTemp("", "sc2_s3_prehydrate_*")
-	if err != nil {
-		t.Fatalf("MkdirTemp error: %v", err)
-	}
-	defer os.RemoveAll(tempDir)
-
-	oldConfig := GlobalConfig
-	GlobalConfig = &Config{
-		CacheDir:                filepath.Join(tempDir, "files"),
-		TmpDir:                  filepath.Join(tempDir, "tmp"),
-		CacheRevalidateInterval: 1 * time.Hour,
-		StorageBackend:          "s3",
-	}
-	_ = os.MkdirAll(GlobalConfig.CacheDir, 0755)
-	_ = os.MkdirAll(GlobalConfig.TmpDir, 0755)
-	defer func() { GlobalConfig = oldConfig }()
-
-	backend, err := NewS3StorageBackend(S3Config{
+	s3Cfg := S3Config{
 		Endpoint:     mockS3.URL(),
 		Bucket:       "prehydrate-s3-bucket",
 		Region:       "us-east-1",
@@ -1069,29 +1030,22 @@ func TestS3PrehydrationSkipsAlreadyCachedInS3(t *testing.T) {
 		UsePathStyle: true,
 		DisableSSL:   true,
 		ChunkSize:    32 * 1024,
-	})
+	}
+	backend, err := NewS3StorageBackend(s3Cfg)
 	if err != nil {
 		t.Fatalf("NewS3StorageBackend error: %v", err)
 	}
 
-	oldStorage := GlobalStorage
-	GlobalStorage = backend
-	defer func() { GlobalStorage = oldStorage }()
-
-	origReg := GlobalRegistry
-	origHealth := getGlobalStorageHealth()
-	t.Cleanup(func() {
-		if h := getGlobalStorageHealth(); h != nil && h != origHealth {
-			h.Stop()
-		}
-		setGlobalStorageHealth(origHealth)
-		if GlobalRegistry != nil && GlobalRegistry != origReg {
-			GlobalRegistry.Stop()
-		}
-		GlobalRegistry = origReg
-	})
-
-	InitRegistry()
+	app := newTestApp(t,
+		withTestConfig(func(cfg *Config) {
+			cfg.CacheRevalidateInterval = 1 * time.Hour
+			cfg.StorageBackend = "s3"
+			cfg.S3Config = s3Cfg
+		}),
+		withTestStorage(backend),
+		withoutTestLogBroker(),
+		withoutTestPrehydration(),
+	)
 
 	var ep2Hits atomic.Int32
 	ep2Server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1107,7 +1061,7 @@ func TestS3PrehydrationSkipsAlreadyCachedInS3(t *testing.T) {
 	ep2CacheName := ep2Key + ep2Ext
 
 	// Pre-commit episode 2 ONLY in S3 (local CACHE_DIR remains completely empty)
-	ep2Part := filepath.Join(GlobalConfig.TmpDir, "ep2_seed.part")
+	ep2Part := filepath.Join(app.Config.GetTmpDir(), "ep2_seed.part")
 	_ = os.WriteFile(ep2Part, []byte("episode2-already-in-s3"), 0644)
 	err = backend.CommitLocalFile(context.Background(), ep2CacheName, ep2Part, FileMeta{
 		URL:           ep2URL,
@@ -1126,6 +1080,8 @@ func TestS3PrehydrationSkipsAlreadyCachedInS3(t *testing.T) {
 		notifyCh:            make(chan struct{}, 1),
 		stopCh:              make(chan struct{}),
 	}
+	app.Prehydration = pm
+	app.BindSubsystems()
 
 	// 1. Enqueue episode 2 (cached in S3) with next episode 3 (not cached) -> should skip ep2 and queue ep3
 	pm.Enqueue(ep2URL, []string{ep3URL})
@@ -1164,34 +1120,10 @@ func (d *delayedRecomposeStorage) Recompose(ctx context.Context, key string, tot
 }
 
 func TestS3SynchronousFinalizeAndReaderTransition(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
 	mockS3 := NewMockS3Server("sync-commit-bucket")
 	defer mockS3.Close()
 
-	tempDir, err := os.MkdirTemp("", "sc2_s3_sync_commit_*")
-	if err != nil {
-		t.Fatalf("MkdirTemp error: %v", err)
-	}
-	defer os.RemoveAll(tempDir)
-
-	oldConfig := GlobalConfig
-	GlobalConfig = &Config{
-		CacheDir:                filepath.Join(tempDir, "files"),
-		TmpDir:                  filepath.Join(tempDir, "tmp"),
-		TmpFileMaxBytes:         10 * 1024 * 1024,
-		TmpMinDiskFreeBytes:     1024,
-		CacheRevalidateInterval: 1 * time.Hour,
-		WritebackBufferSize:     64 * 1024,
-		StorageBackend:          "s3",
-		S3Config: S3Config{
-			ChunkSize: 32 * 1024,
-		},
-	}
-	_ = os.MkdirAll(GlobalConfig.CacheDir, 0755)
-	_ = os.MkdirAll(GlobalConfig.TmpDir, 0755)
-	defer func() { GlobalConfig = oldConfig }()
-
-	rawBackend, err := NewS3StorageBackend(S3Config{
+	s3Cfg := S3Config{
 		Endpoint:     mockS3.URL(),
 		Bucket:       "sync-commit-bucket",
 		Region:       "us-east-1",
@@ -1200,7 +1132,8 @@ func TestS3SynchronousFinalizeAndReaderTransition(t *testing.T) {
 		UsePathStyle: true,
 		DisableSSL:   true,
 		ChunkSize:    32 * 1024,
-	})
+	}
+	rawBackend, err := NewS3StorageBackend(s3Cfg)
 	if err != nil {
 		t.Fatalf("NewS3StorageBackend error: %v", err)
 	}
@@ -1211,24 +1144,19 @@ func TestS3SynchronousFinalizeAndReaderTransition(t *testing.T) {
 		releaseRecompose: make(chan struct{}),
 	}
 
-	oldStorage := GlobalStorage
-	GlobalStorage = delayed
-	defer func() { GlobalStorage = oldStorage }()
-
-	origReg := GlobalRegistry
-	origHealth := getGlobalStorageHealth()
-	t.Cleanup(func() {
-		if h := getGlobalStorageHealth(); h != nil && h != origHealth {
-			h.Stop()
-		}
-		setGlobalStorageHealth(origHealth)
-		if GlobalRegistry != nil && GlobalRegistry != origReg {
-			GlobalRegistry.Stop()
-		}
-		GlobalRegistry = origReg
-	})
-
-	InitRegistry()
+	app := newTestApp(t,
+		withTestConfig(func(cfg *Config) {
+			cfg.TmpFileMaxBytes = 10 * 1024 * 1024
+			cfg.TmpMinDiskFreeBytes = 1024
+			cfg.CacheRevalidateInterval = 1 * time.Hour
+			cfg.WritebackBufferSize = 64 * 1024
+			cfg.StorageBackend = "s3"
+			cfg.S3Config = s3Cfg
+		}),
+		withTestStorage(delayed),
+		withoutTestLogBroker(),
+		withoutTestPrehydration(),
+	)
 
 	key := "sync_commit_episode.mkv"
 	totalSize := int64(96 * 1024) // 3 chunks of 32 KB
@@ -1237,25 +1165,25 @@ func TestS3SynchronousFinalizeAndReaderTransition(t *testing.T) {
 		fullData[i] = byte((i * 13) % 256)
 	}
 
-	partPath := filepath.Join(GlobalConfig.TmpDir, key+".part")
-	metaPath := filepath.Join(GlobalConfig.CacheDir, key+".json")
+	partPath := filepath.Join(app.Config.GetTmpDir(), key+".part")
+	metaPath := filepath.Join(app.Config.GetCacheDir(), key+".json")
 	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_RDWR, 0644)
 	if err != nil {
 		t.Fatalf("OpenFile error: %v", err)
 	}
 	_ = f.Truncate(totalSize)
 
-	state := NewFileCacheState(key, "http://example.com/sync_ep.mkv", filepath.Join(GlobalConfig.CacheDir, key), partPath, metaPath, "video/x-matroska", "", "", totalSize)
+	state := app.NewFileCacheState(key, "http://example.com/sync_ep.mkv", filepath.Join(app.Config.GetCacheDir(), key), partPath, metaPath, "video/x-matroska", "", "", totalSize)
 	state.File = f
 	state.DiskMaterialized = true
 	state.WriterActive = true
 	state.UpstreamStatus = "Downloading"
-	wp := NewWritebackPipeline(f, state, GlobalConfig.GetWritebackBufferSize())
+	wp := NewWritebackPipeline(f, state, app.Config.GetWritebackBufferSize())
 	state.Pipeline = wp
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
 	// Active viewer streaming during download & commit
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1297,12 +1225,12 @@ func TestS3SynchronousFinalizeAndReaderTransition(t *testing.T) {
 	}
 
 	// CRITICAL ASSERTIONS WHILE RECOMPOSE IS IN PROGRESS:
-	// 1. State must STILL remain in GlobalRegistry.Files with "Committing" status
-	GlobalRegistry.Lock.RLock()
-	activeState, stillRegistered := GlobalRegistry.Files[key]
-	GlobalRegistry.Lock.RUnlock()
+	// 1. State must STILL remain in app.Registry.Files with "Committing" status
+	app.Registry.Lock.RLock()
+	activeState, stillRegistered := app.Registry.Files[key]
+	app.Registry.Lock.RUnlock()
 	if !stillRegistered || activeState != state {
-		t.Fatalf("Expected %s to remain in GlobalRegistry.Files while S3 Recompose is still running", key)
+		t.Fatalf("Expected %s to remain in app.Registry.Files while S3 Recompose is still running", key)
 	}
 
 	// 2. Local .part must NOT be removed yet while Recompose is running
@@ -1332,14 +1260,14 @@ func TestS3SynchronousFinalizeAndReaderTransition(t *testing.T) {
 		t.Errorf("Expected scratch part file to be removed after S3 Recompose succeeded")
 	}
 
-	// 2. State removed from GlobalRegistry.Files and local cache size reconciled back to 0
-	GlobalRegistry.Lock.RLock()
-	_, stillExists := GlobalRegistry.Files[key]
-	GlobalRegistry.Lock.RUnlock()
+	// 2. State removed from app.Registry.Files and local cache size reconciled back to 0
+	app.Registry.Lock.RLock()
+	_, stillExists := app.Registry.Files[key]
+	app.Registry.Lock.RUnlock()
 	if stillExists {
-		t.Errorf("Expected %s to be removed from GlobalRegistry.Files after S3 seal", key)
+		t.Errorf("Expected %s to be removed from app.Registry.Files after S3 seal", key)
 	}
-	if totalSizeTracked := GlobalRegistry.GetTotalSize(); totalSizeTracked != 0 {
+	if totalSizeTracked := app.Registry.GetTotalSize(); totalSizeTracked != 0 {
 		t.Errorf("Expected local TotalCacheSize to return to 0 after S3 commit, got %d", totalSizeTracked)
 	}
 
@@ -1417,7 +1345,7 @@ func TestS3UploadWorkerPunchesHole(t *testing.T) {
 	defer mockS3.Close()
 
 	chunkSize := int64(64 * 1024) // 64 KB
-	backend, err := NewS3StorageBackend(S3Config{
+	s3Cfg := S3Config{
 		Endpoint:     mockS3.URL(),
 		Bucket:       "punch-worker-bucket",
 		Region:       "us-east-1",
@@ -1426,16 +1354,20 @@ func TestS3UploadWorkerPunchesHole(t *testing.T) {
 		UsePathStyle: true,
 		DisableSSL:   true,
 		ChunkSize:    chunkSize,
-	})
+	}
+	backend, err := NewS3StorageBackend(s3Cfg)
 	if err != nil {
 		t.Fatalf("NewS3StorageBackend error: %v", err)
 	}
 
-	tempDir, err := os.MkdirTemp("", "sc2_punch_worker_*")
-	if err != nil {
-		t.Fatalf("MkdirTemp error: %v", err)
-	}
-	defer os.RemoveAll(tempDir)
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.StorageBackend = "s3"
+		cfg.S3Config = s3Cfg
+	})
+	app.Storage = backend
+	app.BindSubsystems()
+
+	tempDir := t.TempDir()
 
 	key := "punch_worker_movie.mkv"
 	partPath := filepath.Join(tempDir, key+".part")
@@ -1457,6 +1389,7 @@ func TestS3UploadWorkerPunchesHole(t *testing.T) {
 		RangeSet:  NewRangeSet(),
 		Clients:   make(map[string]chan struct{}),
 	}
+	state.BindApp(app)
 	chunkMgr := NewScratchChunkManager(state, backend, chunkSize)
 
 	// Upload only chunk 0 via uploadWorker
@@ -1510,7 +1443,7 @@ func TestS3CommitProgressStagesAndPayloads(t *testing.T) {
 	mockS3 := NewMockS3Server("progress-bucket")
 	defer mockS3.Close()
 
-	backend, err := NewS3StorageBackend(S3Config{
+	s3Cfg := S3Config{
 		Endpoint:     mockS3.URL(),
 		Bucket:       "progress-bucket",
 		Region:       "us-east-1",
@@ -1519,16 +1452,20 @@ func TestS3CommitProgressStagesAndPayloads(t *testing.T) {
 		UsePathStyle: true,
 		DisableSSL:   true,
 		ChunkSize:    32 * 1024,
-	})
+	}
+	backend, err := NewS3StorageBackend(s3Cfg)
 	if err != nil {
 		t.Fatalf("NewS3StorageBackend error: %v", err)
 	}
 
-	tempDir, err := os.MkdirTemp("", "sc2_s3_prog_*")
-	if err != nil {
-		t.Fatalf("MkdirTemp error: %v", err)
-	}
-	defer os.RemoveAll(tempDir)
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.StorageBackend = "s3"
+		cfg.S3Config = s3Cfg
+	})
+	app.Storage = backend
+	app.BindSubsystems()
+
+	tempDir := t.TempDir()
 
 	const chunkSize = int64(32 * 1024)
 	const totalParts = 3
@@ -1573,7 +1510,7 @@ func TestS3CommitProgressStagesAndPayloads(t *testing.T) {
 	}
 
 	// Verify ScratchChunkManager.GetCommitProgress() + SSE/Debug payload exposure
-	state := NewFileCacheState(key, "http://origin/"+key, filepath.Join(tempDir, key), partPath, partPath+".json", "video/x-matroska", "", "", totalSize)
+	state := app.NewFileCacheState(key, "http://origin/"+key, filepath.Join(tempDir, key), partPath, partPath+".json", "video/x-matroska", "", "", totalSize)
 	cm := NewScratchChunkManager(state, backend, chunkSize)
 	cm.mu.Lock()
 	cm.uploaded[0] = true
@@ -1589,25 +1526,11 @@ func TestS3CommitProgressStagesAndPayloads(t *testing.T) {
 	}
 
 	cm.setCommitProgress("recomposing", 2, 3)
-	oldStorage := GlobalStorage
-	oldBackendType := GlobalConfig.GetStorageBackend()
-	GlobalConfig.SetStorageBackend("s3")
-	GlobalStorage = backend
-	GlobalRegistry.Lock.Lock()
-	if GlobalRegistry.Files == nil {
-		GlobalRegistry.Files = make(map[string]*FileCacheState)
-	}
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
-	defer func() {
-		GlobalRegistry.Lock.Lock()
-		delete(GlobalRegistry.Files, key)
-		GlobalRegistry.Lock.Unlock()
-		GlobalStorage = oldStorage
-		GlobalConfig.SetStorageBackend(oldBackendType)
-	}()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
-	payloadBytes, err := buildStatePayload()
+	payloadBytes, err := app.buildStatePayload()
 	if err != nil {
 		t.Fatalf("buildStatePayload error: %v", err)
 	}
@@ -1630,7 +1553,7 @@ func TestS3CommitProgressStagesAndPayloads(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodGet, "/debug/state", nil)
 	rr := httptest.NewRecorder()
-	handleDebugState(rr, req)
+	app.handleDebugState(rr, req)
 	var dbgPayload struct {
 		ActiveDownloads []struct {
 			Key            string          `json:"key"`

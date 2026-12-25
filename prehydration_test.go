@@ -19,20 +19,19 @@ import (
 )
 
 func TestPrehydrationCapacityThresholds(t *testing.T) {
-	oldRes := GlobalConfig.GetPrehydrateCapacityReservation()
-	oldPrefetch := GlobalConfig.GetEnableEpisodePrehydration()
-	GlobalConfig.SetPrehydrateCapacityReservation(1)
-	GlobalConfig.SetEnableEpisodePrehydration(true)
-	defer func() {
-		GlobalConfig.SetPrehydrateCapacityReservation(oldRes)
-		GlobalConfig.SetEnableEpisodePrehydration(oldPrefetch)
-	}()
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.PrehydrateCapacityReservation = 1
+		cfg.PrehydrateCapacityReservationSet = true
+		cfg.EnableEpisodePrehydration = true
+	})
 
 	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		stopCh:              make(chan struct{}),
 		notifyCh:            make(chan struct{}, 10),
 	}
+	app.Prehydration = pm
+	app.BindSubsystems()
 
 	// 1. Report shows max=3, active=1, available=2. Reservation=1.
 	// Can start? available (2) >= reservation (1) + 1 -> True!
@@ -97,14 +96,19 @@ func TestPrehydrationCapacityThresholds(t *testing.T) {
 
 func TestYieldAndPriorityUpgrade(t *testing.T) {
 	tmpDir := t.TempDir()
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.EnableEpisodePrehydration = true
+	})
 
 	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		stopCh:              make(chan struct{}),
 		notifyCh:            make(chan struct{}, 10),
 	}
+	app.Prehydration = pm
+	app.BindSubsystems()
 
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		"test-ep2.mkv",
 		"http://dispatcharr:9191/proxy/vod/episode/ep2",
 		filepath.Join(tmpDir, "test-ep2.mkv"),
@@ -168,9 +172,12 @@ func TestYieldAndPriorityUpgrade(t *testing.T) {
 func TestDownshiftOnDisconnect(t *testing.T) {
 	tmpDir := t.TempDir()
 
-	oldEvict := GlobalConfig.GetEvictYieldedParts()
-	GlobalConfig.SetEvictYieldedParts(false)
-	defer GlobalConfig.SetEvictYieldedParts(oldEvict)
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.EvictYieldedParts = false
+		cfg.EnableEpisodePrehydration = true
+		cfg.PrehydrateCapacityReservation = 1
+		cfg.PrehydrateCapacityReservationSet = true
+	})
 
 	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
@@ -184,11 +191,13 @@ func TestDownshiftOnDisconnect(t *testing.T) {
 			TargetAvailableStreams: 1,
 		},
 	}
+	app.Prehydration = pm
+	app.BindSubsystems()
 
 	partPath := filepath.Join(tmpDir, "movie.mkv.part")
 	_ = os.WriteFile(partPath, []byte("partial-content"), 0644)
 
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		"movie.mkv",
 		"http://dispatcharr:9191/proxy/vod/movie/123",
 		filepath.Join(tmpDir, "movie.mkv"),
@@ -221,7 +230,7 @@ func TestDownshiftOnDisconnect(t *testing.T) {
 	pm.latestCapacity.TotalAvailableStreams = 0
 	pm.mu.Unlock()
 
-	state2 := NewFileCacheState(
+	state2 := app.NewFileCacheState(
 		"movie2.mkv",
 		"http://dispatcharr:9191/proxy/vod/movie/456",
 		filepath.Join(tmpDir, "movie2.mkv"),
@@ -245,14 +254,19 @@ func TestDownshiftOnDisconnect(t *testing.T) {
 
 func TestCompletionGatedChaining(t *testing.T) {
 	tmpDir := t.TempDir()
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.EnableEpisodePrehydration = true
+	})
 
 	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		stopCh:              make(chan struct{}),
 		notifyCh:            make(chan struct{}, 10),
 	}
+	app.Prehydration = pm
+	app.BindSubsystems()
 
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		"ep1.mkv",
 		"http://dispatcharr:9191/proxy/vod/episode/ep1",
 		filepath.Join(tmpDir, "ep1.mkv"),
@@ -314,17 +328,20 @@ func TestSkimmarrCapacityPollIntegration(t *testing.T) {
 			]
 		}`, time.Now().Unix())
 	}))
-	defer mockSkimmarr.Close()
+	t.Cleanup(mockSkimmarr.Close)
 
-	oldURL := GlobalConfig.GetDispatcharrURL()
-	GlobalConfig.SetDispatcharrURL(mockSkimmarr.URL)
-	defer GlobalConfig.SetDispatcharrURL(oldURL)
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.DispatcharrURL = mockSkimmarr.URL
+		cfg.EnableEpisodePrehydration = true
+	})
 
 	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		stopCh:              make(chan struct{}),
 		notifyCh:            make(chan struct{}, 10),
 	}
+	app.Prehydration = pm
+	app.BindSubsystems()
 
 	pm.pollCapacityOnce()
 
@@ -373,21 +390,23 @@ func TestPrehydrationConfigEnv(t *testing.T) {
 }
 
 func TestServerMediaStreamNextURL(t *testing.T) {
-	oldPM := GlobalPrehydrationManager
-	defer func() { GlobalPrehydrationManager = oldPM }()
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.EnableEpisodePrehydration = true
+	})
 
 	mockPM := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		stopCh:              make(chan struct{}),
 		notifyCh:            make(chan struct{}, 10),
 	}
-	GlobalPrehydrationManager = mockPM
+	app.Prehydration = mockPM
+	app.BindSubsystems()
 
 	// 1. Test Cache Hit triggers OnCacheHit and enqueues next_url
 	testURL := "http://example.com/show/s01e01.mkv"
 	key, ext := getCacheKeyAndExt(testURL)
 	cacheFileName := key + ext
-	cacheDir := GlobalConfig.GetCacheDir()
+	cacheDir := app.Config.GetCacheDir()
 	filePath := filepath.Join(cacheDir, cacheFileName)
 
 	testContent := []byte("fake video content for s01e01")
@@ -400,7 +419,7 @@ func TestServerMediaStreamNextURL(t *testing.T) {
 		testURL, "http://example.com/show/s01e02.mkv", "http://example.com/show/s01e03.mkv"), nil)
 	rec := httptest.NewRecorder()
 
-	handleMediaStream(rec, req)
+	app.handleMediaStream(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("Expected 200 OK for cache hit, got %d", rec.Code)
@@ -433,7 +452,7 @@ func TestServerMediaStreamNextURL(t *testing.T) {
 		testURL, "http://example.com/show/s01e02.mkv,http://example.com/show/s01e03.mkv"), nil)
 	recComma := httptest.NewRecorder()
 
-	handleMediaStream(recComma, reqComma)
+	app.handleMediaStream(recComma, reqComma)
 
 	mockPM.mu.Lock()
 	if len(mockPM.queue) != 1 {
@@ -460,14 +479,19 @@ func TestPrehydrationSpawnWorkerNoDeadlock(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(make([]byte, 1024))
 	}))
-	defer mockUpstream.Close()
+	t.Cleanup(mockUpstream.Close)
 
 	tmpDir := t.TempDir()
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.CacheDir = tmpDir
+		cfg.TmpDir = tmpDir
+		cfg.EnableEpisodePrehydration = true
+	})
 	partPath := filepath.Join(tmpDir, "prehydrate_deadlock_test.mkv.part")
 	metaPath := filepath.Join(tmpDir, "prehydrate_deadlock_test.mkv.json")
 	cachePath := filepath.Join(tmpDir, "prehydrate_deadlock_test.mkv")
 
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		"prehydrate_deadlock_test.mkv",
 		mockUpstream.URL+"/test.mkv",
 		cachePath,
@@ -510,61 +534,38 @@ func TestPrehydrationSpawnWorkerNoDeadlock(t *testing.T) {
 }
 
 func TestGlobalRegistryAndFileStateNoLockInversionDeadlock(t *testing.T) {
-	tmpDir, err := os.MkdirTemp("", "lockinversion_test_*")
-	if err != nil {
-		t.Fatalf("Failed to create temp dir: %v", err)
-	}
-	defer os.RemoveAll(tmpDir)
+	tmpDir := t.TempDir()
 
-	GlobalConfig.Lock()
-	oldCacheDir := GlobalConfig.CacheDir
-	oldTmpDir := GlobalConfig.TmpDir
-	oldWorkers := GlobalConfig.MaxUpstreamWorkers
-	oldPrehydrate := GlobalConfig.EnableEpisodePrehydration
-	GlobalConfig.CacheDir = tmpDir
-	GlobalConfig.TmpDir = tmpDir
-	GlobalConfig.MaxUpstreamWorkers = 2
-	GlobalConfig.EnableEpisodePrehydration = true
-	GlobalConfig.Unlock()
-
-	defer func() {
-		GlobalConfig.Lock()
-		GlobalConfig.CacheDir = oldCacheDir
-		GlobalConfig.TmpDir = oldTmpDir
-		GlobalConfig.MaxUpstreamWorkers = oldWorkers
-		GlobalConfig.EnableEpisodePrehydration = oldPrehydrate
-		GlobalConfig.Unlock()
-	}()
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.CacheDir = tmpDir
+		cfg.TmpDir = tmpDir
+		cfg.MaxUpstreamWorkers = 2
+		cfg.EnableEpisodePrehydration = true
+	})
 
 	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		stopCh:              make(chan struct{}),
 		notifyCh:            make(chan struct{}, 100),
 	}
+	app.Prehydration = pm
+	app.BindSubsystems()
 
 	preBuilt := make([]*FileCacheState, 0, 5)
 	for i := 0; i < 5; i++ {
 		key := fmt.Sprintf("test_file_%d.mkv", i)
-		fs := NewFileCacheState(key, "http://example.com/"+key, filepath.Join(tmpDir, key), filepath.Join(tmpDir, key+".part"), filepath.Join(tmpDir, key+".json"), "video/mp4", "", "", 10000000)
+		fs := app.NewFileCacheState(key, "http://example.com/"+key, filepath.Join(tmpDir, key), filepath.Join(tmpDir, key+".part"), filepath.Join(tmpDir, key+".json"), "video/mp4", "", "", 10000000)
 		fs.IsPrehydrating = (i%2 == 0)
 		fs.IsYielding = (i%2 != 0)
 		fs.WriterActive = true
 		preBuilt = append(preBuilt, fs)
 	}
 
-	GlobalRegistry.Lock.Lock()
-	oldFiles := GlobalRegistry.Files
-	GlobalRegistry.Files = make(map[string]*FileCacheState)
+	app.Registry.Lock.Lock()
 	for _, fs := range preBuilt {
-		GlobalRegistry.Files[fs.Key] = fs
+		app.Registry.Files[fs.Key] = fs
 	}
-	GlobalRegistry.Lock.Unlock()
-
-	defer func() {
-		GlobalRegistry.Lock.Lock()
-		GlobalRegistry.Files = oldFiles
-		GlobalRegistry.Lock.Unlock()
-	}()
+	app.Registry.Lock.Unlock()
 
 	done := make(chan struct{})
 	var wg sync.WaitGroup
@@ -585,7 +586,7 @@ func TestGlobalRegistryAndFileStateNoLockInversionDeadlock(t *testing.T) {
 		}
 	}()
 
-	// Goroutine 2: GlobalRegistry write operations (UpdateConnectionOffset, GetActiveSessions)
+	// Goroutine 2: Registry write operations (UpdateConnectionOffset, GetActiveSessions)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -594,8 +595,8 @@ func TestGlobalRegistryAndFileStateNoLockInversionDeadlock(t *testing.T) {
 			case <-done:
 				return
 			default:
-				_ = GlobalRegistry.GetActiveSessions()
-				GlobalRegistry.UpdateConnectionOffset("test-conn-1", 1024)
+				_ = app.Registry.GetActiveSessions()
+				app.Registry.UpdateConnectionOffset("test-conn-1", 1024)
 				time.Sleep(1 * time.Millisecond)
 			}
 		}
@@ -610,12 +611,12 @@ func TestGlobalRegistryAndFileStateNoLockInversionDeadlock(t *testing.T) {
 			case <-done:
 				return
 			default:
-				GlobalRegistry.Lock.RLock()
+				app.Registry.Lock.RLock()
 				var states []*FileCacheState
-				for _, fs := range GlobalRegistry.Files {
+				for _, fs := range app.Registry.Files {
 					states = append(states, fs)
 				}
-				GlobalRegistry.Lock.RUnlock()
+				app.Registry.Lock.RUnlock()
 
 				var maxSpeed int64
 				for _, fs := range states {
@@ -629,11 +630,11 @@ func TestGlobalRegistryAndFileStateNoLockInversionDeadlock(t *testing.T) {
 				}
 
 				if maxSpeed > 0 {
-					GlobalRegistry.Lock.Lock()
-					if maxSpeed > GlobalRegistry.MaxObservedSpeed {
-						GlobalRegistry.MaxObservedSpeed = maxSpeed
+					app.Registry.Lock.Lock()
+					if maxSpeed > app.Registry.MaxObservedSpeed {
+						app.Registry.MaxObservedSpeed = maxSpeed
 					}
-					GlobalRegistry.Lock.Unlock()
+					app.Registry.Lock.Unlock()
 				}
 				time.Sleep(1 * time.Millisecond)
 			}
@@ -655,46 +656,27 @@ func TestGlobalRegistryAndFileStateNoLockInversionDeadlock(t *testing.T) {
 	case <-testFinished:
 		// Success! No deadlock occurred.
 	case <-time.After(3 * time.Second):
-		t.Fatal("Deadlock detected between GlobalRegistry.Lock and FileCacheState.Lock!")
+		t.Fatal("Deadlock detected between Registry.Lock and FileCacheState.Lock!")
 	}
 }
 
 func TestHeadRequestSkipsPrehydrationAndHydration(t *testing.T) {
-	tmpDir, err := os.MkdirTemp("", "head_test_*")
-	if err != nil {
-		t.Fatalf("Failed to create temp dir: %v", err)
-	}
-	defer os.RemoveAll(tmpDir)
+	tmpDir := t.TempDir()
 
-	GlobalConfig.Lock()
-	oldCacheDir := GlobalConfig.CacheDir
-	oldTmpDir := GlobalConfig.TmpDir
-	oldWorkers := GlobalConfig.MaxUpstreamWorkers
-	oldPrehydrate := GlobalConfig.EnableEpisodePrehydration
-	GlobalConfig.CacheDir = tmpDir
-	GlobalConfig.TmpDir = tmpDir
-	GlobalConfig.MaxUpstreamWorkers = 2
-	GlobalConfig.EnableEpisodePrehydration = true
-	GlobalConfig.Unlock()
-
-	defer func() {
-		GlobalConfig.Lock()
-		GlobalConfig.CacheDir = oldCacheDir
-		GlobalConfig.TmpDir = oldTmpDir
-		GlobalConfig.MaxUpstreamWorkers = oldWorkers
-		GlobalConfig.EnableEpisodePrehydration = oldPrehydrate
-		GlobalConfig.Unlock()
-	}()
-
-	oldPM := GlobalPrehydrationManager
-	defer func() { GlobalPrehydrationManager = oldPM }()
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.CacheDir = tmpDir
+		cfg.TmpDir = tmpDir
+		cfg.MaxUpstreamWorkers = 2
+		cfg.EnableEpisodePrehydration = true
+	})
 
 	mockPM := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		stopCh:              make(chan struct{}),
 		notifyCh:            make(chan struct{}, 10),
 	}
-	GlobalPrehydrationManager = mockPM
+	app.Prehydration = mockPM
+	app.BindSubsystems()
 
 	// 1. HEAD on Cache HIT: serves cached headers, must NOT enqueue next_url
 	testURL := "http://example.com/show/s02e01.mkv"
@@ -711,7 +693,7 @@ func TestHeadRequestSkipsPrehydrationAndHydration(t *testing.T) {
 		testURL, "http://example.com/show/s02e02.mkv"), nil)
 	recHit := httptest.NewRecorder()
 
-	handleMediaStream(recHit, reqHit)
+	app.handleMediaStream(recHit, reqHit)
 
 	if recHit.Code != http.StatusOK {
 		t.Fatalf("Expected 200 OK for HEAD cache hit, got %d", recHit.Code)
@@ -744,7 +726,7 @@ func TestHeadRequestSkipsPrehydrationAndHydration(t *testing.T) {
 		missURL, upstreamServer.URL+"/ep2.mp4"), nil)
 	recMiss := httptest.NewRecorder()
 
-	handleMediaStream(recMiss, reqMiss)
+	app.handleMediaStream(recMiss, reqMiss)
 
 	if recMiss.Code != http.StatusOK {
 		t.Fatalf("Expected 200 OK for HEAD cache miss, got %d", recMiss.Code)
@@ -764,53 +746,16 @@ func TestHeadRequestSkipsPrehydrationAndHydration(t *testing.T) {
 	mockPM.mu.Unlock()
 
 	// Verify no active FileCacheState was registered for HEAD request
-	GlobalRegistry.Lock.RLock()
-	_, exists := GlobalRegistry.Files[missCacheName]
-	GlobalRegistry.Lock.RUnlock()
+	app.Registry.Lock.RLock()
+	_, exists := app.Registry.Files[missCacheName]
+	app.Registry.Lock.RUnlock()
 	if exists {
-		t.Fatalf("Expected no FileCacheState to be created in GlobalRegistry for HEAD request, but found %s", missCacheName)
+		t.Fatalf("Expected no FileCacheState to be created in registry for HEAD request, but found %s", missCacheName)
 	}
 }
 
 func TestDeferredPartFileCreationAndProbeBypass(t *testing.T) {
-	tmpDir, err := os.MkdirTemp("", "probe_bypass_test_*")
-	if err != nil {
-		t.Fatalf("Failed to create temp dir: %v", err)
-	}
-	defer os.RemoveAll(tmpDir)
-
-	GlobalConfig.Lock()
-	oldCacheDir := GlobalConfig.CacheDir
-	oldTmpDir := GlobalConfig.TmpDir
-	oldWorkers := GlobalConfig.MaxUpstreamWorkers
-	oldThreshold := GlobalConfig.MinReadThresholdBytes
-	oldMaxBytes := GlobalConfig.CacheMaxBytes
-	GlobalConfig.CacheDir = tmpDir
-	GlobalConfig.TmpDir = tmpDir
-	GlobalConfig.MaxUpstreamWorkers = 1
-	GlobalConfig.MinReadThresholdBytes = 256 * 1024
-	GlobalConfig.CacheMaxBytes = 50 * 1024 * 1024
-	GlobalConfig.Unlock()
-
-	defer func() {
-		GlobalConfig.Lock()
-		GlobalConfig.CacheDir = oldCacheDir
-		GlobalConfig.TmpDir = oldTmpDir
-		GlobalConfig.MaxUpstreamWorkers = oldWorkers
-		GlobalConfig.MinReadThresholdBytes = oldThreshold
-		GlobalConfig.CacheMaxBytes = oldMaxBytes
-		GlobalConfig.Unlock()
-	}()
-
-	oldPM := GlobalPrehydrationManager
-	defer func() { GlobalPrehydrationManager = oldPM }()
-
-	mockPM := &PrehydrationManager{
-		activePrehydrations: make(map[string]bool),
-		stopCh:              make(chan struct{}),
-		notifyCh:            make(chan struct{}, 10),
-	}
-	GlobalPrehydrationManager = mockPM
+	tmpDir := t.TempDir()
 
 	// Create 10MB test payload
 	testPayload := make([]byte, 10*1024*1024)
@@ -848,7 +793,24 @@ func TestDeferredPartFileCreationAndProbeBypass(t *testing.T) {
 			_, _ = w.Write(testPayload)
 		}
 	}))
-	defer upstreamServer.Close()
+	t.Cleanup(upstreamServer.Close)
+
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.CacheDir = tmpDir
+		cfg.TmpDir = tmpDir
+		cfg.MaxUpstreamWorkers = 1
+		cfg.MinReadThresholdBytes = 256 * 1024
+		cfg.CacheMaxBytes = 50 * 1024 * 1024
+		cfg.EnableEpisodePrehydration = true
+	})
+
+	mockPM := &PrehydrationManager{
+		activePrehydrations: make(map[string]bool),
+		stopCh:              make(chan struct{}),
+		notifyCh:            make(chan struct{}, 10),
+	}
+	app.Prehydration = mockPM
+	app.BindSubsystems()
 
 	streamURL := upstreamServer.URL + "/show_ep1.mp4"
 	key, ext := getCacheKeyAndExt(streamURL)
@@ -867,7 +829,7 @@ func TestDeferredPartFileCreationAndProbeBypass(t *testing.T) {
 	doneCh1 := make(chan struct{})
 	go func() {
 		defer close(doneCh1)
-		handleMediaStream(rec1, req1)
+		app.handleMediaStream(rec1, req1)
 	}()
 
 	// Wait for coordinator to start and buffer initial chunks into LiveBuffer in RAM
@@ -904,10 +866,10 @@ func TestDeferredPartFileCreationAndProbeBypass(t *testing.T) {
 	}
 	mockPM.mu.Unlock()
 
-	// Verify state retained in GlobalRegistry as Probed (Idle) in-memory buffer
-	GlobalRegistry.Lock.RLock()
-	probeState, exists := GlobalRegistry.Files[cacheFileName]
-	GlobalRegistry.Lock.RUnlock()
+	// Verify state retained in registry as Probed (Idle) in-memory buffer
+	app.Registry.Lock.RLock()
+	probeState, exists := app.Registry.Files[cacheFileName]
+	app.Registry.Lock.RUnlock()
 	if !exists || probeState == nil {
 		t.Fatalf("Expected FileCacheState to be retained in registry as in-memory probe buffer on probe exit")
 	}
@@ -934,16 +896,16 @@ func TestDeferredPartFileCreationAndProbeBypass(t *testing.T) {
 	doneCh2 := make(chan struct{})
 	go func() {
 		defer close(doneCh2)
-		handleMediaStream(rec2, req2)
+		app.handleMediaStream(rec2, req2)
 	}()
 
 	// Wait for streaming and reader to cross threshold
 	time.Sleep(150 * time.Millisecond)
 
 	// Fetch registered state and simulate client reading 512KB
-	GlobalRegistry.Lock.RLock()
-	state2 := GlobalRegistry.Files[cacheFileName]
-	GlobalRegistry.Lock.RUnlock()
+	app.Registry.Lock.RLock()
+	state2 := app.Registry.Files[cacheFileName]
+	app.Registry.Lock.RUnlock()
 
 	if state2 != nil {
 		reader := NewCacheReader(ctx2, state2, req2)
@@ -966,9 +928,9 @@ func TestDeferredPartFileCreationAndProbeBypass(t *testing.T) {
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		GlobalRegistry.Lock.RLock()
-		curState, inReg := GlobalRegistry.Files[cacheFileName]
-		GlobalRegistry.Lock.RUnlock()
+		app.Registry.Lock.RLock()
+		curState, inReg := app.Registry.Files[cacheFileName]
+		app.Registry.Lock.RUnlock()
 		status := ""
 		writerActive := false
 		if curState != nil {
@@ -977,7 +939,7 @@ func TestDeferredPartFileCreationAndProbeBypass(t *testing.T) {
 			writerActive = curState.WriterActive
 			curState.Lock.Unlock()
 		}
-		if (!inReg || status != "Committing") && !writerActive && (GlobalLogBroker == nil || GlobalLogBroker.broadcasting.Load() == 0) {
+		if (!inReg || status != "Committing") && !writerActive && (app.LogBroker == nil || app.LogBroker.broadcasting.Load() == 0) {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -985,39 +947,7 @@ func TestDeferredPartFileCreationAndProbeBypass(t *testing.T) {
 }
 
 func TestProbeSuppressionAndIndicatorInDashboard(t *testing.T) {
-	tmpDir, err := os.MkdirTemp("", "sc_dashboard_probe_test_*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(tmpDir)
-
-	GlobalConfig.Lock()
-	oldCacheDir := GlobalConfig.CacheDir
-	GlobalConfig.CacheDir = tmpDir
-	GlobalConfig.Unlock()
-
-	defer func() {
-		GlobalConfig.Lock()
-		GlobalConfig.CacheDir = oldCacheDir
-		GlobalConfig.Unlock()
-	}()
-
-	GlobalRegistry.Lock.Lock()
-	oldFiles := GlobalRegistry.Files
-	oldSessions := GlobalRegistry.Sessions
-	oldConns := GlobalRegistry.Connections
-	GlobalRegistry.Files = make(map[string]*FileCacheState)
-	GlobalRegistry.Sessions = make(map[string]*ClientSession)
-	GlobalRegistry.Connections = make(map[string]*ClientConnection)
-	GlobalRegistry.Lock.Unlock()
-
-	defer func() {
-		GlobalRegistry.Lock.Lock()
-		GlobalRegistry.Files = oldFiles
-		GlobalRegistry.Sessions = oldSessions
-		GlobalRegistry.Connections = oldConns
-		GlobalRegistry.Lock.Unlock()
-	}()
+	app := newBareTestApp(t)
 
 	// 1. Create an unmaterialized probe file state (DiskMaterialized = false)
 	probeState := &FileCacheState{
@@ -1031,6 +961,7 @@ func TestProbeSuppressionAndIndicatorInDashboard(t *testing.T) {
 		IsPrehydrating:   false,
 		UpstreamStatus:   "Downloading",
 	}
+	probeState.BindApp(app)
 
 	// 2. Create a materialized normal playback file state (DiskMaterialized = true)
 	playbackState := &FileCacheState{
@@ -1044,12 +975,13 @@ func TestProbeSuppressionAndIndicatorInDashboard(t *testing.T) {
 		IsPrehydrating:   false,
 		UpstreamStatus:   "Downloading",
 	}
+	playbackState.BindApp(app)
 
 	// 3. Register client connections
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[probeState.Key] = probeState
-	GlobalRegistry.Files[playbackState.Key] = playbackState
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[probeState.Key] = probeState
+	app.Registry.Files[playbackState.Key] = playbackState
+	app.Registry.Lock.Unlock()
 
 	conn1 := &ClientConnection{
 		ID:             "client-vod-1",
@@ -1063,17 +995,17 @@ func TestProbeSuppressionAndIndicatorInDashboard(t *testing.T) {
 		InCache:        false,
 		StarvingOffset: -1,
 	}
-	GlobalRegistry.RegisterConnection("client-vod-1", conn1)
+	app.Registry.RegisterConnection("client-vod-1", conn1)
 
 	// Verify Probe is active
-	if !GlobalRegistry.IsProbeActive() {
+	if !app.Registry.IsProbeActive() {
 		t.Fatalf("Expected IsProbeActive to be true with unmaterialized probe in registry")
 	}
 
 	// Generate dashboard JSON
-	rawJSON, err := buildStatePayload()
+	rawJSON, err := app.buildStatePayload()
 	if err != nil {
-		t.Fatalf("Failed to build state payload: %v", err)
+		t.Fatalf("buildStatePayload failed: %v", err)
 	}
 
 	var stateMap map[string]interface{}
@@ -1114,14 +1046,11 @@ func TestProbeSuppressionAndIndicatorInDashboard(t *testing.T) {
 }
 
 func TestDynamicCapacityAccounting(t *testing.T) {
-	oldRes := GlobalConfig.GetPrehydrateCapacityReservation()
-	oldPrefetch := GlobalConfig.GetEnableEpisodePrehydration()
-	GlobalConfig.SetPrehydrateCapacityReservation(1)
-	GlobalConfig.SetEnableEpisodePrehydration(true)
-	defer func() {
-		GlobalConfig.SetPrehydrateCapacityReservation(oldRes)
-		GlobalConfig.SetEnableEpisodePrehydration(oldPrefetch)
-	}()
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.PrehydrateCapacityReservation = 1
+		cfg.PrehydrateCapacityReservationSet = true
+		cfg.EnableEpisodePrehydration = true
+	})
 
 	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
@@ -1135,6 +1064,8 @@ func TestDynamicCapacityAccounting(t *testing.T) {
 			TargetAvailableStreams: 3,
 		},
 	}
+	app.Prehydration = pm
+	app.BindSubsystems()
 
 	// Available = 3, Reservation = 1.
 	// Can start prehydration 1: (3 - 0) >= 2 -> true
@@ -1183,9 +1114,11 @@ func TestDynamicCapacityAccounting(t *testing.T) {
 }
 
 func TestYieldDeficiencySelectivePacing(t *testing.T) {
-	oldRes := GlobalConfig.GetPrehydrateCapacityReservation()
-	GlobalConfig.SetPrehydrateCapacityReservation(1)
-	defer GlobalConfig.SetPrehydrateCapacityReservation(oldRes)
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.PrehydrateCapacityReservation = 1
+		cfg.PrehydrateCapacityReservationSet = true
+		cfg.EnableEpisodePrehydration = true
+	})
 
 	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
@@ -1199,38 +1132,35 @@ func TestYieldDeficiencySelectivePacing(t *testing.T) {
 			TargetAvailableStreams: 0,
 		},
 	}
+	app.Prehydration = pm
+	app.BindSubsystems()
 
 	tmpDir := t.TempDir()
-	fs1 := NewFileCacheState("f1.mkv", "http://example.com/f1", filepath.Join(tmpDir, "f1.mkv"), filepath.Join(tmpDir, "f1.mkv.part"), filepath.Join(tmpDir, "f1.mkv.json"), "video/mp4", "", "", 100)
+	fs1 := app.NewFileCacheState("f1.mkv", "http://example.com/f1", filepath.Join(tmpDir, "f1.mkv"), filepath.Join(tmpDir, "f1.mkv.part"), filepath.Join(tmpDir, "f1.mkv.json"), "video/mp4", "", "", 100)
 	fs1.IsPrehydrating = true
 	fs1.WriterActive = true
 	fs1.SetUpstreamStatus("Prehydrating")
 
-	fs2 := NewFileCacheState("f2.mkv", "http://example.com/f2", filepath.Join(tmpDir, "f2.mkv"), filepath.Join(tmpDir, "f2.mkv.part"), filepath.Join(tmpDir, "f2.mkv.json"), "video/mp4", "", "", 100)
+	fs2 := app.NewFileCacheState("f2.mkv", "http://example.com/f2", filepath.Join(tmpDir, "f2.mkv"), filepath.Join(tmpDir, "f2.mkv.part"), filepath.Join(tmpDir, "f2.mkv.json"), "video/mp4", "", "", 100)
 	fs2.IsPrehydrating = true
 	fs2.WriterActive = true
 	fs2.SetUpstreamStatus("Prehydrating")
 
-	fs3 := NewFileCacheState("f3.mkv", "http://example.com/f3", filepath.Join(tmpDir, "f3.mkv"), filepath.Join(tmpDir, "f3.mkv.part"), filepath.Join(tmpDir, "f3.mkv.json"), "video/mp4", "", "", 100)
+	fs3 := app.NewFileCacheState("f3.mkv", "http://example.com/f3", filepath.Join(tmpDir, "f3.mkv"), filepath.Join(tmpDir, "f3.mkv.part"), filepath.Join(tmpDir, "f3.mkv.json"), "video/mp4", "", "", 100)
 	fs3.IsPrehydrating = true
 	fs3.WriterActive = true
 	fs3.SetUpstreamStatus("Prehydrating")
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[fs1.Key] = fs1
-	GlobalRegistry.Files[fs2.Key] = fs2
-	GlobalRegistry.Files[fs3.Key] = fs3
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[fs1.Key] = fs1
+	app.Registry.Files[fs2.Key] = fs2
+	app.Registry.Files[fs3.Key] = fs3
+	app.Registry.Lock.Unlock()
 
 	defer func() {
 		CancelCoordinator(fs1)
 		CancelCoordinator(fs2)
 		CancelCoordinator(fs3)
-		GlobalRegistry.Lock.Lock()
-		delete(GlobalRegistry.Files, fs1.Key)
-		delete(GlobalRegistry.Files, fs2.Key)
-		delete(GlobalRegistry.Files, fs3.Key)
-		GlobalRegistry.Lock.Unlock()
 	}()
 
 	// Run checkYieldConditions. Since available=0 and reservation=1, deficiency=1.
@@ -1254,19 +1184,22 @@ func TestYieldDeficiencySelectivePacing(t *testing.T) {
 }
 
 func TestConcurrentYieldedReactivation(t *testing.T) {
-	oldRes := GlobalConfig.GetPrehydrateCapacityReservation()
-	GlobalConfig.SetPrehydrateCapacityReservation(1)
-	defer GlobalConfig.SetPrehydrateCapacityReservation(oldRes)
-
-	oldPM := GlobalPrehydrationManager
-
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", "100")
 		w.Header().Set("Content-Type", "video/mp4")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(make([]byte, 100))
 	}))
-	defer ts.Close()
+	t.Cleanup(ts.Close)
+
+	tmpDir := t.TempDir()
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.CacheDir = tmpDir
+		cfg.TmpDir = tmpDir
+		cfg.PrehydrateCapacityReservation = 1
+		cfg.PrehydrateCapacityReservationSet = true
+		cfg.EnableEpisodePrehydration = true
+	})
 
 	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
@@ -1280,26 +1213,26 @@ func TestConcurrentYieldedReactivation(t *testing.T) {
 			TargetAvailableStreams: 4,
 		},
 	}
-	GlobalPrehydrationManager = pm
+	app.Prehydration = pm
+	app.BindSubsystems()
 
-	tmpDir := t.TempDir()
-	fs1 := NewFileCacheState("f1.mkv", ts.URL+"/f1", filepath.Join(tmpDir, "f1.mkv"), filepath.Join(tmpDir, "f1.mkv.part"), filepath.Join(tmpDir, "f1.mkv.json"), "video/mp4", "", "", 100)
+	fs1 := app.NewFileCacheState("f1.mkv", ts.URL+"/f1", filepath.Join(tmpDir, "f1.mkv"), filepath.Join(tmpDir, "f1.mkv.part"), filepath.Join(tmpDir, "f1.mkv.json"), "video/mp4", "", "", 100)
 	fs1.IsYielding = true
 	fs1.YieldCooldownUntil = time.Now().Add(-1 * time.Second)
 
-	fs2 := NewFileCacheState("f2.mkv", ts.URL+"/f2", filepath.Join(tmpDir, "f2.mkv"), filepath.Join(tmpDir, "f2.mkv.part"), filepath.Join(tmpDir, "f2.mkv.json"), "video/mp4", "", "", 100)
+	fs2 := app.NewFileCacheState("f2.mkv", ts.URL+"/f2", filepath.Join(tmpDir, "f2.mkv"), filepath.Join(tmpDir, "f2.mkv.part"), filepath.Join(tmpDir, "f2.mkv.json"), "video/mp4", "", "", 100)
 	fs2.IsYielding = true
 	fs2.YieldCooldownUntil = time.Now().Add(-1 * time.Second)
 
-	fs3 := NewFileCacheState("f3.mkv", ts.URL+"/f3", filepath.Join(tmpDir, "f3.mkv"), filepath.Join(tmpDir, "f3.mkv.part"), filepath.Join(tmpDir, "f3.mkv.json"), "video/mp4", "", "", 100)
+	fs3 := app.NewFileCacheState("f3.mkv", ts.URL+"/f3", filepath.Join(tmpDir, "f3.mkv"), filepath.Join(tmpDir, "f3.mkv.part"), filepath.Join(tmpDir, "f3.mkv.json"), "video/mp4", "", "", 100)
 	fs3.IsYielding = true
 	fs3.YieldCooldownUntil = time.Now().Add(-1 * time.Second)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[fs1.Key] = fs1
-	GlobalRegistry.Files[fs2.Key] = fs2
-	GlobalRegistry.Files[fs3.Key] = fs3
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[fs1.Key] = fs1
+	app.Registry.Files[fs2.Key] = fs2
+	app.Registry.Files[fs3.Key] = fs3
+	app.Registry.Lock.Unlock()
 
 	defer func() {
 		CancelCoordinator(fs1)
@@ -1319,12 +1252,6 @@ func TestConcurrentYieldedReactivation(t *testing.T) {
 				time.Sleep(5 * time.Millisecond)
 			}
 		}
-		GlobalRegistry.Lock.Lock()
-		delete(GlobalRegistry.Files, fs1.Key)
-		delete(GlobalRegistry.Files, fs2.Key)
-		delete(GlobalRegistry.Files, fs3.Key)
-		GlobalRegistry.Lock.Unlock()
-		GlobalPrehydrationManager = oldPM
 	}()
 
 	// Execute processNextTask.
@@ -1358,16 +1285,6 @@ func TestConcurrentYieldedReactivation(t *testing.T) {
 func TestYieldedCoordinatorPreservesPartFileAndRegistryEntry(t *testing.T) {
 	tmpDir := t.TempDir()
 
-	oldConfig := GlobalConfig
-	GlobalConfig = &Config{
-		CacheDir:                  tmpDir,
-		TmpDir:                    tmpDir,
-		MaxUpstreamWorkers:        2,
-		EnableEpisodePrehydration: true,
-		WritebackBufferSize:       64 * 1024,
-	}
-	defer func() { GlobalConfig = oldConfig }()
-
 	blockCh := make(chan struct{})
 
 	firstChunkSent := make(chan struct{}, 1)
@@ -1389,20 +1306,27 @@ func TestYieldedCoordinatorPreservesPartFileAndRegistryEntry(t *testing.T) {
 		case <-r.Context().Done():
 		}
 	}))
-	defer ts.Close()
+	t.Cleanup(ts.Close)
 	defer close(blockCh)
+
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.CacheDir = tmpDir
+		cfg.TmpDir = tmpDir
+		cfg.MaxUpstreamWorkers = 2
+		cfg.EnableEpisodePrehydration = true
+		cfg.WritebackBufferSize = 64 * 1024
+	})
 
 	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		stopCh:              make(chan struct{}),
 		notifyCh:            make(chan struct{}, 10),
 	}
-	oldPM := GlobalPrehydrationManager
-	GlobalPrehydrationManager = pm
-	defer func() { GlobalPrehydrationManager = oldPM }()
+	app.Prehydration = pm
+	app.BindSubsystems()
 
 	key := "yield_preserve.mkv"
-	fs := NewFileCacheState(
+	fs := app.NewFileCacheState(
 		key,
 		ts.URL+"/yield_preserve.mkv",
 		filepath.Join(tmpDir, key),
@@ -1416,9 +1340,9 @@ func TestYieldedCoordinatorPreservesPartFileAndRegistryEntry(t *testing.T) {
 	fs.IsPrehydrating = true
 	pm.activePrehydrations[key] = true
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = fs
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = fs
+	app.Registry.Lock.Unlock()
 
 	defer func() {
 		CancelCoordinator(fs)
@@ -1434,9 +1358,6 @@ func TestYieldedCoordinatorPreservesPartFileAndRegistryEntry(t *testing.T) {
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
-		GlobalRegistry.Lock.Lock()
-		delete(GlobalRegistry.Files, key)
-		GlobalRegistry.Lock.Unlock()
 	}()
 
 	StartCoordinator(fs, make(http.Header))
@@ -1457,12 +1378,12 @@ func TestYieldedCoordinatorPreservesPartFileAndRegistryEntry(t *testing.T) {
 	fs.coordMu.Lock()
 	fs.coordMu.Unlock()
 
-	// Verify the yielded file was NOT deleted from GlobalRegistry or disk!
-	GlobalRegistry.Lock.RLock()
-	regState, exists := GlobalRegistry.Files[key]
-	GlobalRegistry.Lock.RUnlock()
+	// Verify the yielded file was NOT deleted from registry or disk!
+	app.Registry.Lock.RLock()
+	regState, exists := app.Registry.Files[key]
+	app.Registry.Lock.RUnlock()
 	if !exists || regState != fs {
-		t.Fatalf("Expected yielded file %s to remain in GlobalRegistry.Files, got exists=%v", key, exists)
+		t.Fatalf("Expected yielded file %s to remain in Registry.Files, got exists=%v", key, exists)
 	}
 	if !FileExists(fs.PartPath) {
 		t.Fatalf("Expected yielded .part file %s to remain on disk after coordinator exit", fs.PartPath)
@@ -1482,21 +1403,6 @@ func TestYieldedCoordinatorPreservesPartFileAndRegistryEntry(t *testing.T) {
 func TestPriorityUpgradeWhileSSEActiveNoSelfDeadlock(t *testing.T) {
 	tmpDir := t.TempDir()
 
-	oldConfig := GlobalConfig
-	GlobalConfig = &Config{
-		CacheDir:                  tmpDir,
-		TmpDir:                    tmpDir,
-		MaxUpstreamWorkers:        2,
-		EnableEpisodePrehydration: true,
-		WritebackBufferSize:       64 * 1024,
-	}
-
-	if GlobalLogBroker == nil {
-		InitLogBroker()
-	}
-	sseCh := make(chan SSEEvent, 100)
-	GlobalLogBroker.Register(sseCh)
-
 	payload := bytes.Repeat([]byte("V"), 8192)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
@@ -1505,21 +1411,33 @@ func TestPriorityUpgradeWhileSSEActiveNoSelfDeadlock(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(payload)
 	}))
-	defer ts.Close()
+	t.Cleanup(ts.Close)
+
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.CacheDir = tmpDir
+		cfg.TmpDir = tmpDir
+		cfg.MaxUpstreamWorkers = 2
+		cfg.EnableEpisodePrehydration = true
+		cfg.WritebackBufferSize = 64 * 1024
+	})
+	app.LogBroker = NewLogBrokerForConfig(app.Config, io.Discard)
 
 	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		stopCh:              make(chan struct{}),
 		notifyCh:            make(chan struct{}, 10),
 	}
-	oldPM := GlobalPrehydrationManager
-	GlobalPrehydrationManager = pm
+	app.Prehydration = pm
+	app.BindSubsystems()
+
+	sseCh := make(chan SSEEvent, 100)
+	app.LogBroker.Register(sseCh)
 
 	targetURL := ts.URL + "/priority_upgrade.mkv"
 	key, ext := getCacheKeyAndExt(targetURL)
 	cacheFileName := key + ext
 
-	fs := NewFileCacheState(
+	fs := app.NewFileCacheState(
 		cacheFileName,
 		targetURL,
 		filepath.Join(tmpDir, cacheFileName),
@@ -1537,24 +1455,19 @@ func TestPriorityUpgradeWhileSSEActiveNoSelfDeadlock(t *testing.T) {
 	pm.activePrehydrations[cacheFileName] = true
 	pm.prehydrationsStartedSinceLastPoll = 1
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[cacheFileName] = fs
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[cacheFileName] = fs
+	app.Registry.Lock.Unlock()
 
 	defer func() {
 		CancelCoordinator(fs)
 		fs.coordMu.Lock()
 		fs.coordMu.Unlock()
 		WaitForPendingCommits()
-		GlobalLogBroker.Unregister(sseCh)
-		for GlobalLogBroker.broadcasting.Load() != 0 {
+		app.LogBroker.Unregister(sseCh)
+		for app.LogBroker.broadcasting.Load() != 0 {
 			time.Sleep(5 * time.Millisecond)
 		}
-		GlobalRegistry.Lock.Lock()
-		delete(GlobalRegistry.Files, cacheFileName)
-		GlobalRegistry.Lock.Unlock()
-		GlobalPrehydrationManager = oldPM
-		GlobalConfig = oldConfig
 	}()
 
 	req := httptest.NewRequest(http.MethodGet, "/stream?url="+url.QueryEscape(targetURL), nil)
@@ -1562,7 +1475,7 @@ func TestPriorityUpgradeWhileSSEActiveNoSelfDeadlock(t *testing.T) {
 
 	doneCh := make(chan struct{})
 	go func() {
-		handleMediaStream(rec, req)
+		app.handleMediaStream(rec, req)
 		close(doneCh)
 	}()
 
@@ -1590,29 +1503,26 @@ func TestPriorityUpgradeWhileSSEActiveNoSelfDeadlock(t *testing.T) {
 func TestFailedPrehydrationProbeDoesNotRegisterHydrationCard(t *testing.T) {
 	tmpDir := t.TempDir()
 
-	oldConfig := GlobalConfig
-	GlobalConfig = &Config{
-		CacheDir:                  tmpDir,
-		TmpDir:                    tmpDir,
-		MaxUpstreamWorkers:        2,
-		EnableEpisodePrehydration: true,
-		PrehydrateYieldBackoff:    10 * time.Second,
-	}
-	defer func() { GlobalConfig = oldConfig }()
-
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
-	defer ts.Close()
+	t.Cleanup(ts.Close)
+
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.CacheDir = tmpDir
+		cfg.TmpDir = tmpDir
+		cfg.MaxUpstreamWorkers = 2
+		cfg.EnableEpisodePrehydration = true
+		cfg.PrehydrateYieldBackoff = 10 * time.Second
+	})
 
 	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		stopCh:              make(chan struct{}),
 		notifyCh:            make(chan struct{}, 10),
 	}
-	oldPM := GlobalPrehydrationManager
-	GlobalPrehydrationManager = pm
-	defer func() { GlobalPrehydrationManager = oldPM }()
+	app.Prehydration = pm
+	app.BindSubsystems()
 
 	targetURL := ts.URL + "/failed_prehydrate_probe.mkv"
 	key, ext := getCacheKeyAndExt(targetURL)
@@ -1621,16 +1531,16 @@ func TestFailedPrehydrationProbeDoesNotRegisterHydrationCard(t *testing.T) {
 	pm.Enqueue(targetURL, []string{ts.URL + "/next_ep.mkv"})
 	pm.processNextTask()
 
-	// 1. Verify no FileCacheState was registered in GlobalRegistry.Files
-	GlobalRegistry.Lock.RLock()
-	_, exists := GlobalRegistry.Files[cacheFileName]
-	GlobalRegistry.Lock.RUnlock()
+	// 1. Verify no FileCacheState was registered in Registry.Files
+	app.Registry.Lock.RLock()
+	_, exists := app.Registry.Files[cacheFileName]
+	app.Registry.Lock.RUnlock()
 	if exists {
-		t.Fatalf("Expected failed prehydration probe NOT to register a FileCacheState card in GlobalRegistry.Files")
+		t.Fatalf("Expected failed prehydration probe NOT to register a FileCacheState card in Registry.Files")
 	}
 
 	// 2. Verify no FailedProbe tombstone was recorded (so live viewers are not blocked)
-	if GlobalRegistry.IsProbeFailed(cacheFileName) {
+	if app.Registry.IsProbeFailed(cacheFileName) {
 		t.Fatalf("Expected failed prehydration probe NOT to record a FailedProbe tombstone")
 	}
 
@@ -1728,36 +1638,13 @@ func TestLiveBufferSmallReadsCoalesceInto128KBChunks(t *testing.T) {
 func TestPreEvictAccountsForConcurrentActiveUnwrittenBytes(t *testing.T) {
 	tmpDir := t.TempDir()
 
-	GlobalConfig.Lock()
-	oldCacheDir := GlobalConfig.CacheDir
-	oldMaxBytes := GlobalConfig.CacheMaxBytes
-	oldMinFree := GlobalConfig.CacheMinDiskFreeBytes
-	GlobalConfig.CacheDir = tmpDir
-	GlobalConfig.CacheMaxBytes = 300
-	GlobalConfig.CacheMinDiskFreeBytes = 0
-	GlobalConfig.Unlock()
-
-	defer func() {
-		GlobalConfig.Lock()
-		GlobalConfig.CacheDir = oldCacheDir
-		GlobalConfig.CacheMaxBytes = oldMaxBytes
-		GlobalConfig.CacheMinDiskFreeBytes = oldMinFree
-		GlobalConfig.Unlock()
-	}()
-
-	GlobalRegistry.Lock.Lock()
-	oldFiles := GlobalRegistry.Files
-	oldTotal := atomic.LoadInt64(&GlobalRegistry.TotalCacheSize)
-	GlobalRegistry.Files = make(map[string]*FileCacheState)
-	atomic.StoreInt64(&GlobalRegistry.TotalCacheSize, 230)
-	GlobalRegistry.Lock.Unlock()
-
-	defer func() {
-		GlobalRegistry.Lock.Lock()
-		GlobalRegistry.Files = oldFiles
-		atomic.StoreInt64(&GlobalRegistry.TotalCacheSize, oldTotal)
-		GlobalRegistry.Lock.Unlock()
-	}()
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.CacheDir = tmpDir
+		cfg.CacheMaxBytes = 300
+		cfg.CacheMinDiskFreeBytes = 0
+		cfg.EvictionPolicy = "lru"
+	})
+	atomic.StoreInt64(&app.Registry.TotalCacheSize, 230)
 
 	// Write two inactive 100-byte files in cacheDir
 	for i, name := range []string{"old1.mkv", "old2.mkv"} {
@@ -1776,7 +1663,7 @@ func TestPreEvictAccountsForConcurrentActiveUnwrittenBytes(t *testing.T) {
 	}
 
 	// Register an active materialized file with TotalSize=150 and TotalBytesDownloaded=30 (120 bytes unwritten)
-	activeState := NewFileCacheState(
+	activeState := app.NewFileCacheState(
 		"active1.mkv",
 		"http://example.com/active1.mkv",
 		filepath.Join(tmpDir, "active1.mkv"),
@@ -1790,13 +1677,13 @@ func TestPreEvictAccountsForConcurrentActiveUnwrittenBytes(t *testing.T) {
 	activeState.DiskMaterialized = true
 	atomic.StoreInt64(&activeState.TotalBytesDownloaded, 30)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files["active1.mkv"] = activeState
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files["active1.mkv"] = activeState
+	app.Registry.Lock.Unlock()
 
 	// Call PreEvict(100) for a second incoming file.
 	// Total projected = currentSize(230) + unwrittenActive(120) + incoming(100) = 450 > maxBytes(300) -> must free 150 bytes (both old1 and old2).
-	GlobalRegistry.PreEvict(100)
+	app.Registry.PreEvict(100)
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -1814,22 +1701,12 @@ func TestPreEvictAccountsForConcurrentActiveUnwrittenBytes(t *testing.T) {
 func TestProbeDisconnectDoesNotAbortMaterializedPrehydration(t *testing.T) {
 	tmpDir := t.TempDir()
 
-	GlobalConfig.Lock()
-	oldCacheDir := GlobalConfig.CacheDir
-	oldTmpDir := GlobalConfig.TmpDir
-	oldEnablePre := GlobalConfig.EnableEpisodePrehydration
-	GlobalConfig.CacheDir = tmpDir
-	GlobalConfig.TmpDir = tmpDir
-	GlobalConfig.EnableEpisodePrehydration = true
-	GlobalConfig.Unlock()
-
-	defer func() {
-		GlobalConfig.Lock()
-		GlobalConfig.CacheDir = oldCacheDir
-		GlobalConfig.TmpDir = oldTmpDir
-		GlobalConfig.EnableEpisodePrehydration = oldEnablePre
-		GlobalConfig.Unlock()
-	}()
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.CacheDir = tmpDir
+		cfg.TmpDir = tmpDir
+		cfg.EnableEpisodePrehydration = true
+		cfg.LiveSessionGrace = 0
+	})
 
 	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
@@ -1843,15 +1720,14 @@ func TestProbeDisconnectDoesNotAbortMaterializedPrehydration(t *testing.T) {
 			TargetAvailableStreams: 8,
 		},
 	}
-	oldPM := GlobalPrehydrationManager
-	GlobalPrehydrationManager = pm
-	defer func() { GlobalPrehydrationManager = oldPM }()
+	app.Prehydration = pm
+	app.BindSubsystems()
 
 	partPath := filepath.Join(tmpDir, "bigmovie.mkv.part")
 	metaPath := filepath.Join(tmpDir, "bigmovie.mkv.json")
 	cachePath := filepath.Join(tmpDir, "bigmovie.mkv")
 
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		"bigmovie.mkv",
 		"http://example.com/bigmovie.mkv",
 		cachePath,
@@ -1872,14 +1748,9 @@ func TestProbeDisconnectDoesNotAbortMaterializedPrehydration(t *testing.T) {
 	state.LiveBuffer.Put(chunk)
 	state.RangeSet.Add(0, 4096)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files["bigmovie.mkv"] = state
-	GlobalRegistry.Lock.Unlock()
-	defer func() {
-		GlobalRegistry.Lock.Lock()
-		delete(GlobalRegistry.Files, "bigmovie.mkv")
-		GlobalRegistry.Lock.Unlock()
-	}()
+	app.Registry.Lock.Lock()
+	app.Registry.Files["bigmovie.mkv"] = state
+	app.Registry.Lock.Unlock()
 
 	pm.mu.Lock()
 	pm.activePrehydrations["bigmovie.mkv"] = true
@@ -1938,12 +1809,20 @@ func TestProbeDisconnectDoesNotAbortMaterializedPrehydration(t *testing.T) {
 }
 
 func TestYieldOnlyForActivePlayback(t *testing.T) {
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.PrehydrateCapacityReservation = 1
+		cfg.PrehydrateCapacityReservationSet = true
+		cfg.EnableEpisodePrehydration = true
+	})
+
 	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		queue:               make([]*PrehydrationTask, 0),
 		stopCh:              make(chan struct{}),
 		notifyCh:            make(chan struct{}, 10),
 	}
+	app.Prehydration = pm
+	app.BindSubsystems()
 
 	fsPre := &FileCacheState{
 		Key:            "pre.mkv",
@@ -1953,17 +1832,11 @@ func TestYieldOnlyForActivePlayback(t *testing.T) {
 		RangeSet:       NewRangeSet(),
 		TotalSize:      10000,
 	}
+	fsPre.BindApp(app)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files["pre.mkv"] = fsPre
-	GlobalRegistry.Lock.Unlock()
-
-	defer func() {
-		GlobalRegistry.Lock.Lock()
-		delete(GlobalRegistry.Files, "pre.mkv")
-		delete(GlobalRegistry.Files, "vod_live.mkv")
-		GlobalRegistry.Lock.Unlock()
-	}()
+	app.Registry.Lock.Lock()
+	app.Registry.Files["pre.mkv"] = fsPre
+	app.Registry.Lock.Unlock()
 
 	zero := 0
 	one := 1
@@ -2017,9 +1890,10 @@ func TestYieldOnlyForActivePlayback(t *testing.T) {
 		RangeSet:       NewRangeSet(),
 		TotalSize:      10000,
 	}
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files["vod_live.mkv"] = fsVOD
-	GlobalRegistry.Lock.Unlock()
+	fsVOD.BindApp(app)
+	app.Registry.Lock.Lock()
+	app.Registry.Files["vod_live.mkv"] = fsVOD
+	app.Registry.Lock.Unlock()
 
 	pm.latestCapacity = &ProviderCapacityReport{
 		Status:                "ok",
@@ -2040,12 +1914,19 @@ func TestYieldOnlyForActivePlayback(t *testing.T) {
 }
 
 func TestYieldProgressiveBackoff(t *testing.T) {
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.PrehydrateYieldBackoff = 30 * time.Second
+		cfg.EnableEpisodePrehydration = true
+	})
+
 	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		queue:               make([]*PrehydrationTask, 0),
 		stopCh:              make(chan struct{}),
 		notifyCh:            make(chan struct{}, 10),
 	}
+	app.Prehydration = pm
+	app.BindSubsystems()
 
 	state := &FileCacheState{
 		Key:            "channel_surf.mkv",
@@ -2054,6 +1935,7 @@ func TestYieldProgressiveBackoff(t *testing.T) {
 		RangeSet:       NewRangeSet(),
 		TotalSize:      10000,
 	}
+	state.BindApp(app)
 
 	// First yield: 30s base backoff
 	pm.YieldState(state, "flip 1")
@@ -2098,15 +1980,19 @@ func TestYieldProgressiveBackoff(t *testing.T) {
 func TestZeroProgressSuspensionAndBatonPass(t *testing.T) {
 	oldTimeout := zeroProgressSuspensionTimeout
 	zeroProgressSuspensionTimeout = 50 * time.Millisecond
-	oldStorage := GlobalStorage
-	defer func() {
+	t.Cleanup(func() {
 		zeroProgressSuspensionTimeout = oldTimeout
-		GlobalStorage = oldStorage
-	}()
+	})
 
 	tmpDir := t.TempDir()
 	deletedCh := make(chan string, 1)
-	GlobalStorage = &mockChunkCleanupStorage{
+
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.CacheDir = tmpDir
+		cfg.TmpDir = tmpDir
+		cfg.EnableEpisodePrehydration = true
+	})
+	app.Storage = &mockChunkCleanupStorage{
 		StorageBackend: NewLocalStorageBackend(tmpDir, tmpDir),
 		onDeleteChunks: func(key string) {
 			select {
@@ -2122,9 +2008,10 @@ func TestZeroProgressSuspensionAndBatonPass(t *testing.T) {
 		notifyCh:            make(chan struct{}, 10),
 		queue:               make([]*PrehydrationTask, 0),
 	}
-	GlobalPrehydrationManager = pm
+	app.Prehydration = pm
+	app.BindSubsystems()
 
-	state := NewFileCacheState(
+	state := app.NewFileCacheState(
 		"ep1_stalled",
 		"http://upstream/ep1.mp4",
 		filepath.Join(tmpDir, "ep1_stalled.mp4"),
@@ -2146,14 +2033,9 @@ func TestZeroProgressSuspensionAndBatonPass(t *testing.T) {
 	partPath := state.PartPath
 	metaPath := state.MetaPath
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[state.Key] = state
-	GlobalRegistry.Lock.Unlock()
-	defer func() {
-		GlobalRegistry.Lock.Lock()
-		delete(GlobalRegistry.Files, state.Key)
-		GlobalRegistry.Lock.Unlock()
-	}()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[state.Key] = state
+	app.Registry.Lock.Unlock()
 
 	// Execute zero progress abandonment check (Option 2 cleanup + baton pass)
 	pm.checkZeroProgressSuspension()
@@ -2176,11 +2058,11 @@ func TestZeroProgressSuspensionAndBatonPass(t *testing.T) {
 	if FileExists(partPath) || FileExists(metaPath) {
 		t.Fatalf("Expected .part and .json files to be removed on Option 2 abandonment cleanup")
 	}
-	GlobalRegistry.Lock.RLock()
-	_, stillRegistered := GlobalRegistry.Files[state.Key]
-	GlobalRegistry.Lock.RUnlock()
+	app.Registry.Lock.RLock()
+	_, stillRegistered := app.Registry.Files[state.Key]
+	app.Registry.Lock.RUnlock()
 	if stillRegistered {
-		t.Fatalf("Expected abandoned asset %s to be deleted from GlobalRegistry.Files", state.Key)
+		t.Fatalf("Expected abandoned asset %s to be deleted from Registry.Files", state.Key)
 	}
 
 	select {
@@ -2224,20 +2106,19 @@ func (m *mockChunkCleanupStorage) SweepStaleChunks(ctx context.Context, maxAge t
 }
 
 func TestYieldSortingPrioritizesStalledFiles(t *testing.T) {
-	oldRes := GlobalConfig.GetPrehydrateCapacityReservation()
-	oldPrefetch := GlobalConfig.GetEnableEpisodePrehydration()
-	GlobalConfig.SetPrehydrateCapacityReservation(1)
-	GlobalConfig.SetEnableEpisodePrehydration(true)
-	defer func() {
-		GlobalConfig.SetPrehydrateCapacityReservation(oldRes)
-		GlobalConfig.SetEnableEpisodePrehydration(oldPrefetch)
-	}()
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.PrehydrateCapacityReservation = 1
+		cfg.PrehydrateCapacityReservationSet = true
+		cfg.EnableEpisodePrehydration = true
+	})
 
 	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		stopCh:              make(chan struct{}),
 		notifyCh:            make(chan struct{}, 10),
 	}
+	app.Prehydration = pm
+	app.BindSubsystems()
 
 	liveStreams := 1
 	pm.latestCapacity = &ProviderCapacityReport{
@@ -2250,29 +2131,23 @@ func TestYieldSortingPrioritizesStalledFiles(t *testing.T) {
 	}
 
 	// File 1: Stalled 90% file (frozen progress 10 minutes ago)
-	fsStalled := NewFileCacheState("stalled_file", "http://u/stalled", "/tmp/s.mp4", "/tmp/s.part", "/tmp/s.json", "video/mp4", "", "", 1000)
+	fsStalled := app.NewFileCacheState("stalled_file", "http://u/stalled", "/tmp/s.mp4", "/tmp/s.part", "/tmp/s.json", "video/mp4", "", "", 1000)
 	fsStalled.IsPrehydrating = true
 	fsStalled.WriterActive = true
 	fsStalled.RangeSet.Add(0, 900) // 90%
 	fsStalled.LastProgressTimeNano = time.Now().Add(-10 * time.Minute).UnixNano()
 
 	// File 2: Active 40% file (actively downloading, last byte 1s ago)
-	fsActive := NewFileCacheState("active_file", "http://u/active", "/tmp/a.mp4", "/tmp/a.part", "/tmp/a.json", "video/mp4", "", "", 1000)
+	fsActive := app.NewFileCacheState("active_file", "http://u/active", "/tmp/a.mp4", "/tmp/a.part", "/tmp/a.json", "video/mp4", "", "", 1000)
 	fsActive.IsPrehydrating = true
 	fsActive.WriterActive = true
 	fsActive.RangeSet.Add(0, 400) // 40%
 	fsActive.LastProgressTimeNano = time.Now().Add(-1 * time.Second).UnixNano()
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[fsStalled.Key] = fsStalled
-	GlobalRegistry.Files[fsActive.Key] = fsActive
-	GlobalRegistry.Lock.Unlock()
-	defer func() {
-		GlobalRegistry.Lock.Lock()
-		delete(GlobalRegistry.Files, fsStalled.Key)
-		delete(GlobalRegistry.Files, fsActive.Key)
-		GlobalRegistry.Lock.Unlock()
-	}()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[fsStalled.Key] = fsStalled
+	app.Registry.Files[fsActive.Key] = fsActive
+	app.Registry.Lock.Unlock()
 
 	// Needed to yield = reservation (1) - available (0) = 1 file.
 	pm.checkYieldConditions()
@@ -2294,6 +2169,10 @@ func TestYieldSortingPrioritizesStalledFiles(t *testing.T) {
 }
 
 func TestPlayerPlaybackAdoptsChainAndPrunesPredecessor(t *testing.T) {
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.EnableEpisodePrehydration = true
+	})
+
 	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		stopCh:              make(chan struct{}),
@@ -2302,18 +2181,15 @@ func TestPlayerPlaybackAdoptsChainAndPrunesPredecessor(t *testing.T) {
 			{TargetURL: "http://upstream/ep2.mp4", NextURLs: []string{"http://upstream/ep3.mp4"}},
 		},
 	}
+	app.Prehydration = pm
+	app.BindSubsystems()
 
-	fsEp1 := NewFileCacheState("ep1", "http://upstream/ep1.mp4", "/tmp/ep1.mp4", "/tmp/ep1.part", "/tmp/ep1.json", "video/mp4", "", "", 1000)
+	fsEp1 := app.NewFileCacheState("ep1", "http://upstream/ep1.mp4", "/tmp/ep1.mp4", "/tmp/ep1.part", "/tmp/ep1.json", "video/mp4", "", "", 1000)
 	fsEp1.NextURLs = []string{"http://upstream/ep2.mp4"}
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[fsEp1.Key] = fsEp1
-	GlobalRegistry.Lock.Unlock()
-	defer func() {
-		GlobalRegistry.Lock.Lock()
-		delete(GlobalRegistry.Files, fsEp1.Key)
-		GlobalRegistry.Lock.Unlock()
-	}()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[fsEp1.Key] = fsEp1
+	app.Registry.Lock.Unlock()
 
 	// Viewer plays Episode 2 directly with chain [Episode 3]
 	pm.OnPlayerPlayback("http://upstream/ep2.mp4", []string{"http://upstream/ep3.mp4"})
@@ -2336,40 +2212,7 @@ func TestPlayerPlaybackAdoptsChainAndPrunesPredecessor(t *testing.T) {
 }
 
 func TestProbeBufferHoldAndGraduation(t *testing.T) {
-	tmpDir, err := os.MkdirTemp("", "probe_hold_test_*")
-	if err != nil {
-		t.Fatalf("Failed to create temp dir: %v", err)
-	}
-	defer os.RemoveAll(tmpDir)
-
-	GlobalConfig.Lock()
-	oldCacheDir := GlobalConfig.CacheDir
-	oldTmpDir := GlobalConfig.TmpDir
-	oldWorkers := GlobalConfig.MaxUpstreamWorkers
-	oldThreshold := GlobalConfig.MinReadThresholdBytes
-	GlobalConfig.CacheDir = tmpDir
-	GlobalConfig.TmpDir = tmpDir
-	GlobalConfig.MaxUpstreamWorkers = 1
-	GlobalConfig.MinReadThresholdBytes = 256 * 1024
-	GlobalConfig.Unlock()
-
-	defer func() {
-		GlobalConfig.Lock()
-		GlobalConfig.CacheDir = oldCacheDir
-		GlobalConfig.TmpDir = oldTmpDir
-		GlobalConfig.MaxUpstreamWorkers = oldWorkers
-		GlobalConfig.MinReadThresholdBytes = oldThreshold
-		GlobalConfig.Unlock()
-	}()
-
-	mockPM := &PrehydrationManager{
-		activePrehydrations: make(map[string]bool),
-		stopCh:              make(chan struct{}),
-		notifyCh:            make(chan struct{}, 100),
-	}
-	oldPM := GlobalPrehydrationManager
-	GlobalPrehydrationManager = mockPM
-	defer func() { GlobalPrehydrationManager = oldPM }()
+	tmpDir := t.TempDir()
 
 	payload := make([]byte, 10*1024*1024)
 	for i := range payload {
@@ -2424,7 +2267,23 @@ func TestProbeBufferHoldAndGraduation(t *testing.T) {
 			_, _ = w.Write(payload[start : end+1])
 		}
 	}))
-	defer upstreamServer.Close()
+	t.Cleanup(upstreamServer.Close)
+
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.CacheDir = tmpDir
+		cfg.TmpDir = tmpDir
+		cfg.MaxUpstreamWorkers = 1
+		cfg.MinReadThresholdBytes = 256 * 1024
+		cfg.EnableEpisodePrehydration = true
+	})
+
+	mockPM := &PrehydrationManager{
+		activePrehydrations: make(map[string]bool),
+		stopCh:              make(chan struct{}),
+		notifyCh:            make(chan struct{}, 100),
+	}
+	app.Prehydration = mockPM
+	app.BindSubsystems()
 
 	streamURL := upstreamServer.URL + "/movie.mp4"
 	key, ext := getCacheKeyAndExt(streamURL)
@@ -2440,14 +2299,14 @@ func TestProbeBufferHoldAndGraduation(t *testing.T) {
 	doneCh1 := make(chan struct{})
 	go func() {
 		defer close(doneCh1)
-		handleMediaStream(rec1, req1)
+		app.handleMediaStream(rec1, req1)
 	}()
 
 	time.Sleep(100 * time.Millisecond)
 
-	GlobalRegistry.Lock.RLock()
-	state1 := GlobalRegistry.Files[cacheFileName]
-	GlobalRegistry.Lock.RUnlock()
+	app.Registry.Lock.RLock()
+	state1 := app.Registry.Files[cacheFileName]
+	app.Registry.Lock.RUnlock()
 
 	if state1 != nil {
 		reader1 := NewCacheReader(ctx1, state1, req1)
@@ -2466,12 +2325,12 @@ func TestProbeBufferHoldAndGraduation(t *testing.T) {
 		t.Fatalf("Expected part file %s NOT to be materialized on disk during probe", partPath)
 	}
 
-	// 2. State remains in GlobalRegistry as Probed (Idle)
-	GlobalRegistry.Lock.RLock()
-	probeState, exists := GlobalRegistry.Files[cacheFileName]
-	GlobalRegistry.Lock.RUnlock()
+	// 2. State remains in registry as Probed (Idle)
+	app.Registry.Lock.RLock()
+	probeState, exists := app.Registry.Files[cacheFileName]
+	app.Registry.Lock.RUnlock()
 	if !exists || probeState == nil {
-		t.Fatalf("Expected FileCacheState to be retained in GlobalRegistry on probe exit")
+		t.Fatalf("Expected FileCacheState to be retained in registry on probe exit")
 	}
 
 	probeState.Lock.Lock()
@@ -2507,7 +2366,7 @@ func TestProbeBufferHoldAndGraduation(t *testing.T) {
 	doneCh2 := make(chan struct{})
 	go func() {
 		defer close(doneCh2)
-		handleMediaStream(rec2, req2)
+		app.handleMediaStream(rec2, req2)
 	}()
 
 	time.Sleep(100 * time.Millisecond)
@@ -2546,72 +2405,58 @@ func TestProbeBufferHoldAndGraduation(t *testing.T) {
 }
 
 func TestProbeBufferLRUEviction(t *testing.T) {
-	GlobalConfig.Lock()
-	oldMax := GlobalConfig.MaxProbeBuffers
-	GlobalConfig.MaxProbeBuffers = 3
-	GlobalConfig.Unlock()
-	defer func() {
-		GlobalConfig.Lock()
-		GlobalConfig.MaxProbeBuffers = oldMax
-		GlobalConfig.Unlock()
-	}()
-
-	GlobalRegistry.Lock.Lock()
-	oldFiles := GlobalRegistry.Files
-	oldLRU := GlobalRegistry.probeLRU
-	GlobalRegistry.Files = make(map[string]*FileCacheState)
-	GlobalRegistry.probeLRU = make([]string, 0, 10)
-	GlobalRegistry.Lock.Unlock()
-
-	defer func() {
-		GlobalRegistry.Lock.Lock()
-		GlobalRegistry.Files = oldFiles
-		GlobalRegistry.probeLRU = oldLRU
-		GlobalRegistry.Lock.Unlock()
-	}()
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.MaxProbeBuffers = 3
+	})
 
 	// Register 4 probe states
 	for i := 1; i <= 4; i++ {
 		key := fmt.Sprintf("probe_%d.mkv", i)
-		fs := NewFileCacheState(key, "http://example.com/"+key, "/tmp/"+key, "/tmp/"+key+".part", "/tmp/"+key+".json", "video/mp4", "", "", 1000)
+		fs := app.NewFileCacheState(key, "http://example.com/"+key, "/tmp/"+key, "/tmp/"+key+".part", "/tmp/"+key+".json", "video/mp4", "", "", 1000)
 		fs.IsProbe = true
-		GlobalRegistry.Lock.Lock()
-		GlobalRegistry.Files[key] = fs
-		GlobalRegistry.Lock.Unlock()
-		GlobalRegistry.RegisterProbeBuffer(key)
+		app.Registry.Lock.Lock()
+		app.Registry.Files[key] = fs
+		app.Registry.Lock.Unlock()
+		app.Registry.RegisterProbeBuffer(key)
 	}
 
-	GlobalRegistry.Lock.RLock()
-	defer GlobalRegistry.Lock.RUnlock()
+	app.Registry.Lock.RLock()
+	defer app.Registry.Lock.RUnlock()
 
 	// With capacity 3, probe_1.mkv must have been evicted by probe_4.mkv
-	if _, exists := GlobalRegistry.Files["probe_1.mkv"]; exists {
+	if _, exists := app.Registry.Files["probe_1.mkv"]; exists {
 		t.Fatalf("Expected probe_1.mkv to be evicted by LRU capacity limit of 3")
 	}
-	if _, exists := GlobalRegistry.Files["probe_2.mkv"]; !exists {
+	if _, exists := app.Registry.Files["probe_2.mkv"]; !exists {
 		t.Fatalf("Expected probe_2.mkv to exist in registry")
 	}
-	if _, exists := GlobalRegistry.Files["probe_3.mkv"]; !exists {
+	if _, exists := app.Registry.Files["probe_3.mkv"]; !exists {
 		t.Fatalf("Expected probe_3.mkv to exist in registry")
 	}
-	if _, exists := GlobalRegistry.Files["probe_4.mkv"]; !exists {
+	if _, exists := app.Registry.Files["probe_4.mkv"]; !exists {
 		t.Fatalf("Expected probe_4.mkv to exist in registry")
 	}
-	if len(GlobalRegistry.probeLRU) != 3 {
-		t.Fatalf("Expected probeLRU length 3, got %d", len(GlobalRegistry.probeLRU))
+	if len(app.Registry.probeLRU) != 3 {
+		t.Fatalf("Expected probeLRU length 3, got %d", len(app.Registry.probeLRU))
 	}
 }
 
 func TestProbeBufferExpirationWithoutGraduationCancelsChain(t *testing.T) {
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.EnableEpisodePrehydration = true
+	})
+
 	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		stopCh:              make(chan struct{}),
 		notifyCh:            make(chan struct{}, 10),
 		queue:               make([]*PrehydrationTask, 0),
 	}
+	app.Prehydration = pm
+	app.BindSubsystems()
 
 	key := "expired_probe.mkv"
-	fs := NewFileCacheState(key, "http://upstream/ep1.mp4", "/tmp/ep1.mp4", "/tmp/ep1.part", "/tmp/ep1.json", "video/mp4", "", "", 1000)
+	fs := app.NewFileCacheState(key, "http://upstream/ep1.mp4", "/tmp/ep1.mp4", "/tmp/ep1.part", "/tmp/ep1.json", "video/mp4", "", "", 1000)
 	fs.IsProbe = true
 	fs.IsYielding = true
 	fs.IsPrehydrating = true
@@ -2620,19 +2465,11 @@ func TestProbeBufferExpirationWithoutGraduationCancelsChain(t *testing.T) {
 	// Stalled for 16 minutes (> 15m timeout)
 	fs.LastProgressTimeNano = time.Now().Add(-16 * time.Minute).UnixNano()
 
-	GlobalRegistry.Lock.Lock()
-	oldFiles := GlobalRegistry.Files
-	GlobalRegistry.Files = make(map[string]*FileCacheState)
-	GlobalRegistry.Files[key] = fs
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = fs
+	app.Registry.Lock.Unlock()
 
-	defer func() {
-		GlobalRegistry.Lock.Lock()
-		GlobalRegistry.Files = oldFiles
-		GlobalRegistry.Lock.Unlock()
-	}()
-
-	GlobalRegistry.RegisterProbeBuffer(key)
+	app.Registry.RegisterProbeBuffer(key)
 
 	// Run zero-progress suspension check
 	pm.checkZeroProgressSuspension()
@@ -2654,45 +2491,39 @@ func TestProbeBufferExpirationWithoutGraduationCancelsChain(t *testing.T) {
 		t.Fatalf("Expected prehydration queue to remain empty (no baton handoff for probes), got %d items", qLen)
 	}
 
-	// 3. File removed from GlobalRegistry.Files and probeLRU
-	GlobalRegistry.Lock.RLock()
-	_, inFiles := GlobalRegistry.Files[key]
+	// 3. File removed from Registry.Files and probeLRU
+	app.Registry.Lock.RLock()
+	_, inFiles := app.Registry.Files[key]
 	inLRU := false
-	for _, k := range GlobalRegistry.probeLRU {
+	for _, k := range app.Registry.probeLRU {
 		if k == key {
 			inLRU = true
 			break
 		}
 	}
-	GlobalRegistry.Lock.RUnlock()
+	app.Registry.Lock.RUnlock()
 
 	if inFiles {
-		t.Fatalf("Expected expired probe to be removed from GlobalRegistry.Files")
+		t.Fatalf("Expected expired probe to be removed from Registry.Files")
 	}
 	if inLRU {
-		t.Fatalf("Expected expired probe to be removed from GlobalRegistry.probeLRU")
+		t.Fatalf("Expected expired probe to be removed from Registry.probeLRU")
 	}
 }
 
 func TestDashboardStatePayloadIncludesProbeBuffers(t *testing.T) {
+	app := newBareTestApp(t)
+
 	key := "probe_dash.mkv"
-	fs := NewFileCacheState(key, "http://upstream/dash.mp4", "/tmp/dash.mp4", "/tmp/dash.part", "/tmp/dash.json", "video/mp4", "", "", 5000000)
+	fs := app.NewFileCacheState(key, "http://upstream/dash.mp4", "/tmp/dash.mp4", "/tmp/dash.part", "/tmp/dash.json", "video/mp4", "", "", 5000000)
 	fs.IsProbe = true
 	fs.UpstreamStatus = "Probed (Idle)"
 
-	GlobalRegistry.Lock.Lock()
-	oldFiles := GlobalRegistry.Files
-	GlobalRegistry.Files = make(map[string]*FileCacheState)
-	GlobalRegistry.Files[key] = fs
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = fs
+	app.Registry.Lock.Unlock()
 
-	defer func() {
-		GlobalRegistry.Lock.Lock()
-		GlobalRegistry.Files = oldFiles
-		GlobalRegistry.Lock.Unlock()
-	}()
-
-	payload, err := buildStatePayload()
+	payload, err := app.buildStatePayload()
 	if err != nil {
 		t.Fatalf("buildStatePayload failed: %v", err)
 	}
@@ -2721,11 +2552,7 @@ func TestDashboardStatePayloadIncludesProbeBuffers(t *testing.T) {
 }
 
 func TestDashboardPayloadUpstreamAndCapacityAccounting(t *testing.T) {
-	if GlobalRegistry == nil {
-		GlobalRegistry = &CacheRegistry{
-			Files: make(map[string]*FileCacheState),
-		}
-	}
+	app := newBareTestApp(t)
 
 	key1 := "test-cached-media"
 	fs1 := &FileCacheState{
@@ -2736,6 +2563,7 @@ func TestDashboardPayloadUpstreamAndCapacityAccounting(t *testing.T) {
 		RecentConnections: make(map[string]*ConnectionInfo),
 		DiskMaterialized:  true,
 	}
+	fs1.BindApp(app)
 	// Closed connection (cached / idle)
 	fs1.RecentConnections["w1"] = &ConnectionInfo{
 		Closed: time.Now().Add(-5 * time.Second),
@@ -2751,33 +2579,23 @@ func TestDashboardPayloadUpstreamAndCapacityAccounting(t *testing.T) {
 		DiskMaterialized:  true,
 		WriterActive:      true,
 	}
+	fs2.BindApp(app)
 	// Active open worker connection
 	fs2.RecentConnections["w2"] = &ConnectionInfo{
 		Closed: time.Time{},
 	}
 
-	GlobalRegistry.Lock.Lock()
-	oldFiles := GlobalRegistry.Files
-	GlobalRegistry.Files = map[string]*FileCacheState{
+	app.Registry.Lock.Lock()
+	app.Registry.Files = map[string]*FileCacheState{
 		key1: fs1,
 		key2: fs2,
 	}
-	GlobalRegistry.Lock.Unlock()
-
-	defer func() {
-		GlobalRegistry.Lock.Lock()
-		GlobalRegistry.Files = oldFiles
-		GlobalRegistry.Lock.Unlock()
-	}()
+	app.Registry.Lock.Unlock()
 
 	// 1. Without provider capacity report (Standalone)
-	oldPM := GlobalPrehydrationManager
-	GlobalPrehydrationManager = nil
-	defer func() {
-		GlobalPrehydrationManager = oldPM
-	}()
+	app.Prehydration = nil
 
-	payload, err := buildStatePayload()
+	payload, err := app.buildStatePayload()
 	if err != nil {
 		t.Fatalf("buildStatePayload failed: %v", err)
 	}
@@ -2793,10 +2611,10 @@ func TestDashboardPayloadUpstreamAndCapacityAccounting(t *testing.T) {
 	}
 
 	// 2. With in-flight probe
-	GlobalInFlightProbes.Add(1)
-	defer GlobalInFlightProbes.Add(-1)
+	app.addInFlightProbe(1)
+	defer app.addInFlightProbe(-1)
 
-	payloadWithProbe, err := buildStatePayload()
+	payloadWithProbe, err := app.buildStatePayload()
 	if err != nil {
 		t.Fatalf("buildStatePayload failed: %v", err)
 	}
@@ -2812,7 +2630,7 @@ func TestDashboardPayloadUpstreamAndCapacityAccounting(t *testing.T) {
 	vodStreams := 0
 	vodClients := 3
 	liveStreams := 1
-	GlobalPrehydrationManager = &PrehydrationManager{
+	app.Prehydration = &PrehydrationManager{
 		latestCapacity: &ProviderCapacityReport{
 			Status:             "ok",
 			TotalMaxStreams:    5,
@@ -2823,8 +2641,9 @@ func TestDashboardPayloadUpstreamAndCapacityAccounting(t *testing.T) {
 			VODClients:         &vodClients,
 		},
 	}
+	app.BindSubsystems()
 
-	payloadWithCap, err := buildStatePayload()
+	payloadWithCap, err := app.buildStatePayload()
 	if err != nil {
 		t.Fatalf("buildStatePayload failed: %v", err)
 	}
@@ -2848,30 +2667,18 @@ func TestDashboardPayloadUpstreamAndCapacityAccounting(t *testing.T) {
 	}
 }
 
-
-
-
-
-
-
 func TestOnPlayerPlaybackSelectivePredecessorClearingAndActiveDedup(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
-	tmpDir := t.TempDir()
-	cacheDir := filepath.Join(tmpDir, "files")
-	partTmpDir := filepath.Join(tmpDir, "tmp")
-	_ = os.MkdirAll(cacheDir, 0755)
-	_ = os.MkdirAll(partTmpDir, 0755)
-
-	GlobalConfig = &Config{
-		CacheDir:                  cacheDir,
-		TmpDir:                    partTmpDir,
-		StorageBackend:            "disk",
-		EnableEpisodePrehydration: true,
-		CacheMaxBytes:             1024 * 1024 * 1024,
-	}
-	InitStorage()
-	InitRegistry()
+	app := newTestApp(t,
+		withTestConfig(func(cfg *Config) {
+			cfg.StorageBackend = "disk"
+			cfg.EnableEpisodePrehydration = true
+			cfg.CacheMaxBytes = 1024 * 1024 * 1024
+		}),
+		withoutTestLogBroker(),
+		withoutTestPrehydration(),
+	)
+	cacheDir := app.Config.GetCacheDir()
+	partTmpDir := app.Config.GetTmpDir()
 
 	ep4 := "http://dispatcharr:9191/proxy/vod/episode/44444444-4444-4444-4444-444444444444"
 	ep5 := "http://dispatcharr:9191/proxy/vod/episode/55555555-5555-5555-5555-555555555555"
@@ -2894,7 +2701,8 @@ func TestOnPlayerPlaybackSelectivePredecessorClearingAndActiveDedup(t *testing.T
 			{TargetURL: ep7, NextURLs: []string{ep8}},
 		},
 	}
-	GlobalPrehydrationManager = pm
+	app.Prehydration = pm
+	app.BindSubsystems()
 
 	// Enqueue must skip items already actively prehydrating even when key matches extensionless URL prefix
 	pm.Enqueue(ep5, []string{ep6})
@@ -2905,12 +2713,12 @@ func TestOnPlayerPlaybackSelectivePredecessorClearingAndActiveDedup(t *testing.T
 		t.Fatalf("Expected active prehydration %s not to be re-queued, got queue len=%d", ep5, qLen)
 	}
 
-	fsEp6 := NewFileCacheState(k6+ext6, ep6, filepath.Join(cacheDir, k6+ext6), filepath.Join(partTmpDir, k6+ext6+".part"), filepath.Join(cacheDir, k6+ext6+".json"), "video/x-matroska", "", "", 1000)
+	fsEp6 := app.NewFileCacheState(k6+ext6, ep6, filepath.Join(cacheDir, k6+ext6), filepath.Join(partTmpDir, k6+ext6+".part"), filepath.Join(cacheDir, k6+ext6+".json"), "video/x-matroska", "", "", 1000)
 	fsEp6.NextURLs = []string{ep7, ep8}
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[fsEp6.Key] = fsEp6
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[fsEp6.Key] = fsEp6
+	app.Registry.Lock.Unlock()
 
 	// 1. Cache HIT on earlier episode (Ep 4 -> [Ep 5]) must NOT wipe Ep 6's [Ep 7, Ep 8] chain
 	pm.OnCacheHit(ep4, []string{ep5})
@@ -2956,36 +2764,30 @@ func TestOnPlayerPlaybackSelectivePredecessorClearingAndActiveDedup(t *testing.T
 }
 
 func TestCacheMissProbeDoesNotClearPredecessorOrPruneQueue(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
-	tmpDir := t.TempDir()
-	cacheDir := filepath.Join(tmpDir, "files")
-	partTmpDir := filepath.Join(tmpDir, "tmp")
-	_ = os.MkdirAll(cacheDir, 0755)
-	_ = os.MkdirAll(partTmpDir, 0755)
-
 	payload := bytes.Repeat([]byte("V"), 512*1024)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "video/x-matroska")
 		w.Header().Set("Accept-Ranges", "bytes")
 		http.ServeContent(w, r, "ep.mkv", time.Now(), bytes.NewReader(payload))
 	}))
-	defer upstream.Close()
+	t.Cleanup(upstream.Close)
 
-	GlobalConfig = &Config{
-		CacheDir:                  cacheDir,
-		TmpDir:                    partTmpDir,
-		StorageBackend:            "disk",
-		CacheMaxBytes:             1024 * 1024 * 1024,
-		MinReadThresholdBytes:     256 * 1024,
-		MaxUpstreamWorkers:        1,
-		WritebackBufferSize:       1024 * 1024,
-		EnableEpisodePrehydration: true,
-		SchedulerMinTime:          50 * time.Millisecond,
-		ClientHydrationWait:       200 * time.Millisecond,
-	}
-	InitStorage()
-	InitRegistry()
+	app := newTestApp(t,
+		withTestConfig(func(cfg *Config) {
+			cfg.StorageBackend = "disk"
+			cfg.CacheMaxBytes = 1024 * 1024 * 1024
+			cfg.MinReadThresholdBytes = 256 * 1024
+			cfg.MaxUpstreamWorkers = 1
+			cfg.WritebackBufferSize = 1024 * 1024
+			cfg.EnableEpisodePrehydration = true
+			cfg.SchedulerMinTime = 50 * time.Millisecond
+			cfg.ClientHydrationWait = 200 * time.Millisecond
+		}),
+		withoutTestLogBroker(),
+		withoutTestPrehydration(),
+	)
+	cacheDir := app.Config.GetCacheDir()
+	partTmpDir := app.Config.GetTmpDir()
 
 	ep6URL := upstream.URL + "/ep6.mkv"
 	ep7URL := upstream.URL + "/ep7.mkv"
@@ -2999,16 +2801,17 @@ func TestCacheMissProbeDoesNotClearPredecessorOrPruneQueue(t *testing.T) {
 			{TargetURL: ep7URL, NextURLs: []string{ep8URL}},
 		},
 	}
-	GlobalPrehydrationManager = pm
+	app.Prehydration = pm
+	app.BindSubsystems()
 
 	k6, ext6 := getCacheKeyAndExt(ep6URL)
-	fsEp6 := NewFileCacheState(k6+ext6, ep6URL, filepath.Join(cacheDir, k6+ext6), filepath.Join(partTmpDir, k6+ext6+".part"), filepath.Join(cacheDir, k6+ext6+".json"), "video/x-matroska", "", "", int64(len(payload)))
+	fsEp6 := app.NewFileCacheState(k6+ext6, ep6URL, filepath.Join(cacheDir, k6+ext6), filepath.Join(partTmpDir, k6+ext6+".part"), filepath.Join(cacheDir, k6+ext6+".json"), "video/x-matroska", "", "", int64(len(payload)))
 	fsEp6.NextURLs = []string{ep7URL, ep8URL}
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[fsEp6.Key] = fsEp6
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[fsEp6.Key] = fsEp6
+	app.Registry.Lock.Unlock()
 
-	proxySrv := httptest.NewServer(http.HandlerFunc(handleMediaStream))
+	proxySrv := httptest.NewServer(http.HandlerFunc(app.handleMediaStream))
 	defer proxySrv.Close()
 
 	// 1. Small GET range probe (4 KB < 256 KB threshold) on uncached ep7 must NOT clear ep6.NextURLs or prune ep7
@@ -3064,23 +2867,17 @@ func TestCacheMissProbeDoesNotClearPredecessorOrPruneQueue(t *testing.T) {
 }
 
 func TestAutoDiscoverDispatcharrURLRequiresProxyVodPath(t *testing.T) {
-	origConfig := GlobalConfig
-	origCacheIndex := GlobalCacheIndex
-	origS3Index := GlobalS3Index
-	defer func() {
-		GlobalConfig = origConfig
-		GlobalCacheIndex = origCacheIndex
-		GlobalS3Index = origS3Index
-	}()
-
-	GlobalConfig = &Config{}
-	GlobalCacheIndex = nil
-	GlobalS3Index = nil
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.DispatcharrURL = ""
+	})
+	app.CacheIndex = nil
 
 	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		stopCh:              make(chan struct{}),
 	}
+	app.Prehydration = pm
+	app.BindSubsystems()
 
 	ignored := []string{
 		"http://iptv.example:8080/movie/u/p/1.mkv",
@@ -3096,7 +2893,7 @@ func TestAutoDiscoverDispatcharrURLRequiresProxyVodPath(t *testing.T) {
 	}
 
 	// Explicit DISPATCHARR_URL must skip auto-discovery.
-	GlobalConfig = &Config{DispatcharrURL: "http://explicit.local:9191/"}
+	app.Config.SetDispatcharrURL("http://explicit.local:9191/")
 	pm.AutoDiscoverDispatcharrURL("http://dispatcharr:9191/proxy/vod/movie/123")
 	pm.mu.RLock()
 	discoveredWhileExplicit := pm.discoveredDispatcharrURL
@@ -3106,7 +2903,7 @@ func TestAutoDiscoverDispatcharrURLRequiresProxyVodPath(t *testing.T) {
 	}
 
 	// Standard Dispatcharr /proxy/vod/ URL.
-	GlobalConfig = &Config{}
+	app.Config.SetDispatcharrURL("")
 	pm.AutoDiscoverDispatcharrURL("http://dispatcharr:9191/proxy/vod/movie/123")
 	if got := pm.getEffectiveDispatcharrURL(); got != "http://dispatcharr:9191" {
 		t.Fatalf("expected http://dispatcharr:9191, got %q", got)
@@ -3117,6 +2914,7 @@ func TestAutoDiscoverDispatcharrURLRequiresProxyVodPath(t *testing.T) {
 		activePrehydrations: make(map[string]bool),
 		stopCh:              make(chan struct{}),
 	}
+	pmSub.BindApp(app)
 	pmSub.AutoDiscoverDispatcharrURL("https://tv.example.com/dispatcharr/proxy/vod/series/456")
 	if got := pmSub.getEffectiveDispatcharrURL(); got != "https://tv.example.com/dispatcharr" {
 		t.Fatalf("expected https://tv.example.com/dispatcharr, got %q", got)
@@ -3124,12 +2922,9 @@ func TestAutoDiscoverDispatcharrURLRequiresProxyVodPath(t *testing.T) {
 }
 
 func TestStallAbandonTimeoutDefault30mAndProbeStays5m(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	origBroker := GlobalLogBroker
 	origZero := zeroProgressSuspensionTimeout
 	origProbe := probeIdleEvictionTimeout
 	t.Cleanup(func() {
-		GlobalLogBroker = origBroker
 		zeroProgressSuspensionTimeout = origZero
 		probeIdleEvictionTimeout = origProbe
 	})
@@ -3147,38 +2942,29 @@ func TestStallAbandonTimeoutDefault30mAndProbeStays5m(t *testing.T) {
 		t.Fatalf("expected parseConfigFromEnv default STALL_ABANDON_TIMEOUT=30m, got %v", got)
 	}
 
-	tmpDir := t.TempDir()
-	GlobalConfig = &Config{
-		StorageBackend:            "disk",
-		CacheDir:                  filepath.Join(tmpDir, "cache"),
-		TmpDir:                    filepath.Join(tmpDir, "tmp"),
-		StateDir:                  filepath.Join(tmpDir, "state"),
-		EnableEpisodePrehydration: true,
-	}
-	_ = os.MkdirAll(GlobalConfig.CacheDir, 0755)
-	_ = os.MkdirAll(GlobalConfig.TmpDir, 0755)
-	GlobalStorage = NewLocalStorageBackend(GlobalConfig.CacheDir, GlobalConfig.TmpDir)
-	GlobalLogBroker = nil
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.StorageBackend = "disk"
+		cfg.EnableEpisodePrehydration = true
+	})
+	app.LogBroker = nil
 	zeroProgressSuspensionTimeout = defaultStallAbandonTimeout
 	probeIdleEvictionTimeout = defaultProbeIdleEvictionTimeout
 
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-		Sessions:    make(map[string]*ClientSession),
-	}
 	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		stopCh:              make(chan struct{}),
 		notifyCh:            make(chan struct{}, 10),
 	}
-	GlobalPrehydrationManager = pm
+	app.Prehydration = pm
+	app.BindSubsystems()
 
+	cacheDir := app.Config.GetCacheDir()
+	tmpDir := app.Config.GetTmpDir()
 	now := time.Now()
 
 	// 1. Probe buffer idle for 6m (>5m probe timeout) must be evicted.
 	probeKey := "probe_idle_6m.mkv"
-	probeFS := NewFileCacheState(probeKey, "http://upstream/probe.mkv", filepath.Join(GlobalConfig.CacheDir, probeKey), filepath.Join(GlobalConfig.TmpDir, probeKey+".part"), filepath.Join(GlobalConfig.TmpDir, probeKey+".json"), "video/x-matroska", "", "", 1000)
+	probeFS := app.NewFileCacheState(probeKey, "http://upstream/probe.mkv", filepath.Join(cacheDir, probeKey), filepath.Join(tmpDir, probeKey+".part"), filepath.Join(tmpDir, probeKey+".json"), "video/x-matroska", "", "", 1000)
 	probeFS.IsProbe = true
 	probeFS.IsYielding = true
 	probeFS.IsPrehydrating = true
@@ -3188,7 +2974,7 @@ func TestStallAbandonTimeoutDefault30mAndProbeStays5m(t *testing.T) {
 
 	// 2. Active prehydration idle for 6m (<30m abandon timeout) must stay alive.
 	pre6mKey := "pre_idle_6m.mkv"
-	pre6mFS := NewFileCacheState(pre6mKey, "http://upstream/pre6.mkv", filepath.Join(GlobalConfig.CacheDir, pre6mKey), filepath.Join(GlobalConfig.TmpDir, pre6mKey+".part"), filepath.Join(GlobalConfig.TmpDir, pre6mKey+".json"), "video/x-matroska", "", "", 1000)
+	pre6mFS := app.NewFileCacheState(pre6mKey, "http://upstream/pre6.mkv", filepath.Join(cacheDir, pre6mKey), filepath.Join(tmpDir, pre6mKey+".part"), filepath.Join(tmpDir, pre6mKey+".json"), "video/x-matroska", "", "", 1000)
 	pre6mFS.IsPrehydrating = true
 	pre6mFS.WriterActive = true
 	pre6mFS.NextURLs = []string{"http://upstream/pre6_next.mkv"}
@@ -3196,28 +2982,28 @@ func TestStallAbandonTimeoutDefault30mAndProbeStays5m(t *testing.T) {
 
 	// 3. Active prehydration idle for 31m (>30m abandon timeout) must be abandoned + baton passed.
 	pre31mKey := "pre_idle_31m.mkv"
-	pre31mFS := NewFileCacheState(pre31mKey, "http://upstream/pre31.mkv", filepath.Join(GlobalConfig.CacheDir, pre31mKey), filepath.Join(GlobalConfig.TmpDir, pre31mKey+".part"), filepath.Join(GlobalConfig.TmpDir, pre31mKey+".json"), "video/x-matroska", "", "", 1000)
+	pre31mFS := app.NewFileCacheState(pre31mKey, "http://upstream/pre31.mkv", filepath.Join(cacheDir, pre31mKey), filepath.Join(tmpDir, pre31mKey+".part"), filepath.Join(tmpDir, pre31mKey+".json"), "video/x-matroska", "", "", 1000)
 	pre31mFS.IsPrehydrating = true
 	pre31mFS.WriterActive = true
 	pre31mFS.NextURLs = []string{"http://upstream/pre31_next.mkv"}
 	atomic.StoreInt64(&pre31mFS.LastProgressTimeNano, now.Add(-31*time.Minute).UnixNano())
 	_ = os.WriteFile(pre31mFS.PartPath, make([]byte, 128), 0644)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[probeKey] = probeFS
-	GlobalRegistry.Files[pre6mKey] = pre6mFS
-	GlobalRegistry.Files[pre31mKey] = pre31mFS
-	GlobalRegistry.Lock.Unlock()
-	GlobalRegistry.RegisterProbeBuffer(probeKey)
+	app.Registry.Lock.Lock()
+	app.Registry.Files[probeKey] = probeFS
+	app.Registry.Files[pre6mKey] = pre6mFS
+	app.Registry.Files[pre31mKey] = pre31mFS
+	app.Registry.Lock.Unlock()
+	app.Registry.RegisterProbeBuffer(probeKey)
 
 	pm.checkZeroProgressSuspension()
 
-	GlobalRegistry.Lock.RLock()
-	_, probeStillPresent := GlobalRegistry.Files[probeKey]
-	_, pre6mStillPresent := GlobalRegistry.Files[pre6mKey]
-	_, pre31mStillPresent := GlobalRegistry.Files[pre31mKey]
-	probeLRULen := len(GlobalRegistry.probeLRU)
-	GlobalRegistry.Lock.RUnlock()
+	app.Registry.Lock.RLock()
+	_, probeStillPresent := app.Registry.Files[probeKey]
+	_, pre6mStillPresent := app.Registry.Files[pre6mKey]
+	_, pre31mStillPresent := app.Registry.Files[pre31mKey]
+	probeLRULen := len(app.Registry.probeLRU)
+	app.Registry.Lock.RUnlock()
 
 	if probeStillPresent || probeLRULen != 0 {
 		t.Fatalf("expected 6m idle probe buffer to be evicted (present=%v, probeLRULen=%d)", probeStillPresent, probeLRULen)
@@ -3240,56 +3026,44 @@ func TestStallAbandonTimeoutDefault30mAndProbeStays5m(t *testing.T) {
 }
 
 func TestResumeStateResetsLastProgressTimeNano(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	origBroker := GlobalLogBroker
 	origZero := zeroProgressSuspensionTimeout
 	t.Cleanup(func() {
-		GlobalLogBroker = origBroker
 		zeroProgressSuspensionTimeout = origZero
 	})
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-r.Context().Done()
 	}))
-	defer srv.Close()
+	t.Cleanup(srv.Close)
 
-	tmpDir := t.TempDir()
-	GlobalConfig = &Config{
-		StorageBackend:            "disk",
-		CacheDir:                  filepath.Join(tmpDir, "cache"),
-		TmpDir:                    filepath.Join(tmpDir, "tmp"),
-		StateDir:                  filepath.Join(tmpDir, "state"),
-		MaxUpstreamWorkers:        1,
-		EnableEpisodePrehydration: true,
-	}
-	_ = os.MkdirAll(GlobalConfig.CacheDir, 0755)
-	_ = os.MkdirAll(GlobalConfig.TmpDir, 0755)
-	GlobalStorage = NewLocalStorageBackend(GlobalConfig.CacheDir, GlobalConfig.TmpDir)
-	GlobalLogBroker = nil
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.StorageBackend = "disk"
+		cfg.MaxUpstreamWorkers = 1
+		cfg.EnableEpisodePrehydration = true
+	})
+	app.LogBroker = nil
 	zeroProgressSuspensionTimeout = defaultStallAbandonTimeout
 
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-		Sessions:    make(map[string]*ClientSession),
-	}
 	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		stopCh:              make(chan struct{}),
 		notifyCh:            make(chan struct{}, 10),
 	}
-	GlobalPrehydrationManager = pm
+	app.Prehydration = pm
+	app.BindSubsystems()
 
 	const key = "resume_reset_progress.mkv"
-	state := NewFileCacheState(key, srv.URL+"/"+key, filepath.Join(GlobalConfig.CacheDir, key), filepath.Join(GlobalConfig.TmpDir, key+".part"), filepath.Join(GlobalConfig.TmpDir, key+".json"), "video/x-matroska", "", "", 10*1024*1024)
+	cacheDir := app.Config.GetCacheDir()
+	tmpDir := app.Config.GetTmpDir()
+	state := app.NewFileCacheState(key, srv.URL+"/"+key, filepath.Join(cacheDir, key), filepath.Join(tmpDir, key+".part"), filepath.Join(tmpDir, key+".json"), "video/x-matroska", "", "", 10*1024*1024)
 	state.IsYielding = true
 	state.IsPrehydrating = true
 	state.WriterActive = false
 	atomic.StoreInt64(&state.LastProgressTimeNano, time.Now().Add(-45*time.Minute).UnixNano())
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
 	defer func() {
 		CancelCoordinator(state)
@@ -3306,71 +3080,49 @@ func TestResumeStateResetsLastProgressTimeNano(t *testing.T) {
 
 	pm.checkZeroProgressSuspension()
 
-	GlobalRegistry.Lock.RLock()
-	_, stillPresent := GlobalRegistry.Files[key]
-	GlobalRegistry.Lock.RUnlock()
+	app.Registry.Lock.RLock()
+	_, stillPresent := app.Registry.Files[key]
+	app.Registry.Lock.RUnlock()
 	if !stillPresent {
 		t.Fatalf("expected resumed prehydration %s not to be abandoned immediately after long yield", key)
 	}
 }
 
 func TestResumeStatePromotesIdleProbeOutOfProbeMode(t *testing.T) {
-	origCfg := GlobalConfig
-	origReg := GlobalRegistry
-	origStorage := GlobalStorage
-	origPM := GlobalPrehydrationManager
-	origClient := UpstreamHTTPClient
-	defer func() {
-		GlobalConfig = origCfg
-		GlobalRegistry = origReg
-		GlobalStorage = origStorage
-		GlobalPrehydrationManager = origPM
-		UpstreamHTTPClient = origClient
-	}()
-
-	tmpDir := t.TempDir()
-	cacheDir := filepath.Join(tmpDir, "cache")
-	scratchDir := filepath.Join(tmpDir, "tmp")
-	_ = os.MkdirAll(cacheDir, 0755)
-	_ = os.MkdirAll(scratchDir, 0755)
-
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		<-r.Context().Done()
 	}))
-	defer srv.Close()
-	UpstreamHTTPClient = srv.Client()
+	t.Cleanup(srv.Close)
 
-	GlobalConfig = &Config{
-		CacheDir:                  cacheDir,
-		TmpDir:                    scratchDir,
-		StorageBackend:            "disk",
-		CacheMaxBytes:             500 * 1024 * 1024,
-		CacheMaxItemPct:           100,
-		MaxUpstreamWorkers:        1,
-		StarvationStallTimeout:    10 * time.Second,
-		StallAbandonTimeout:       30 * time.Minute,
-		LiveSessionGrace:          2 * time.Minute,
-		MinReadThresholdBytes:     5 * 1024 * 1024,
-		MaxProbeBuffers:           16,
-		WritebackBufferSize:       1024 * 1024,
-		PrehydrateYieldBackoff:    30 * time.Second,
-		EnableEpisodePrehydration: true,
-	}
-	GlobalStorage = NewLocalStorageBackend(cacheDir, scratchDir)
-	GlobalRegistry = &CacheRegistry{
-		Files:    make(map[string]*FileCacheState),
-		Sessions: make(map[string]*ClientSession),
-	}
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.StorageBackend = "disk"
+		cfg.CacheMaxBytes = 500 * 1024 * 1024
+		cfg.CacheMaxItemPct = 100
+		cfg.MaxUpstreamWorkers = 1
+		cfg.StarvationStallTimeout = 10 * time.Second
+		cfg.StallAbandonTimeout = 30 * time.Minute
+		cfg.LiveSessionGrace = 2 * time.Minute
+		cfg.MinReadThresholdBytes = 5 * 1024 * 1024
+		cfg.MaxProbeBuffers = 16
+		cfg.WritebackBufferSize = 1024 * 1024
+		cfg.PrehydrateYieldBackoff = 30 * time.Second
+		cfg.EnableEpisodePrehydration = true
+	})
+	app.HTTPClient = srv.Client()
+
 	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		stopCh:              make(chan struct{}),
 		notifyCh:            make(chan struct{}, 1),
 		pollCh:              make(chan struct{}, 1),
 	}
-	GlobalPrehydrationManager = pm
+	app.Prehydration = pm
+	app.BindSubsystems()
 
 	const key = "idle_probe_promote.mkv"
-	state := NewFileCacheState(key, srv.URL+"/"+key, filepath.Join(cacheDir, key), filepath.Join(scratchDir, key+".part"), filepath.Join(cacheDir, key+".json"), "video/x-matroska", "", "", 10*1024*1024)
+	cacheDir := app.Config.GetCacheDir()
+	scratchDir := app.Config.GetTmpDir()
+	state := app.NewFileCacheState(key, srv.URL+"/"+key, filepath.Join(cacheDir, key), filepath.Join(scratchDir, key+".part"), filepath.Join(cacheDir, key+".json"), "video/x-matroska", "", "", 10*1024*1024)
 	state.Lock.Lock()
 	state.IsProbe = true
 	state.IsYielding = true
@@ -3379,10 +3131,10 @@ func TestResumeStatePromotesIdleProbeOutOfProbeMode(t *testing.T) {
 	state.WriterActive = false
 	state.Lock.Unlock()
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
-	GlobalRegistry.RegisterProbeBuffer(key)
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
+	app.Registry.RegisterProbeBuffer(key)
 
 	defer func() {
 		CancelCoordinator(state)
@@ -3405,15 +3157,15 @@ func TestResumeStatePromotesIdleProbeOutOfProbeMode(t *testing.T) {
 	if status == "Probed (Idle)" {
 		t.Fatalf("expected UpstreamStatus to leave Probed (Idle), got %q", status)
 	}
-	GlobalRegistry.Lock.RLock()
+	app.Registry.Lock.RLock()
 	stillInProbeLRU := false
-	for _, k := range GlobalRegistry.probeLRU {
+	for _, k := range app.Registry.probeLRU {
 		if k == key {
 			stillInProbeLRU = true
 			break
 		}
 	}
-	GlobalRegistry.Lock.RUnlock()
+	app.Registry.Lock.RUnlock()
 	if stillInProbeLRU {
 		t.Fatalf("expected promoted probe %s to be removed from probeLRU", key)
 	}

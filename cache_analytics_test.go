@@ -64,7 +64,7 @@ func TestCacheAnalytics_PersistenceReloadCorruptAnd90DayRollups(t *testing.T) {
 	ca2 := newCacheAnalyticsWithClock(stateDir, 0, func() time.Time { return base })
 	defer ca2.Stop()
 
-	resp := ca2.BuildAnalyticsResponse(nil, "all")
+	resp := ca2.BuildAnalyticsResponseWithRuntime(nil, &Config{StateDir: stateDir}, "all", 50, nil)
 	if resp.SchemaVersion != 1 {
 		t.Fatalf("expected schema_version=1, got %d", resp.SchemaVersion)
 	}
@@ -94,7 +94,7 @@ func TestCacheAnalytics_PersistenceReloadCorruptAnd90DayRollups(t *testing.T) {
 	}
 	caCorrupt := NewCacheAnalytics(corruptDir, 0)
 	defer caCorrupt.Stop()
-	corruptResp := caCorrupt.BuildAnalyticsResponse(nil, "all")
+	corruptResp := caCorrupt.BuildAnalyticsResponseWithRuntime(nil, &Config{StateDir: corruptDir}, "all", 50, nil)
 	if corruptResp.SchemaVersion != 1 || corruptResp.Windows.AllTime.Commits != 0 {
 		t.Fatalf("expected corrupt file to reset cleanly, got %+v", corruptResp.Windows.AllTime)
 	}
@@ -158,7 +158,7 @@ func TestCacheAnalytics_OutcomesPrehydrationROIAndAgePercentiles(t *testing.T) {
 		ReleaseYear:      2005,
 	}, "idle_ttl", 90)
 
-	resp := ca.BuildAnalyticsResponse(nil, "all")
+	resp := ca.BuildAnalyticsResponseWithRuntime(nil, &Config{}, "all", 50, nil)
 	out := resp.Lifecycle.EvictionOutcomes
 	if out.NeverWatched.Count != 1 || out.NeverWatched.Bytes != 1000 ||
 		out.Abandoned.Count != 1 || out.Abandoned.Bytes != 2000 ||
@@ -234,7 +234,7 @@ func TestCacheAnalytics_GhostCacheRemissCapAndNoDemotionGhost(t *testing.T) {
 			CreatedAt: base.Unix(),
 		}, "s3_capacity", 0)
 	}
-	resp := ca.BuildAnalyticsResponse(nil, "all")
+	resp := ca.BuildAnalyticsResponseWithRuntime(nil, &Config{}, "all", 50, nil)
 	if resp.Remiss.GhostCacheEntries != maxGhostCacheEntries {
 		t.Fatalf("expected ghost cache capped at %d, got %d", maxGhostCacheEntries, resp.Remiss.GhostCacheEntries)
 	}
@@ -302,17 +302,14 @@ func TestCacheAnalytics_RotatedJSONLAndZeroURLLeak(t *testing.T) {
 }
 
 func TestCacheAnalytics_HTTPEndpointsAndReset(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
+	app := newBareTestApp(t, func(c *Config) {
+		c.CacheEventLogMaxBytes = 1024 * 1024
+		c.S3Config.Bucket = "test-bucket"
+		c.S3Config.MaxBytes = 10 * 1024 * 1024
+	})
+	app.Config.StorageBackend = "hybrid"
+	stateDir := app.Config.GetStateDir()
 
-	stateDir := t.TempDir()
-	GlobalConfig = &Config{
-		StateDir:              stateDir,
-		StorageBackend:        "hybrid",
-		CacheDir:              t.TempDir(),
-		TmpDir:                t.TempDir(),
-		CacheEventLogMaxBytes: 1024 * 1024,
-		S3Config:              S3Config{Bucket: "test-bucket", MaxBytes: 10 * 1024 * 1024},
-	}
 	idx := NewCacheIndex(filepath.Join(stateDir, "cache_index.json"))
 	idx.RecordCommitWithContext("movie_disk.mkv", FileMeta{TotalSize: 2 * 1024 * 1024 * 1024, Completed: true}, IndexTierDisk, "live", VODMetadata{
 		Title:     "Dune (2025)",
@@ -327,10 +324,12 @@ func TestCacheAnalytics_HTTPEndpointsAndReset(t *testing.T) {
 		Year:      2004,
 	}, 2, []string{"v1"})
 	idx.RecordTransferBytesForTier("series_s3.mkv", IndexTierS3, 500, 1500)
-	GlobalCacheIndex = idx
-	GlobalS3Index = idx
+	app.CacheIndex = idx
 
-	ca := InitCacheAnalytics()
+	app.CacheAnalytics.Stop()
+	ca := NewCacheAnalyticsForConfig(app.Config)
+	app.CacheAnalytics = ca
+	app.BindSubsystems()
 	ca.RecordCommit("movie_disk.mkv", FileMeta{TotalSize: 2 * 1024 * 1024 * 1024}, IndexTierDisk, "live", VODMetadata{Title: "Dune (2025)", MediaType: "movie", Year: 2025})
 	ca.RecordCommit("series_s3.mkv", FileMeta{TotalSize: 400 * 1024 * 1024}, IndexTierS3, "prehydrate", VODMetadata{Title: "Lost · S01E01", MediaType: "series", Year: 2004})
 	ca.RecordTransferDelta(1500, 4000, 1500)
@@ -338,7 +337,7 @@ func TestCacheAnalytics_HTTPEndpointsAndReset(t *testing.T) {
 	// 1. tier=all with queue_limit
 	reqAll := httptest.NewRequest(http.MethodGet, "/api/cache/analytics?tier=all&queue_limit=25", nil)
 	recAll := httptest.NewRecorder()
-	handleAPICacheAnalytics(recAll, reqAll)
+	app.handleAPICacheAnalytics(recAll, reqAll)
 	if recAll.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", recAll.Code)
 	}
@@ -365,7 +364,7 @@ func TestCacheAnalytics_HTTPEndpointsAndReset(t *testing.T) {
 	// 2. tier=disk filter
 	reqDisk := httptest.NewRequest(http.MethodGet, "/api/cache/analytics?tier=disk", nil)
 	recDisk := httptest.NewRecorder()
-	handleAPICacheAnalytics(recDisk, reqDisk)
+	app.handleAPICacheAnalytics(recDisk, reqDisk)
 	var respDisk CacheAnalyticsResponse
 	_ = json.Unmarshal(recDisk.Body.Bytes(), &respDisk)
 	if respDisk.LiveComposition.TotalItems != 1 || respDisk.LiveComposition.ByMediaType["movie"].Count != 1 {
@@ -375,7 +374,7 @@ func TestCacheAnalytics_HTTPEndpointsAndReset(t *testing.T) {
 	// 3. tier=s3 filter
 	reqS3 := httptest.NewRequest(http.MethodGet, "/api/cache/analytics?tier=s3", nil)
 	recS3 := httptest.NewRecorder()
-	handleAPICacheAnalytics(recS3, reqS3)
+	app.handleAPICacheAnalytics(recS3, reqS3)
 	var respS3 CacheAnalyticsResponse
 	_ = json.Unmarshal(recS3.Body.Bytes(), &respS3)
 	if respS3.LiveComposition.TotalItems != 1 || respS3.LiveComposition.ByMediaType["series"].Count != 1 {
@@ -385,7 +384,7 @@ func TestCacheAnalytics_HTTPEndpointsAndReset(t *testing.T) {
 	// 4. /debug/state contains compact summary
 	reqDbg := httptest.NewRequest(http.MethodGet, "/debug/state", nil)
 	recDbg := httptest.NewRecorder()
-	handleDebugState(recDbg, reqDbg)
+	app.handleDebugState(recDbg, reqDbg)
 	if recDbg.Code != http.StatusOK {
 		t.Fatalf("expected 200 on /debug/state, got %d", recDbg.Code)
 	}
@@ -400,7 +399,7 @@ func TestCacheAnalytics_HTTPEndpointsAndReset(t *testing.T) {
 	// 5. POST /debug/cache-analytics/reset clears metrics & logs
 	reqRst := httptest.NewRequest(http.MethodPost, "/debug/cache-analytics/reset", nil)
 	recRst := httptest.NewRecorder()
-	handleDebugCacheAnalyticsReset(recRst, reqRst)
+	app.handleDebugCacheAnalyticsReset(recRst, reqRst)
 	if recRst.Code != http.StatusOK {
 		t.Fatalf("expected 200 on reset, got %d", recRst.Code)
 	}
@@ -411,24 +410,21 @@ func TestCacheAnalytics_HTTPEndpointsAndReset(t *testing.T) {
 }
 
 func TestCacheAnalytics_L1DemotionUsefulnessAndReuseTiming(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
-	stateDir := t.TempDir()
+	app := newBareTestApp(t, func(c *Config) {
+		c.CacheEventLogMaxBytes = 1024 * 1024
+	})
+	stateDir := app.Config.GetStateDir()
 	base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	nowMu := base
 
-	GlobalConfig = &Config{
-		StateDir:              stateDir,
-		CacheEventLogMaxBytes: 1024 * 1024,
-	}
-
+	app.CacheAnalytics.Stop()
 	ca := newCacheAnalyticsWithClock(stateDir, 1024*1024, func() time.Time { return nowMu })
-	setGlobalCacheAnalytics(ca)
+	app.CacheAnalytics = ca
 
 	idx := NewCacheIndex("")
 	idx.nowFn = func() time.Time { return nowMu }
-	GlobalCacheIndex = idx
-	GlobalS3Index = idx
+	app.CacheIndex = idx
+	app.BindSubsystems()
 
 	secretURL := "http://xc-secret.example/series/uSecret/pSecret/9001.mkv"
 
@@ -501,11 +497,6 @@ func TestCacheAnalytics_L1DemotionUsefulnessAndReuseTiming(t *testing.T) {
 	ca.RecordHitReuse(IndexTierS3, "live", "movie", 4096, 100*3600)
 
 	// 5. End-to-end CacheRegistry graduated hit flow on L1 Disk (with -race safety)
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-		Sessions:    make(map[string]*ClientSession),
-	}
 	nowMu = base
 	e2eSize := int64(2500 * 1024 * 1024)
 	idx.RecordCommitWithContext("e2e_l1.mkv", FileMeta{
@@ -530,18 +521,18 @@ func TestCacheAnalytics_L1DemotionUsefulnessAndReuseTiming(t *testing.T) {
 		CacheSource:  IndexTierDisk,
 		PendingProbe: true,
 	}
-	GlobalRegistry.RegisterConnection("c-e2e", e2eConn)
-	GlobalRegistry.MarkConnectionGraduated("c-e2e")
+	app.Registry.RegisterConnection("c-e2e", e2eConn)
+	app.Registry.MarkConnectionGraduated("c-e2e")
 	atomic.StoreInt64(&e2eConn.Offset, e2eSize)
 	atomic.StoreInt64(&e2eConn.BytesServed, e2eSize)
-	GlobalRegistry.UnregisterConnection("c-e2e")
+	app.Registry.UnregisterConnection("c-e2e")
 
 	e2eEnt, _ := idx.Get("e2e_l1.mkv")
 	if e2eEnt.L1PostCommitHits != 1 {
 		t.Fatalf("expected e2e CacheRegistry flow to increment L1PostCommitHits=1, got %d", e2eEnt.L1PostCommitHits)
 	}
 
-	resp := ca.BuildAnalyticsResponse(idx, "all")
+	resp := ca.BuildAnalyticsResponseWithRuntime(idx, app.Config, "all", 50, nil)
 	l1 := resp.Lifecycle.L1Demotion
 	if l1.WithHit.Count != 2 || l1.WithoutHit.Count != 2 || l1.HitRatePct != 50 {
 		t.Fatalf("unexpected L1Demotion overall stats: %+v", l1)
@@ -572,8 +563,8 @@ func TestCacheAnalytics_L1DemotionUsefulnessAndReuseTiming(t *testing.T) {
 	// Verify persistence across Stop + reload
 	ca.Stop()
 	caReload := newCacheAnalyticsWithClock(stateDir, 1024*1024, func() time.Time { return nowMu })
-	defer caReload.Stop()
-	reloadResp := caReload.BuildAnalyticsResponse(idx, "all")
+	app.CacheAnalytics = caReload
+	reloadResp := caReload.BuildAnalyticsResponseWithRuntime(idx, app.Config, "all", 50, nil)
 	if reloadResp.Lifecycle.L1Demotion.WithHit.Count != 2 || reloadResp.Lifecycle.ReuseTiming.TotalCount != 6 {
 		t.Fatalf("expected persisted L1Demotion and ReuseTiming to reload cleanly, got l1=%+v reuse=%+v",
 			reloadResp.Lifecycle.L1Demotion, reloadResp.Lifecycle.ReuseTiming)
@@ -602,15 +593,13 @@ func TestCacheAnalytics_L1DemotionUsefulnessAndReuseTiming(t *testing.T) {
 	defer caLegacy.Stop()
 	caLegacy.RecordHitReuse(IndexTierDisk, "live", "movie", 1024, 120)
 	caLegacy.RecordDemotion(CacheIndexEntry{Key: "k.mkv", Size: 1024, OriginSource: "live", MediaType: "movie"}, IndexTierDisk, IndexTierS3, "hybrid_demote")
-	legResp := caLegacy.BuildAnalyticsResponse(nil, "all")
+	legResp := caLegacy.BuildAnalyticsResponseWithRuntime(nil, &Config{StateDir: legacyDir}, "all", 50, nil)
 	if legResp.Lifecycle.ReuseTiming.TotalCount != 1 || legResp.Lifecycle.L1Demotion.WithoutHit.Count != 1 {
 		t.Fatalf("unexpected legacy snapshot behavior: %+v", legResp.Lifecycle)
 	}
 }
 
 func TestCancelCoordinator_RecordsAbandonAndLogsS3ChunkCleanup(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
 	const bucket = "cancel-abandon-bucket"
 	mockS3 := NewMockS3Server(bucket)
 	defer mockS3.Close()
@@ -630,30 +619,22 @@ func TestCancelCoordinator_RecordsAbandonAndLogsS3ChunkCleanup(t *testing.T) {
 		t.Fatalf("NewS3StorageBackend error: %v", err)
 	}
 
-	tmpDir := t.TempDir()
-	cacheDir := filepath.Join(tmpDir, "cache")
-	scratchDir := filepath.Join(tmpDir, "tmp")
-	stateDir := filepath.Join(tmpDir, "state")
-	_ = os.MkdirAll(cacheDir, 0755)
-	_ = os.MkdirAll(scratchDir, 0755)
-	_ = os.MkdirAll(stateDir, 0755)
+	app := newBareTestApp(t)
+	cacheDir := app.Config.GetCacheDir()
+	scratchDir := app.Config.GetTmpDir()
+	stateDir := app.Config.GetStateDir()
 
-	GlobalConfig = &Config{
-		StorageBackend: "s3",
-		CacheDir:       cacheDir,
-		TmpDir:         scratchDir,
-		StateDir:       stateDir,
-	}
-	GlobalStorage = backend
-	GlobalPrehydrationManager = nil
-	GlobalLogBroker = nil
-	setGlobalStorageHealth(nil)
-	InitRegistry()
+	app.Config.StorageBackend = "s3"
+	app.Storage = backend
+	app.Prehydration = nil
+	app.LogBroker = nil
+	app.StorageHealth = nil
 
 	now := time.Date(2026, 12, 15, 14, 0, 0, 0, time.UTC)
+	app.CacheAnalytics.Stop()
 	ca := newCacheAnalyticsWithClock(stateDir, 1024*1024, func() time.Time { return now })
-	setGlobalCacheAnalytics(ca)
-	defer ca.Stop()
+	app.CacheAnalytics = ca
+	app.BindSubsystems()
 
 	var logBuf safeBuffer
 	origLogOut := log.Writer()
@@ -675,7 +656,7 @@ func TestCancelCoordinator_RecordsAbandonAndLogsS3ChunkCleanup(t *testing.T) {
 	_ = os.WriteFile(partPath, chunkPayload, 0644)
 	_ = os.WriteFile(metaPath, []byte("{}"), 0644)
 
-	state := NewFileCacheState(key, "http://origin.example.com/"+key, filepath.Join(cacheDir, key), partPath, metaPath, "video/x-matroska", "", "", chunkSize*4)
+	state := app.NewFileCacheState(key, "http://origin.example.com/"+key, filepath.Join(cacheDir, key), partPath, metaPath, "video/x-matroska", "", "", chunkSize*4)
 	state.TargetTier = TierS3
 	state.OriginSource = "live"
 	state.MetaHint = VODMetadata{Title: "Cancel Movie", MediaType: "movie"}
@@ -685,9 +666,9 @@ func TestCancelCoordinator_RecordsAbandonAndLogsS3ChunkCleanup(t *testing.T) {
 	const expectedDownloaded = chunkSize * 3
 	atomic.StoreInt64(&state.TotalBytesDownloaded, expectedDownloaded)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
 	CancelCoordinator(state)
 
@@ -709,14 +690,14 @@ func TestCancelCoordinator_RecordsAbandonAndLogsS3ChunkCleanup(t *testing.T) {
 	if FileExists(partPath) || FileExists(metaPath) {
 		t.Fatalf("expected local part and meta files to be deleted")
 	}
-	GlobalRegistry.Lock.RLock()
-	_, stillReg := GlobalRegistry.Files[key]
-	GlobalRegistry.Lock.RUnlock()
+	app.Registry.Lock.RLock()
+	_, stillReg := app.Registry.Files[key]
+	app.Registry.Lock.RUnlock()
 	if stillReg {
-		t.Fatalf("expected %s to be removed from GlobalRegistry.Files", key)
+		t.Fatalf("expected %s to be removed from app.Registry.Files", key)
 	}
 
-	resp := ca.BuildAnalyticsResponse(nil, "all")
+	resp := ca.BuildAnalyticsResponseWithRuntime(nil, app.Config, "all", 50, nil)
 	if resp.Windows.AllTime.Abandons != 1 || resp.Windows.AllTime.UncommittedOriginBytes != expectedDownloaded {
 		t.Fatalf("expected Abandons=1 UncommittedOriginBytes=%d, got abandons=%d bytes=%d",
 			expectedDownloaded, resp.Windows.AllTime.Abandons, resp.Windows.AllTime.UncommittedOriginBytes)
@@ -724,7 +705,7 @@ func TestCancelCoordinator_RecordsAbandonAndLogsS3ChunkCleanup(t *testing.T) {
 
 	// Second CancelCoordinator call must not double-record abandon.
 	CancelCoordinator(state)
-	resp2 := ca.BuildAnalyticsResponse(nil, "all")
+	resp2 := ca.BuildAnalyticsResponseWithRuntime(nil, app.Config, "all", 50, nil)
 	if resp2.Windows.AllTime.Abandons != 1 || resp2.Windows.AllTime.UncommittedOriginBytes != expectedDownloaded {
 		t.Fatalf("expected repeated CancelCoordinator not to double-count abandon, got abandons=%d bytes=%d",
 			resp2.Windows.AllTime.Abandons, resp2.Windows.AllTime.UncommittedOriginBytes)
@@ -747,27 +728,25 @@ func TestCancelCoordinator_RecordsAbandonAndLogsS3ChunkCleanup(t *testing.T) {
 }
 
 func TestCancelCoordinator_SkipsAbandonWhenAlreadyRecomposed(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
+	app := newBareTestApp(t)
+	tmpDir := app.Config.GetTmpDir()
+	stateDir := app.Config.GetStateDir()
 
-	tmpDir := t.TempDir()
-	stateDir := filepath.Join(tmpDir, "state")
-	_ = os.MkdirAll(stateDir, 0755)
-
-	GlobalConfig = &Config{StorageBackend: "s3", TmpDir: tmpDir, StateDir: stateDir}
-	GlobalStorage = nil
-	GlobalPrehydrationManager = nil
-	GlobalLogBroker = nil
-	setGlobalStorageHealth(nil)
-	InitRegistry()
+	app.Config.StorageBackend = "s3"
+	app.Storage = nil
+	app.Prehydration = nil
+	app.LogBroker = nil
+	app.StorageHealth = nil
 
 	now := time.Date(2026, 12, 15, 14, 5, 0, 0, time.UTC)
+	app.CacheAnalytics.Stop()
 	ca := newCacheAnalyticsWithClock(stateDir, 1024*1024, func() time.Time { return now })
-	setGlobalCacheAnalytics(ca)
-	defer ca.Stop()
+	app.CacheAnalytics = ca
+	app.BindSubsystems()
 
 	key := "already_recomposed.mkv"
 	partPath := filepath.Join(tmpDir, key+".part")
-	state := NewFileCacheState(key, "http://origin.example.com/"+key, filepath.Join(tmpDir, key), partPath, partPath+".json", "video/x-matroska", "", "", 16*1024)
+	state := app.NewFileCacheState(key, "http://origin.example.com/"+key, filepath.Join(tmpDir, key), partPath, partPath+".json", "video/x-matroska", "", "", 16*1024)
 	state.TargetTier = TierS3
 	cm := NewScratchChunkManagerWithTarget(state, nil, 8*1024)
 	cm.mu.Lock()
@@ -776,13 +755,13 @@ func TestCancelCoordinator_SkipsAbandonWhenAlreadyRecomposed(t *testing.T) {
 	state.ChunkManager = cm
 	atomic.StoreInt64(&state.TotalBytesDownloaded, 16*1024)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
 	CancelCoordinator(state)
 
-	resp := ca.BuildAnalyticsResponse(nil, "all")
+	resp := ca.BuildAnalyticsResponseWithRuntime(nil, app.Config, "all", 50, nil)
 	if resp.Windows.AllTime.Abandons != 0 || resp.Windows.AllTime.UncommittedOriginBytes != 0 {
 		t.Fatalf("expected 0 abandons when already recomposed, got abandons=%d bytes=%d",
 			resp.Windows.AllTime.Abandons, resp.Windows.AllTime.UncommittedOriginBytes)
@@ -790,8 +769,6 @@ func TestCancelCoordinator_SkipsAbandonWhenAlreadyRecomposed(t *testing.T) {
 }
 
 func TestForcedCancelWithActiveClient_CleansUpS3ChunksAndRecordsAbandonOnce(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
 	const bucket = "forced-cancel-bucket"
 	mockS3 := NewMockS3Server(bucket)
 	defer mockS3.Close()
@@ -811,30 +788,22 @@ func TestForcedCancelWithActiveClient_CleansUpS3ChunksAndRecordsAbandonOnce(t *t
 		t.Fatalf("NewS3StorageBackend error: %v", err)
 	}
 
-	tmpDir := t.TempDir()
-	cacheDir := filepath.Join(tmpDir, "cache")
-	scratchDir := filepath.Join(tmpDir, "tmp")
-	stateDir := filepath.Join(tmpDir, "state")
-	_ = os.MkdirAll(cacheDir, 0755)
-	_ = os.MkdirAll(scratchDir, 0755)
-	_ = os.MkdirAll(stateDir, 0755)
+	app := newBareTestApp(t)
+	cacheDir := app.Config.GetCacheDir()
+	scratchDir := app.Config.GetTmpDir()
+	stateDir := app.Config.GetStateDir()
 
-	GlobalConfig = &Config{
-		StorageBackend: "s3",
-		CacheDir:       cacheDir,
-		TmpDir:         scratchDir,
-		StateDir:       stateDir,
-	}
-	GlobalStorage = backend
-	GlobalPrehydrationManager = nil
-	GlobalLogBroker = nil
-	setGlobalStorageHealth(nil)
-	InitRegistry()
+	app.Config.StorageBackend = "s3"
+	app.Storage = backend
+	app.Prehydration = nil
+	app.LogBroker = nil
+	app.StorageHealth = nil
 
 	now := time.Date(2026, 12, 15, 14, 10, 0, 0, time.UTC)
+	app.CacheAnalytics.Stop()
 	ca := newCacheAnalyticsWithClock(stateDir, 1024*1024, func() time.Time { return now })
-	setGlobalCacheAnalytics(ca)
-	defer ca.Stop()
+	app.CacheAnalytics = ca
+	app.BindSubsystems()
 
 	var logBuf safeBuffer
 	origLogOut := log.Writer()
@@ -852,7 +821,7 @@ func TestForcedCancelWithActiveClient_CleansUpS3ChunksAndRecordsAbandonOnce(t *t
 	_ = os.WriteFile(partPath, chunkPayload, 0644)
 
 	coordCtx, coordCancel := context.WithCancel(context.Background())
-	state := NewFileCacheState(key, "http://origin.example.com/"+key, filepath.Join(cacheDir, key), partPath, partPath+".json", "video/x-matroska", "", "", chunkSize*4)
+	state := app.NewFileCacheState(key, "http://origin.example.com/"+key, filepath.Join(cacheDir, key), partPath, partPath+".json", "video/x-matroska", "", "", chunkSize*4)
 	state.TargetTier = TierS3
 	state.WriterActive = true
 	state.Cancel = coordCancel
@@ -863,16 +832,16 @@ func TestForcedCancelWithActiveClient_CleansUpS3ChunksAndRecordsAbandonOnce(t *t
 	const expectedDownloaded = chunkSize * 2
 	atomic.StoreInt64(&state.TotalBytesDownloaded, expectedDownloaded)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
 	reader1 := NewCacheReader(context.Background(), state, nil)
 	reader2 := NewCacheReader(context.Background(), state, nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/hydration/cancel?key="+key+"&force=true", nil)
 	rr := httptest.NewRecorder()
-	handleCancelHydration(rr, req)
+	app.handleCancelHydration(rr, req)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200 OK on forced cancel, got %d (%s)", rr.Code, rr.Body.String())
 	}
@@ -900,11 +869,11 @@ func TestForcedCancelWithActiveClient_CleansUpS3ChunksAndRecordsAbandonOnce(t *t
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	GlobalRegistry.Lock.RLock()
-	_, stillPresent := GlobalRegistry.Files[key]
-	GlobalRegistry.Lock.RUnlock()
+	app.Registry.Lock.RLock()
+	_, stillPresent := app.Registry.Files[key]
+	app.Registry.Lock.RUnlock()
 	if stillPresent {
-		t.Fatalf("expected %s to be removed from GlobalRegistry.Files after forced cancel + reader closes", key)
+		t.Fatalf("expected %s to be removed from app.Registry.Files after forced cancel + reader closes", key)
 	}
 	if FileExists(partPath) {
 		t.Fatalf("expected local .part file %s to be deleted after forced cancel + reader closes", partPath)
@@ -916,7 +885,7 @@ func TestForcedCancelWithActiveClient_CleansUpS3ChunksAndRecordsAbandonOnce(t *t
 		t.Fatalf("expected S3 chunk delete count log after forced cancel, got:\n%s", logBuf.String())
 	}
 
-	resp := ca.BuildAnalyticsResponse(nil, "all")
+	resp := ca.BuildAnalyticsResponseWithRuntime(nil, app.Config, "all", 50, nil)
 	if resp.Windows.AllTime.Abandons != 1 || resp.Windows.AllTime.UncommittedOriginBytes != expectedDownloaded {
 		t.Fatalf("expected single Abandon=1 UncommittedOriginBytes=%d across 2 readers, got abandons=%d bytes=%d",
 			expectedDownloaded, resp.Windows.AllTime.Abandons, resp.Windows.AllTime.UncommittedOriginBytes)
@@ -924,13 +893,13 @@ func TestForcedCancelWithActiveClient_CleansUpS3ChunksAndRecordsAbandonOnce(t *t
 }
 
 func TestCacheAnalytics_HourlyRollupsViewerTimezoneGrouping(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
-	stateDir := t.TempDir()
+	app := newBareTestApp(t)
+	stateDir := app.Config.GetStateDir()
 	curNow := time.Date(2026, 12, 22, 1, 0, 0, 0, time.UTC)
+	app.CacheAnalytics.Stop()
 	ca := newCacheAnalyticsWithClock(stateDir, 0, func() time.Time { return curNow })
-	defer ca.Stop()
-	setGlobalCacheAnalytics(ca)
+	app.CacheAnalytics = ca
+	app.BindSubsystems()
 
 	// 2026-12-22T01:00Z == 2026-12-21 20:00 EST (America/Toronto) == 2026-12-22 10:00 JST (Asia/Tokyo)
 	ca.RecordCommit("night.mkv", FileMeta{TotalSize: 1000}, IndexTierDisk, "live", VODMetadata{Title: "Night"})
@@ -953,7 +922,7 @@ func TestCacheAnalytics_HourlyRollupsViewerTimezoneGrouping(t *testing.T) {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodGet, "/api/cache/analytics?tier=all&tz="+tz, nil)
 		rec := httptest.NewRecorder()
-		handleAPICacheAnalytics(rec, req)
+		app.handleAPICacheAnalytics(rec, req)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("tz=%s expected 200, got %d", tz, rec.Code)
 		}
@@ -1066,7 +1035,8 @@ func TestCacheAnalytics_LegacyDailyAndHourlyMergeWithoutDoubleCount(t *testing.T
 		}
 	}
 
-	assertMerged("pre-flush", ca.BuildAnalyticsResponseWithOptions(nil, "all", 50, torontoLoc))
+	cfg := &Config{StateDir: stateDir}
+	assertMerged("pre-flush", ca.BuildAnalyticsResponseWithRuntime(nil, cfg, "all", 50, torontoLoc))
 
 	if err := ca.Flush(); err != nil {
 		t.Fatalf("flush: %v", err)
@@ -1076,7 +1046,7 @@ func TestCacheAnalytics_LegacyDailyAndHourlyMergeWithoutDoubleCount(t *testing.T
 	// Verify reload preserves both legacy daily_rollups and new hourly_rollups without double-counting
 	caReload := newCacheAnalyticsWithClock(stateDir, 0, func() time.Time { return curNow })
 	defer caReload.Stop()
-	assertMerged("post-reload", caReload.BuildAnalyticsResponseWithOptions(nil, "all", 50, torontoLoc))
+	assertMerged("post-reload", caReload.BuildAnalyticsResponseWithRuntime(nil, cfg, "all", 50, torontoLoc))
 
 	caReload.mu.Lock()
 	_, hasLegacy22 := caReload.state.DailyRollups["2026-12-22"]

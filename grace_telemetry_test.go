@@ -13,31 +13,12 @@ import (
 	"time"
 )
 
-func setupIsolatedGraceTelemetry(t *testing.T, persistPath string) *GraceTelemetry {
-	t.Helper()
-	globalGraceTelemetryMu.Lock()
-	oldGT := GlobalGraceTelemetry
-	gt := NewGraceTelemetry(persistPath)
-	GlobalGraceTelemetry = gt
-	globalGraceTelemetryMu.Unlock()
-
-	t.Cleanup(func() {
-		globalGraceTelemetryMu.Lock()
-		cur := GlobalGraceTelemetry
-		GlobalGraceTelemetry = oldGT
-		globalGraceTelemetryMu.Unlock()
-		if cur != nil {
-			cur.Stop()
-		}
-	})
-	return gt
-}
-
 func TestGraceTelemetry_CacheHitReconnectGapAndProbeIsolation(t *testing.T) {
-	setupIsolatedArbiterEnv(t)
-	gt := setupIsolatedGraceTelemetry(t, "")
-	GlobalConfig.SetLiveSessionGrace(5 * time.Minute)
-	GlobalConfig.MinReadThresholdBytes = 5 * 1024 * 1024
+	app := newBareTestApp(t, func(c *Config) {
+		c.SetLiveSessionGrace(5 * time.Minute)
+		c.MinReadThresholdBytes = 5 * 1024 * 1024
+	})
+	gt := app.GraceTelemetry
 
 	key := "hit_grace_gap.mkv"
 	url := "http://dispatcharr:9191/proxy/vod/episode/ep-1"
@@ -60,10 +41,10 @@ func TestGraceTelemetry_CacheHitReconnectGapAndProbeIsolation(t *testing.T) {
 		ReadSource:   "disk",
 		PendingProbe: true,
 	}
-	GlobalRegistry.RegisterConnection("hit-c1", conn1)
-	GlobalRegistry.UpdateConnectionOffset("hit-c1", 10*1024*1024)
-	GlobalRegistry.MarkConnectionGraduated("hit-c1")
-	GlobalRegistry.UnregisterConnectionWithProbe("hit-c1", false)
+	app.Registry.RegisterConnection("hit-c1", conn1)
+	app.Registry.UpdateConnectionOffset("hit-c1", 10*1024*1024)
+	app.Registry.MarkConnectionGraduated("hit-c1")
+	app.Registry.UnregisterConnectionWithProbe("hit-c1", false)
 
 	snap := gt.Snapshot(S3ReadBufferLiveStats{})
 	if snap.Sessions.Overall.HoldsStarted != 1 {
@@ -71,15 +52,15 @@ func TestGraceTelemetry_CacheHitReconnectGapAndProbeIsolation(t *testing.T) {
 	}
 
 	// Backdate session idle timestamps by 20s to simulate a 20s playback burst gap.
-	GlobalRegistry.Lock.Lock()
-	sess := GlobalRegistry.Sessions["hit-c1"]
+	app.Registry.Lock.Lock()
+	sess := app.Registry.Sessions["hit-c1"]
 	if sess == nil || sess.IdleSince.IsZero() {
-		GlobalRegistry.Lock.Unlock()
+		app.Registry.Lock.Unlock()
 		t.Fatalf("Expected idle session with non-zero IdleSince, got %+v", sess)
 	}
 	sess.IdleSince = time.Now().Add(-20 * time.Second)
 	sess.LastActive = sess.IdleSince
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Unlock()
 
 	// 2. A sub-threshold probe arriving and exiting mid-hold must NOT overwrite IdleSince or start a second hold.
 	probeConn := &ClientConnection{
@@ -96,9 +77,9 @@ func TestGraceTelemetry_CacheHitReconnectGapAndProbeIsolation(t *testing.T) {
 		InCache:      true,
 		PendingProbe: true,
 	}
-	GlobalRegistry.RegisterConnection("hit-probe", probeConn)
-	GlobalRegistry.UpdateConnectionOffset("hit-probe", 128*1024)
-	GlobalRegistry.UnregisterConnectionWithProbe("hit-probe", true)
+	app.Registry.RegisterConnection("hit-probe", probeConn)
+	app.Registry.UpdateConnectionOffset("hit-probe", 128*1024)
+	app.Registry.UnregisterConnectionWithProbe("hit-probe", true)
 
 	snapAfterProbe := gt.Snapshot(S3ReadBufferLiveStats{})
 	if snapAfterProbe.Sessions.Overall.HoldsStarted != 1 || snapAfterProbe.Sessions.Overall.Reconnected != 0 {
@@ -121,10 +102,10 @@ func TestGraceTelemetry_CacheHitReconnectGapAndProbeIsolation(t *testing.T) {
 		InCache:      true,
 		PendingProbe: true,
 	}
-	GlobalRegistry.RegisterConnection("hit-c2", conn2)
+	app.Registry.RegisterConnection("hit-c2", conn2)
 	time.Sleep(120 * time.Millisecond)
-	GlobalRegistry.UpdateConnectionOffset("hit-c2", 16*1024*1024)
-	GlobalRegistry.MarkConnectionGraduated("hit-c2")
+	app.Registry.UpdateConnectionOffset("hit-c2", 16*1024*1024)
+	app.Registry.MarkConnectionGraduated("hit-c2")
 
 	snap2 := gt.Snapshot(S3ReadBufferLiveStats{})
 	if snap2.Sessions.Overall.Reconnected != 1 {
@@ -148,9 +129,10 @@ func TestGraceTelemetry_CacheHitReconnectGapAndProbeIsolation(t *testing.T) {
 }
 
 func TestGraceTelemetry_EOFExclusionAndLateReconnect(t *testing.T) {
-	setupIsolatedArbiterEnv(t)
-	gt := setupIsolatedGraceTelemetry(t, "")
-	GlobalConfig.SetLiveSessionGrace(60 * time.Second)
+	app := newBareTestApp(t, func(c *Config) {
+		c.SetLiveSessionGrace(60 * time.Second)
+	})
+	gt := app.GraceTelemetry
 
 	totalSize := int64(100 * 1024 * 1024)
 
@@ -168,9 +150,9 @@ func TestGraceTelemetry_EOFExclusionAndLateReconnect(t *testing.T) {
 		StartTime:   time.Now().Unix(),
 		InCache:     true,
 	}
-	GlobalRegistry.RegisterConnection("eof-c1", connEOF)
-	GlobalRegistry.UpdateConnectionOffset("eof-c1", totalSize)
-	GlobalRegistry.UnregisterConnectionWithProbe("eof-c1", false)
+	app.Registry.RegisterConnection("eof-c1", connEOF)
+	app.Registry.UpdateConnectionOffset("eof-c1", totalSize)
+	app.Registry.UnregisterConnectionWithProbe("eof-c1", false)
 
 	snapEOF := gt.Snapshot(S3ReadBufferLiveStats{})
 	if snapEOF.Sessions.Overall.CompletedImmediately != 1 || snapEOF.Sessions.Overall.HoldsStarted != 0 {
@@ -192,20 +174,20 @@ func TestGraceTelemetry_EOFExclusionAndLateReconnect(t *testing.T) {
 		StartTime:   time.Now().Unix(),
 		InCache:     true,
 	}
-	GlobalRegistry.RegisterConnection("mid-c1", connMid)
-	GlobalRegistry.UnregisterConnectionWithProbe("mid-c1", false)
+	app.Registry.RegisterConnection("mid-c1", connMid)
+	app.Registry.UnregisterConnectionWithProbe("mid-c1", false)
 
-	GlobalRegistry.Lock.Lock()
-	sess := GlobalRegistry.Sessions["mid-c1"]
+	app.Registry.Lock.Lock()
+	sess := app.Registry.Sessions["mid-c1"]
 	sess.IdleSince = time.Now().Add(-65 * time.Second)
 	sess.LastActive = sess.IdleSince
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Unlock()
 
-	GlobalRegistry.SweepExpiredSessions()
+	app.Registry.SweepExpiredSessions()
 
-	GlobalRegistry.Lock.RLock()
-	remaining := len(GlobalRegistry.Sessions)
-	GlobalRegistry.Lock.RUnlock()
+	app.Registry.Lock.RLock()
+	remaining := len(app.Registry.Sessions)
+	app.Registry.Lock.RUnlock()
 	if remaining != 0 {
 		t.Fatalf("Expected SweepExpiredSessions to remove expired idle session, remaining=%d", remaining)
 	}
@@ -230,9 +212,9 @@ func TestGraceTelemetry_EOFExclusionAndLateReconnect(t *testing.T) {
 		InCache:      true,
 		PendingProbe: true,
 	}
-	GlobalRegistry.RegisterConnection("mid-c2", connLate)
-	GlobalRegistry.UpdateConnectionOffset("mid-c2", 16*1024*1024)
-	GlobalRegistry.MarkConnectionGraduated("mid-c2")
+	app.Registry.RegisterConnection("mid-c2", connLate)
+	app.Registry.UpdateConnectionOffset("mid-c2", 16*1024*1024)
+	app.Registry.MarkConnectionGraduated("mid-c2")
 
 	snapLate := gt.Snapshot(S3ReadBufferLiveStats{})
 	if snapLate.Sessions.Overall.LateReconnectAfterExpiry != 1 {
@@ -244,9 +226,10 @@ func TestGraceTelemetry_EOFExclusionAndLateReconnect(t *testing.T) {
 }
 
 func TestGraceTelemetry_CrossUserSessionIsolation(t *testing.T) {
-	setupIsolatedArbiterEnv(t)
-	gt := setupIsolatedGraceTelemetry(t, "")
-	GlobalConfig.SetLiveSessionGrace(5 * time.Minute)
+	app := newBareTestApp(t, func(c *Config) {
+		c.SetLiveSessionGrace(5 * time.Minute)
+	})
+	gt := app.GraceTelemetry
 
 	key := "shared_proxy_ip.mkv"
 	url := "http://dispatcharr:9191/proxy/vod/movie/shared"
@@ -278,15 +261,15 @@ func TestGraceTelemetry_CrossUserSessionIsolation(t *testing.T) {
 		StartTime:   time.Now().Unix(),
 		InCache:     true,
 	}
-	GlobalRegistry.RegisterConnection("userA-1", connA)
-	GlobalRegistry.RegisterConnection("userB-1", connB)
+	app.Registry.RegisterConnection("userA-1", connA)
+	app.Registry.RegisterConnection("userB-1", connB)
 
-	sessions := GlobalRegistry.GetActiveSessions()
+	sessions := app.Registry.GetActiveSessions()
 	if len(sessions) != 2 {
 		t.Fatalf("Expected 2 isolated sessions for userA and userB from same proxy IP, got %d", len(sessions))
 	}
 
-	GlobalRegistry.UnregisterConnectionWithProbe("userA-1", false)
+	app.Registry.UnregisterConnectionWithProbe("userA-1", false)
 	snap := gt.Snapshot(S3ReadBufferLiveStats{})
 	if snap.Sessions.ByClient["userA | Unknown"].HoldsStarted != 1 {
 		t.Fatalf("Expected userA hold started, got %+v", snap.Sessions.ByClient)
@@ -297,9 +280,10 @@ func TestGraceTelemetry_CrossUserSessionIsolation(t *testing.T) {
 }
 
 func TestGraceTelemetry_S3ReadBufferStatsAndLifecycle(t *testing.T) {
-	setupIsolatedArbiterEnv(t)
-	gt := setupIsolatedGraceTelemetry(t, "")
-	GlobalConfig.SetLiveSessionGrace(5 * time.Minute)
+	app := newBareTestApp(t, func(c *Config) {
+		c.SetLiveSessionGrace(5 * time.Minute)
+	})
+	gt := app.GraceTelemetry
 
 	payload := bytes.Repeat([]byte("S"), 8*1024*1024)
 	opener := func(ctx context.Context, off, length int64) (io.ReadCloser, error) {
@@ -319,6 +303,7 @@ func TestGraceTelemetry_S3ReadBufferStatsAndLifecycle(t *testing.T) {
 		ReadBufferMaxBytes:    4 * 1024 * 1024,
 		ReadBufferMaxBytesSet: true,
 	}, 2*time.Second)
+	mgr.BindApp(app)
 	mgr.minThresholdOver = 1024 // low threshold for fast unit test
 	mgr.graceTTLOverride = 5 * time.Minute
 
@@ -377,6 +362,7 @@ func TestGraceTelemetry_S3ReadBufferStatsAndLifecycle(t *testing.T) {
 		ReadBufferMaxBytes:    3 * 1024 * 1024,
 		ReadBufferMaxBytesSet: true,
 	}, 2*time.Second)
+	mgrCap.BindApp(app)
 	mgrCap.minThresholdOver = 1024
 	mgrCap.graceTTLOverride = 5 * time.Minute
 
@@ -426,11 +412,12 @@ func TestGraceTelemetry_S3ReadBufferStatsAndLifecycle(t *testing.T) {
 }
 
 func TestGraceTelemetry_LiveHydrationHolds(t *testing.T) {
-	setupIsolatedArbiterEnv(t)
-	gt := setupIsolatedGraceTelemetry(t, "")
-	GlobalConfig.SetLiveSessionGrace(5 * time.Minute)
-	GlobalConfig.MinReadThresholdBytes = 1024
-	GlobalConfig.DispatcharrURL = "http://dispatcharr:9191"
+	app := newBareTestApp(t, func(c *Config) {
+		c.SetLiveSessionGrace(5 * time.Minute)
+		c.MinReadThresholdBytes = 1024
+		c.DispatcharrURL = "http://dispatcharr:9191"
+	})
+	gt := app.GraceTelemetry
 
 	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
@@ -438,9 +425,10 @@ func TestGraceTelemetry_LiveHydrationHolds(t *testing.T) {
 		stopCh:              make(chan struct{}),
 		notifyCh:            make(chan struct{}, 10),
 	}
-	GlobalPrehydrationManager = pm
+	app.Prehydration = pm
+	app.BindSubsystems()
 
-	// Tight Dispatcharr capacity -> EffectiveLiveSessionGrace caps 5m -> 3s.
+	// Tight Dispatcharr capacity -> EffectiveLiveSessionGraceForApp caps 5m -> 3s.
 	liveOne := 1
 	pm.mu.Lock()
 	pm.latestCapacity = &ProviderCapacityReport{
@@ -457,10 +445,10 @@ func TestGraceTelemetry_LiveHydrationHolds(t *testing.T) {
 	targetURL := "http://dispatcharr:9191/proxy/vod/movie/hyd-1"
 	key, ext := getCacheKeyAndExt(targetURL)
 	fullKey := key + ext
-	fs := NewFileCacheState(fullKey, targetURL,
-		filepath.Join(GlobalConfig.CacheDir, fullKey),
-		filepath.Join(GlobalConfig.TmpDir, fullKey+".part"),
-		filepath.Join(GlobalConfig.CacheDir, fullKey+".json"),
+	fs := app.NewFileCacheState(fullKey, targetURL,
+		filepath.Join(app.Config.GetCacheDir(), fullKey),
+		filepath.Join(app.Config.GetTmpDir(), fullKey+".part"),
+		filepath.Join(app.Config.GetCacheDir(), fullKey+".json"),
 		"video/x-matroska", "", "", 10*1024*1024)
 	if err := fs.MaterializeDiskFile(); err != nil {
 		t.Fatalf("MaterializeDiskFile failed: %v", err)
@@ -474,9 +462,9 @@ func TestGraceTelemetry_LiveHydrationHolds(t *testing.T) {
 	fs.DiskRangeSet.Add(0, 64*1024)
 	fs.WriterActive = true
 	fs.UpstreamStatus = "Downloading"
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[fullKey] = fs
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[fullKey] = fs
+	app.Registry.Lock.Unlock()
 
 	// 1. Live client disconnects -> HoldStarted + CappedTo3s, then reconnects via NewCacheReader.
 	req := httptest.NewRequest(http.MethodGet, "/stream", nil)
@@ -503,14 +491,14 @@ func TestGraceTelemetry_LiveHydrationHolds(t *testing.T) {
 	fs.Lock.Unlock()
 	pm.checkExpiredLiveHolds()
 
-	// 3. P3 capacity preemption via yieldFileForArbiter -> pm.YieldState (must count once, not double-count).
+	// 3. P3 capacity preemption via yieldFileForArbiterForApp -> pm.YieldState (must count once, not double-count).
 	fs.Lock.Lock()
 	fs.IsPrehydrating = false
 	fs.IsYielding = false
 	fs.LiveHoldStartedAt = time.Now()
 	fs.LiveHoldUntil = time.Now().Add(2 * time.Minute)
 	fs.Lock.Unlock()
-	yieldFileForArbiter(fs, "test P3 preemption")
+	yieldFileForArbiterForApp(app, fs, "test P3 preemption")
 
 	// 4. Completion during live hold.
 	fs.Lock.Lock()
@@ -534,24 +522,16 @@ func TestGraceTelemetry_LiveHydrationHolds(t *testing.T) {
 }
 
 func TestGraceTelemetry_PersistenceCorruptResetAndDebugEndpoints(t *testing.T) {
-	tmpDir := setupIsolatedArbiterEnv(t)
-	stateDir := filepath.Join(tmpDir, "state")
-	GlobalConfig.StateDir = stateDir
-	GlobalConfig.SetLiveSessionGrace(90 * time.Second)
-
-	oldGT := GlobalGraceTelemetry
-	t.Cleanup(func() {
-		globalGraceTelemetryMu.Lock()
-		cur := GlobalGraceTelemetry
-		GlobalGraceTelemetry = oldGT
-		globalGraceTelemetryMu.Unlock()
-		if cur != nil {
-			cur.Stop()
-		}
+	app := newBareTestApp(t, func(c *Config) {
+		c.SetLiveSessionGrace(90 * time.Second)
 	})
+	stateDir := app.Config.GetStateDir()
 
-	InitGraceTelemetry()
-	gt := getGraceTelemetry()
+	app.GraceTelemetry.Stop()
+	gt := NewGraceTelemetryForConfig(app.Config)
+	app.GraceTelemetry = gt
+	app.BindSubsystems()
+
 	gt.RecordSessionHoldStarted("Roku/DVP-12.5", "alice")
 	gt.RecordSessionReconnect("Roku/DVP-12.5", "alice", 18*time.Second)
 	gt.RecordS3HoldStarted("Lavf/59.27.100")
@@ -569,9 +549,12 @@ func TestGraceTelemetry_PersistenceCorruptResetAndDebugEndpoints(t *testing.T) {
 
 	origTrackingSince := gt.Snapshot(S3ReadBufferLiveStats{}).TrackingSince
 
-	// Simulate restart by calling InitGraceTelemetry() again.
-	InitGraceTelemetry()
-	reloaded := getGraceTelemetry().Snapshot(S3ReadBufferLiveStats{})
+	// Simulate restart by creating a new GraceTelemetry from persisted config.
+	gt.Stop()
+	gtReloaded := NewGraceTelemetryForConfig(app.Config)
+	app.GraceTelemetry = gtReloaded
+	app.BindSubsystems()
+	reloaded := gtReloaded.Snapshot(S3ReadBufferLiveStats{})
 	if !reloaded.TrackingSince.Equal(origTrackingSince) {
 		t.Fatalf("Expected TrackingSince preserved across reload: want %v, got %v", origTrackingSince, reloaded.TrackingSince)
 	}
@@ -588,7 +571,7 @@ func TestGraceTelemetry_PersistenceCorruptResetAndDebugEndpoints(t *testing.T) {
 	// Verify /debug/state includes grace_telemetry, while dashboard SSE base map does NOT.
 	reqState := httptest.NewRequest(http.MethodGet, "/debug/state", nil)
 	recState := httptest.NewRecorder()
-	handleDebugState(recState, reqState)
+	app.handleDebugState(recState, reqState)
 	if recState.Code != http.StatusOK {
 		t.Fatalf("Expected 200 from /debug/state, got %d", recState.Code)
 	}
@@ -600,26 +583,29 @@ func TestGraceTelemetry_PersistenceCorruptResetAndDebugEndpoints(t *testing.T) {
 		t.Fatalf("Expected grace_telemetry in /debug/state response")
 	}
 
-	sseBase := collectDashboardSnapshot().toBaseMap()
+	sseBase := app.collectDashboardSnapshot().toBaseMap()
 	if _, ok := sseBase["grace_telemetry"]; ok {
 		t.Fatalf("Expected grace_telemetry NOT to be included in SSE dashboard base map")
 	}
 
 	// Verify GET /debug/grace-telemetry/reset returns 405 and POST resets persisted telemetry.
 	recGet := httptest.NewRecorder()
-	handleDebugGraceTelemetryReset(recGet, httptest.NewRequest(http.MethodGet, "/debug/grace-telemetry/reset", nil))
+	app.handleDebugGraceTelemetryReset(recGet, httptest.NewRequest(http.MethodGet, "/debug/grace-telemetry/reset", nil))
 	if recGet.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("Expected 405 on GET reset, got %d", recGet.Code)
 	}
 
 	recPost := httptest.NewRecorder()
-	handleDebugGraceTelemetryReset(recPost, httptest.NewRequest(http.MethodPost, "/debug/grace-telemetry/reset", nil))
+	app.handleDebugGraceTelemetryReset(recPost, httptest.NewRequest(http.MethodPost, "/debug/grace-telemetry/reset", nil))
 	if recPost.Code != http.StatusOK {
 		t.Fatalf("Expected 200 on POST reset, got %d", recPost.Code)
 	}
 
-	InitGraceTelemetry()
-	afterReset := getGraceTelemetry().Snapshot(S3ReadBufferLiveStats{})
+	app.GraceTelemetry.Stop()
+	gtAfterReset := NewGraceTelemetryForConfig(app.Config)
+	app.GraceTelemetry = gtAfterReset
+	app.BindSubsystems()
+	afterReset := gtAfterReset.Snapshot(S3ReadBufferLiveStats{})
 	if afterReset.Sessions.Overall.Reconnected != 0 || afterReset.S3ReadBuffers.Overall.Reattached != 0 || afterReset.LiveHydrations.Reconnected != 0 {
 		t.Fatalf("Expected zeroed telemetry after reset & reload, got %+v", afterReset)
 	}

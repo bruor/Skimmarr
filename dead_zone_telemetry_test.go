@@ -157,38 +157,14 @@ func TestDeadZoneTelemetry_MigratesV1ToV2PreservingNotFoundHistory(t *testing.T)
 }
 
 func TestDeadZoneTelemetry_PersistenceResetAndDebugEndpoints(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	tmpDir := t.TempDir()
-	stateDir := filepath.Join(tmpDir, "state")
-	_ = os.MkdirAll(stateDir, 0755)
+	app := newBareTestApp(t)
+	stateDir := app.Config.GetStateDir()
 
-	GlobalConfig = &Config{
-		CacheDir:       filepath.Join(tmpDir, "cache"),
-		TmpDir:         filepath.Join(tmpDir, "tmp"),
-		StateDir:       stateDir,
-		StorageBackend: "disk",
-	}
-	_ = os.MkdirAll(GlobalConfig.CacheDir, 0755)
-	_ = os.MkdirAll(GlobalConfig.TmpDir, 0755)
-	GlobalStorage = NewLocalStorageBackend(GlobalConfig.CacheDir, GlobalConfig.TmpDir)
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-		Sessions:    make(map[string]*ClientSession),
-	}
+	app.DeadZoneTelemetry.Stop()
+	dt := NewDeadZoneTelemetryForConfig(app.Config)
+	app.DeadZoneTelemetry = dt
+	app.BindSubsystems()
 
-	oldDZ := GlobalDeadZoneTelemetry
-	t.Cleanup(func() {
-		if GlobalDeadZoneTelemetry != nil && GlobalDeadZoneTelemetry != oldDZ {
-			GlobalDeadZoneTelemetry.Stop()
-		}
-		globalDeadZoneTelemetryMu.Lock()
-		GlobalDeadZoneTelemetry = oldDZ
-		globalDeadZoneTelemetryMu.Unlock()
-	})
-
-	InitDeadZoneTelemetry()
-	dt := getDeadZoneTelemetry()
 	dt.RecordProbe(deadZoneProbeRecord{
 		TargetURL:     "http://cdn.test.local/video.mkv",
 		Found:         true,
@@ -208,8 +184,11 @@ func TestDeadZoneTelemetry_PersistenceResetAndDebugEndpoints(t *testing.T) {
 	}
 
 	// Re-initialize from disk and verify reload
-	InitDeadZoneTelemetry()
-	reloaded := getDeadZoneTelemetry().Snapshot()
+	dt.Stop()
+	dtReloaded := NewDeadZoneTelemetryForConfig(app.Config)
+	app.DeadZoneTelemetry = dtReloaded
+	app.BindSubsystems()
+	reloaded := dtReloaded.Snapshot()
 	if reloaded.Overall.ProbesFound != 1 || reloaded.Overall.GapsQuarantined != 1 {
 		t.Fatalf("Expected reloaded stats ProbesFound=1 GapsQuarantined=1, got %+v", reloaded.Overall)
 	}
@@ -217,7 +196,7 @@ func TestDeadZoneTelemetry_PersistenceResetAndDebugEndpoints(t *testing.T) {
 	// Verify /debug/state exposes dead_zone_telemetry while SSE payload excludes it
 	recState := httptest.NewRecorder()
 	reqState := httptest.NewRequest(http.MethodGet, "/debug/state", nil)
-	handleDebugState(recState, reqState)
+	app.handleDebugState(recState, reqState)
 	if recState.Code != http.StatusOK {
 		t.Fatalf("Expected 200 from /debug/state, got %d", recState.Code)
 	}
@@ -229,7 +208,7 @@ func TestDeadZoneTelemetry_PersistenceResetAndDebugEndpoints(t *testing.T) {
 		t.Fatalf("Expected dead_zone_telemetry in /debug/state response")
 	}
 
-	sseBytes, err := buildStatePayload()
+	sseBytes, err := app.buildStatePayload()
 	if err != nil {
 		t.Fatalf("buildStatePayload error: %v", err)
 	}
@@ -243,27 +222,29 @@ func TestDeadZoneTelemetry_PersistenceResetAndDebugEndpoints(t *testing.T) {
 
 	// GET on reset endpoint must return 405
 	recGet := httptest.NewRecorder()
-	handleDebugDeadZoneTelemetryReset(recGet, httptest.NewRequest(http.MethodGet, "/debug/dead-zone-telemetry/reset", nil))
+	app.handleDebugDeadZoneTelemetryReset(recGet, httptest.NewRequest(http.MethodGet, "/debug/dead-zone-telemetry/reset", nil))
 	if recGet.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("Expected 405 for GET reset, got %d", recGet.Code)
 	}
 
 	// POST on reset endpoint resets counters and flushes clean baseline
 	recPost := httptest.NewRecorder()
-	handleDebugDeadZoneTelemetryReset(recPost, httptest.NewRequest(http.MethodPost, "/debug/dead-zone-telemetry/reset", nil))
+	app.handleDebugDeadZoneTelemetryReset(recPost, httptest.NewRequest(http.MethodPost, "/debug/dead-zone-telemetry/reset", nil))
 	if recPost.Code != http.StatusOK {
 		t.Fatalf("Expected 200 for POST reset, got %d", recPost.Code)
 	}
-	afterReset := getDeadZoneTelemetry().Snapshot()
+	afterReset := app.DeadZoneTelemetry.Snapshot()
 	if afterReset.Overall.ProbesTotal != 0 || afterReset.Overall.GapsQuarantined != 0 || len(afterReset.ByHost) != 0 {
 		t.Fatalf("Expected all counters cleared after reset, got %+v", afterReset)
 	}
 
 	// Corrupt JSON recovery
-	dt.Stop()
+	app.DeadZoneTelemetry.Stop()
 	_ = os.WriteFile(persistFile, []byte("{not-json"), 0644)
-	InitDeadZoneTelemetry()
-	recovered := getDeadZoneTelemetry().Snapshot()
+	dtRecovered := NewDeadZoneTelemetryForConfig(app.Config)
+	app.DeadZoneTelemetry = dtRecovered
+	app.BindSubsystems()
+	recovered := dtRecovered.Snapshot()
 	if recovered.Overall.ProbesTotal != 0 {
 		t.Fatalf("Expected fresh baseline after corrupt JSON recovery, got %+v", recovered.Overall)
 	}

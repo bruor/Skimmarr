@@ -123,10 +123,6 @@ func normalizeSimulatorTier(raw string) string {
 	}
 }
 
-func inferHybridS3Capacity(requestedS3Cap int64) int64 {
-	return inferHybridS3CapacityFor(GlobalConfig, requestedS3Cap)
-}
-
 func inferHybridS3CapacityFor(cfg *Config, requestedS3Cap int64) int64 {
 	if requestedS3Cap > 0 {
 		return requestedS3Cap
@@ -137,10 +133,6 @@ func inferHybridS3CapacityFor(cfg *Config, requestedS3Cap int64) int64 {
 		}
 	}
 	return 1024 * 1024 * 1024 * 1024 // 1 TiB fallback for hybrid trace simulation
-}
-
-func inferSimulationCapacity(events []CacheEvent, tier string, requestedCap int64) int64 {
-	return inferSimulationCapacityFor(GlobalConfig, events, tier, requestedCap)
 }
 
 func inferSimulationCapacityFor(cfg *Config, events []CacheEvent, tier string, requestedCap int64) int64 {
@@ -694,10 +686,6 @@ func runPolicySimulation(events []CacheEvent, tier, policy string, capBytes int6
 	return out
 }
 
-func runHybridSimulation(events []CacheEvent, policy string, l1CapBytes, s3CapBytes, maxIdleSecs int64, l1WeightsOverride, s3WeightsOverride *ScoringWeights) SimulatedPolicyOutcome {
-	return runHybridSimulationFor(GlobalConfig, events, policy, l1CapBytes, s3CapBytes, maxIdleSecs, l1WeightsOverride, s3WeightsOverride)
-}
-
 func runHybridSimulationFor(cfg *Config, events []CacheEvent, policy string, l1CapBytes, s3CapBytes, maxIdleSecs int64, l1WeightsOverride, s3WeightsOverride *ScoringWeights) SimulatedPolicyOutcome {
 	out := SimulatedPolicyOutcome{
 		Policy:          policy,
@@ -1210,12 +1198,8 @@ func loadSimulatorEvents(stateDir string) ([]CacheEvent, string, float64, error)
 	return events, eventLogPath, spanHours, nil
 }
 
-// SimulateFromEventLog streams cache_events.jsonl.1 then cache_events.jsonl chronologically
+// SimulateFromEventLogFor streams cache_events.jsonl.1 then cache_events.jsonl chronologically
 // and compares baseline LRU against the requested policy/weights/capacity parameters.
-func SimulateFromEventLog(stateDir string, req SimulateRequest) (SimulateResponse, error) {
-	return SimulateFromEventLogFor(GlobalConfig, stateDir, req)
-}
-
 func SimulateFromEventLogFor(cfg *Config, stateDir string, req SimulateRequest) (SimulateResponse, error) {
 	now := time.Now().UTC()
 	tier := normalizeSimulatorTier(req.Tier)
@@ -1390,10 +1374,6 @@ func computeSimulateDelta(baseline, simulated SimulatedPolicyOutcome) SimulateDe
 	}
 }
 
-func inferDefaultSweepTier() string {
-	return inferDefaultSweepTierFor(GlobalConfig)
-}
-
 func inferDefaultSweepTierFor(cfg *Config) string {
 	if cfg != nil {
 		b := strings.ToLower(strings.TrimSpace(cfg.GetStorageBackend()))
@@ -1407,12 +1387,8 @@ func inferDefaultSweepTierFor(cfg *Config) string {
 	return "disk"
 }
 
-// SimulateCapacitySweep loads cache_events.jsonl once and replays LRU vs Scored across
+// SimulateCapacitySweepFor loads cache_events.jsonl once and replays LRU vs Scored across
 // a bounded set of L1 and/or S3 capacity points around the active configuration.
-func SimulateCapacitySweep(stateDir string, req SimulateSweepRequest) (SimulateSweepResponse, error) {
-	return SimulateCapacitySweepFor(GlobalConfig, stateDir, req)
-}
-
 func SimulateCapacitySweepFor(cfg *Config, stateDir string, req SimulateSweepRequest) (SimulateSweepResponse, error) {
 	now := time.Now().UTC()
 	tier := strings.ToLower(strings.TrimSpace(req.Tier))

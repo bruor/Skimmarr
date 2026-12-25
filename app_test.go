@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -15,7 +16,10 @@ import (
 )
 
 func TestAppLifecycleInitServeAndShutdown(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
+	oldLogOut := log.Writer()
+	t.Cleanup(func() {
+		log.SetOutput(oldLogOut)
+	})
 	clearConfigEnv(t)
 
 	base := t.TempDir()
@@ -24,15 +28,6 @@ func TestAppLifecycleInitServeAndShutdown(t *testing.T) {
 	t.Setenv("TMP_DIR", filepath.Join(base, "tmp"))
 	t.Setenv("STATE_DIR", filepath.Join(base, "state"))
 	t.Setenv("PORT", "127.0.0.1:0")
-
-	sentinelCfg := &Config{AdminToken: "sentinel-untouched"}
-	sentinelReg := &CacheRegistry{Files: make(map[string]*FileCacheState)}
-	GlobalConfig = sentinelCfg
-	GlobalRegistry = sentinelReg
-	GlobalStorage = nil
-	GlobalCacheIndex = nil
-	GlobalS3Index = nil
-	GlobalPrehydrationManager = nil
 
 	app, err := InitApp()
 	if err != nil {
@@ -44,11 +39,6 @@ func TestAppLifecycleInitServeAndShutdown(t *testing.T) {
 		app.DeadZoneTelemetry == nil || app.CacheAnalytics == nil ||
 		app.VODMetadata == nil || app.runtimeStorageTopology() == nil {
 		t.Fatalf("expected core App dependencies to be initialized, got %+v", app)
-	}
-	if GlobalConfig != sentinelCfg || GlobalRegistry != sentinelReg ||
-		GlobalStorage != nil || GlobalCacheIndex != nil || GlobalS3Index != nil ||
-		GlobalPrehydrationManager != nil {
-		t.Fatalf("expected InitApp to initialize an isolated App without mutating package globals")
 	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -85,18 +75,6 @@ func TestAppLifecycleInitServeAndShutdown(t *testing.T) {
 }
 
 func TestAppIsolatedHandlersDashboardAndShutdown(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
-	// Point package globals to completely separate / nil values so any unintended
-	// global fallback inside App-wired handlers or dashboard snapshot is exposed.
-	GlobalConfig = &Config{AdminToken: "global-wrong-token", StorageBackend: "tmp", EvictionPolicy: "lru"}
-	GlobalRegistry = &CacheRegistry{
-		Files:    make(map[string]*FileCacheState),
-		Sessions: make(map[string]*ClientSession),
-	}
-	GlobalCacheIndex = nil
-	GlobalS3Index = nil
-
 	base := t.TempDir()
 	cacheDir := filepath.Join(base, "cache")
 	tmpDir := filepath.Join(base, "tmp")
@@ -216,7 +194,7 @@ func TestAppIsolatedHandlersDashboardAndShutdown(t *testing.T) {
 		t.Fatalf("expected runtime_config.eviction_policy=scored from app.Config, got %+v", anResp.RuntimeConfig)
 	}
 	if anResp.EvictionQueues == nil || anResp.EvictionQueues.LivePolicy != "scored" {
-		t.Fatalf("expected eviction_queues.live_policy=scored from app.Config (not GlobalConfig=lru), got %+v", anResp.EvictionQueues)
+		t.Fatalf("expected eviction_queues.live_policy=scored from app.Config, got %+v", anResp.EvictionQueues)
 	}
 
 	// 5. Reset endpoints operate on app's telemetry/analytics stores cleanly
@@ -236,34 +214,6 @@ func TestAppIsolatedHandlersDashboardAndShutdown(t *testing.T) {
 }
 
 func TestAppIsolatedStreamingCommitHitAndPrehydration(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
-	// Poison every package-level global so any unintended global leak during
-	// probing, streaming, disk commit, CacheIndex update, Cache HIT, or
-	// next-episode prehydration fails immediately.
-	GlobalConfig = &Config{
-		StorageBackend:            "tmp",
-		AllowedHosts:              []string{"blocked.invalid"},
-		EnableEpisodePrehydration: false,
-		CacheDir:                  filepath.Join(t.TempDir(), "wrong-global-cache"),
-		TmpDir:                    filepath.Join(t.TempDir(), "wrong-global-tmp"),
-	}
-	GlobalStorage = nil
-	GlobalRegistry = &CacheRegistry{
-		Files:        make(map[string]*FileCacheState),
-		Connections:  make(map[string]*ClientConnection),
-		Sessions:     make(map[string]*ClientSession),
-		FailedProbes: make(map[string]failedProbeEntry),
-	}
-	GlobalCacheIndex = nil
-	GlobalS3Index = nil
-	GlobalPrehydrationManager = nil
-	GlobalVODMetadataCache = nil
-	GlobalLogBroker = nil
-	setGlobalStorageHealth(nil)
-	setGlobalHybridDemoter(nil)
-	setGlobalCacheAnalytics(nil)
-
 	ep1Data := bytes.Repeat([]byte("EP1-DATA-"), 8192) // 73,728 bytes
 	ep2Data := bytes.Repeat([]byte("EP2-NEXT-"), 8192) // 73,728 bytes
 
@@ -381,16 +331,7 @@ func TestAppIsolatedStreamingCommitHitAndPrehydration(t *testing.T) {
 		t.Fatalf("timed out waiting for ep2 prehydrated and committed in isolated App")
 	}
 
-	// 3. Verify GlobalRegistry remained completely untouched
-	GlobalRegistry.Lock.RLock()
-	globalFiles := len(GlobalRegistry.Files)
-	globalConns := len(GlobalRegistry.Connections)
-	GlobalRegistry.Lock.RUnlock()
-	if globalFiles != 0 || globalConns != 0 {
-		t.Fatalf("expected poisoned GlobalRegistry to remain empty, got files=%d conns=%d", globalFiles, globalConns)
-	}
-
-	// 4. Verify Cache HIT for ep2 served cleanly from isolated App
+	// 3. Verify Cache HIT for ep2 served cleanly from isolated App
 	resp2, err := http.Get(srv.URL + "/stream?url=" + url.QueryEscape(ep2URL) + "&user=isolated_tester")
 	if err != nil {
 		t.Fatalf("GET ep2 failed: %v", err)

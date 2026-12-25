@@ -106,9 +106,8 @@ func TestCacheKeyInvarianceAcrossStreamAndBase64Routes(t *testing.T) {
 }
 
 func TestCacheIndexBackwardsCompatPlaybackAndBackfill(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
-	stateDir := t.TempDir()
+	app := newBareTestApp(t)
+	stateDir := app.Config.GetStateDir()
 	idxPath := filepath.Join(stateDir, "cache_index.json")
 
 	// Write a legacy s3_index.json without any new fields
@@ -131,17 +130,7 @@ func TestCacheIndexBackwardsCompatPlaybackAndBackfill(t *testing.T) {
 	if err := idx.Load(); err != nil {
 		t.Fatalf("Load legacy index failed: %v", err)
 	}
-	GlobalCacheIndex = idx
-	GlobalS3Index = idx
-	GlobalConfig = &Config{
-		StorageBackend: "disk",
-		StateDir:       stateDir,
-	}
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-		Sessions:    make(map[string]*ClientSession),
-	}
+	app.CacheIndex = idx
 
 	// Mock Dispatcharr metadata server for background backfill
 	var hits atomic.Int32
@@ -169,7 +158,8 @@ func TestCacheIndexBackwardsCompatPlaybackAndBackfill(t *testing.T) {
 
 	metaCache := NewVODMetadataCache()
 	metaCache.baseURLOverride = srv.URL
-	GlobalVODMetadataCache = metaCache
+	app.VODMetadata = metaCache
+	app.BindSubsystems()
 
 	updated := idx.BackfillMetadataBatch(context.Background())
 	if updated != 1 || hits.Load() != 1 {
@@ -237,7 +227,7 @@ func TestCacheIndexBackwardsCompatPlaybackAndBackfill(t *testing.T) {
 		Completed: true,
 	}, IndexTierDisk, "live", VODMetadata{Title: "Inception (2010)", MediaType: "movie", Year: 2010}, 0, nil)
 
-	GlobalRegistry.RegisterConnection("mr-1", &ClientConnection{
+	app.Registry.RegisterConnection("mr-1", &ClientConnection{
 		ID:           "mr-1",
 		Key:          "multi_range.mkv",
 		URL:          "http://xc/movie/u/p/55.mkv",
@@ -251,8 +241,8 @@ func TestCacheIndexBackwardsCompatPlaybackAndBackfill(t *testing.T) {
 		CacheSource:  "disk",
 		PendingProbe: true,
 	})
-	GlobalRegistry.MarkConnectionGraduated("mr-1")
-	GlobalRegistry.RegisterConnection("mr-2", &ClientConnection{
+	app.Registry.MarkConnectionGraduated("mr-1")
+	app.Registry.RegisterConnection("mr-2", &ClientConnection{
 		ID:           "mr-2",
 		Key:          "multi_range.mkv",
 		URL:          "http://xc/movie/u/p/55.mkv",
@@ -273,24 +263,16 @@ func TestCacheIndexBackwardsCompatPlaybackAndBackfill(t *testing.T) {
 }
 
 func TestResolveMetadataForDashboardDirectXCCascade(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
-	GlobalConfig = &Config{StorageBackend: "disk", StateDir: t.TempDir(), TmpDir: t.TempDir()}
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-		Sessions:    make(map[string]*ClientSession),
-	}
-	GlobalVODMetadataCache = NewVODMetadataCache()
+	app := newBareTestApp(t)
 	idx := NewCacheIndex("")
-	GlobalCacheIndex = idx
-	GlobalS3Index = idx
+	app.CacheIndex = idx
+	app.BindSubsystems()
 
 	xcURL := "http://xc.example.com/series/alice/secret/456.mp4"
 	k, ext := getCacheKeyAndExt(xcURL)
 	fullKey := k + ext
 
-	// 1. Persisted metadata in CacheIndex resolves even when GlobalVODMetadataCache is empty
+	// 1. Persisted metadata in CacheIndex resolves even when app.VODMetadata is empty
 	idx.RecordCommitWithContext(fullKey, FileMeta{URL: xcURL, TotalSize: 5000, Completed: true}, IndexTierDisk, "live", VODMetadata{
 		Title:         "Andor · S01E03",
 		MediaType:     "series",
@@ -301,7 +283,7 @@ func TestResolveMetadataForDashboardDirectXCCascade(t *testing.T) {
 	}, 1, []string{"deadbeef"})
 
 	var missing []string
-	title, mt := resolveMetadataForDashboard(fullKey, xcURL, nil, &missing)
+	title, mt := resolveMetadataForDashboardWith(app.VODMetadata, app.CacheIndex, fullKey, xcURL, nil, &missing)
 	if title != "Andor · S01E03" || mt != "series" || len(missing) != 0 {
 		t.Fatalf("expected persisted Direct-XC metadata resolution, got title=%q mt=%q missing=%v", title, mt, missing)
 	}
@@ -310,7 +292,7 @@ func TestResolveMetadataForDashboardDirectXCCascade(t *testing.T) {
 	activeURL := "http://xc.example.com/movie/alice/secret/789.mkv"
 	ak, aext := getCacheKeyAndExt(activeURL)
 	activeKey := ak + aext
-	GlobalVODMetadataCache.SetByCacheKey(activeKey, VODMetadata{
+	app.VODMetadata.SetByCacheKey(activeKey, VODMetadata{
 		Title:     "Heat (1995)",
 		MediaType: "movie",
 		Year:      1995,
@@ -328,25 +310,27 @@ func TestResolveMetadataForDashboardDirectXCCascade(t *testing.T) {
 		TargetTier:       TierDisk,
 		UpstreamStatus:   "Downloading",
 	}
+	fs.BindApp(app)
 	fs.RangeSet.Add(0, 1024)
-	GlobalRegistry.Files[activeKey] = fs
+	app.Registry.Files[activeKey] = fs
 
-	snap := collectDashboardSnapshot()
+	snap := app.collectDashboardSnapshot()
 	if len(snap.ActiveFiles) != 1 || snap.ActiveFiles[0].Title != "Heat (1995)" || snap.ActiveFiles[0].MediaType != "movie" {
 		t.Fatalf("expected dashboard snapshot to resolve Direct-XC movie title, got %+v", snap.ActiveFiles)
 	}
 }
 
 func TestVODMetadata_StartupBaseURLAndXCParsing(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
-	GlobalPrehydrationManager = nil
-	GlobalConfig = &Config{DispatcharrURL: "http://dispatcharr.local:9191/"}
+	app := newBareTestApp(t, func(c *Config) {
+		c.DispatcharrURL = "http://dispatcharr.local:9191/"
+	})
+	app.Prehydration = nil
 
 	mc := NewVODMetadataCache()
+	mc.BindApp(app)
 	gotBase := mc.resolveBaseURL([]string{"http://xc.provider/movie/user123/secretpass/999.mkv"})
 	if gotBase != "http://dispatcharr.local:9191" {
-		t.Fatalf("expected resolveBaseURL to honor DISPATCHARR_URL with nil GlobalPrehydrationManager, got %q", gotBase)
+		t.Fatalf("expected resolveBaseURL to honor DISPATCHARR_URL with nil Prehydration, got %q", gotBase)
 	}
 
 	cType, id, key, ok := parseLookupVODItem("http://xc.example/movie/userSecret/passSecret/54321.mkv?token=abc")
@@ -369,17 +353,9 @@ func TestVODMetadata_StartupBaseURLAndXCParsing(t *testing.T) {
 }
 
 func TestCacheIndex_BackfillHydratesMissingURLsMultiBatchAndEndpoint(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
-	tmpDir := t.TempDir()
-	cacheDir := filepath.Join(tmpDir, "cache")
-	stateDir := filepath.Join(tmpDir, "state")
-	_ = os.MkdirAll(cacheDir, 0755)
-	_ = os.MkdirAll(stateDir, 0755)
-
-	storage := NewLocalStorageBackend(cacheDir, filepath.Join(tmpDir, "tmp"))
-	GlobalStorage = storage
-	GlobalPrehydrationManager = nil
+	app := newBareTestApp(t)
+	cacheDir := app.Config.GetCacheDir()
+	stateDir := app.Config.GetStateDir()
 
 	// Write a cached local file + sidecar .json for missing-URL hydration test
 	missingURLKey := "hydrated_item.mkv"
@@ -393,9 +369,7 @@ func TestCacheIndex_BackfillHydratesMissingURLsMultiBatchAndEndpoint(t *testing.
 	}
 
 	idx := NewCacheIndex(filepath.Join(stateDir, "cache_index.json"))
-	defer idx.Stop()
-	GlobalCacheIndex = idx
-	GlobalS3Index = idx
+	app.CacheIndex = idx
 
 	idx.mu.Lock()
 	// Entry 0: missing URL (will hydrate from storage.Stat -> xc_movie:777001)
@@ -444,22 +418,18 @@ func TestCacheIndex_BackfillHydratesMissingURLsMultiBatchAndEndpoint(t *testing.
 	}))
 	defer srv.Close()
 
-	GlobalConfig = &Config{
-		StorageBackend: "disk",
-		StateDir:       stateDir,
-		CacheDir:       cacheDir,
-		DispatcharrURL: srv.URL,
-	}
+	app.Config.DispatcharrURL = srv.URL
 	mc := NewVODMetadataCache()
 	mc.mu.Lock()
 	// Simulate earlier endpoint backoff before ?force=true retry
 	mc.endpointUnavailableUntil = time.Now().Add(5 * time.Minute)
 	mc.mu.Unlock()
-	GlobalVODMetadataCache = mc
+	app.VODMetadata = mc
+	app.BindSubsystems()
 
 	req := httptest.NewRequest(http.MethodPost, "/api/cache/backfill-metadata?force=true", nil)
 	rec := httptest.NewRecorder()
-	handleAPICacheBackfillMetadata(rec, req)
+	app.handleAPICacheBackfillMetadata(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on backfill endpoint, got %d: %s", rec.Code, rec.Body.String())
 	}
@@ -487,8 +457,6 @@ func TestCacheIndex_BackfillHydratesMissingURLsMultiBatchAndEndpoint(t *testing.
 }
 
 func TestExtractParenthesizedYearAndBackfillOnLoad(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
 	cases := []struct {
 		name string
 		meta VODMetadata
@@ -532,7 +500,8 @@ func TestExtractParenthesizedYearAndBackfillOnLoad(t *testing.T) {
 	}
 
 	// Verify CacheIndex.Load() backfills missing ReleaseYear from persisted Title/SeriesName
-	stateDir := t.TempDir()
+	app := newBareTestApp(t)
+	stateDir := app.Config.GetStateDir()
 	idxPath := filepath.Join(stateDir, "cache_index.json")
 	persisted := map[string]*CacheIndexEntry{
 		"reacher_ep.mkv": {
@@ -552,6 +521,8 @@ func TestExtractParenthesizedYearAndBackfillOnLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	idx := NewCacheIndex(idxPath)
+	app.CacheIndex = idx
+	app.BindSubsystems()
 	if err := idx.Load(); err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
@@ -579,18 +550,8 @@ func TestExtractParenthesizedYearAndBackfillOnLoad(t *testing.T) {
 }
 
 func TestLoadExistingCacheCleansStaleJSONTmpFilesWithoutCountingThem(t *testing.T) {
-	origConfig := GlobalConfig
-	defer func() { GlobalConfig = origConfig }()
-
-	cacheDir := t.TempDir()
-	tmpDir := t.TempDir()
-	stateDir := t.TempDir()
-	GlobalConfig = &Config{
-		StorageBackend: "disk",
-		CacheDir:       cacheDir,
-		TmpDir:         tmpDir,
-		StateDir:       stateDir,
-	}
+	app := newBareTestApp(t)
+	cacheDir := app.Config.GetCacheDir()
 
 	validMedia := filepath.Join(cacheDir, "movie1.mkv")
 	validMeta := filepath.Join(cacheDir, "movie1.mkv.json")
@@ -613,14 +574,7 @@ func TestLoadExistingCacheCleansStaleJSONTmpFilesWithoutCountingThem(t *testing.
 		}
 	}
 
-	reg := &CacheRegistry{
-		Files:        make(map[string]*FileCacheState),
-		Connections:  make(map[string]*ClientConnection),
-		Sessions:     make(map[string]*ClientSession),
-		FailedProbes: make(map[string]failedProbeEntry),
-		stopCh:       make(chan struct{}),
-	}
-	reg.LoadExistingCache()
+	app.Registry.LoadExistingCache()
 
 	for _, name := range staleTmpNames {
 		if _, err := os.Stat(filepath.Join(cacheDir, name)); !os.IsNotExist(err) {
@@ -633,7 +587,7 @@ func TestLoadExistingCacheCleansStaleJSONTmpFilesWithoutCountingThem(t *testing.
 	if _, err := os.Stat(validMeta); err != nil {
 		t.Fatalf("expected valid metadata file to remain: %v", err)
 	}
-	if got := reg.GetTotalSize(); got != 1000 {
+	if got := app.Registry.GetTotalSize(); got != 1000 {
 		t.Fatalf("expected total cache size 1000 bytes, got %d", got)
 	}
 }

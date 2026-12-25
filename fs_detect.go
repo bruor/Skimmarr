@@ -28,9 +28,6 @@ type StorageTopology struct {
 }
 
 var (
-	globalTopologyMu sync.RWMutex
-	globalTopology   *StorageTopology
-
 	diskFreeSpaceMu       sync.RWMutex
 	diskFreeSpaceProvider = GetDiskFreeSpace
 )
@@ -84,29 +81,6 @@ func computeEffectiveL1CapBytes(configuredMaxBytes, minDiskFree, onDiskL1Bytes i
 		return configuredMaxBytes, true
 	}
 	return diskPool, true
-}
-
-// GetStorageTopology returns the most recently initialized StorageTopology (or nil before startup).
-func GetStorageTopology() *StorageTopology {
-	globalTopologyMu.RLock()
-	defer globalTopologyMu.RUnlock()
-	if globalTopology == nil {
-		return nil
-	}
-	cp := *globalTopology
-	return &cp
-}
-
-// SetStorageTopology replaces the global StorageTopology snapshot.
-func SetStorageTopology(t *StorageTopology) {
-	globalTopologyMu.Lock()
-	defer globalTopologyMu.Unlock()
-	if t == nil {
-		globalTopology = nil
-		return
-	}
-	cp := *t
-	globalTopology = &cp
 }
 
 func unescapeMountInfoPath(p string) string {
@@ -356,15 +330,6 @@ func detectStorageTopology(cfg *Config, nasHealthy bool) *StorageTopology {
 		topo.EffectiveCacheMinFree/(1024*1024),
 	)
 
-	return topo
-}
-
-// InitStorageTopology initializes required directories according to EffectiveStorageBackend(),
-// detects mount types / cross-filesystem boundaries / hole-punch support, and stores the
-// resulting snapshot in the package-level topology variable.
-func InitStorageTopology(cfg *Config) *StorageTopology {
-	topo := detectStorageTopology(cfg, IsNASHealthy())
-	SetStorageTopology(topo)
 	return topo
 }
 

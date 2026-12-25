@@ -20,8 +20,6 @@ import (
 )
 
 func TestPendingRecomposePreservesChunksServesChunkedHITAndTransitionsToMonolithic(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
 	const bucket = "pending-recompose-bucket"
 	mockS3 := NewMockS3Server(bucket)
 	defer mockS3.Close()
@@ -32,16 +30,12 @@ func TestPendingRecomposePreservesChunksServesChunkedHITAndTransitionsToMonolith
 	fullData := make([]byte, totalSize)
 	_, _ = rand.Read(fullData)
 
-	tempDir := t.TempDir()
-	GlobalConfig = &Config{
-		CacheDir:                filepath.Join(tempDir, "cache"),
-		TmpDir:                  filepath.Join(tempDir, "tmp"),
-		StateDir:                filepath.Join(tempDir, "state"),
-		TmpFileMaxBytes:         4 * 1024 * 1024,
-		TmpMinDiskFreeBytes:     1024,
-		CacheRevalidateInterval: 1 * time.Hour,
-		StorageBackend:          "s3",
-		S3Config: S3Config{
+	app := newBareTestApp(t, func(c *Config) {
+		c.TmpFileMaxBytes = 4 * 1024 * 1024
+		c.TmpMinDiskFreeBytes = 1024
+		c.CacheRevalidateInterval = 1 * time.Hour
+		c.StorageBackend = "s3"
+		c.S3Config = S3Config{
 			Endpoint:             mockS3.URL(),
 			Bucket:               bucket,
 			Region:               "us-east-1",
@@ -52,27 +46,16 @@ func TestPendingRecomposePreservesChunksServesChunkedHITAndTransitionsToMonolith
 			ChunkSize:            chunkSize,
 			UploadConcurrency:    2,
 			RecomposeConcurrency: 2,
-		},
-	}
-	_ = os.MkdirAll(GlobalConfig.TmpDir, 0755)
-	_ = os.MkdirAll(GlobalConfig.StateDir, 0755)
+		}
+	})
+	backend := app.Storage.(*S3StorageBackend)
+	app.StorageHealth = nil
+	app.Prehydration = nil
+	app.LogBroker = nil
 
-	backend, err := NewS3StorageBackend(GlobalConfig.S3Config)
-	if err != nil {
-		t.Fatalf("NewS3StorageBackend error: %v", err)
-	}
-	GlobalStorage = backend
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-	}
-	setGlobalStorageHealth(nil)
-	GlobalPrehydrationManager = nil
-	GlobalLogBroker = nil
-
-	idx := NewCacheIndex(filepath.Join(GlobalConfig.StateDir, "s3_index.json"))
-	GlobalCacheIndex = idx
-	GlobalS3Index = idx
+	idx := NewCacheIndex(filepath.Join(app.Config.GetStateDir(), "s3_index.json"))
+	app.CacheIndex = idx
+	app.BindSubsystems()
 
 	key := "pending_chunk_hit.mkv"
 	ctx := context.Background()
@@ -145,7 +128,7 @@ func TestPendingRecomposePreservesChunksServesChunkedHITAndTransitionsToMonolith
 
 	// 5. Background retry seals vod/<key> and deletes chunks/<key>/ mid-stream;
 	// the already-open s3ChunkReadSeeker must transparently fall back to vod/<key>.
-	sealed := idx.ProcessPendingRecomposes(ctx, backend, GlobalRegistry, true)
+	sealed := idx.ProcessPendingRecomposes(ctx, backend, app.Registry, true)
 	if sealed != 1 {
 		t.Fatalf("Expected ProcessPendingRecomposes to seal 1 entry, got %d", sealed)
 	}
@@ -171,8 +154,6 @@ func TestPendingRecomposePreservesChunksServesChunkedHITAndTransitionsToMonolith
 }
 
 func TestCommitCompletedFileFailedRecomposeKeepsActiveViewerPlaying(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
 	const bucket = "active-viewer-recompose-fail"
 	mockS3 := NewMockS3Server(bucket)
 	defer mockS3.Close()
@@ -183,17 +164,13 @@ func TestCommitCompletedFileFailedRecomposeKeepsActiveViewerPlaying(t *testing.T
 	fullData := make([]byte, totalSize)
 	_, _ = rand.Read(fullData)
 
-	tempDir := t.TempDir()
-	GlobalConfig = &Config{
-		CacheDir:                filepath.Join(tempDir, "cache"),
-		TmpDir:                  filepath.Join(tempDir, "tmp"),
-		StateDir:                filepath.Join(tempDir, "state"),
-		TmpFileMaxBytes:         4 * 1024 * 1024,
-		TmpMinDiskFreeBytes:     1024,
-		WritebackBufferSize:     64 * 1024,
-		CacheRevalidateInterval: 1 * time.Hour,
-		StorageBackend:          "s3",
-		S3Config: S3Config{
+	app := newBareTestApp(t, func(c *Config) {
+		c.TmpFileMaxBytes = 4 * 1024 * 1024
+		c.TmpMinDiskFreeBytes = 1024
+		c.WritebackBufferSize = 64 * 1024
+		c.CacheRevalidateInterval = 1 * time.Hour
+		c.StorageBackend = "s3"
+		c.S3Config = S3Config{
 			Endpoint:             mockS3.URL(),
 			Bucket:               bucket,
 			Region:               "us-east-1",
@@ -206,51 +183,36 @@ func TestCommitCompletedFileFailedRecomposeKeepsActiveViewerPlaying(t *testing.T
 			RecomposeConcurrency: 2,
 			RequestTimeout:       120 * time.Millisecond,
 			RecomposeTimeout:     2 * time.Second,
-		},
-	}
-	_ = os.MkdirAll(GlobalConfig.CacheDir, 0755)
-	_ = os.MkdirAll(GlobalConfig.TmpDir, 0755)
-	_ = os.MkdirAll(GlobalConfig.StateDir, 0755)
+		}
+	})
+	_ = os.MkdirAll(app.Config.GetCacheDir(), 0755)
+	app.Prehydration = nil
+	app.LogBroker = nil
 
-	backend, err := NewS3StorageBackend(GlobalConfig.S3Config)
-	if err != nil {
-		t.Fatalf("NewS3StorageBackend error: %v", err)
-	}
-	GlobalStorage = backend
-	InitRegistry()
-
-	if curHealth := getGlobalStorageHealth(); curHealth != nil {
-		curHealth.Stop()
-	}
-	healthMon := NewStorageHealthMonitor(GlobalConfig, backend)
-	setGlobalStorageHealth(healthMon)
-	GlobalPrehydrationManager = nil
-	GlobalLogBroker = nil
-
-	idx := NewCacheIndex(filepath.Join(GlobalConfig.StateDir, "s3_index.json"))
-	GlobalCacheIndex = idx
-	GlobalS3Index = idx
+	idx := NewCacheIndex(filepath.Join(app.Config.GetStateDir(), "s3_index.json"))
+	app.CacheIndex = idx
+	app.BindSubsystems()
 
 	key := "active_viewer_recompose_fail.mkv"
-	partPath := filepath.Join(GlobalConfig.TmpDir, key+".part")
-	metaPath := filepath.Join(GlobalConfig.CacheDir, key+".json")
+	partPath := filepath.Join(app.Config.GetTmpDir(), key+".part")
+	metaPath := filepath.Join(app.Config.GetCacheDir(), key+".json")
 	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_RDWR, 0644)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = f.Truncate(totalSize)
 
-	state := NewFileCacheState(key, "http://origin.example.com/"+key, filepath.Join(GlobalConfig.CacheDir, key), partPath, metaPath, "video/x-matroska", "", "", totalSize)
+	state := app.NewFileCacheState(key, "http://origin.example.com/"+key, filepath.Join(app.Config.GetCacheDir(), key), partPath, metaPath, "video/x-matroska", "", "", totalSize)
 	state.File = f
 	state.DiskMaterialized = true
 	state.WriterActive = true
 	state.UpstreamStatus = "Downloading"
-	wp := NewWritebackPipeline(f, state, GlobalConfig.GetWritebackBufferSize())
+	wp := NewWritebackPipeline(f, state, app.Config.GetWritebackBufferSize())
 	state.Pipeline = wp
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
 	reader := NewCacheReader(context.Background(), state, nil)
 
@@ -310,11 +272,11 @@ func TestCommitCompletedFileFailedRecomposeKeepsActiveViewerPlaying(t *testing.T
 	if !idx.IsPendingRecompose(key) {
 		t.Fatalf("Expected PendingRecompose to be recorded in CacheIndex")
 	}
-	GlobalRegistry.Lock.RLock()
-	_, stillRegistered := GlobalRegistry.Files[key]
-	GlobalRegistry.Lock.RUnlock()
+	app.Registry.Lock.RLock()
+	_, stillRegistered := app.Registry.Files[key]
+	app.Registry.Lock.RUnlock()
 	if !stillRegistered {
-		t.Fatalf("Expected %s to remain in GlobalRegistry.Files while active client is attached", key)
+		t.Fatalf("Expected %s to remain in app.Registry.Files while active client is attached", key)
 	}
 	state.Lock.Lock()
 	st := state.UpstreamStatus
@@ -338,14 +300,14 @@ func TestCommitCompletedFileFailedRecomposeKeepsActiveViewerPlaying(t *testing.T
 
 	// With S3 circuit open on last viewer exit, CacheReader.Close() releases local state
 	// without deleting S3 chunks or blocking on another Recompose attempt.
-	RecordS3Failure(errors.New("simulated s3 outage"))
+	app.recordS3Failure(errors.New("simulated s3 outage"))
 	_ = reader.Close()
 
-	GlobalRegistry.Lock.RLock()
-	_, stillRegAfterClose := GlobalRegistry.Files[key]
-	GlobalRegistry.Lock.RUnlock()
+	app.Registry.Lock.RLock()
+	_, stillRegAfterClose := app.Registry.Files[key]
+	app.Registry.Lock.RUnlock()
 	if stillRegAfterClose {
-		t.Fatalf("Expected %s to be removed from GlobalRegistry.Files after last viewer closed", key)
+		t.Fatalf("Expected %s to be removed from app.Registry.Files after last viewer closed", key)
 	}
 	if !idx.IsPendingRecompose(key) {
 		t.Fatalf("Expected PendingRecompose to remain in CacheIndex for background retry")
@@ -353,43 +315,33 @@ func TestCommitCompletedFileFailedRecomposeKeepsActiveViewerPlaying(t *testing.T
 }
 
 func TestCancelHydrationRequiresForceWhenClientsActiveAndDisconnectsCleanly(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
-	tempDir := t.TempDir()
-	GlobalConfig = &Config{
-		CacheDir:        filepath.Join(tempDir, "cache"),
-		TmpDir:          filepath.Join(tempDir, "tmp"),
-		StateDir:        filepath.Join(tempDir, "state"),
-		TmpFileMaxBytes: 4 * 1024 * 1024,
-		StorageBackend:  "disk",
-	}
-	_ = os.MkdirAll(GlobalConfig.CacheDir, 0755)
-	_ = os.MkdirAll(GlobalConfig.TmpDir, 0755)
-	GlobalStorage = NewLocalStorageBackend(GlobalConfig.CacheDir, GlobalConfig.TmpDir)
-	InitRegistry()
-	GlobalPrehydrationManager = nil
-	GlobalLogBroker = nil
+	app := newBareTestApp(t, func(c *Config) {
+		c.TmpFileMaxBytes = 4 * 1024 * 1024
+		c.StorageBackend = "disk"
+	})
+	cacheDir := app.Config.GetCacheDir()
+	tmpDir := app.Config.GetTmpDir()
 
 	// 1. Active client attached: non-forced cancel must return 409 Conflict without cancelling.
 	key := "cancel_guard_active.mkv"
-	partPath := filepath.Join(GlobalConfig.TmpDir, key+".part")
+	partPath := filepath.Join(tmpDir, key+".part")
 	_ = os.WriteFile(partPath, make([]byte, 1024), 0644)
 
 	coordCtx, coordCancel := context.WithCancel(context.Background())
-	state := NewFileCacheState(key, "http://origin.example.com/"+key, filepath.Join(GlobalConfig.CacheDir, key), partPath, partPath+".json", "video/x-matroska", "", "", 1024)
+	state := app.NewFileCacheState(key, "http://origin.example.com/"+key, filepath.Join(cacheDir, key), partPath, partPath+".json", "video/x-matroska", "", "", 1024)
 	_ = os.WriteFile(state.PartPath, make([]byte, 1024), 0644)
 	state.WriterActive = true
 	state.Cancel = coordCancel
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
 	reader := NewCacheReader(context.Background(), state, nil)
 
 	reqNoForce := httptest.NewRequest(http.MethodPost, "/api/hydration/cancel?key="+key, nil)
 	rrNoForce := httptest.NewRecorder()
-	handleCancelHydration(rrNoForce, reqNoForce)
+	app.handleCancelHydration(rrNoForce, reqNoForce)
 	if rrNoForce.Code != http.StatusConflict {
 		t.Fatalf("Expected 409 Conflict when cancelling active playback without force=true, got %d (%s)", rrNoForce.Code, rrNoForce.Body.String())
 	}
@@ -400,7 +352,7 @@ func TestCancelHydrationRequiresForceWhenClientsActiveAndDisconnectsCleanly(t *t
 	// 2. Forced cancel: returns 200 OK, cancels coordinator, unregisters active reader without panic.
 	reqForce := httptest.NewRequest(http.MethodPost, "/api/hydration/cancel?key="+key+"&force=true", nil)
 	rrForce := httptest.NewRecorder()
-	handleCancelHydration(rrForce, reqForce)
+	app.handleCancelHydration(rrForce, reqForce)
 	if rrForce.Code != http.StatusOK {
 		t.Fatalf("Expected 200 OK with force=true, got %d (%s)", rrForce.Code, rrForce.Body.String())
 	}
@@ -415,11 +367,11 @@ func TestCancelHydrationRequiresForceWhenClientsActiveAndDisconnectsCleanly(t *t
 	if err := reader.Close(); err != nil {
 		t.Fatalf("Expected reader.Close() not to error/panic after forced CancelCoordinator, got: %v", err)
 	}
-	GlobalRegistry.Lock.RLock()
-	_, stillRegistered := GlobalRegistry.Files[key]
-	GlobalRegistry.Lock.RUnlock()
+	app.Registry.Lock.RLock()
+	_, stillRegistered := app.Registry.Files[key]
+	app.Registry.Lock.RUnlock()
 	if stillRegistered {
-		t.Fatalf("Expected forced-cancelled %s to be removed from GlobalRegistry.Files after reader.Close()", key)
+		t.Fatalf("Expected forced-cancelled %s to be removed from app.Registry.Files after reader.Close()", key)
 	}
 	if FileExists(state.PartPath) {
 		t.Fatalf("Expected forced-cancelled %s .part file to be deleted after reader.Close()", state.PartPath)
@@ -427,21 +379,21 @@ func TestCancelHydrationRequiresForceWhenClientsActiveAndDisconnectsCleanly(t *t
 
 	// 3. Prehydration (0 active clients): non-forced cancel proceeds with 200 OK.
 	preKey := "cancel_prehydration_idle.mkv"
-	prePart := filepath.Join(GlobalConfig.TmpDir, preKey+".part")
+	prePart := filepath.Join(tmpDir, preKey+".part")
 	_ = os.WriteFile(prePart, make([]byte, 512), 0644)
 	preCtx, preCancel := context.WithCancel(context.Background())
-	preState := NewFileCacheState(preKey, "http://origin.example.com/"+preKey, filepath.Join(GlobalConfig.CacheDir, preKey), prePart, prePart+".json", "video/x-matroska", "", "", 512)
+	preState := app.NewFileCacheState(preKey, "http://origin.example.com/"+preKey, filepath.Join(cacheDir, preKey), prePart, prePart+".json", "video/x-matroska", "", "", 512)
 	preState.WriterActive = true
 	preState.IsPrehydrating = true
 	preState.Cancel = preCancel
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[preKey] = preState
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[preKey] = preState
+	app.Registry.Lock.Unlock()
 
 	reqPre := httptest.NewRequest(http.MethodPost, "/api/hydration/cancel?key="+preKey, nil)
 	rrPre := httptest.NewRecorder()
-	handleCancelHydration(rrPre, reqPre)
+	app.handleCancelHydration(rrPre, reqPre)
 	if rrPre.Code != http.StatusOK {
 		t.Fatalf("Expected 200 OK for idle prehydration cancel without force=true, got %d", rrPre.Code)
 	}
@@ -451,8 +403,6 @@ func TestCancelHydrationRequiresForceWhenClientsActiveAndDisconnectsCleanly(t *t
 }
 
 func TestManualAddWorkerSplitsLargestGapAndRespectsGuards(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
 	// 1. Unit check: findLargestGapMidpoint splits around active worker cursors.
 	gapState := &FileCacheState{
 		TotalSize: 100 * 1024 * 1024,
@@ -548,39 +498,28 @@ func TestManualAddWorkerSplitsLargestGapAndRespectsGuards(t *testing.T) {
 	}))
 	defer origin.Close()
 
-	tempDir := t.TempDir()
-	GlobalConfig = &Config{
-		CacheDir:                filepath.Join(tempDir, "cache"),
-		TmpDir:                  filepath.Join(tempDir, "tmp"),
-		StateDir:                filepath.Join(tempDir, "state"),
-		TmpFileMaxBytes:         4 * 1024 * 1024,
-		CacheMaxBytes:           16 * 1024 * 1024,
-		CacheMaxItemPct:         90,
-		MaxUpstreamWorkers:      1, // Initially 1 -> API must reject
-		SchedulerMinTime:        100 * time.Millisecond,
-		ClientHydrationWait:     500 * time.Millisecond,
-		StarvationStallTimeout:  10 * time.Second,
-		WritebackBufferSize:     64 * 1024,
-		CacheRevalidateInterval: 1 * time.Hour,
-		StorageBackend:          "disk",
-	}
-	_ = os.MkdirAll(GlobalConfig.CacheDir, 0755)
-	_ = os.MkdirAll(GlobalConfig.TmpDir, 0755)
-	InitHTTPClient()
-	GlobalStorage = NewLocalStorageBackend(GlobalConfig.CacheDir, GlobalConfig.TmpDir)
-	InitRegistry()
-	GlobalPrehydrationManager = nil
-	GlobalLogBroker = nil
+	app := newBareTestApp(t, func(c *Config) {
+		c.TmpFileMaxBytes = 4 * 1024 * 1024
+		c.CacheMaxBytes = 16 * 1024 * 1024
+		c.CacheMaxItemPct = 90
+		c.MaxUpstreamWorkers = 1 // Initially 1 -> API must reject
+		c.SchedulerMinTime = 100 * time.Millisecond
+		c.ClientHydrationWait = 500 * time.Millisecond
+		c.StarvationStallTimeout = 10 * time.Second
+		c.WritebackBufferSize = 64 * 1024
+		c.CacheRevalidateInterval = 1 * time.Hour
+		c.StorageBackend = "disk"
+	})
 
 	key := "manual_add_worker.mkv"
-	partPath := filepath.Join(GlobalConfig.TmpDir, key+".part")
-	finalPath := filepath.Join(GlobalConfig.CacheDir, key)
-	state := NewFileCacheState(key, origin.URL+"/video.mkv", finalPath, partPath, finalPath+".json", "video/x-matroska", "", "", totalSize)
+	partPath := filepath.Join(app.Config.GetTmpDir(), key+".part")
+	finalPath := filepath.Join(app.Config.GetCacheDir(), key)
+	state := app.NewFileCacheState(key, origin.URL+"/video.mkv", finalPath, partPath, finalPath+".json", "video/x-matroska", "", "", totalSize)
 	state.IsPrehydrating = true
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
 	defer func() {
 		gateOnce.Do(func() { close(gateWorker1) })
@@ -601,15 +540,15 @@ func TestManualAddWorkerSplitsLargestGapAndRespectsGuards(t *testing.T) {
 	// Guard A: MaxUpstreamWorkers == 1 -> must reject 409 Conflict.
 	req1 := httptest.NewRequest(http.MethodPost, "/api/hydration/add-worker?key="+key, nil)
 	rr1 := httptest.NewRecorder()
-	handleAddWorker(rr1, req1)
+	app.handleAddWorker(rr1, req1)
 	if rr1.Code != http.StatusConflict {
 		t.Fatalf("Expected 409 Conflict when MaxUpstreamWorkers=1, got %d", rr1.Code)
 	}
 
 	// Raise MaxUpstreamWorkers to 2.
-	GlobalConfig.Lock()
-	GlobalConfig.MaxUpstreamWorkers = 2
-	GlobalConfig.Unlock()
+	app.Config.Lock()
+	app.Config.MaxUpstreamWorkers = 2
+	app.Config.Unlock()
 
 	// Guard B: Uncovered player skip (Starving) active -> must reject 409 Conflict.
 	state.Lock.Lock()
@@ -617,7 +556,7 @@ func TestManualAddWorkerSplitsLargestGapAndRespectsGuards(t *testing.T) {
 	state.Lock.Unlock()
 	reqSkip := httptest.NewRequest(http.MethodPost, "/api/hydration/add-worker?key="+key, nil)
 	rrSkip := httptest.NewRecorder()
-	handleAddWorker(rrSkip, reqSkip)
+	app.handleAddWorker(rrSkip, reqSkip)
 	if rrSkip.Code != http.StatusConflict {
 		t.Fatalf("Expected 409 Conflict while player skip is uncovered, got %d", rrSkip.Code)
 	}
@@ -628,7 +567,7 @@ func TestManualAddWorkerSplitsLargestGapAndRespectsGuards(t *testing.T) {
 	// Valid manual +Worker on prehydration (1/2 active): spawns Worker 2 at midpoint of remaining gap.
 	reqAdd := httptest.NewRequest(http.MethodPost, "/api/hydration/add-worker?key="+key, nil)
 	rrAdd := httptest.NewRecorder()
-	handleAddWorker(rrAdd, reqAdd)
+	app.handleAddWorker(rrAdd, reqAdd)
 	if rrAdd.Code != http.StatusOK {
 		t.Fatalf("Expected 200 OK from handleAddWorker, got %d (%s)", rrAdd.Code, rrAdd.Body.String())
 	}
@@ -658,9 +597,9 @@ func TestManualAddWorkerSplitsLargestGapAndRespectsGuards(t *testing.T) {
 	gateOnce.Do(func() { close(gateWorker1) })
 	waitDone := time.Now().Add(5 * time.Second)
 	for time.Now().Before(waitDone) {
-		GlobalRegistry.Lock.RLock()
-		_, stillActive := GlobalRegistry.Files[key]
-		GlobalRegistry.Lock.RUnlock()
+		app.Registry.Lock.RLock()
+		_, stillActive := app.Registry.Files[key]
+		app.Registry.Lock.RUnlock()
 		if !stillActive && FileExists(finalPath) {
 			break
 		}
@@ -680,17 +619,7 @@ func TestManualAddWorkerSplitsLargestGapAndRespectsGuards(t *testing.T) {
 }
 
 func TestDashboardHeadersAndPendingRecomposeVisibility(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
-	tempDir := t.TempDir()
-	GlobalConfig = &Config{
-		CacheDir:       filepath.Join(tempDir, "cache"),
-		TmpDir:         filepath.Join(tempDir, "tmp"),
-		StateDir:       filepath.Join(tempDir, "state"),
-		StorageBackend: "disk",
-	}
-	InitRegistry()
-	GlobalLogBroker = nil
+	app := newBareTestApp(t)
 
 	// 1. Verify handleDashboardUI omits Clear-Site-Data while preserving no-store headers.
 	uiReq := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -711,7 +640,7 @@ func TestDashboardHeadersAndPendingRecomposeVisibility(t *testing.T) {
 	cancelSSE() // Allows handleSSE to set headers, send initial state, and exit immediately.
 	sseReq := httptest.NewRequest(http.MethodGet, "/dashboard/sse", nil).WithContext(sseCtx)
 	sseRec := httptest.NewRecorder()
-	handleSSE(sseRec, sseReq)
+	app.handleSSE(sseRec, sseReq)
 	if got := sseRec.Header().Get("X-Accel-Buffering"); got != "no" {
 		t.Errorf("Expected X-Accel-Buffering=no, got %q", got)
 	}
@@ -721,16 +650,16 @@ func TestDashboardHeadersAndPendingRecomposeVisibility(t *testing.T) {
 
 	// 3. Verify collectDashboardSnapshot includes completed files in "Pending Recompose".
 	key := "pending_recompose_visible.mkv"
-	state := NewFileCacheState(key, "http://example.com/vid.mkv", "", "", "", "video/x-matroska", "", "", 1024)
+	state := app.NewFileCacheState(key, "http://example.com/vid.mkv", "", "", "", "video/x-matroska", "", "", 1024)
 	state.DiskMaterialized = true
 	state.RangeSet.Add(0, 1024)
 	state.SetUpstreamStatus("Pending Recompose")
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
-	snap := collectDashboardSnapshot()
+	snap := app.collectDashboardSnapshot()
 	found := false
 	for _, af := range snap.ActiveFiles {
 		if af.Key == key {
@@ -747,10 +676,9 @@ func TestDashboardHeadersAndPendingRecomposeVisibility(t *testing.T) {
 }
 
 func TestFindLargestGapMidpointAlignsToChunkBoundary(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	GlobalConfig = &Config{
-		TmpFileMaxBytes: 512 * 1024,
-	}
+	app := newBareTestApp(t, func(c *Config) {
+		c.TmpFileMaxBytes = 512 * 1024
+	})
 
 	const chunkSize = int64(64 * 1024)
 	const totalSize = int64(512 * 1024)
@@ -761,6 +689,7 @@ func TestFindLargestGapMidpointAlignsToChunkBoundary(t *testing.T) {
 		TotalSize: totalSize,
 		RangeSet:  NewRangeSet(),
 	}
+	state.BindApp(app)
 	state.RangeSet.Add(0, 20*1024)
 	cm := NewScratchChunkManagerWithTarget(state, nil, chunkSize)
 	defer cm.Close()
@@ -786,6 +715,7 @@ func TestFindLargestGapMidpointAlignsToChunkBoundary(t *testing.T) {
 		TotalSize: 60 * 1024,
 		RangeSet:  NewRangeSet(),
 	}
+	subState.BindApp(app)
 	subState.RangeSet.Add(0, 10*1024)
 	subState.RangeSet.Add(50*1024, 60*1024)
 	subCM := NewScratchChunkManagerWithTarget(subState, nil, chunkSize)
@@ -803,6 +733,7 @@ func TestFindLargestGapMidpointAlignsToChunkBoundary(t *testing.T) {
 		TotalSize: totalSize,
 		RangeSet:  NewRangeSet(),
 	}
+	noCMState.BindApp(app)
 	noCMState.RangeSet.Add(0, 20*1024)
 	rawMid, _, _, rawOK := findLargestGapMidpoint(noCMState)
 	if !rawOK || rawMid != (20*1024+totalSize)/2 {
@@ -811,48 +742,35 @@ func TestFindLargestGapMidpointAlignsToChunkBoundary(t *testing.T) {
 }
 
 func TestDashboardSnapshotIncludesStorageTiers(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
-	tempDir := t.TempDir()
-	cacheDir := filepath.Join(tempDir, "cache")
-	tmpDir := filepath.Join(tempDir, "tmp")
-	stateDir := filepath.Join(tempDir, "state")
-	_ = os.MkdirAll(cacheDir, 0755)
-	_ = os.MkdirAll(tmpDir, 0755)
-	_ = os.MkdirAll(stateDir, 0755)
-
-	GlobalConfig = &Config{
-		StorageBackend:   "hybrid",
-		CacheDir:         cacheDir,
-		TmpDir:           tmpDir,
-		StateDir:         stateDir,
-		CacheMaxBytes:    10 * 1024 * 1024,
-		TmpFileMaxBytes:  4 * 1024 * 1024,
-		CacheMaxIdleAge:  24 * time.Hour,
-		S3Config: S3Config{
+	app := newBareTestApp(t, func(c *Config) {
+		c.CacheMaxBytes = 10 * 1024 * 1024
+		c.TmpFileMaxBytes = 4 * 1024 * 1024
+		c.CacheMaxIdleAge = 24 * time.Hour
+		c.S3Config = S3Config{
 			Bucket:   "dash-tier-bucket",
 			Endpoint: "https://s3.example.com",
 			MaxBytes: 50 * 1024 * 1024,
-		},
-	}
-	InitRegistry()
-	if GlobalCacheIndex != nil {
-		GlobalCacheIndex.Stop()
-	}
+		}
+	})
+	app.Config.StorageBackend = "hybrid"
+	cacheDir := app.Config.GetCacheDir()
+	tmpDir := app.Config.GetTmpDir()
+	stateDir := app.Config.GetStateDir()
+
 	idx := NewCacheIndex(filepath.Join(stateDir, "s3_index.json"))
 	idx.RecordCommitForTier("s3_item.mkv", FileMeta{TotalSize: 12345, URL: "http://origin/s3.mkv"}, IndexTierS3)
 	idx.RecordCommitForTier("disk_item.mkv", FileMeta{TotalSize: 6789, URL: "http://origin/disk.mkv"}, IndexTierDisk)
-	GlobalCacheIndex = idx
-	GlobalS3Index = idx
+	app.CacheIndex = idx
+	app.BindSubsystems()
 
-	activeTmpState := NewFileCacheState("active_tmp.mkv", "http://origin/active.mkv", "", filepath.Join(tmpDir, "active_tmp.mkv.part"), "", "video/mp4", "", "", 4096)
+	activeTmpState := app.NewFileCacheState("active_tmp.mkv", "http://origin/active.mkv", "", filepath.Join(tmpDir, "active_tmp.mkv.part"), "", "video/mp4", "", "", 4096)
 	activeTmpState.DiskMaterialized = true
 	activeTmpState.DiskRangeSet.Add(0, 1024)
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[activeTmpState.Key] = activeTmpState
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[activeTmpState.Key] = activeTmpState
+	app.Registry.Lock.Unlock()
 
-	snap := collectDashboardSnapshot()
+	snap := app.collectDashboardSnapshot()
 	st := snap.Storage
 	if !st.CacheEnabled || !st.S3Enabled {
 		t.Fatalf("Expected hybrid snapshot to enable both Cache and S3 tiers, got %+v", st)
@@ -875,30 +793,17 @@ func TestDashboardSnapshotIncludesStorageTiers(t *testing.T) {
 }
 
 func TestSameFSTierDiskStagesPartInCacheDirAndAccountsUnderDisk(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
-	tempDir := t.TempDir()
-	cacheDir := filepath.Join(tempDir, "cache")
-	tmpDir := filepath.Join(tempDir, "tmp")
-	stateDir := filepath.Join(tempDir, "state")
-	_ = os.MkdirAll(cacheDir, 0755)
-	_ = os.MkdirAll(tmpDir, 0755)
-	_ = os.MkdirAll(stateDir, 0755)
-
 	mockS3 := NewMockS3Server("disk-part-bucket")
 	defer mockS3.Close()
 
-	GlobalConfig = &Config{
-		StorageBackend:        "hybrid",
-		CacheDir:              cacheDir,
-		TmpDir:                tmpDir,
-		StateDir:              stateDir,
-		CacheMaxBytes:         10 * 1024 * 1024,
-		CacheMaxItemPct:       50,
-		CacheMinDiskFreeBytes: 0,
-		TmpFileMaxBytes:       1024 * 1024,
-		TmpMinDiskFreeBytes:   0,
-		S3Config: S3Config{
+	app := newBareTestApp(t, func(c *Config) {
+		c.StorageBackend = "hybrid"
+		c.CacheMaxBytes = 10 * 1024 * 1024
+		c.CacheMaxItemPct = 50
+		c.CacheMinDiskFreeBytes = 0
+		c.TmpFileMaxBytes = 1024 * 1024
+		c.TmpMinDiskFreeBytes = 0
+		c.S3Config = S3Config{
 			Endpoint:     mockS3.URL(),
 			Bucket:       "disk-part-bucket",
 			Region:       "us-east-1",
@@ -907,20 +812,14 @@ func TestSameFSTierDiskStagesPartInCacheDirAndAccountsUnderDisk(t *testing.T) {
 			UsePathStyle: true,
 			DisableSSL:   true,
 			ChunkSize:    64 * 1024,
-		},
-	}
-	GlobalStorage = nil
-	if err := InitStorage(); err != nil {
-		t.Fatalf("InitStorage error: %v", err)
-	}
-	InitRegistry()
-	if GlobalRegistry != nil {
-		t.Cleanup(func() { GlobalRegistry.Stop() })
-	}
+		}
+	})
+	cacheDir := app.Config.GetCacheDir()
+	tmpDir := app.Config.GetTmpDir()
 
 	// 1. Eligible TierDisk file on same-FS mount stages .part directly in CACHE_DIR and accounts under DISK.
 	diskKey := "samefs_disk_item.mkv"
-	diskState := NewFileCacheState(
+	diskState := app.NewFileCacheState(
 		diskKey,
 		"http://origin/"+diskKey,
 		filepath.Join(cacheDir, diskKey),
@@ -948,11 +847,11 @@ func TestSameFSTierDiskStagesPartInCacheDirAndAccountsUnderDisk(t *testing.T) {
 	}
 	diskState.DiskRangeSet.Add(0, 2048)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[diskKey] = diskState
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[diskKey] = diskState
+	app.Registry.Lock.Unlock()
 
-	snap1 := collectDashboardSnapshot()
+	snap1 := app.collectDashboardSnapshot()
 	if snap1.Storage.CacheUsedBytes != 2048 {
 		t.Errorf("Expected TierDisk in-flight bytes accounted under CacheUsedBytes=2048, got %d", snap1.Storage.CacheUsedBytes)
 	}
@@ -964,7 +863,7 @@ func TestSameFSTierDiskStagesPartInCacheDirAndAccountsUnderDisk(t *testing.T) {
 	// 2. Oversized TierS3 file still uses TMP_DIR and accounts in-flight scratch under TMP.
 	s3Key := "s3_scratch_item.mkv"
 	s3TmpPart := filepath.Join(tmpDir, s3Key+".part")
-	s3State := NewFileCacheState(
+	s3State := app.NewFileCacheState(
 		s3Key,
 		"http://origin/"+s3Key,
 		filepath.Join(cacheDir, s3Key),
@@ -983,11 +882,11 @@ func TestSameFSTierDiskStagesPartInCacheDirAndAccountsUnderDisk(t *testing.T) {
 		t.Errorf("Expected TierS3 PartPath=%q in TMP_DIR, got %q", s3TmpPart, s3State.PartPath)
 	}
 	cm.AddInFlightBytes(512)
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[s3Key] = s3State
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[s3Key] = s3State
+	app.Registry.Lock.Unlock()
 
-	snap2 := collectDashboardSnapshot()
+	snap2 := app.collectDashboardSnapshot()
 	if snap2.Storage.TmpUsedBytes != 512 || snap2.Storage.TmpObjects != 1 {
 		t.Errorf("Expected TierS3 scratch accounted under TmpUsedBytes=512 TmpObjects=1, got used=%d objs=%d",
 			snap2.Storage.TmpUsedBytes, snap2.Storage.TmpObjects)
@@ -1030,69 +929,54 @@ func (t *slowMockChunkTarget) Cleanup(ctx context.Context, key string) error {
 }
 
 func TestSlowTargetUploadYieldsPrehydrationThenUnpairsToRingBuffer(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	setGlobalStorageHealth(nil)
-
-	tempDir := t.TempDir()
-	GlobalConfig = &Config{
-		StorageBackend:            "s3",
-		TmpDir:                    filepath.Join(tempDir, "tmp"),
-		StateDir:                  filepath.Join(tempDir, "state"),
-		TmpFileMaxBytes:           64 * 1024,
-		PrehydrateYieldBackoff:    5 * time.Second,
-		EnableEpisodePrehydration: true,
-		S3Config: S3Config{
+	app := newBareTestApp(t, func(c *Config) {
+		c.TmpFileMaxBytes = 64 * 1024
+		c.PrehydrateYieldBackoff = 5 * time.Second
+		c.EnableEpisodePrehydration = true
+		c.S3Config = S3Config{
 			Bucket:            "slow-s3-bucket",
 			ChunkSize:         16 * 1024,
 			UploadConcurrency: 1,
-		},
-	}
-	_ = os.MkdirAll(GlobalConfig.TmpDir, 0755)
-	_ = os.MkdirAll(GlobalConfig.StateDir, 0755)
-	GlobalStorage = nil
-	InitRegistry()
-	t.Cleanup(func() {
-		if GlobalRegistry != nil {
-			GlobalRegistry.Stop()
 		}
 	})
-	if curHealth := getGlobalStorageHealth(); curHealth != nil {
-		curHealth.Stop()
-	}
-	setGlobalStorageHealth(nil)
-	GlobalPrehydrationManager = &PrehydrationManager{
+	app.Config.StorageBackend = "s3"
+	app.Storage = nil
+	app.StorageHealth = nil
+	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		tierContentionUntil: make(map[string]time.Time),
 		stopCh:              make(chan struct{}),
 		notifyCh:            make(chan struct{}, 10),
 		pollCh:              make(chan struct{}, 1),
 	}
+	app.Prehydration = pm
+	app.BindSubsystems()
 
 	// 1. Register an active competing S3 prehydration that must yield under contention.
 	preCtx, preCancel := context.WithCancel(context.Background())
 	defer preCancel()
 	preKey := "competing_prehydrate.mkv"
-	preState := NewFileCacheState(preKey, "http://origin/pre.mkv", "", filepath.Join(GlobalConfig.TmpDir, preKey+".part"), "", "video/mp4", "", "", 128*1024)
+	preState := app.NewFileCacheState(preKey, "http://origin/pre.mkv", "", filepath.Join(app.Config.GetTmpDir(), preKey+".part"), "", "video/mp4", "", "", 128*1024)
 	preState.Lock.Lock()
 	preState.TargetTier = TierS3
 	preState.IsPrehydrating = true
 	preState.WriterActive = true
 	preState.Cancel = preCancel
 	preState.Lock.Unlock()
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[preKey] = preState
-	GlobalRegistry.Lock.Unlock()
-	GlobalPrehydrationManager.mu.Lock()
-	GlobalPrehydrationManager.activePrehydrations[preKey] = true
-	GlobalPrehydrationManager.mu.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[preKey] = preState
+	app.Registry.Lock.Unlock()
+	pm.mu.Lock()
+	pm.activePrehydrations[preKey] = true
+	pm.mu.Unlock()
 
 	// 2. Set up live stream hitting scratch budget with a starving client and stalled S3 upload.
 	liveKey := "live_slow_s3.mkv"
-	livePart := filepath.Join(GlobalConfig.TmpDir, liveKey+".part")
+	livePart := filepath.Join(app.Config.GetTmpDir(), liveKey+".part")
 	if err := os.WriteFile(livePart, make([]byte, 48*1024), 0644); err != nil {
 		t.Fatalf("WriteFile error: %v", err)
 	}
-	liveState := NewFileCacheState(liveKey, "http://origin/live.mkv", "", livePart, "", "video/mp4", "", "", 128*1024)
+	liveState := app.NewFileCacheState(liveKey, "http://origin/live.mkv", "", livePart, "", "video/mp4", "", "", 128*1024)
 	liveState.Lock.Lock()
 	liveState.TargetTier = TierS3
 	liveState.DiskMaterialized = true
@@ -1136,7 +1020,7 @@ func TestSlowTargetUploadYieldsPrehydrationThenUnpairsToRingBuffer(t *testing.T)
 	if !preYielding || preCtx.Err() == nil {
 		t.Fatalf("Expected competing S3 prehydration to yield (yielding=%v, ctxErr=%v)", preYielding, preCtx.Err())
 	}
-	if !GlobalPrehydrationManager.IsTierUnderContention("s3") || GlobalPrehydrationManager.CanStartPrehydration("http://origin/other.mkv") {
+	if !pm.IsTierUnderContention("s3") || pm.CanStartPrehydration("http://origin/other.mkv") {
 		t.Fatalf("Expected S3 tier contention to temporarily block new S3 prehydrations")
 	}
 
@@ -1146,7 +1030,7 @@ func TestSlowTargetUploadYieldsPrehydrationThenUnpairsToRingBuffer(t *testing.T)
 		t.Fatalf("Expected slow in-flight PushChunk to abort (%v) and trigger Cleanup (%v)",
 			slowTarget.aborted.Load(), slowTarget.cleanedUp.Load())
 	}
-	if !IsS3Healthy() {
+	if !app.isS3Healthy() {
 		t.Fatalf("Expected S3 circuit breaker to stay closed during slow-upload unpair")
 	}
 }
@@ -1186,53 +1070,38 @@ func (t *blockingThenReadyChunkTarget) ReadCommittedChunk(ctx context.Context, k
 func (t *blockingThenReadyChunkTarget) Cleanup(ctx context.Context, key string) error { return nil }
 
 func TestHealthyPacingDoesNotFlapPrehydrationWhileLowReadAheadPausesPrehydrationUploads(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	setGlobalStorageHealth(nil)
-
-	tempDir := t.TempDir()
-	GlobalConfig = &Config{
-		StorageBackend:            "s3",
-		TmpDir:                    filepath.Join(tempDir, "tmp"),
-		StateDir:                  filepath.Join(tempDir, "state"),
-		TmpFileMaxBytes:           64 * 1024,
-		PrehydrateYieldBackoff:    5 * time.Second,
-		EnableEpisodePrehydration: true,
-		S3Config: S3Config{
+	app := newBareTestApp(t, func(c *Config) {
+		c.TmpFileMaxBytes = 64 * 1024
+		c.PrehydrateYieldBackoff = 5 * time.Second
+		c.EnableEpisodePrehydration = true
+		c.S3Config = S3Config{
 			Bucket:            "pacing-s3-bucket",
 			ChunkSize:         16 * 1024,
 			UploadConcurrency: 1,
-		},
-	}
-	_ = os.MkdirAll(GlobalConfig.TmpDir, 0755)
-	_ = os.MkdirAll(GlobalConfig.StateDir, 0755)
-	GlobalStorage = nil
-	InitRegistry()
-	t.Cleanup(func() {
-		if GlobalRegistry != nil {
-			GlobalRegistry.Stop()
 		}
 	})
-	if curHealth := getGlobalStorageHealth(); curHealth != nil {
-		curHealth.Stop()
-	}
-	setGlobalStorageHealth(nil)
-	GlobalPrehydrationManager = &PrehydrationManager{
+	app.Config.StorageBackend = "s3"
+	app.Storage = nil
+	app.StorageHealth = nil
+	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		tierContentionUntil: make(map[string]time.Time),
 		stopCh:              make(chan struct{}),
 		notifyCh:            make(chan struct{}, 10),
 		pollCh:              make(chan struct{}, 1),
 	}
+	app.Prehydration = pm
+	app.BindSubsystems()
 
 	// 1. Start a competing S3 prehydration with an active in-flight chunk upload and 1 already-uploaded chunk.
 	preKey := "pacing_prehydrate.mkv"
-	prePart := filepath.Join(GlobalConfig.TmpDir, preKey+".part")
+	prePart := filepath.Join(app.Config.GetTmpDir(), preKey+".part")
 	if err := os.WriteFile(prePart, make([]byte, 32*1024), 0644); err != nil {
 		t.Fatalf("WriteFile prePart error: %v", err)
 	}
 	preCtx, preCancel := context.WithCancel(context.Background())
 	defer preCancel()
-	preState := NewFileCacheState(preKey, "http://origin/pre2.mkv", "", prePart, "", "video/mp4", "", "", 128*1024)
+	preState := app.NewFileCacheState(preKey, "http://origin/pre2.mkv", "", prePart, "", "video/mp4", "", "", 128*1024)
 	preState.Lock.Lock()
 	preState.TargetTier = TierS3
 	preState.DiskMaterialized = true
@@ -1257,12 +1126,12 @@ func TestHealthyPacingDoesNotFlapPrehydrationWhileLowReadAheadPausesPrehydration
 	preState.Lock.Lock()
 	preState.ChunkManager = preCM
 	preState.Lock.Unlock()
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[preKey] = preState
-	GlobalRegistry.Lock.Unlock()
-	GlobalPrehydrationManager.mu.Lock()
-	GlobalPrehydrationManager.activePrehydrations[preKey] = true
-	GlobalPrehydrationManager.mu.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[preKey] = preState
+	app.Registry.Lock.Unlock()
+	pm.mu.Lock()
+	pm.activePrehydrations[preKey] = true
+	pm.mu.Unlock()
 
 	preCM.CheckAndTriggerUploads()
 	<-preTarget.started
@@ -1270,11 +1139,11 @@ func TestHealthyPacingDoesNotFlapPrehydrationWhileLowReadAheadPausesPrehydration
 	// 2. Live stream blocked in WaitScratchBudget with generous 64KB buffer ahead (lowReadAhead=8KB):
 	// must NOT flap/yield the prehydration during normal pacing.
 	liveKey := "healthy_pacing_live.mkv"
-	livePart := filepath.Join(GlobalConfig.TmpDir, liveKey+".part")
+	livePart := filepath.Join(app.Config.GetTmpDir(), liveKey+".part")
 	if err := os.WriteFile(livePart, make([]byte, 64*1024), 0644); err != nil {
 		t.Fatalf("WriteFile livePart error: %v", err)
 	}
-	liveState := NewFileCacheState(liveKey, "http://origin/live2.mkv", "", livePart, "", "video/mp4", "", "", 128*1024)
+	liveState := app.NewFileCacheState(liveKey, "http://origin/live2.mkv", "", livePart, "", "video/mp4", "", "", 128*1024)
 	liveState.Lock.Lock()
 	liveState.TargetTier = TierS3
 	liveState.DiskMaterialized = true
@@ -1305,9 +1174,9 @@ func TestHealthyPacingDoesNotFlapPrehydrationWhileLowReadAheadPausesPrehydration
 	preState.Lock.Lock()
 	yieldedDuringHealthy := preState.IsYielding
 	preState.Lock.Unlock()
-	if yieldedDuringHealthy || preCtx.Err() != nil || GlobalPrehydrationManager.IsTierUnderContention("s3") || preTarget.aborted.Load() {
+	if yieldedDuringHealthy || preCtx.Err() != nil || pm.IsTierUnderContention("s3") || preTarget.aborted.Load() {
 		t.Fatalf("Expected healthy read-ahead pacing NOT to yield/abort prehydration (yielding=%v, preCtx=%v, contended=%v, aborted=%v)",
-			yieldedDuringHealthy, preCtx.Err(), GlobalPrehydrationManager.IsTierUnderContention("s3"), preTarget.aborted.Load())
+			yieldedDuringHealthy, preCtx.Err(), pm.IsTierUnderContention("s3"), preTarget.aborted.Load())
 	}
 
 	// 3. Advance reader so read-ahead shrinks to 4KB (< 8KB lowReadAhead), WITHOUT starving:
@@ -1323,9 +1192,9 @@ func TestHealthyPacingDoesNotFlapPrehydrationWhileLowReadAheadPausesPrehydration
 	preState.Lock.Lock()
 	yieldedOnLowBuf := preState.IsYielding
 	preState.Lock.Unlock()
-	if !yieldedOnLowBuf || preCtx.Err() == nil || !GlobalPrehydrationManager.IsTierUnderContention("s3") {
+	if !yieldedOnLowBuf || preCtx.Err() == nil || !pm.IsTierUnderContention("s3") {
 		t.Fatalf("Expected low read-ahead to proactively yield prehydration before starvation (yielding=%v, preCtx=%v, contended=%v)",
-			yieldedOnLowBuf, preCtx.Err(), GlobalPrehydrationManager.IsTierUnderContention("s3"))
+			yieldedOnLowBuf, preCtx.Err(), pm.IsTierUnderContention("s3"))
 	}
 	if !waitForCondition(2*time.Second, func() bool {
 		return preTarget.aborted.Load()
@@ -1377,8 +1246,6 @@ func (t *noopChunkTarget) Cleanup(ctx context.Context, key string) error {
 }
 
 func TestManualAddWorkerLiveEdgeAllowedAndNoSilentDrop(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-
 	const totalSize = int64(4 * 1024 * 1024)
 	payload := make([]byte, totalSize)
 	_, _ = rand.Read(payload)
@@ -1430,38 +1297,27 @@ func TestManualAddWorkerLiveEdgeAllowedAndNoSilentDrop(t *testing.T) {
 	}))
 	defer origin.Close()
 
-	tempDir := t.TempDir()
-	GlobalConfig = &Config{
-		CacheDir:                filepath.Join(tempDir, "cache"),
-		TmpDir:                  filepath.Join(tempDir, "tmp"),
-		StateDir:                filepath.Join(tempDir, "state"),
-		TmpFileMaxBytes:         16 * 1024 * 1024,
-		CacheMaxBytes:           32 * 1024 * 1024,
-		CacheMaxItemPct:         90,
-		MaxUpstreamWorkers:      2,
-		SchedulerMinTime:        100 * time.Millisecond,
-		ClientHydrationWait:     500 * time.Millisecond,
-		StarvationStallTimeout:  10 * time.Second,
-		WritebackBufferSize:     64 * 1024,
-		CacheRevalidateInterval: 1 * time.Hour,
-		StorageBackend:          "disk",
-	}
-	_ = os.MkdirAll(GlobalConfig.CacheDir, 0755)
-	_ = os.MkdirAll(GlobalConfig.TmpDir, 0755)
-	InitHTTPClient()
-	GlobalStorage = NewLocalStorageBackend(GlobalConfig.CacheDir, GlobalConfig.TmpDir)
-	InitRegistry()
-	GlobalPrehydrationManager = nil
-	GlobalLogBroker = nil
+	app := newBareTestApp(t, func(c *Config) {
+		c.TmpFileMaxBytes = 16 * 1024 * 1024
+		c.CacheMaxBytes = 32 * 1024 * 1024
+		c.CacheMaxItemPct = 90
+		c.MaxUpstreamWorkers = 2
+		c.SchedulerMinTime = 100 * time.Millisecond
+		c.ClientHydrationWait = 500 * time.Millisecond
+		c.StarvationStallTimeout = 10 * time.Second
+		c.WritebackBufferSize = 64 * 1024
+		c.CacheRevalidateInterval = 1 * time.Hour
+		c.StorageBackend = "disk"
+	})
 
 	key := "manual_add_live_edge.mkv"
-	partPath := filepath.Join(GlobalConfig.TmpDir, key+".part")
-	finalPath := filepath.Join(GlobalConfig.CacheDir, key)
-	state := NewFileCacheState(key, origin.URL+"/video.mkv", finalPath, partPath, finalPath+".json", "video/x-matroska", "", "", totalSize)
+	partPath := filepath.Join(app.Config.GetTmpDir(), key+".part")
+	finalPath := filepath.Join(app.Config.GetCacheDir(), key)
+	state := app.NewFileCacheState(key, origin.URL+"/video.mkv", finalPath, partPath, finalPath+".json", "video/x-matroska", "", "", totalSize)
 	state.DiskMaterialized = true
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
 	defer func() {
 		gateOnce.Do(func() { close(gateWorker1) })
@@ -1469,12 +1325,6 @@ func TestManualAddWorkerLiveEdgeAllowedAndNoSilentDrop(t *testing.T) {
 		state.coordMu.Lock()
 		state.coordMu.Unlock()
 		WaitForPendingCommits()
-		if GlobalRegistry != nil {
-			GlobalRegistry.Stop()
-		}
-		if curHealth := getGlobalStorageHealth(); curHealth != nil {
-			curHealth.Stop()
-		}
 	}()
 
 	StartCoordinator(state, nil)
@@ -1500,7 +1350,7 @@ func TestManualAddWorkerLiveEdgeAllowedAndNoSilentDrop(t *testing.T) {
 	state.Starving["distant-skip"] = 3 * 1024 * 1024
 	state.Lock.Unlock()
 	rrSkip := httptest.NewRecorder()
-	handleAddWorker(rrSkip, httptest.NewRequest(http.MethodPost, "/api/hydration/add-worker?key="+key, nil))
+	app.handleAddWorker(rrSkip, httptest.NewRequest(http.MethodPost, "/api/hydration/add-worker?key="+key, nil))
 	if rrSkip.Code != http.StatusConflict {
 		t.Fatalf("expected 409 Conflict for distant uncovered skip, got %d (%s)", rrSkip.Code, rrSkip.Body.String())
 	}
@@ -1510,7 +1360,7 @@ func TestManualAddWorkerLiveEdgeAllowedAndNoSilentDrop(t *testing.T) {
 
 	// Live-edge wait alone MUST allow manual +Worker (200 OK) AND spawn Worker 2 without silent drop.
 	rrAdd := httptest.NewRecorder()
-	handleAddWorker(rrAdd, httptest.NewRequest(http.MethodPost, "/api/hydration/add-worker?key="+key, nil))
+	app.handleAddWorker(rrAdd, httptest.NewRequest(http.MethodPost, "/api/hydration/add-worker?key="+key, nil))
 	if rrAdd.Code != http.StatusOK {
 		t.Fatalf("expected 200 OK from handleAddWorker during live-edge wait, got %d (%s)", rrAdd.Code, rrAdd.Body.String())
 	}
@@ -1533,38 +1383,22 @@ func TestManualAddWorkerLiveEdgeAllowedAndNoSilentDrop(t *testing.T) {
 }
 
 func TestScratchBudgetSoftBypassAndDeadZoneSaturation(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	setGlobalStorageHealth(nil)
-
 	const chunkSize = int64(64 * 1024)
-	tempDir := t.TempDir()
-	GlobalConfig = &Config{
-		StorageBackend:            "s3",
-		TmpDir:                    filepath.Join(tempDir, "tmp"),
-		StateDir:                  filepath.Join(tempDir, "state"),
-		TmpFileMaxBytes:           128 * 1024, // 2 chunks
-		TmpMinDiskFreeBytes:       1,
-		EnableEpisodePrehydration: true,
-		S3Config:                  S3Config{Bucket: "budget-test", ChunkSize: chunkSize, UploadConcurrency: 1},
-	}
-	_ = os.MkdirAll(GlobalConfig.TmpDir, 0755)
-	_ = os.MkdirAll(GlobalConfig.StateDir, 0755)
-	GlobalStorage = nil
-	GlobalCacheIndex = nil
-	GlobalS3Index = nil
-	InitRegistry()
-	t.Cleanup(func() {
-		if GlobalRegistry != nil {
-			GlobalRegistry.Stop()
-		}
+	app := newBareTestApp(t, func(c *Config) {
+		c.TmpFileMaxBytes = 128 * 1024 // 2 chunks
+		c.TmpMinDiskFreeBytes = 1
+		c.EnableEpisodePrehydration = true
+		c.S3Config = S3Config{Bucket: "budget-test", ChunkSize: chunkSize, UploadConcurrency: 1}
 	})
-	if curHealth := getGlobalStorageHealth(); curHealth != nil {
-		curHealth.Stop()
-	}
-	setGlobalStorageHealth(nil)
+	app.Config.StorageBackend = "s3"
+	app.Storage = nil
+	app.CacheIndex = nil
+	app.StorageHealth = nil
+	app.BindSubsystems()
+	tmpDir := app.Config.GetTmpDir()
 
 	// Part A: Soft-cap bypass for healers and >=50%-complete non-gapped chunks; blocks empty chunk; respects minFreeDiskBytes.
-	stA := NewFileCacheState("bypass.mkv", "http://origin/bypass.mkv", "", filepath.Join(GlobalConfig.TmpDir, "bypass.mkv.part"), "", "video/mp4", "", "", 5*chunkSize)
+	stA := app.NewFileCacheState("bypass.mkv", "http://origin/bypass.mkv", "", filepath.Join(tmpDir, "bypass.mkv.part"), "", "video/mp4", "", "", 5*chunkSize)
 	targetA := &noopChunkTarget{name: "s3", chunkSize: chunkSize}
 	cmA := NewScratchChunkManagerWithTarget(stA, targetA, chunkSize)
 	defer cmA.Close()
@@ -1609,11 +1443,11 @@ func TestScratchBudgetSoftBypassAndDeadZoneSaturation(t *testing.T) {
 	}
 
 	// Part B1: Dead-zone saturation with live client -> immediate ring-buffer degradation + punches partial chunk behind reader.
-	livePart := filepath.Join(GlobalConfig.TmpDir, "dz_live.mkv.part")
+	livePart := filepath.Join(tmpDir, "dz_live.mkv.part")
 	if err := os.WriteFile(livePart, make([]byte, 4*chunkSize), 0644); err != nil {
 		t.Fatalf("WriteFile dz_live: %v", err)
 	}
-	stLive := NewFileCacheState("dz_live.mkv", "http://origin/dz_live.mkv", "", livePart, "", "video/mp4", "", "", 4*chunkSize)
+	stLive := app.NewFileCacheState("dz_live.mkv", "http://origin/dz_live.mkv", "", livePart, "", "video/mp4", "", "", 4*chunkSize)
 	stLive.Lock.Lock()
 	stLive.TargetTier = TierS3
 	stLive.DiskMaterialized = true
@@ -1651,19 +1485,21 @@ func TestScratchBudgetSoftBypassAndDeadZoneSaturation(t *testing.T) {
 	}
 
 	// Part B2: Dead-zone saturation on background prehydration -> abandons cleanly & passes NextURLs baton.
-	GlobalPrehydrationManager = &PrehydrationManager{
+	pm := &PrehydrationManager{
 		activePrehydrations: make(map[string]bool),
 		tierContentionUntil: make(map[string]time.Time),
 		stopCh:              make(chan struct{}),
 		notifyCh:            make(chan struct{}, 10),
 		pollCh:              make(chan struct{}, 1),
 	}
+	app.Prehydration = pm
+	app.BindSubsystems()
 	nextEpURL := "http://origin/ep2.mkv"
-	prePart := filepath.Join(GlobalConfig.TmpDir, "dz_pre.mkv.part")
+	prePart := filepath.Join(tmpDir, "dz_pre.mkv.part")
 	if err := os.WriteFile(prePart, make([]byte, 4*chunkSize), 0644); err != nil {
 		t.Fatalf("WriteFile dz_pre: %v", err)
 	}
-	stPre := NewFileCacheState("dz_pre.mkv", "http://origin/ep1.mkv", "", prePart, "", "video/mp4", "", "", 4*chunkSize)
+	stPre := app.NewFileCacheState("dz_pre.mkv", "http://origin/ep1.mkv", "", prePart, "", "video/mp4", "", "", 4*chunkSize)
 	stPre.Lock.Lock()
 	stPre.TargetTier = TierS3
 	stPre.DiskMaterialized = true
@@ -1685,70 +1521,47 @@ func TestScratchBudgetSoftBypassAndDeadZoneSaturation(t *testing.T) {
 	stPre.Lock.Lock()
 	stPre.ChunkManager = cmPre
 	stPre.Lock.Unlock()
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[stPre.Key] = stPre
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[stPre.Key] = stPre
+	app.Registry.Lock.Unlock()
 
 	errSat := cmPre.WaitScratchBudgetForOffset(context.Background(), 2*chunkSize, false)
 	if !errors.Is(errSat, errScratchDeadZoneSaturated) {
 		t.Fatalf("expected errScratchDeadZoneSaturated for background prehydration, got: %v", errSat)
 	}
-	abandonAndPassBaton(GlobalPrehydrationManager, stPre, "test dead-zone saturation")
+	abandonAndPassBaton(pm, stPre, "test dead-zone saturation")
 	stPre.Lock.Lock()
 	gotStatus := stPre.UpstreamStatus
 	stPre.Lock.Unlock()
 	if gotStatus != "Abandoned" {
 		t.Fatalf("expected UpstreamStatus=Abandoned, got %q", gotStatus)
 	}
-	qSnap := GlobalPrehydrationManager.SnapshotQueue()
+	qSnap := pm.SnapshotQueue()
 	if len(qSnap) != 1 || qSnap[0].TargetURL != nextEpURL {
 		t.Fatalf("expected NextURLs baton %q enqueued, got %+v", nextEpURL, qSnap)
 	}
 }
 
 func TestBudgetWaitWorkerExemptFromStallAndPreConnectGate(t *testing.T) {
-	saveAndRestoreRuntimeGlobals(t)
-	setGlobalStorageHealth(nil)
-
 	const chunkSize = int64(64 * 1024)
 	const totalSize = 4 * chunkSize
-	tempDir := t.TempDir()
-	GlobalConfig = &Config{
-		StorageBackend:          "s3",
-		TmpDir:                  filepath.Join(tempDir, "tmp"),
-		StateDir:                filepath.Join(tempDir, "state"),
-		TmpFileMaxBytes:         128 * 1024,
-		TmpMinDiskFreeBytes:     0,
-		MaxUpstreamWorkers:      1,
-		StarvationStallTimeout:  80 * time.Millisecond,
-		StallTeardownCooldown:   20 * time.Millisecond,
-		WritebackBufferSize:     64 * 1024,
-		CacheRevalidateInterval: 1 * time.Hour,
-		S3Config:                S3Config{Bucket: "pause-test", ChunkSize: chunkSize, UploadConcurrency: 1},
-	}
-	_ = os.MkdirAll(GlobalConfig.TmpDir, 0755)
-	_ = os.MkdirAll(GlobalConfig.StateDir, 0755)
-	GlobalStorage = nil
-	GlobalCacheIndex = nil
-	GlobalS3Index = nil
-	InitHTTPClient()
-	InitRegistry()
-	if curHealth := getGlobalStorageHealth(); curHealth != nil {
-		curHealth.Stop()
-	}
-	setGlobalStorageHealth(nil)
-	t.Cleanup(func() {
-		WaitForPendingCommits()
-		if GlobalRegistry != nil {
-			GlobalRegistry.Stop()
-		}
-		if curHealth := getGlobalStorageHealth(); curHealth != nil {
-			curHealth.Stop()
-		}
-		setGlobalStorageHealth(nil)
+	app := newBareTestApp(t, func(c *Config) {
+		c.TmpFileMaxBytes = 128 * 1024
+		c.TmpMinDiskFreeBytes = 0
+		c.MaxUpstreamWorkers = 1
+		c.StarvationStallTimeout = 80 * time.Millisecond
+		c.StallTeardownCooldown = 20 * time.Millisecond
+		c.WritebackBufferSize = 64 * 1024
+		c.CacheRevalidateInterval = 1 * time.Hour
+		c.S3Config = S3Config{Bucket: "pause-test", ChunkSize: chunkSize, UploadConcurrency: 1}
 	})
-	GlobalPrehydrationManager = nil
-	GlobalLogBroker = nil
+	app.Config.StorageBackend = "s3"
+	app.Storage = nil
+	app.CacheIndex = nil
+	app.StorageHealth = nil
+	app.Prehydration = nil
+	app.LogBroker = nil
+	app.BindSubsystems()
 
 	var originHits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1762,11 +1575,11 @@ func TestBudgetWaitWorkerExemptFromStallAndPreConnectGate(t *testing.T) {
 	defer srv.Close()
 
 	key := "budget_pause.mkv"
-	partPath := filepath.Join(GlobalConfig.TmpDir, key+".part")
+	partPath := filepath.Join(app.Config.GetTmpDir(), key+".part")
 	if err := os.WriteFile(partPath, make([]byte, totalSize), 0644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
-	state := NewFileCacheState(key, srv.URL+"/ep.mkv", "", partPath, "", "video/mp4", "", "", totalSize)
+	state := app.NewFileCacheState(key, srv.URL+"/ep.mkv", "", partPath, "", "video/mp4", "", "", totalSize)
 	target := &noopChunkTarget{name: "s3", chunkSize: chunkSize}
 	cm := NewScratchChunkManagerWithTarget(state, target, chunkSize)
 	defer cm.Close()
@@ -1780,9 +1593,9 @@ func TestBudgetWaitWorkerExemptFromStallAndPreConnectGate(t *testing.T) {
 	state.IsPrehydrating = true
 	state.ChunkManager = cm
 	state.Lock.Unlock()
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[key] = state
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
 
 	oldProbe := probeNextReadableOffsetWithStateFn
 	var probeCalls atomic.Int32

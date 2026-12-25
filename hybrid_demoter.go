@@ -14,28 +14,10 @@ import (
 
 var errPrestagePreempted = errors.New("prestage preempted by hard L1 deficit")
 
-// GlobalHybridDemoter manages watermark-free lifecycle S3 pre-staging (Tier="both")
-// and emergency headroom demotion in hybrid storage mode.
-var GlobalHybridDemoter *HybridDemoter
-
 var hybridLifecycleSweepInterval = 60 * time.Second
 
-var globalDemoterMu sync.RWMutex
-
-func getGlobalHybridDemoter() *HybridDemoter {
-	globalDemoterMu.RLock()
-	defer globalDemoterMu.RUnlock()
-	return GlobalHybridDemoter
-}
-
-func setGlobalHybridDemoter(d *HybridDemoter) {
-	globalDemoterMu.Lock()
-	defer globalDemoterMu.Unlock()
-	GlobalHybridDemoter = d
-}
-
 // ActiveDemotionTransfer tracks an in-flight L1->L2 S3 demotion or eager backup upload
-// for live dashboard projection without mutating GlobalRegistry.Files.
+// for live dashboard projection without mutating registry.Files.
 type ActiveDemotionTransfer struct {
 	Key           string
 	URL           string
@@ -68,13 +50,14 @@ type HybridDemoter struct {
 	activePrestageCancel context.CancelFunc
 	prestagePreempted    atomic.Bool
 
-	mu       sync.Mutex
-	passMu   sync.Mutex
-	stopOnce sync.Once
-	ctx      context.Context
-	cancel   context.CancelFunc
-	wg       sync.WaitGroup
-	app      atomic.Pointer[App]
+	mu        sync.Mutex
+	passMu    sync.Mutex
+	startOnce sync.Once
+	stopOnce  sync.Once
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	app       atomic.Pointer[App]
 }
 
 // BindApp wires this HybridDemoter to an owning App runtime.
@@ -92,10 +75,9 @@ func (d *HybridDemoter) runtimeApp() *App {
 	return d.app.Load()
 }
 
-// NewHybridDemoter creates and starts the background lifecycle pre-staging and headroom worker.
-func NewHybridDemoter(storage *TieredStorageBackend, index *CacheIndex, registry *CacheRegistry, cfg *Config) *HybridDemoter {
+func newHybridDemoterUnstarted(storage *TieredStorageBackend, index *CacheIndex, registry *CacheRegistry, cfg *Config) *HybridDemoter {
 	ctx, cancel := context.WithCancel(context.Background())
-	d := &HybridDemoter{
+	return &HybridDemoter{
 		storage:         storage,
 		index:           index,
 		registry:        registry,
@@ -105,8 +87,23 @@ func NewHybridDemoter(storage *TieredStorageBackend, index *CacheIndex, registry
 		ctx:             ctx,
 		cancel:          cancel,
 	}
-	d.wg.Add(1)
-	go d.lifecycleWorker()
+}
+
+// Start launches the background lifecycle pre-staging and headroom worker at most once.
+func (d *HybridDemoter) Start() {
+	if d == nil {
+		return
+	}
+	d.startOnce.Do(func() {
+		d.wg.Add(1)
+		go d.lifecycleWorker()
+	})
+}
+
+// NewHybridDemoter creates and starts the background lifecycle pre-staging and headroom worker.
+func NewHybridDemoter(storage *TieredStorageBackend, index *CacheIndex, registry *CacheRegistry, cfg *Config) *HybridDemoter {
+	d := newHybridDemoterUnstarted(storage, index, registry, cfg)
+	d.Start()
 	return d
 }
 

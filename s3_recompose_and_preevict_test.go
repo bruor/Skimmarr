@@ -160,6 +160,10 @@ func TestS3ParallelRecomposeRetriesAndOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewS3StorageBackend error: %v", err)
 	}
+	app := newBareTestApp(t)
+	app.Storage = backend
+	app.StorageHealth = nil
+	app.BindSubsystems()
 
 	key := "parallel_recompose.mkv"
 	fullData := make([]byte, int(chunkSize)*totalParts)
@@ -315,6 +319,10 @@ func TestS3RecomposeStalledBodyTimeoutRetriesAndAborts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewS3StorageBackend error: %v", err)
 	}
+	app := newBareTestApp(t)
+	app.Storage = backend
+	app.StorageHealth = nil
+	app.BindSubsystems()
 
 	fullData := make([]byte, int(chunkSize)*totalParts)
 	_, _ = rand.Read(fullData)
@@ -453,6 +461,7 @@ func TestWaitAndRecomposeContextTimeoutCancelsCommitGoroutine(t *testing.T) {
 		TargetTier:        TierS3,
 		UseScratchManager: true,
 	}
+	state.BindApp(newBareTestApp(t))
 	state.RangeSet.Add(0, 7)
 
 	target := &blockingCommitTarget{
@@ -524,6 +533,10 @@ func TestS3UploadChunkStreamingAndConcurrencyCap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewS3StorageBackend error: %v", err)
 	}
+	app := newBareTestApp(t)
+	app.Storage = backend
+	app.StorageHealth = nil
+	app.BindSubsystems()
 
 	tempDir := t.TempDir()
 	key := "stream_chunk.mkv"
@@ -613,6 +626,7 @@ func TestS3UploadChunkStreamingAndConcurrencyCap(t *testing.T) {
 		TargetTier:        TierS3,
 		UseScratchManager: true,
 	}
+	state.BindApp(app)
 	cm := NewScratchChunkManager(state, backend, chunkSize)
 	defer cm.Close()
 	state.ChunkManager = cm
@@ -650,23 +664,13 @@ func TestS3DeleteChunksAndStaleChunkSweep(t *testing.T) {
 		t.Fatalf("NewS3StorageBackend error: %v", err)
 	}
 
-	oldReg := GlobalRegistry
-	oldStorage := GlobalStorage
-	oldPM := GlobalPrehydrationManager
-	oldBroker := GlobalLogBroker
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-	}
-	GlobalStorage = backend
-	GlobalPrehydrationManager = nil
-	GlobalLogBroker = nil
-	defer func() {
-		GlobalRegistry = oldReg
-		GlobalStorage = oldStorage
-		GlobalPrehydrationManager = oldPM
-		GlobalLogBroker = oldBroker
-	}()
+	app := newBareTestApp(t)
+	app.Config.StorageBackend = "s3"
+	app.Storage = backend
+	app.StorageHealth = nil
+	app.Prehydration = nil
+	app.LogBroker = nil
+	app.BindSubsystems()
 
 	ctx := context.Background()
 	chunkPayload := bytes.Repeat([]byte("A"), int(chunkSize))
@@ -691,9 +695,9 @@ func TestS3DeleteChunksAndStaleChunkSweep(t *testing.T) {
 	mockS3.SetObjectModTime(bucket, "chunks/active_old.mkv/chunk_00000.bin", staleTime)
 	mockS3.SetObjectModTime(bucket, "chunks/recent.mkv/chunk_00000.bin", freshTime)
 
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files["active_old.mkv"] = &FileCacheState{Key: "active_old.mkv"}
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	app.Registry.Files["active_old.mkv"] = &FileCacheState{Key: "active_old.mkv"}
+	app.Registry.Lock.Unlock()
 
 	deleted, err := backend.SweepStaleChunks(ctx, 24*time.Hour)
 	if err != nil {
@@ -712,9 +716,9 @@ func TestS3DeleteChunksAndStaleChunkSweep(t *testing.T) {
 		t.Errorf("Expected recent.mkv chunk (<24h) to be preserved")
 	}
 
-	GlobalRegistry.Lock.Lock()
-	delete(GlobalRegistry.Files, "active_old.mkv")
-	GlobalRegistry.Lock.Unlock()
+	app.Registry.Lock.Lock()
+	delete(app.Registry.Files, "active_old.mkv")
+	app.Registry.Lock.Unlock()
 
 	if err := backend.DeleteChunks(ctx, "active_old.mkv"); err != nil {
 		t.Fatalf("DeleteChunks error: %v", err)
@@ -737,10 +741,10 @@ func TestS3DeleteChunksAndStaleChunkSweep(t *testing.T) {
 	_ = os.WriteFile(partPath, chunkPayload, 0644)
 	_ = os.WriteFile(metaPath, []byte("{}"), 0644)
 
-	state := NewFileCacheState(cancelKey, "http://example.com/"+cancelKey, filepath.Join(tempDir, cancelKey), partPath, metaPath, "video/x-matroska", "", "", chunkSize*2)
-	GlobalRegistry.Lock.Lock()
-	GlobalRegistry.Files[cancelKey] = state
-	GlobalRegistry.Lock.Unlock()
+	state := app.NewFileCacheState(cancelKey, "http://example.com/"+cancelKey, filepath.Join(tempDir, cancelKey), partPath, metaPath, "video/x-matroska", "", "", chunkSize*2)
+	app.Registry.Lock.Lock()
+	app.Registry.Files[cancelKey] = state
+	app.Registry.Lock.Unlock()
 
 	CancelCoordinator(state)
 
@@ -759,31 +763,13 @@ func TestS3DeleteChunksAndStaleChunkSweep(t *testing.T) {
 func TestPreEvictSkipsActiveDiskHITConnection(t *testing.T) {
 	tmpDir := t.TempDir()
 
-	GlobalConfig.Lock()
-	oldCacheDir := GlobalConfig.CacheDir
-	oldMaxBytes := GlobalConfig.CacheMaxBytes
-	oldMinFree := GlobalConfig.CacheMinDiskFreeBytes
-	GlobalConfig.CacheDir = tmpDir
-	GlobalConfig.CacheMaxBytes = 150
-	GlobalConfig.CacheMinDiskFreeBytes = 0
-	GlobalConfig.Unlock()
-	defer func() {
-		GlobalConfig.Lock()
-		GlobalConfig.CacheDir = oldCacheDir
-		GlobalConfig.CacheMaxBytes = oldMaxBytes
-		GlobalConfig.CacheMinDiskFreeBytes = oldMinFree
-		GlobalConfig.Unlock()
-	}()
-
-	oldReg := GlobalRegistry
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-	}
-	atomic.StoreInt64(&GlobalRegistry.TotalCacheSize, 200)
-	defer func() {
-		GlobalRegistry = oldReg
-	}()
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.CacheDir = tmpDir
+		cfg.CacheMaxBytes = 150
+		cfg.CacheMinDiskFreeBytes = 0
+		cfg.EvictionPolicy = "lru"
+	})
+	atomic.StoreInt64(&app.Registry.TotalCacheSize, 200)
 
 	writeCached := func(name string, age time.Duration) {
 		p := filepath.Join(tmpDir, name)
@@ -807,20 +793,20 @@ func TestPreEvictSkipsActiveDiskHITConnection(t *testing.T) {
 	writeCached("active_hit.mkv", 2*time.Hour)
 	writeCached("idle_older.mkv", 1*time.Hour)
 
-	GlobalRegistry.RegisterConnection("conn-hit-1", &ClientConnection{
+	app.Registry.RegisterConnection("conn-hit-1", &ClientConnection{
 		ID:          "conn-hit-1",
 		Key:         "active_hit.mkv",
 		InCache:     true,
 		CacheSource: string(TierDisk),
 	})
 
-	GlobalRegistry.PreEvict(100)
+	app.Registry.PreEvict(100)
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		GlobalRegistry.Lock.RLock()
-		evicting := GlobalRegistry.Evicting
-		GlobalRegistry.Lock.RUnlock()
+		app.Registry.Lock.RLock()
+		evicting := app.Registry.Evicting
+		app.Registry.Lock.RUnlock()
 		if !evicting && !FileExists(filepath.Join(tmpDir, "idle_older.mkv")) {
 			break
 		}
@@ -834,8 +820,8 @@ func TestPreEvictSkipsActiveDiskHITConnection(t *testing.T) {
 		t.Fatalf("Expected active_hit.mkv with active disk HIT connection to be protected from eviction")
 	}
 
-	GlobalRegistry.UnregisterConnection("conn-hit-1")
-	if GlobalRegistry.IsKeyInUse("active_hit.mkv") {
+	app.Registry.UnregisterConnection("conn-hit-1")
+	if app.Registry.IsKeyInUse("active_hit.mkv") {
 		t.Errorf("Expected IsKeyInUse('active_hit.mkv')=false after connection unregister")
 	}
 }
@@ -858,6 +844,10 @@ func TestS3ReadSeekerRespectsContextCancel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewS3StorageBackend error: %v", err)
 	}
+	app := newBareTestApp(t)
+	app.Storage = backend
+	app.StorageHealth = nil
+	app.BindSubsystems()
 
 	tempDir := t.TempDir()
 	key := "ctx_cancel.mkv"
@@ -951,9 +941,11 @@ func TestS3DeleteChunksLogsCountAndDetectsPartialErrors(t *testing.T) {
 		t.Fatalf("NewS3StorageBackend error: %v", err)
 	}
 
-	oldHealth := getGlobalStorageHealth()
-	setGlobalStorageHealth(nil)
-	defer setGlobalStorageHealth(oldHealth)
+	app := newBareTestApp(t)
+	app.Storage = backend
+	app.StorageHealth = nil
+	app.Registry = nil
+	app.BindSubsystems()
 
 	var logBuf safeBuffer
 	origLogOut := log.Writer()
@@ -1073,9 +1065,6 @@ func TestS3DeleteChunksLogsCountAndDetectsPartialErrors(t *testing.T) {
 
 	// 4. HTTP 200 partial <Error> in SweepStaleChunks returns partial count and non-nil error.
 	mockS3.SetRawHook(nil)
-	oldReg := GlobalRegistry
-	GlobalRegistry = nil
-	defer func() { GlobalRegistry = oldReg }()
 
 	for i := 0; i < 2; i++ {
 		if err := backend.UploadChunk(ctx, "stale_partial.mkv", i, bytes.NewReader(chunkPayload), chunkSize); err != nil {
@@ -1135,9 +1124,10 @@ func TestS3DeleteChunksBatches100AndRetriesTransientError(t *testing.T) {
 		t.Fatalf("NewS3StorageBackend error: %v", err)
 	}
 
-	oldHealth := getGlobalStorageHealth()
-	setGlobalStorageHealth(nil)
-	defer setGlobalStorageHealth(oldHealth)
+	app := newBareTestApp(t)
+	app.Storage = backend
+	app.StorageHealth = nil
+	app.BindSubsystems()
 
 	ctx := context.Background()
 	const totalChunks = 205

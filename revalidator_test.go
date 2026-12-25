@@ -7,22 +7,10 @@ import (
 )
 
 func TestEvictCachedFileRemovesSynchronously(t *testing.T) {
-	oldStorage := GlobalStorage
-	oldRegistry := GlobalRegistry
-	oldConfig := GlobalConfig
-	t.Cleanup(func() {
-		GlobalStorage = oldStorage
-		GlobalRegistry = oldRegistry
-		GlobalConfig = oldConfig
-	})
-
 	dir := t.TempDir()
-	GlobalStorage = nil
-	GlobalRegistry = &CacheRegistry{
-		Files:       make(map[string]*FileCacheState),
-		Connections: make(map[string]*ClientConnection),
-	}
-	GlobalConfig = nil
+	app := newBareTestApp(t)
+	app.Storage = nil
+	app.BindSubsystems()
 
 	mediaPath := filepath.Join(dir, "sample.mkv")
 	metaPath := mediaPath + ".json"
@@ -33,7 +21,7 @@ func TestEvictCachedFileRemovesSynchronously(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	evictCachedFile(mediaPath, metaPath)
+	evictCachedFileForApp(app, mediaPath, metaPath)
 
 	if _, err := os.Stat(mediaPath); !os.IsNotExist(err) {
 		t.Fatalf("expected media file removed synchronously before return, stat err=%v", err)
