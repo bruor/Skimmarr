@@ -64,6 +64,14 @@ func isDispatcharrVODURL(rawURL string) bool {
 }
 
 func applySkimmarrUpstreamHeaders(req *http.Request, rawURL string, mode string, readTimeout time.Duration, excludeProfileID int64) {
+	var excludes []int64
+	if excludeProfileID > 0 {
+		excludes = []int64{excludeProfileID}
+	}
+	applySkimmarrUpstreamHeadersEx(req, rawURL, mode, readTimeout, excludes)
+}
+
+func applySkimmarrUpstreamHeadersEx(req *http.Request, rawURL string, mode string, readTimeout time.Duration, excludeProfileIDs []int64) {
 	if req == nil || !isDispatcharrVODURL(rawURL) {
 		return
 	}
@@ -80,8 +88,18 @@ func applySkimmarrUpstreamHeaders(req *http.Request, rawURL string, mode string,
 		sec = float64(int(sec*10+0.5)) / 10
 		req.Header.Set(skimmarrHeaderReadTimeout, strconv.FormatFloat(sec, 'f', -1, 64))
 	}
-	if excludeProfileID > 0 {
-		req.Header.Set(skimmarrHeaderExcludeProfiles, strconv.FormatInt(excludeProfileID, 10))
+	if len(excludeProfileIDs) > 0 {
+		seen := make(map[int64]bool, len(excludeProfileIDs))
+		parts := make([]string, 0, len(excludeProfileIDs))
+		for _, pid := range excludeProfileIDs {
+			if pid > 0 && !seen[pid] {
+				seen[pid] = true
+				parts = append(parts, strconv.FormatInt(pid, 10))
+			}
+		}
+		if len(parts) > 0 {
+			req.Header.Set(skimmarrHeaderExcludeProfiles, strings.Join(parts, ","))
+		}
 	}
 }
 

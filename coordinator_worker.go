@@ -36,6 +36,22 @@ func runDownloadWorker(
 	backoff := 2 * time.Second
 	currentOffset := w.startOffset
 	excludeProfileID := w.initialExcludeProfileID
+	excludeProfileIDs := append([]int64(nil), w.initialExcludeProfileIDs...)
+	if excludeProfileID > 0 {
+		excludeProfileIDs = append(excludeProfileIDs, excludeProfileID)
+	}
+	addExcludeProfile := func(pid int64) {
+		if pid <= 0 {
+			return
+		}
+		excludeProfileID = pid
+		for _, existing := range excludeProfileIDs {
+			if existing == pid {
+				return
+			}
+		}
+		excludeProfileIDs = append(excludeProfileIDs, pid)
+	}
 
 	var activeRespBody io.ReadCloser
 	var activeReqCancel context.CancelFunc
@@ -133,7 +149,7 @@ func runDownloadWorker(
 		}
 
 		if lastPID := atomic.LoadInt64(&w.upstreamProfileID); lastPID > 0 {
-			excludeProfileID = lastPID
+			addExcludeProfile(lastPID)
 		}
 		consecutiveFailures++
 
@@ -367,7 +383,7 @@ func runDownloadWorker(
 			if workerReadTimeout > maxStatelessWorkerReadTimeout {
 				workerReadTimeout = maxStatelessWorkerReadTimeout
 			}
-			applySkimmarrUpstreamHeaders(req, state.URL, "worker", workerReadTimeout, excludeProfileID)
+			applySkimmarrUpstreamHeadersEx(req, state.URL, "worker", workerReadTimeout, excludeProfileIDs)
 
 			atomic.StoreInt32(&w.state, workerStateConnecting)
 			state.SetUpstreamStatus("Connecting")
@@ -400,7 +416,7 @@ func runDownloadWorker(
 					state.ClearUpstreamSessionURL(reqURL)
 				}
 				if respProfileID > 0 {
-					excludeProfileID = respProfileID
+					addExcludeProfile(respProfileID)
 				}
 				hadFailure = true
 				_ = resp.Body.Close()
@@ -620,6 +636,7 @@ func runDownloadWorker(
 					consecutiveFailures = 0
 					backoff = 2 * time.Second
 					excludeProfileID = 0
+					excludeProfileIDs = nil
 				}
 
 				// Add to RangeSet, reconcile tracked gaps, and wake waiting readers immediately!

@@ -1694,6 +1694,9 @@ func (pm *PrehydrationManager) executePrehydration(task *PrehydrationTask) {
 	if probeRes.IsStatelessProxy {
 		state.MarkStatelessDispatcharrProxy()
 	}
+	if len(probeRes.FailedProfileIDs) > 0 {
+		state.SetProbeFailedProfileIDs(probeRes.FailedProfileIDs)
+	}
 	if state.GetTargetTier() == TierTmp {
 		pm.mu.Lock()
 		if pm.prehydrationsStartedSinceLastPoll > 0 {

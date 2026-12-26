@@ -42,6 +42,7 @@ type missProbeFlight struct {
 	etag             string
 	lastMod          string
 	isStatelessProxy bool
+	failedProfileIDs []int64
 	err              error
 	httpStatus       int
 	httpMessage      string
@@ -697,8 +698,17 @@ func (a *App) handleMediaStream(w http.ResponseWriter, r *http.Request) {
 					f.httpMessage = statusMsg
 					log.Printf("[Server] Upstream probe failed for %s (HTTP %d): %v", key, statusCode, perr)
 					if cooldown > 0 {
-						log.Printf("[Server] Recording refreshable probe failure cooldown for %s (HTTP %d, Window: %s)", key, statusCode, cooldown)
-						reg.RecordFailedProbe(cacheFileName, statusCode, cooldown)
+						if isTransientProbeCooldownStatus(statusCode) {
+							shortCooldown := cooldown
+							if shortCooldown > 2*time.Second {
+								shortCooldown = 2 * time.Second
+							}
+							log.Printf("[Server] Recording non-refreshing transient probe cooldown for %s (HTTP %d, Window: %s)", key, statusCode, shortCooldown)
+							reg.RecordFailedProbeWithCap(cacheFileName, statusCode, shortCooldown, shortCooldown)
+						} else {
+							log.Printf("[Server] Recording refreshable probe failure cooldown for %s (HTTP %d, Window: %s)", key, statusCode, cooldown)
+							reg.RecordFailedProbe(cacheFileName, statusCode, cooldown)
+						}
 					}
 					return
 				}
@@ -707,6 +717,7 @@ func (a *App) handleMediaStream(w http.ResponseWriter, r *http.Request) {
 				f.etag = probeRes.ETag
 				f.lastMod = probeRes.LastModified
 				f.isStatelessProxy = probeRes.IsStatelessProxy
+				f.failedProfileIDs = probeRes.FailedProfileIDs
 			}(flight)
 		}
 
@@ -773,6 +784,9 @@ func (a *App) handleMediaStream(w http.ResponseWriter, r *http.Request) {
 		candidate := NewFileCacheStateForApp(a, cacheFileName, targetURL, cacheFilePath, partPath, metaPath, probeContentType, etag, lastMod, totalSize, "live", metaHint)
 		if flight.isStatelessProxy {
 			candidate.MarkStatelessDispatcharrProxy()
+		}
+		if len(flight.failedProfileIDs) > 0 {
+			candidate.SetProbeFailedProfileIDs(flight.failedProfileIDs)
 		}
 		candidate.NextURLs = nextURLs
 		candidate.NextMetaHints = nextMetaHints

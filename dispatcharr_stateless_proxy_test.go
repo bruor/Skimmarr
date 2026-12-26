@@ -1,13 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -520,4 +524,315 @@ func TestProbeUpstreamDetailedPropagatesStatelessAndSkipsDispatcharrHostCache(t 
 	if got := GetProbeMethod(host); got != ProbeMethodRange {
 		t.Fatalf("Dispatcharr /proxy/vod/ fallback must NOT poison shared host probeMethods cache (got %s)", got)
 	}
+}
+
+func TestInitialProbeRotatesFailedProfilesAndSeedsWorkerExclude(t *testing.T) {
+	payload := bytes.Repeat([]byte("ROTATE-OK-"), 8192) // 81,920 bytes
+
+	var mu sync.Mutex
+	var probeExcludes []string
+	var workerExcludes []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mode := r.Header.Get(skimmarrHeaderUpstreamMode)
+		excl := r.Header.Get(skimmarrHeaderExcludeProfiles)
+		w.Header().Set(skimmarrHeaderStatelessProxy, "1")
+
+		if mode == "probe" {
+			mu.Lock()
+			probeExcludes = append(probeExcludes, excl)
+			mu.Unlock()
+
+			switch excl {
+			case "":
+				w.Header().Set(skimmarrHeaderProfileID, "34")
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			case "34":
+				w.Header().Set(skimmarrHeaderProfileID, "36")
+				w.WriteHeader(http.StatusGatewayTimeout)
+				return
+			case "34,36":
+				w.Header().Set(skimmarrHeaderProfileID, "39")
+				w.Header().Set("Content-Type", "video/mp4")
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-0/%d", len(payload)))
+				w.Header().Set("Content-Length", "1")
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(payload[:1])
+				return
+			default:
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+		}
+
+		if mode == "worker" {
+			mu.Lock()
+			workerExcludes = append(workerExcludes, excl)
+			mu.Unlock()
+			w.Header().Set(skimmarrHeaderProfileID, "39")
+			w.Header().Set("Content-Type", "video/mp4")
+			http.ServeContent(w, r, "ep.mp4", time.Unix(1700000000, 0), bytes.NewReader(payload))
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	app := newBareTestApp(t, func(c *Config) {
+		c.MinReadThresholdBytes = 1024
+		c.MaxUpstreamWorkers = 1
+	})
+	app.HTTPClient = srv.Client()
+	app.BindSubsystems()
+
+	targetURL := srv.URL + "/proxy/vod/episode/11111111-2222-3333-4444-555555555555"
+	skimmarrSrv := httptest.NewServer(app.NewHandler())
+	defer skimmarrSrv.Close()
+
+	resp, err := http.Get(skimmarrSrv.URL + "/stream?url=" + url.QueryEscape(targetURL))
+	if err != nil {
+		t.Fatalf("GET /stream failed: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read body failed: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 after profile rotation, got %d", resp.StatusCode)
+	}
+	if !bytes.Equal(body, payload) {
+		t.Fatalf("payload mismatch: got %d bytes, want %d", len(body), len(payload))
+	}
+
+	mu.Lock()
+	gotProbeExcl := append([]string(nil), probeExcludes...)
+	gotWorkerExcl := append([]string(nil), workerExcludes...)
+	mu.Unlock()
+
+	wantProbeExcl := []string{"", "34", "34,36"}
+	if !reflect.DeepEqual(gotProbeExcl, wantProbeExcl) {
+		t.Fatalf("expected probe excludes %v, got %v", wantProbeExcl, gotProbeExcl)
+	}
+	if len(gotWorkerExcl) == 0 || gotWorkerExcl[0] != "34,36" {
+		t.Fatalf("expected initial worker connect to inherit probe failed profiles \"34,36\", got %v", gotWorkerExcl)
+	}
+}
+
+func TestInitialProbeStopsEarlyWhenProfileRepeats(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		w.Header().Set(skimmarrHeaderStatelessProxy, "1")
+		w.Header().Set(skimmarrHeaderProfileID, "34") // single-profile account repeats 34
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer srv.Close()
+
+	app := newBareTestApp(t)
+	app.HTTPClient = srv.Client()
+
+	_, err := probeUpstreamDetailedForApp(app, context.Background(), srv.URL+"/proxy/vod/episode/single-profile", http.Header{}, nil)
+	if err == nil {
+		t.Fatalf("expected 502 error")
+	}
+	if code, ok := probeErrorStatusCode(err); !ok || code != http.StatusBadGateway {
+		t.Fatalf("expected 502 status error, got %v", err)
+	}
+	// Attempt 1 (no exclude -> profile 34), Attempt 2 (exclude 34 -> soft fallback repeats 34) -> stops without 3rd attempt
+	if got := attempts.Load(); got != 2 {
+		t.Fatalf("expected early stop at 2 attempts when profile repeats, got %d", got)
+	}
+}
+
+func TestInitialProbeRotatesStateless403AndFailsFastOn404(t *testing.T) {
+	t.Run("stateless-403-rotates", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			excl := r.Header.Get(skimmarrHeaderExcludeProfiles)
+			w.Header().Set(skimmarrHeaderStatelessProxy, "1")
+			if excl == "" {
+				w.Header().Set(skimmarrHeaderProfileID, "34")
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.Header().Set(skimmarrHeaderProfileID, "36")
+			w.Header().Set("Content-Type", "video/mp4")
+			w.Header().Set("Content-Range", "bytes 0-0/8192")
+			w.Header().Set("Content-Length", "1")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("X"))
+		}))
+		defer srv.Close()
+
+		app := newBareTestApp(t)
+		app.HTTPClient = srv.Client()
+
+		res, err := probeUpstreamDetailedForApp(app, context.Background(), srv.URL+"/proxy/vod/episode/auth-rotate", http.Header{}, nil)
+		if err != nil {
+			t.Fatalf("expected stateless 403 rotation to succeed, got %v", err)
+		}
+		if res.ProfileID != 36 || !reflect.DeepEqual(res.FailedProfileIDs, []int64{34}) {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		if got := attempts.Load(); got != 2 {
+			t.Fatalf("expected 2 attempts, got %d", got)
+		}
+	})
+
+	t.Run("404-fails-fast-without-retry", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.Header().Set(skimmarrHeaderStatelessProxy, "1")
+			w.Header().Set(skimmarrHeaderProfileID, "34")
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		app := newBareTestApp(t)
+		app.HTTPClient = srv.Client()
+
+		_, err := probeUpstreamDetailedForApp(app, context.Background(), srv.URL+"/proxy/vod/episode/missing", http.Header{}, nil)
+		if err == nil {
+			t.Fatalf("expected 404 error")
+		}
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("expected 404 to fail fast in 1 attempt, got %d", got)
+		}
+	})
+}
+
+func TestProbeFailureCooldownTransientNonRefreshingVsPermanentRefreshable(t *testing.T) {
+	const cooldown = 150 * time.Millisecond
+
+	t.Run("transient-502-does-not-refresh", func(t *testing.T) {
+		var failMode atomic.Bool
+		failMode.Store(true)
+		var upstreamHits atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstreamHits.Add(1)
+			w.Header().Set(skimmarrHeaderStatelessProxy, "1")
+			w.Header().Set(skimmarrHeaderProfileID, "34")
+			if failMode.Load() {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			w.Header().Set("Content-Type", "video/mp4")
+			w.Header().Set("Content-Range", "bytes 0-0/1024")
+			w.Header().Set("Content-Length", "1")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("A"))
+		}))
+		defer srv.Close()
+
+		app := newBareTestApp(t, func(c *Config) {
+			c.ProbeFailureCooldown = cooldown
+		})
+		app.HTTPClient = srv.Client()
+		app.BindSubsystems()
+		skimmarrSrv := httptest.NewServer(app.NewHandler())
+		defer skimmarrSrv.Close()
+
+		target := srv.URL + "/proxy/vod/episode/transient-502"
+		reqURL := skimmarrSrv.URL + "/stream?url=" + url.QueryEscape(target)
+
+		// 1. Initial probe fails with 502 and records non-refreshing cooldown.
+		r1, err := http.Head(reqURL)
+		if err != nil {
+			t.Fatalf("req1 failed: %v", err)
+		}
+		_ = r1.Body.Close()
+		if r1.StatusCode != http.StatusBadGateway {
+			t.Fatalf("expected 502 on req1, got %d", r1.StatusCode)
+		}
+		hitsAfterReq1 := upstreamHits.Load()
+
+		// 2. Retry midway through cooldown (at +80ms): served from cooldown, must NOT extend expiry.
+		time.Sleep(80 * time.Millisecond)
+		failMode.Store(false) // origin is healthy now
+		r2, err := http.Head(reqURL)
+		if err != nil {
+			t.Fatalf("req2 failed: %v", err)
+		}
+		_ = r2.Body.Close()
+		if r2.StatusCode != http.StatusBadGateway {
+			t.Fatalf("expected cached 502 during fixed cooldown window, got %d", r2.StatusCode)
+		}
+		if upstreamHits.Load() != hitsAfterReq1 {
+			t.Fatalf("expected req2 to be served from cooldown without hitting upstream")
+		}
+
+		// 3. Retry at +180ms (past original 150ms window, even though only 100ms after req2):
+		// because transient cooldown is non-refreshing, this MUST probe upstream and succeed!
+		time.Sleep(100 * time.Millisecond)
+		r3, err := http.Head(reqURL)
+		if err != nil {
+			t.Fatalf("req3 failed: %v", err)
+		}
+		_ = r3.Body.Close()
+		if r3.StatusCode != http.StatusOK {
+			t.Fatalf("expected req3 after fixed transient cooldown to probe and return 200, got %d", r3.StatusCode)
+		}
+	})
+
+	t.Run("permanent-404-refreshes-cooldown", func(t *testing.T) {
+		var upstreamHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstreamHits.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		app := newBareTestApp(t, func(c *Config) {
+			c.ProbeFailureCooldown = cooldown
+		})
+		app.HTTPClient = srv.Client()
+		app.BindSubsystems()
+		skimmarrSrv := httptest.NewServer(app.NewHandler())
+		defer skimmarrSrv.Close()
+
+		target := srv.URL + "/proxy/vod/episode/permanent-404"
+		reqURL := skimmarrSrv.URL + "/stream?url=" + url.QueryEscape(target)
+
+		r1, err := http.Head(reqURL)
+		if err != nil {
+			t.Fatalf("req1 failed: %v", err)
+		}
+		_ = r1.Body.Close()
+		if r1.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404 on req1, got %d", r1.StatusCode)
+		}
+		if upstreamHits.Load() != 1 {
+			t.Fatalf("expected 1 upstream hit on 404, got %d", upstreamHits.Load())
+		}
+
+		// Midway retry at +80ms refreshes the 150ms cooldown to +230ms.
+		time.Sleep(80 * time.Millisecond)
+		r2, err := http.Head(reqURL)
+		if err != nil {
+			t.Fatalf("req2 failed: %v", err)
+		}
+		_ = r2.Body.Close()
+		if r2.StatusCode != http.StatusNotFound || upstreamHits.Load() != 1 {
+			t.Fatalf("expected cached 404 on req2 without hitting upstream (status=%d hits=%d)", r2.StatusCode, upstreamHits.Load())
+		}
+
+		// Retry at +180ms (only 100ms after req2) MUST still be shielded by refreshed 404 cooldown.
+		time.Sleep(100 * time.Millisecond)
+		r3, err := http.Head(reqURL)
+		if err != nil {
+			t.Fatalf("req3 failed: %v", err)
+		}
+		_ = r3.Body.Close()
+		if r3.StatusCode != http.StatusNotFound || upstreamHits.Load() != 1 {
+			t.Fatalf("expected refreshed 404 cooldown to still shield req3 (status=%d hits=%d)", r3.StatusCode, upstreamHits.Load())
+		}
+		if !strings.Contains(http.StatusText(r3.StatusCode), "Not Found") {
+			t.Fatalf("unexpected status text")
+		}
+	})
 }

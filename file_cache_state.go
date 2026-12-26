@@ -162,6 +162,7 @@ type FileCacheState struct {
 	upstreamSessionURL          string
 	upstreamSessionURLExpiry    time.Time
 	statelessDispatcharrProxy   atomic.Bool
+	probeFailedProfileIDs       []int64
 	prehydrateHealCooldownUntil time.Time
 	// partIOMu coordinates PartPath disk I/O with range state/hole-punching.
 	// Lock ordering: MUST always be acquired outermost with no other locks held
@@ -990,6 +991,35 @@ func (s *FileCacheState) MarkStatelessDispatcharrProxy() {
 	}
 	s.statelessDispatcharrProxy.Store(true)
 	s.ClearUpstreamSessionURL("")
+}
+
+func (s *FileCacheState) SetProbeFailedProfileIDs(ids []int64) {
+	if s == nil || len(ids) == 0 {
+		return
+	}
+	cp := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if id > 0 {
+			cp = append(cp, id)
+		}
+	}
+	if len(cp) == 0 {
+		return
+	}
+	s.Lock.Lock()
+	s.probeFailedProfileIDs = cp
+	s.Lock.Unlock()
+}
+
+func (s *FileCacheState) TakeProbeFailedProfileIDs() []int64 {
+	if s == nil {
+		return nil
+	}
+	s.Lock.Lock()
+	ids := s.probeFailedProfileIDs
+	s.probeFailedProfileIDs = nil
+	s.Lock.Unlock()
+	return ids
 }
 
 func (s *FileCacheState) IsStatelessDispatcharrProxy() bool {

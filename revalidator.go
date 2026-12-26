@@ -400,6 +400,7 @@ type probeResult struct {
 	NotModified      bool
 	IsStatelessProxy bool
 	ProfileID        int64
+	FailedProfileIDs []int64
 }
 
 func (a *App) probeUpstream(ctx context.Context, targetURL string, playerHeader http.Header, meta *FileMeta) (int64, string, string, string, bool, error) {
@@ -432,14 +433,14 @@ func probeUpstreamDetailedForApp(app *App, ctx context.Context, targetURL string
 		fallbackMethod = ProbeMethodRange
 	}
 
-	runMethod := func(method ProbeMethod) (probeResult, error) {
-		return executeProbeForApp(app, ctx, targetURL, playerHeader, meta, method, isDispatcharr)
+	runMethod := func(method ProbeMethod, excludeProfileIDs []int64) (probeResult, error) {
+		return executeProbeWithExcludesForApp(app, ctx, targetURL, playerHeader, meta, method, isDispatcharr, excludeProfileIDs)
 	}
 
 	log.Printf("[Probe] Probing %s (Host: %s, Preferred Method: %s)", redactUpstreamURL(targetURL), originalHost, preferredMethod)
 
 	attemptStart := time.Now()
-	res, err := runMethod(preferredMethod)
+	res, err := runMethod(preferredMethod, nil)
 	if err == nil {
 		if !isDispatcharr {
 			SetProbeMethod(originalHost, preferredMethod)
@@ -447,16 +448,52 @@ func probeUpstreamDetailedForApp(app *App, ctx context.Context, targetURL string
 		return res, nil
 	}
 
-	// Retry once with the SAME method on transient 500/502/504 or fast (<20s) network/timeout
-	// failures so cold-start origin/gateway timeouts recover without flipping learned ProbeMethod.
-	if isProbeTransientRetryable(err, time.Since(attemptStart)) && ctx.Err() == nil {
-		log.Printf("[Probe] %s probe for host %s hit transient failure (%v); retrying once with same method...", preferredMethod, originalHost, err)
-		res, err = runMethod(preferredMethod)
-		if err == nil {
-			if !isDispatcharr {
-				SetProbeMethod(originalHost, preferredMethod)
+	// Retry with the SAME method on transient failures (500/502/503/504/429 or fast <20s
+	// network/timeout errors) or stateless Dispatcharr profile-specific auth failures (401/403),
+	// rolling across distinct Dispatcharr profiles via X-Skimmarr-Exclude-Profiles when available.
+	if isProbeProfileRotateRetryable(err, time.Since(attemptStart)) && ctx.Err() == nil {
+		var excludedProfiles []int64
+		seenProfiles := make(map[int64]bool)
+		maxRetries := 1
+		if isDispatcharr {
+			if isStateless, pid := probeErrorStatelessProfile(err); isStateless && pid > 0 {
+				maxRetries = 2
 			}
-			return res, nil
+		}
+
+		for retry := 1; retry <= maxRetries && ctx.Err() == nil; retry++ {
+			isStateless, failedPID := probeErrorStatelessProfile(err)
+			if isDispatcharr && isStateless && failedPID > 0 {
+				if seenProfiles[failedPID] {
+					log.Printf("[Probe] %s probe for host %s repeated failed profile %d (%v); stopping profile rotation.", preferredMethod, originalHost, failedPID, err)
+					break
+				}
+				seenProfiles[failedPID] = true
+				excludedProfiles = append(excludedProfiles, failedPID)
+				maxRetries = 2
+				log.Printf("[Probe] %s probe for host %s hit retryable failure on profile %d (%v); retrying (%d/%d) excluding profiles %v...",
+					preferredMethod, originalHost, failedPID, err, retry, maxRetries, excludedProfiles)
+			} else {
+				if retry > 1 {
+					break
+				}
+				log.Printf("[Probe] %s probe for host %s hit transient failure (%v); retrying once with same method...", preferredMethod, originalHost, err)
+			}
+
+			retryStart := time.Now()
+			res, err = runMethod(preferredMethod, excludedProfiles)
+			if err == nil {
+				if len(excludedProfiles) > 0 {
+					res.FailedProfileIDs = append([]int64(nil), excludedProfiles...)
+				}
+				if !isDispatcharr {
+					SetProbeMethod(originalHost, preferredMethod)
+				}
+				return res, nil
+			}
+			if !isProbeProfileRotateRetryable(err, time.Since(retryStart)) {
+				break
+			}
 		}
 		return probeResult{}, err
 	}
@@ -470,7 +507,7 @@ func probeUpstreamDetailedForApp(app *App, ctx context.Context, targetURL string
 	}
 
 	log.Printf("[Probe] %s probe failed for host %s: %v. Trying %s fallback...", preferredMethod, originalHost, err, fallbackMethod)
-	res, ferr := runMethod(fallbackMethod)
+	res, ferr := runMethod(fallbackMethod, nil)
 	if ferr == nil {
 		if !isDispatcharr {
 			SetProbeMethod(originalHost, fallbackMethod)
@@ -503,6 +540,10 @@ func probeTimeoutFromContext(ctx context.Context) time.Duration {
 }
 
 func executeProbeForApp(app *App, ctx context.Context, targetURL string, playerHeader http.Header, meta *FileMeta, method ProbeMethod, isDispatcharr bool) (probeResult, error) {
+	return executeProbeWithExcludesForApp(app, ctx, targetURL, playerHeader, meta, method, isDispatcharr, nil)
+}
+
+func executeProbeWithExcludesForApp(app *App, ctx context.Context, targetURL string, playerHeader http.Header, meta *FileMeta, method ProbeMethod, isDispatcharr bool, excludeProfileIDs []int64) (probeResult, error) {
 	probeCtx, cancelProbe := context.WithCancel(ctx)
 	defer cancelProbe()
 
@@ -515,7 +556,7 @@ func executeProbeForApp(app *App, ctx context.Context, targetURL string, playerH
 		req.Header.Set("Range", "bytes=0-0")
 	}
 	CopySafeHeadersForConfig(app.runtimeConfig(), playerHeader, req.Header)
-	applySkimmarrUpstreamHeaders(req, targetURL, "probe", probeTimeoutFromContext(probeCtx), 0)
+	applySkimmarrUpstreamHeadersEx(req, targetURL, "probe", probeTimeoutFromContext(probeCtx), excludeProfileIDs)
 
 	// Set conditional headers if metadata is present
 	if meta != nil {
@@ -550,10 +591,10 @@ func executeProbeForApp(app *App, ctx context.Context, targetURL string, playerH
 
 	if method == ProbeMethodRange {
 		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-			return probeResult{}, &probeStatusError{StatusCode: resp.StatusCode}
+			return probeResult{}, &probeStatusError{StatusCode: resp.StatusCode, IsStatelessProxy: isStateless, ProfileID: profileID}
 		}
 	} else if resp.StatusCode != http.StatusOK {
-		return probeResult{}, &probeStatusError{StatusCode: resp.StatusCode}
+		return probeResult{}, &probeStatusError{StatusCode: resp.StatusCode, IsStatelessProxy: isStateless, ProfileID: profileID}
 	}
 
 	contentType := resp.Header.Get("Content-Type")
@@ -610,11 +651,24 @@ func executeProbeForApp(app *App, ctx context.Context, targetURL string, playerH
 }
 
 type probeStatusError struct {
-	StatusCode int
+	StatusCode       int
+	IsStatelessProxy bool
+	ProfileID        int64
 }
 
 func (e *probeStatusError) Error() string {
 	return fmt.Sprintf("unexpected status code: %d", e.StatusCode)
+}
+
+func probeErrorStatelessProfile(err error) (isStateless bool, profileID int64) {
+	if err == nil {
+		return false, 0
+	}
+	var se *probeStatusError
+	if errors.As(err, &se) {
+		return se.IsStatelessProxy, se.ProfileID
+	}
+	return false, 0
 }
 
 var unexpectedStatusRegex = regexp.MustCompile(`unexpected status code: (\d{3})`)
@@ -684,6 +738,37 @@ func isProbeTransientRetryable(err error, elapsed time.Duration) bool {
 		return elapsed < 20*time.Second
 	}
 	return false
+}
+
+func isProbeProfileRotateRetryable(err error, elapsed time.Duration) bool {
+	if isProbeTransientRetryable(err, elapsed) {
+		return true
+	}
+	if err == nil || errors.Is(err, context.Canceled) || isHTMLProbeError(err) {
+		return false
+	}
+	isStateless, profileID := probeErrorStatelessProfile(err)
+	if !isStateless || profileID <= 0 {
+		return false
+	}
+	code, ok := probeErrorStatusCode(err)
+	return ok && (code == http.StatusUnauthorized ||
+		code == http.StatusForbidden ||
+		code == http.StatusTooManyRequests ||
+		code == http.StatusServiceUnavailable)
+}
+
+func isTransientProbeCooldownStatus(statusCode int) bool {
+	switch statusCode {
+	case http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout,
+		http.StatusTooManyRequests:
+		return true
+	default:
+		return false
+	}
 }
 
 func shouldSkipProbeMethodFallback(err error) bool {

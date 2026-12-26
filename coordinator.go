@@ -254,8 +254,9 @@ type Worker struct {
 	hadPayloadOnConn        int32 // 1 once current connection wrote >= 1 payload byte, guarded atomically
 	isHealingGap            int32 // 1 when worker is specifically attempting to heal a tracked gap, guarded atomically
 	state                   int32 // workerState* guarded atomically
-	upstreamProfileID       int64 // Dispatcharr M3U profile ID serving this worker (0=unknown), guarded atomically
-	initialExcludeProfileID int64 // Profile ID to exclude on initial connect after a stall rotation
+	upstreamProfileID        int64   // Dispatcharr M3U profile ID serving this worker (0=unknown), guarded atomically
+	initialExcludeProfileID  int64   // Profile ID to exclude on initial connect after a stall rotation
+	initialExcludeProfileIDs []int64 // Profile IDs that failed during initial probe to avoid on initial connect
 }
 
 type workerSpawnOpts struct {
@@ -264,6 +265,7 @@ type workerSpawnOpts struct {
 	allowPrehydrateMulti bool
 	isHealingGap         bool
 	excludeProfileID     int64
+	excludeProfileIDs    []int64
 }
 
 func calcStallBreakoutCooldown(state *FileCacheState, consecutive int) time.Duration {
@@ -583,8 +585,9 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			spawnTimeNano:           nowNano,
 			lastByteTimeNano:        nowNano,
 			lastPayloadByteNano:     nowNano,
-			state:                   workerStateConnecting,
-			initialExcludeProfileID: opts.excludeProfileID,
+			state:                    workerStateConnecting,
+			initialExcludeProfileID:  opts.excludeProfileID,
+			initialExcludeProfileIDs: append([]int64(nil), opts.excludeProfileIDs...),
 		}
 		if opts.isHealingGap {
 			atomic.StoreInt32(&w.isHealingGap, 1)
@@ -661,6 +664,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 	}
 	state.Lock.Unlock()
 
+	initialExcludeIDs := state.TakeProbeFailedProfileIDs()
 	if initialTargetOffset != -1 {
 		if !initialIsPrehydrating {
 			PrepareForLiveUpstreamRequestForApp(app, parentCtx, state.URL, state.Key)
@@ -668,7 +672,10 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 		if initialTargetOffset < state.GetRingFloorOffset() {
 			state.LowerRingFloorOffset(initialTargetOffset)
 		}
-		spawnWorker(initialTargetOffset)
+		spawnWorkerWithOpts(workerSpawnOpts{
+			startOffset:       initialTargetOffset,
+			excludeProfileIDs: initialExcludeIDs,
+		})
 	} else {
 		gapStart, gapEnd, isHeal, found := state.findNextUnclaimedGap(0, state.GetRingFloorOffset())
 		if found {
@@ -679,6 +686,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 				startOffset:       gapStart,
 				targetEndOverride: gapEnd,
 				isHealingGap:      isHeal,
+				excludeProfileIDs: initialExcludeIDs,
 			})
 		}
 	}
