@@ -46,8 +46,9 @@ type VODMetadata struct {
 	DurationSecs   int    `json:"duration_secs,omitempty"`
 	Genre          string `json:"genre,omitempty"`
 	Quality        string `json:"quality,omitempty"`
-	Rating         string `json:"rating,omitempty"`
-	CatalogAddedAt int64  `json:"catalog_added_at,omitempty"`
+	Rating               string `json:"rating,omitempty"`
+	CatalogAddedAt       int64  `json:"catalog_added_at,omitempty"`
+	AuthoritativeCatalog bool   `json:"-"`
 }
 
 type vodMetadataResponse struct {
@@ -696,6 +697,19 @@ func (c *VODMetadataCache) ResetBackoff() {
 	c.mu.Unlock()
 }
 
+// ResetForForceRefresh clears backoff, miss TTLs, and cached catalog entries so a
+// forced rescan re-queries Dispatcharr for authoritative metadata updates.
+func (c *VODMetadataCache) ResetForForceRefresh() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.endpointUnavailableUntil = time.Time{}
+	c.missedUntil = make(map[string]time.Time)
+	c.entries = make(map[string]VODMetadata)
+	c.mu.Unlock()
+}
+
 // EndpointBackedOff reports whether Dispatcharr metadata lookups are currently in backoff.
 func (c *VODMetadataCache) EndpointBackedOff() bool {
 	if c == nil {
@@ -930,6 +944,7 @@ func (c *VODMetadataCache) fetchBatchItems(baseURL string, batch []string) map[s
 			item.Quality = strings.ToLower(sanitizeMetaString(item.Quality, 24))
 			item.Rating = sanitizeMetaString(item.Rating, 24)
 			item.AirDate = sanitizeAirDate(item.AirDate)
+			item.AuthoritativeCatalog = true
 			if item.Year == 0 {
 				item.Year = inferYearFromMetadata(item)
 			}

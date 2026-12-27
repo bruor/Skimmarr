@@ -334,6 +334,14 @@ func applyVODMetaToEntryLocked(e *CacheIndexEntry, m VODMetadata, markEnriched b
 	}
 	changed := false
 	merged := MergeVODMetadata(vodMetadataFromEntry(e), m)
+	if m.AuthoritativeCatalog {
+		// Dispatcharr catalog rescan is authoritative for upstream arrival/release dates:
+		// clear stale Episode.created_at timestamps when plugin v1.4.4+ omits catalog_added_at.
+		merged.CatalogAddedAt = m.CatalogAddedAt
+		if m.AirDate != "" {
+			merged.AirDate = m.AirDate
+		}
+	}
 	if merged.MediaType == "" && e.URL != "" {
 		merged.MediaType = inferFallbackMediaType(e.URL)
 	}

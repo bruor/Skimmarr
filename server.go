@@ -953,7 +953,7 @@ func (a *App) handleAPICacheBackfillMetadata(w http.ResponseWriter, r *http.Requ
 	}
 	force := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("force")), "true")
 	if force && a.VODMetadata != nil {
-		a.VODMetadata.ResetBackoff()
+		a.VODMetadata.ResetForForceRefresh()
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
@@ -1027,7 +1027,11 @@ func (a *App) handleAPICacheSimulate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	parsedWeights, err := parseSimulatorWeightsJSON(rawReq.Weights, normalizeSimulatorTier(req.Tier))
+	capHint := req.CapacityBytes
+	if capHint <= 0 && a.Config != nil {
+		capHint = a.Config.GetCacheMaxBytes()
+	}
+	parsedWeights, err := parseSimulatorWeightsJSONForCap(rawReq.Weights, normalizeSimulatorTier(req.Tier), capHint)
 	if err != nil {
 		http.Error(w, "Invalid scoring weights in simulation request: "+err.Error(), http.StatusBadRequest)
 		return
@@ -1114,7 +1118,11 @@ func (a *App) handleAPICacheSimulateSweep(w http.ResponseWriter, r *http.Request
 	if effTier != "hybrid" && effTier != "disk" && effTier != "s3" {
 		effTier = inferDefaultSweepTierFor(a.Config)
 	}
-	parsedWeights, err := parseSimulatorWeightsJSON(rawReq.Weights, effTier)
+	capHint := req.L1BaseBytes
+	if capHint <= 0 && a.Config != nil {
+		capHint = a.Config.GetCacheMaxBytes()
+	}
+	parsedWeights, err := parseSimulatorWeightsJSONForCap(rawReq.Weights, effTier, capHint)
 	if err != nil {
 		http.Error(w, "Invalid scoring weights in sweep request: "+err.Error(), http.StatusBadRequest)
 		return

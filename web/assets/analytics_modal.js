@@ -5,6 +5,8 @@
             { key: 'unwatched_prehydrate_grace_hours', label: 'Prehydrate Grace (h)', step: '1' },
             { key: 'trailing_ahead_bonus', label: 'Trailing Ahead +', step: '1' },
             { key: 'behind_frontier_penalty', label: 'Behind Frontier −', step: '1' },
+            { key: 'finished_episode_penalty', label: 'Finished Ep −', step: '1' },
+            { key: 'abandon_idle_hours', label: 'Abandon Idle (h)', step: '1' },
             { key: 'abandon_penalty', label: 'Abandoned −', step: '1' },
             { key: 'play_equivalents_weight', label: 'Play Equiv Weight', step: '1' },
             { key: 'spaced_hits_weight', label: 'Spaced Hits Weight', step: '1' },
@@ -91,22 +93,24 @@
                 const out = Object.assign({}, src);
                 if (simTier === 'hybrid') {
                     const l1 = (rc.l1_weights && typeof rc.l1_weights === 'object') ? rc.l1_weights : {};
-                    out.l1_size_share_penalty_weight = l1.l1_size_share_penalty_weight != null ? l1.l1_size_share_penalty_weight : 7;
-                    out.l1_movie_admission_penalty = l1.l1_movie_admission_penalty != null ? l1.l1_movie_admission_penalty : 14;
+                    out.l1_size_share_penalty_weight = l1.l1_size_share_penalty_weight != null ? l1.l1_size_share_penalty_weight : 4;
+                    out.l1_movie_admission_penalty = l1.l1_movie_admission_penalty != null ? l1.l1_movie_admission_penalty : 6;
                     out.l1_admission_margin = l1.l1_admission_margin != null ? l1.l1_admission_margin : 5;
                 }
                 return out;
             }
             return useS3 ? {
-                hot_window_hours: 2, recency_half_life_hours: 48, unwatched_prehydrate_grace_hours: 72,
-                trailing_ahead_bonus: 26, behind_frontier_penalty: 6, abandon_penalty: 16,
+                hot_window_hours: 2, recency_half_life_hours: 24, unwatched_prehydrate_grace_hours: 72,
+                trailing_ahead_bonus: 26, behind_frontier_penalty: 12, finished_episode_penalty: 6,
+                abandon_idle_hours: 48, abandon_penalty: 8,
                 play_equivalents_weight: 26, spaced_hits_weight: 24, reentry_weight: 20, size_penalty_weight: 2,
-                l1_size_share_penalty_weight: 7, l1_movie_admission_penalty: 14, l1_admission_margin: 5,
+                l1_size_share_penalty_weight: 4, l1_movie_admission_penalty: 6, l1_admission_margin: 5,
             } : {
                 hot_window_hours: 1.5, recency_half_life_hours: 3, unwatched_prehydrate_grace_hours: 6,
-                trailing_ahead_bonus: 26, behind_frontier_penalty: 18, abandon_penalty: 18,
+                trailing_ahead_bonus: 26, behind_frontier_penalty: 18, finished_episode_penalty: 10,
+                abandon_idle_hours: 3, abandon_penalty: 18,
                 play_equivalents_weight: 26, spaced_hits_weight: 24, reentry_weight: 20, size_penalty_weight: 2.5,
-                l1_size_share_penalty_weight: 7, l1_movie_admission_penalty: 14, l1_admission_margin: 5,
+                l1_size_share_penalty_weight: 4, l1_movie_admission_penalty: 6, l1_admission_margin: 5,
             };
         }
 
@@ -690,7 +694,7 @@
                     level: 'tip',
                     title: `Metadata coverage at ${(cov.coverage_pct || 0).toFixed(1)}%`,
                     desc: `${cov.missing || 0} raw and ${cov.inferred || 0} inferred items score neutrally without full catalog metadata.`,
-                    action: 'Enrich Metadata',
+                    action: 'Rescan Metadata',
                     simAction: 'enrich',
                 });
             }
@@ -1109,7 +1113,7 @@
             const recRem = Array.isArray(d.recent_remisses) ? d.recent_remisses : [];
             const l1Hot = (rc.l1_weights && rc.l1_weights.hot_window_hours) || 1.5;
             const s3Hot = (rc.s3_weights && rc.s3_weights.hot_window_hours) || 2.0;
-            const s3HL = (rc.s3_weights && rc.s3_weights.recency_half_life_hours) || 48;
+            const s3HL = (rc.s3_weights && rc.s3_weights.recency_half_life_hours) || 24;
             const diskPool = eq && eq.disk ? eq.disk.total_pool : (stNow.cache_objects || 0);
             const s3Pool = eq && eq.s3 ? eq.s3.total_pool : (stNow.s3_objects || 0);
             const l1CapStr = stNow.cache_max_bytes > 0 ? ` / ${formatBytes(stNow.cache_max_bytes)}` : '';
@@ -1289,7 +1293,7 @@
             const btn = document.getElementById('ratio-backfill-btn');
             const statusEl = document.getElementById('ratio-analytics-status');
             if (btn) btn.disabled = true;
-            if (statusEl) setTextIfChanged(statusEl, 'Resolving cache metadata…');
+            if (statusEl) setTextIfChanged(statusEl, 'Rescanning cache metadata…');
             try {
                 const resp = await adminFetch('/api/cache/backfill-metadata?force=true', { method: 'POST' });
                 if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -1300,11 +1304,11 @@
                 ratioModalState.cache = {};
                 await fetchCacheAnalytics(ratioModalState.compTier, true);
                 if (statusEl) {
-                    setTextIfChanged(statusEl, `Enriched ${enriched} (+${hydrated} URLs, +${inferred} inferred)`);
+                    setTextIfChanged(statusEl, `Rescanned ${enriched} (+${hydrated} URLs, +${inferred} inferred)`);
                 }
             } catch (err) {
                 if (statusEl) {
-                    setTextIfChanged(statusEl, `Metadata enrich failed: ${err && err.message ? err.message : err}`);
+                    setTextIfChanged(statusEl, `Metadata rescan failed: ${err && err.message ? err.message : err}`);
                 }
             } finally {
                 if (btn && btn.isConnected) btn.disabled = false;
@@ -1328,7 +1332,7 @@
                         </div>
                         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                             <span id="ratio-analytics-status" style="font-family:var(--mono);font-size:0.68rem;color:var(--muted);">--</span>
-                            <button type="button" id="ratio-backfill-btn" class="btn-action" style="padding:4px 9px;font-size:0.7rem;">Enrich Metadata</button>
+                            <button type="button" id="ratio-backfill-btn" class="btn-action" style="padding:4px 9px;font-size:0.7rem;">Rescan Metadata</button>
                             <button type="button" id="ratio-refresh-btn" class="btn-action" style="padding:4px 9px;font-size:0.7rem;">Refresh</button>
                         </div>
                     </div>
@@ -1442,13 +1446,13 @@
                         if (pName === 'binge') {
                             baseW.unwatched_prehydrate_grace_hours = isS3 ? 96 : 12;
                             baseW.trailing_ahead_bonus = 38;
-                            baseW.behind_frontier_penalty = isS3 ? 14 : 24;
+                            baseW.behind_frontier_penalty = isS3 ? 18 : 24;
                         } else if (pName === 'size') {
                             baseW.size_penalty_weight = 5.0;
                             baseW.abandon_penalty = 22;
                         } else if (pName === 'short') {
                             baseW.hot_window_hours = 1.0;
-                            baseW.recency_half_life_hours = isS3 ? 24.0 : 2.0;
+                            baseW.recency_half_life_hours = isS3 ? 12.0 : 2.0;
                             baseW.unwatched_prehydrate_grace_hours = isS3 ? 24 : 4;
                         }
                         ratioModalState.sim.preset = pName;

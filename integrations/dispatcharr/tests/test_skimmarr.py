@@ -626,7 +626,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
         """Verify status_check action returns diagnostic info for proxy-only mode."""
         result = self.plugin.run("status_check", {}, {})
         self.assertEqual(result["status"], "ok")
-        self.assertEqual(result["version"], "1.4.3")
+        self.assertEqual(result["version"], "1.4.4")
         self.assertTrue(result["is_hooked"])
         self.assertTrue(result["is_enabled"])
         self.assertEqual(result["mode"], "proxy")
@@ -1135,7 +1135,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
         self.assertEqual(manifest.get("manifest_version"), 2)
         self.assertEqual(manifest.get("name"), "Skimmarr")
         self.assertEqual(manifest.get("name"), self.plugin.name)
-        self.assertEqual(manifest.get("version"), "1.4.3")
+        self.assertEqual(manifest.get("version"), "1.4.4")
         self.assertEqual(manifest.get("version"), self.plugin.version)
         self.assertEqual(manifest.get("help_url"), self.plugin.help_url)
         caps = set(manifest.get("capabilities", []))
@@ -1673,6 +1673,153 @@ class TestSkimmarrPlugin(unittest.TestCase):
         self.assertEqual(items["xc_episode:8001"]["title"], "Andor · S01E01")
         self.assertEqual(items["xc_episode:8001"]["year"], 2022)
         self.assertEqual(items["xc_episode:88"]["title"], "Andor · S01E06")
+
+    def test_vod_metadata_upstream_dates_and_back_catalog_guard(self):
+        """Verify movie releasedate/added and series incremental vs premiere vs back-catalog rules."""
+        from datetime import datetime, timedelta, timezone
+
+        now_dt = datetime.now(timezone.utc)
+        old_ts = int((now_dt - timedelta(days=60)).timestamp())
+        recent_ts = int((now_dt - timedelta(days=3)).timestamp())
+        premiere_iso = (now_dt - timedelta(days=20)).date().isoformat()
+        movie_rel_iso = (now_dt - timedelta(days=51)).date().isoformat()
+
+        mock_vod_models = types.ModuleType("apps.vod.models")
+
+        movie_obj = types.SimpleNamespace(
+            id=101,
+            uuid="aaaa1111-1111-1111-1111-111111111111",
+            name="I Play Rocky",
+            year=2026,
+            created_at=now_dt,
+        )
+        frasier_ep = types.SimpleNamespace(
+            id=201,
+            uuid="bbbb1111-1111-1111-1111-111111111111",
+            name="The Good Son",
+            season_number=1,
+            episode_number=1,
+            air_date=None,
+            created_at=now_dt,
+            series=types.SimpleNamespace(
+                id=10,
+                uuid="cccc1111-1111-1111-1111-111111111111",
+                name="Frasier",
+                year=1993,
+                custom_properties={"releaseDate": "1993-09-16"},
+            ),
+        )
+        tulsa_ep_new = types.SimpleNamespace(
+            id=202,
+            uuid="bbbb2222-2222-2222-2222-222222222222",
+            name="Finale",
+            season_number=4,
+            episode_number=10,
+            air_date=None,
+            created_at=now_dt,
+            series=types.SimpleNamespace(
+                id=20,
+                uuid="cccc2222-2222-2222-2222-222222222222",
+                name="Tulsa King",
+                year=2022,
+                custom_properties={"releaseDate": "2022-11-13"},
+            ),
+        )
+        new_show_ep = types.SimpleNamespace(
+            id=203,
+            uuid="bbbb3333-3333-3333-3333-333333333333",
+            name="Pilot",
+            season_number=1,
+            episode_number=1,
+            air_date=None,
+            created_at=now_dt,
+            series=types.SimpleNamespace(
+                id=30,
+                uuid="cccc3333-3333-3333-3333-333333333333",
+                name="Winter Debut",
+                year=now_dt.year,
+                custom_properties={"releaseDate": premiere_iso},
+            ),
+        )
+
+        mock_movie_mgr = MagicMock()
+        mock_movie_mgr.filter.return_value = [movie_obj]
+
+        mock_ep_qs = MagicMock()
+        mock_ep_qs.filter.return_value = [frasier_ep, tulsa_ep_new, new_show_ep]
+        mock_ep_mgr = MagicMock()
+        mock_ep_mgr.select_related.return_value = mock_ep_qs
+
+        mock_rel_movie_qs = MagicMock()
+        mock_rel_movie_qs.values_list.return_value = [
+            (101, {"detailed_info": {"releasedate": movie_rel_iso}, "basic_data": {"added": str(recent_ts)}}),
+            (101, {"basic_data": {"added": str(old_ts)}}),
+        ]
+        mock_rel_movie_mgr = MagicMock()
+        mock_rel_movie_mgr.filter.return_value = mock_rel_movie_qs
+
+        mock_rel_ep_qs = MagicMock()
+        mock_rel_ep_qs.values_list.return_value = [
+            (201, 10, {"info": {"added": str(old_ts)}}),
+            (200, 20, {"info": {"added": str(old_ts)}}),
+            (202, 20, {"info": {"added": str(recent_ts)}}),
+            (203, 30, {"info": {"added": str(recent_ts)}}),
+        ]
+        mock_rel_ep_mgr = MagicMock()
+        mock_rel_ep_mgr.filter.return_value = mock_rel_ep_qs
+
+        mock_vod_models.Movie = types.SimpleNamespace(objects=mock_movie_mgr)
+        mock_vod_models.Episode = types.SimpleNamespace(objects=mock_ep_mgr)
+        mock_vod_models.M3UMovieRelation = types.SimpleNamespace(objects=mock_rel_movie_mgr)
+        mock_vod_models.M3UEpisodeRelation = types.SimpleNamespace(objects=mock_rel_ep_mgr)
+
+        req = MagicMock()
+        req.GET = {
+            "items": (
+                "movie:aaaa1111-1111-1111-1111-111111111111,"
+                "episode:bbbb1111-1111-1111-1111-111111111111,"
+                "episode:bbbb2222-2222-2222-2222-222222222222,"
+                "episode:bbbb3333-3333-3333-3333-333333333333"
+            )
+        }
+        with patch.dict(sys.modules, {"apps.vod.models": mock_vod_models}):
+            resp = self.plugin_mod.vod_metadata_view(req)
+
+        self.assertEqual(resp.status_code, 200)
+        raw_content = resp.content.decode("utf-8") if isinstance(resp.content, bytes) else resp.content
+        items = json.loads(raw_content)["items"]
+
+        # Movie picks detailed_info.releasedate and earliest basic_data.added across relations.
+        m_item = items["movie:aaaa1111-1111-1111-1111-111111111111"]
+        self.assertEqual(m_item["air_date"], movie_rel_iso)
+        self.assertEqual(m_item["catalog_added_at"], old_ts)
+
+        # Back-catalog episode omits catalog_added_at even when Episode.created_at is today.
+        self.assertNotIn("catalog_added_at", items["episode:bbbb1111-1111-1111-1111-111111111111"])
+
+        # Ongoing show incremental arrival (> series_min + 86400) emits real info.added.
+        self.assertEqual(items["episode:bbbb2222-2222-2222-2222-222222222222"]["catalog_added_at"], recent_ts)
+
+        # Brand-new premiere batch (releaseDate <= 180d) emits real info.added.
+        self.assertEqual(items["episode:bbbb3333-3333-3333-3333-333333333333"]["catalog_added_at"], recent_ts)
+
+        # Dec -> Jan rollover check for year-only premiere fallback.
+        jan_now = datetime(2027, 1, 15, 12, 0, tzinfo=timezone.utc)
+        year_only_ep = types.SimpleNamespace(
+            id=204,
+            name="Ep 1",
+            season_number=1,
+            episode_number=1,
+            air_date=None,
+            series=types.SimpleNamespace(id=40, name="Dec Drop", year=2026),
+        )
+        serialized = self.plugin_mod._serialize_episode_metadata(
+            year_only_ep,
+            ep_xc_added=recent_ts,
+            series_min_ep_added=recent_ts,
+            now_dt=jan_now,
+        )
+        self.assertEqual(serialized["catalog_added_at"], recent_ts)
 
     def test_parse_stream_byte_bounds(self):
         """Verify _parse_stream_byte_bounds handles 206 Content-Range, wildcard totals, 200 Content-Length, and malformed inputs."""
@@ -2680,7 +2827,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
             res = self.plugin.run("status_check")
             self.assertTrue(res["vod_proxy_urls_hooked"])
             self.assertTrue(res["routes_installed"])
-            self.assertEqual(res["version"], "1.4.3")
+            self.assertEqual(res["version"], "1.4.4")
 
             # stop() restores vod_proxy.urls callbacks and removes injected routes
             self.plugin.stop()

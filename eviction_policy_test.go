@@ -456,20 +456,23 @@ func TestEvictionScorer_RecencyFallbackAndL1FinishedEpisodeLogic(t *testing.T) {
 		t.Fatal("expected multi-watch episode to avoid FinishedEpisodePenalty")
 	}
 
-	// 6. S3: 100% finished episode outscores <10% abandoned dud past AbandonIdleHours (24h)
-	if s3Weights.FinishedEpisodePenalty != 2.0 {
-		t.Fatalf("expected S3 FinishedEpisodePenalty=2.0, got %v", s3Weights.FinishedEpisodePenalty)
+	// 6. S3: 100% finished episode outscores <10% abandoned dud past AbandonIdleHours (48h)
+	if s3Weights.FinishedEpisodePenalty != 6.0 {
+		t.Fatalf("expected S3 FinishedEpisodePenalty=6.0, got %v", s3Weights.FinishedEpisodePenalty)
+	}
+	if s3Weights.AbandonIdleHours != 48.0 || s3Weights.AbandonPenalty != 8.0 || s3Weights.BehindFrontierPenalty != 12.0 || s3Weights.RecencyHalfLifeHours != 24.0 {
+		t.Fatalf("unexpected S3 default weights: %+v", s3Weights)
 	}
 	finishedS3 := jeopardyFinished
-	finishedS3.LastAccessed = now.Add(-30 * time.Hour).Unix()
-	finishedS3.LastServedAt = now.Add(-30 * time.Hour).Unix()
+	finishedS3.LastAccessed = now.Add(-54 * time.Hour).Unix()
+	finishedS3.LastServedAt = now.Add(-54 * time.Hour).Unix()
 
 	abandonedS3 := finishedS3
 	abandonedS3.Key = "abandoned_s3.mkv"
 	abandonedS3.BytesServed = 50 * 1024 * 1024
 	abandonedS3.MaxCompletionPct = 5
 	if ScoreCandidate(EvictCtxS3Evict, finishedS3, s3Weights, now) <= ScoreCandidate(EvictCtxS3Evict, abandonedS3, s3Weights, now) {
-		t.Fatal("expected S3 scorer to keep 100%% completion ahead of 5%% abandoned dud past 24h")
+		t.Fatal("expected S3 scorer to keep 100%% completion ahead of 5%% abandoned dud past 48h")
 	}
 }
 
@@ -686,21 +689,21 @@ func TestEvictionPolicy_ConfigDefaultsAndUnifiedV2Invariants(t *testing.T) {
 
 	t.Run("AbandonedDudStripsFreshBonusVsPausedResumeAndLegacy", func(t *testing.T) {
 		abandonedNew := EvictionCandidate{
-			Key: "wildwood_2026.mkv", MediaType: "movie", ReleaseYear: now.Year(),
-			Size: 8 * 1024 * 1024 * 1024, CreatedAt: now.Add(-30 * time.Hour).Unix(),
-			LastAccessed: now.Add(-30 * time.Hour).Unix(), LastServedAt: now.Add(-30 * time.Hour).Unix(),
+			Key: "wildwood_2026.mkv", MediaType: "movie", AirDate: now.Add(-5 * 24 * time.Hour).Format("2006-01-02"),
+			Size: 8 * 1024 * 1024 * 1024, CreatedAt: now.Add(-54 * time.Hour).Unix(),
+			LastAccessed: now.Add(-54 * time.Hour).Unix(), LastServedAt: now.Add(-54 * time.Hour).Unix(),
 			AccessCount: 1, BytesServed: 200 * 1024 * 1024, MaxCompletionPct: 3.3,
 		}
 		pausedResume := EvictionCandidate{
 			Key: "paused_15pct.mkv", MediaType: "movie", ReleaseYear: 2015,
-			Size: 8 * 1024 * 1024 * 1024, CreatedAt: now.Add(-30 * time.Hour).Unix(),
-			LastAccessed: now.Add(-30 * time.Hour).Unix(), LastServedAt: now.Add(-30 * time.Hour).Unix(),
+			Size: 8 * 1024 * 1024 * 1024, CreatedAt: now.Add(-54 * time.Hour).Unix(),
+			LastAccessed: now.Add(-54 * time.Hour).Unix(), LastServedAt: now.Add(-54 * time.Hour).Unix(),
 			AccessCount: 1, BytesServed: 1200 * 1024 * 1024, MaxCompletionPct: 15.0,
 		}
 		legacyItem := EvictionCandidate{
 			Key: "legacy_0pct.mkv", MediaType: "movie", ReleaseYear: 2020,
-			Size: 8 * 1024 * 1024 * 1024, CreatedAt: now.Add(-30 * time.Hour).Unix(),
-			LastAccessed: now.Add(-30 * time.Hour).Unix(), LastServedAt: now.Add(-30 * time.Hour).Unix(),
+			Size: 8 * 1024 * 1024 * 1024, CreatedAt: now.Add(-54 * time.Hour).Unix(),
+			LastAccessed: now.Add(-54 * time.Hour).Unix(), LastServedAt: now.Add(-54 * time.Hour).Unix(),
 			AccessCount: 1, BytesServed: 0, MaxCompletionPct: 0,
 		}
 		if ScoreCandidate(EvictCtxS3Evict, pausedResume, s3W, now) <= ScoreCandidate(EvictCtxS3Evict, abandonedNew, s3W, now) {

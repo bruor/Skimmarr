@@ -361,7 +361,11 @@ func (r *CacheRegistry) tryAdmitHybridL1Locked(totalSize int64, key, targetURL, 
 
 	// Free-space + marginal victim scoring gate (only evaluated when L1 must displace residents).
 	nowUTC := time.Now().UTC()
-	l1Weights := DefaultL1ScoringWeights()
+	var capForWeights int64
+	if hasCap {
+		capForWeights = effectiveCap
+	}
+	l1Weights := DefaultL1ScoringWeightsForCapacity(capForWeights)
 	policy := activeEvictionPolicy(cfg)
 	useAdmissionGate := policy == "scored" && hasCap && effectiveCap > 0 &&
 		(origin != "" || meta.MediaType != "" || strings.Contains(targetURL, "/proxy/vod/"))
@@ -587,7 +591,6 @@ func (r *CacheRegistry) ReclaimL1ForTmpPressure(neededBytes int64, urgent bool) 
 			minDiskFree := EffectiveCacheMinDiskFreeBytes(cfg, topo)
 			maxBytes := cfg.GetCacheMaxBytes()
 			policy := activeEvictionPolicy(cfg)
-			l1Weights := DefaultL1ScoringWeights()
 			tieredStorage, _ := app.runtimeStorage().(*TieredStorageBackend)
 
 			r.hybridAdmitMu.Lock()
@@ -595,6 +598,11 @@ func (r *CacheRegistry) ReclaimL1ForTmpPressure(neededBytes int64, urgent bool) 
 			if len(snap.BackedCandidates) > 0 {
 				freeSpace, spaceErr := queryDiskFreeSpace(cacheDir)
 				effectiveCap, hasCap := computeEffectiveL1CapBytes(maxBytes, minDiskFree, snap.onDiskL1Bytes(), freeSpace, spaceErr == nil)
+				var capForWeights int64
+				if hasCap {
+					capForWeights = effectiveCap
+				}
+				l1Weights := DefaultL1ScoringWeightsForCapacity(capForWeights)
 				scoringCtx := idx.SnapshotScoringContext()
 				rankedBacked, _ := rankBackedL1Candidates(snap.BackedCandidates, EvictCtxL1Reclaim, idx, scoringCtx, policy, l1Weights, effectiveCap, hasCap, time.Now().UTC())
 				for _, cand := range rankedBacked {

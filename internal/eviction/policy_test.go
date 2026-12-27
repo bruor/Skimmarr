@@ -76,11 +76,11 @@ func TestScoreL1AdmissionAndSizeSharePenalty(t *testing.T) {
 	}
 	largeMovieSmallScore := ScoreL1Admission(largeMovie, smallCap, w, now)
 	largeMovieLargeScore := ScoreL1Admission(largeMovie, largeCap, w, now)
-	if largeMovieSmallScore >= -100 {
+	if largeMovieSmallScore >= -55 {
 		t.Fatalf("expected heavy quadratic penalty for 14GiB movie on 30GiB L1, got %.1f", largeMovieSmallScore)
 	}
-	if largeMovieLargeScore < 18.0 || largeMovieLargeScore > 20.0 {
-		t.Fatalf("expected ~18.7 score for 14GiB movie on 500GiB L1, got %.1f", largeMovieLargeScore)
+	if largeMovieLargeScore < 26.0 || largeMovieLargeScore > 28.0 {
+		t.Fatalf("expected ~26.9 score for 14GiB movie on 500GiB L1, got %.1f", largeMovieLargeScore)
 	}
 
 	prehydrateEp := EvictionCandidate{
@@ -218,5 +218,113 @@ func TestIsLifecycleReadyForS3Prestage(t *testing.T) {
 				t.Fatalf("IsLifecycleReadyForS3Prestage() = (%v, %q), want (%v, %q)", got, reason, tc.want, tc.reason)
 			}
 		})
+	}
+}
+
+func TestDefaultL1ScoringWeightsForCapacity(t *testing.T) {
+	t.Parallel()
+	const gib = int64(1024 * 1024 * 1024)
+
+	for _, capB := range []int64{0, 30 * gib, 99 * gib} {
+		w := DefaultL1ScoringWeightsForCapacity(capB)
+		if w.RecencyHalfLifeHours != 3.0 || w.UnwatchedPrehydrateGraceHours != 6.0 || w.AbandonIdleHours != 3.0 {
+			t.Fatalf("cap=%d expected constrained 3h L1 horizon, got %+v", capB, w)
+		}
+		if w.L1SizeSharePenaltyWeight != 4.0 || w.L1MovieAdmissionPenalty != 6.0 || w.L1AdmissionMargin != 5.0 {
+			t.Fatalf("cap=%d expected softened L1 admission penalties, got %+v", capB, w)
+		}
+	}
+
+	for _, capB := range []int64{100 * gib, 500 * gib} {
+		w := DefaultL1ScoringWeightsForCapacity(capB)
+		if w.RecencyHalfLifeHours != 24.0 || w.UnwatchedPrehydrateGraceHours != 72.0 || w.AbandonIdleHours != 48.0 || w.AbandonPenalty != 8.0 || w.BehindFrontierPenalty != 12.0 || w.FinishedEpisodePenalty != 6.0 {
+			t.Fatalf("cap=%d expected 24h long-tail horizon, got %+v", capB, w)
+		}
+		if w.L1SizeSharePenaltyWeight != 4.0 || w.L1MovieAdmissionPenalty != 6.0 || w.L1AdmissionMargin != 5.0 {
+			t.Fatalf("cap=%d expected L1 admission penalties retained on large L1, got %+v", capB, w)
+		}
+	}
+}
+
+func TestRollingFreshDropAndRecentRelease(t *testing.T) {
+	t.Parallel()
+	janNow := time.Date(2027, 1, 15, 12, 0, 0, 0, time.UTC)
+
+	// Movie direct release within 21d across Dec->Jan rollover.
+	directMovie := EvictionCandidate{MediaType: "movie", AirDate: "2026-12-28"}
+	if !isFreshDrop(directMovie, janNow) {
+		t.Fatal("expected movie released 2026-12-28 to remain Fresh Drop on 2027-01-15")
+	}
+
+	// Movie theatrical-to-VOD delay: 51d release + 12d added -> Fresh Drop.
+	vodDelayMovie := EvictionCandidate{
+		MediaType:      "movie",
+		AirDate:        "2026-11-25",
+		CatalogAddedAt: janNow.Add(-12 * 24 * time.Hour).Unix(),
+	}
+	if !isFreshDrop(vodDelayMovie, janNow) {
+		t.Fatal("expected 51d-old movie added 12d ago to qualify for theatrical-to-VOD Fresh Drop")
+	}
+
+	// Movie released >180d ago never gets Fresh Drop even if re-uploaded yesterday.
+	oldMovieReupload := EvictionCandidate{
+		MediaType:      "movie",
+		AirDate:        "2026-06-01",
+		CatalogAddedAt: janNow.Add(-2 * 24 * time.Hour).Unix(),
+	}
+	if isFreshDrop(oldMovieReupload, janNow) {
+		t.Fatal("expected 228d-old movie not to qualify as Fresh Drop on re-upload")
+	}
+
+	// Year-only 2026 movie added 10d ago in Jan 2027 still passes 180d lower bound (15d).
+	yearOnlyWinter := EvictionCandidate{
+		MediaType:      "movie",
+		ReleaseYear:    2026,
+		CatalogAddedAt: janNow.Add(-10 * 24 * time.Hour).Unix(),
+	}
+	if !isFreshDrop(yearOnlyWinter, janNow) {
+		t.Fatal("expected year-only 2026 movie added 10d ago to pass Dec->Jan rollover on 2027-01-15")
+	}
+
+	// Year-only 2026 movie without recent added date is NOT Fresh Drop, but IS Recent Release.
+	yearOnlyNoAdd := EvictionCandidate{MediaType: "movie", ReleaseYear: 2026}
+	if isFreshDrop(yearOnlyNoAdd, janNow) {
+		t.Fatal("expected year-only 2026 movie without recent catalog_added_at not to be Fresh Drop")
+	}
+	if !isRecentRelease(yearOnlyNoAdd, janNow) {
+		t.Fatal("expected year-only 2026 movie to qualify for RecentReleaseBonus")
+	}
+
+	// Episode with exact AirDate takes precedence over recent CatalogAddedAt.
+	epOldAir := EvictionCandidate{
+		MediaType:      "series",
+		AirDate:        "2026-11-01",
+		CatalogAddedAt: janNow.Add(-2 * 24 * time.Hour).Unix(),
+	}
+	if isFreshDrop(epOldAir, janNow) {
+		t.Fatal("expected episode with old exact AirDate not to qualify as Fresh Drop")
+	}
+
+	// Episode without AirDate accepts incremental CatalogAddedAt and rejects blank metadata.
+	epIncremental := EvictionCandidate{
+		MediaType:      "series",
+		CatalogAddedAt: janNow.Add(-4 * 24 * time.Hour).Unix(),
+	}
+	if !isFreshDrop(epIncremental, janNow) {
+		t.Fatal("expected episode without AirDate and recent CatalogAddedAt to qualify as Fresh Drop")
+	}
+	epBackCatalog := EvictionCandidate{MediaType: "series", ReleaseYear: 2027}
+	if isFreshDrop(epBackCatalog, janNow) {
+		t.Fatal("expected episode without AirDate or CatalogAddedAt not to fall back to ReleaseYear")
+	}
+
+	// Rolling 730d RecentReleaseBonus window across year boundary.
+	recentExact := EvictionCandidate{MediaType: "movie", AirDate: "2025-02-01"}
+	staleExact := EvictionCandidate{MediaType: "movie", AirDate: "2024-12-01"}
+	if !isRecentRelease(recentExact, janNow) {
+		t.Fatal("expected movie 713d old to qualify as recent release")
+	}
+	if isRecentRelease(staleExact, janNow) {
+		t.Fatal("expected movie 775d old not to qualify as recent release")
 	}
 }

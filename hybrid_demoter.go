@@ -539,7 +539,11 @@ func (d *HybridDemoter) RunDemotionPass(ctx context.Context) (int, int64, error)
 	}
 
 	now := time.Now().UTC()
-	l1Weights := DefaultL1ScoringWeights()
+	var capForWeights int64
+	if hasCap {
+		capForWeights = effectiveCap
+	}
+	l1Weights := DefaultL1ScoringWeightsForCapacity(capForWeights)
 
 	// Phase 2: Watermark-free lifecycle S3 pre-staging (keep local SSD copy warm as Tier="both").
 	prestageList := make([]l1Candidate, 0, len(remainingCands))

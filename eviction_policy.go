@@ -10,10 +10,11 @@ import (
 type EvictionContext = eviction.EvictionContext
 
 const (
-	EvictCtxL1Evict   = eviction.EvictCtxL1Evict
-	EvictCtxL1Demote  = eviction.EvictCtxL1Demote
-	EvictCtxL1Reclaim = eviction.EvictCtxL1Reclaim
-	EvictCtxS3Evict   = eviction.EvictCtxS3Evict
+	EvictCtxL1Evict              = eviction.EvictCtxL1Evict
+	EvictCtxL1Demote             = eviction.EvictCtxL1Demote
+	EvictCtxL1Reclaim            = eviction.EvictCtxL1Reclaim
+	EvictCtxS3Evict              = eviction.EvictCtxS3Evict
+	LargeL1HorizonThresholdBytes = eviction.LargeL1HorizonThresholdBytes
 )
 
 // ScoringWeights tunes the Unified v2 multi-factor retention scorer.
@@ -31,6 +32,14 @@ func DefaultL1ScoringWeights() ScoringWeights {
 
 func DefaultS3ScoringWeights() ScoringWeights {
 	return eviction.DefaultS3ScoringWeights()
+}
+
+func DefaultL1ScoringWeightsForCapacity(l1CapBytes int64) ScoringWeights {
+	return eviction.DefaultL1ScoringWeightsForCapacity(l1CapBytes)
+}
+
+func DefaultScoringWeightsForContextWithCap(ctx EvictionContext, l1CapBytes int64) ScoringWeights {
+	return eviction.DefaultScoringWeightsForContextWithCap(ctx, l1CapBytes)
 }
 
 func DefaultScoringWeightsForContext(ctx EvictionContext) ScoringWeights {

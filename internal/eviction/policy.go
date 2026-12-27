@@ -18,7 +18,21 @@ const (
 	EvictCtxS3Evict   EvictionContext = "s3_evict"
 )
 
-const hotProtectedScoreThreshold = 1100.0
+const (
+	hotProtectedScoreThreshold = 1100.0
+
+	// LargeL1HorizonThresholdBytes switches L1 caches >= 100 GiB from the tight
+	// 3h constrained horizon to the 24h long-tail horizon while retaining L1
+	// admission and quadratic size-share penalties.
+	LargeL1HorizonThresholdBytes int64 = 100 * 1024 * 1024 * 1024
+
+	freshDropFutureToleranceDays      = 7.0
+	freshDropAirWindowDays            = 21.0
+	freshDropAddedFutureToleranceDays = 1.0
+	freshDropAddedWindowDays          = 14.0
+	freshDropVODDelayMaxAgeDays       = 180.0
+	recentReleaseMaxAgeDays           = 730.0
+)
 
 // SeriesProgressState tracks series-level binge frontiers and trailing-cursor activity.
 type SeriesProgressState struct {
@@ -129,8 +143,8 @@ func DefaultL1ScoringWeights() ScoringWeights {
 		FreshDropBonus:                8.0,
 		RecentReleaseBonus:            3.0,
 		SizePenaltyWeight:             2.5,
-		L1SizeSharePenaltyWeight:      7.0,
-		L1MovieAdmissionPenalty:       14.0,
+		L1SizeSharePenaltyWeight:      4.0,
+		L1MovieAdmissionPenalty:       6.0,
 		L1AdmissionMargin:             5.0,
 	}
 }
@@ -140,7 +154,7 @@ func DefaultS3ScoringWeights() ScoringWeights {
 	return ScoringWeights{
 		HotWindowHours:                2.0,
 		FinishedHotHours:              0.5,
-		RecencyHalfLifeHours:          48.0,
+		RecencyHalfLifeHours:          24.0,
 		RecencyWeight:                 40.0,
 		PlayEquivalentsWeight:         26.0,
 		SpacedHitsWeight:              24.0,
@@ -150,24 +164,43 @@ func DefaultS3ScoringWeights() ScoringWeights {
 		TrailingAheadWindowHours:      72.0,
 		TrailingAheadBonus:            26.0,
 		SeriesMomentumBonus:           10.0,
-		BehindFrontierPenalty:         6.0,
-		FinishedEpisodePenalty:        2.0,
+		BehindFrontierPenalty:         12.0,
+		FinishedEpisodePenalty:        6.0,
 		ResumeBonus:                   14.0,
 		ResumeMaxIdleHours:            72.0,
-		AbandonIdleHours:              24.0,
-		AbandonPenalty:                16.0,
+		AbandonIdleHours:              48.0,
+		AbandonPenalty:                8.0,
 		FreshDropBonus:                8.0,
 		RecentReleaseBonus:            3.0,
 		SizePenaltyWeight:             2.0,
 	}
 }
 
-// DefaultScoringWeightsForContext returns tier-appropriate default weights.
-func DefaultScoringWeightsForContext(ctx EvictionContext) ScoringWeights {
+// DefaultL1ScoringWeightsForCapacity returns L1 weights adapted to the effective L1 pool size.
+// Caches >= 100 GiB inherit the 24h long-tail horizon while keeping L1 admission and size-share penalties.
+func DefaultL1ScoringWeightsForCapacity(l1CapBytes int64) ScoringWeights {
+	l1 := DefaultL1ScoringWeights()
+	if l1CapBytes >= LargeL1HorizonThresholdBytes {
+		w := DefaultS3ScoringWeights()
+		w.L1SizeSharePenaltyWeight = l1.L1SizeSharePenaltyWeight
+		w.L1MovieAdmissionPenalty = l1.L1MovieAdmissionPenalty
+		w.L1AdmissionMargin = l1.L1AdmissionMargin
+		return w
+	}
+	return l1
+}
+
+// DefaultScoringWeightsForContextWithCap returns tier- and capacity-appropriate default weights.
+func DefaultScoringWeightsForContextWithCap(ctx EvictionContext, l1CapBytes int64) ScoringWeights {
 	if ctx == EvictCtxS3Evict {
 		return DefaultS3ScoringWeights()
 	}
-	return DefaultL1ScoringWeights()
+	return DefaultL1ScoringWeightsForCapacity(l1CapBytes)
+}
+
+// DefaultScoringWeightsForContext returns tier-appropriate default weights.
+func DefaultScoringWeightsForContext(ctx EvictionContext) ScoringWeights {
+	return DefaultScoringWeightsForContextWithCap(ctx, 0)
 }
 
 // EvictionCandidate is the normalized candidate representation shared by all eviction/demotion passes.
@@ -266,28 +299,88 @@ func effectiveLastAccessNano(c EvictionCandidate) int64 {
 	return c.LastAccessed * 1_000_000_000
 }
 
-func isFreshDrop(c EvictionCandidate, now time.Time) bool {
-	if raw := strings.TrimSpace(c.AirDate); raw != "" {
-		if len(raw) >= 10 {
-			raw = raw[:10]
-		}
-		if airTime, err := time.Parse("2006-01-02", raw); err == nil {
-			ageDays := now.UTC().Sub(airTime).Hours() / 24.0
-			return ageDays >= -7 && ageDays <= 21
-		}
+func parseAirDate(raw string) (time.Time, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return time.Time{}, false
 	}
-	if c.CatalogAddedAt > 0 {
-		ts := c.CatalogAddedAt
-		if ts > 1_000_000_000_000 {
-			ts /= 1000
+	if len(trimmed) >= 10 {
+		trimmed = trimmed[:10]
+	}
+	airTime, err := time.Parse("2006-01-02", trimmed)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return airTime.UTC(), true
+}
+
+func catalogAddedAgeDays(ts int64, now time.Time) (float64, bool) {
+	if ts <= 0 {
+		return 0, false
+	}
+	if ts > 1_000_000_000_000 {
+		ts /= 1000
+	}
+	return float64(now.UTC().Unix()-ts) / 86400.0, true
+}
+
+// minPossibleAgeDaysForYear returns the minimum possible elapsed age in days for a
+// year-only release (assuming Dec 31 of releaseYear), avoiding Dec->Jan rollover cliffs.
+func minPossibleAgeDaysForYear(releaseYear int, now time.Time) float64 {
+	yearEnd := time.Date(releaseYear, time.December, 31, 0, 0, 0, 0, time.UTC)
+	ageDays := now.UTC().Sub(yearEnd).Hours() / 24.0
+	if ageDays < 0 {
+		return 0
+	}
+	return ageDays
+}
+
+func isFreshDrop(c EvictionCandidate, now time.Time) bool {
+	nowUTC := now.UTC()
+	mt := strings.ToLower(strings.TrimSpace(c.MediaType))
+	isSeries := mt == "series" || mt == "episode"
+
+	airTime, hasAirDate := parseAirDate(c.AirDate)
+	addedDays, hasAdded := catalogAddedAgeDays(c.CatalogAddedAt, nowUTC)
+	recentAdded := hasAdded && addedDays >= -freshDropAddedFutureToleranceDays && addedDays <= freshDropAddedWindowDays
+
+	if isSeries {
+		if hasAirDate {
+			ageDays := nowUTC.Sub(airTime).Hours() / 24.0
+			return ageDays >= -freshDropFutureToleranceDays && ageDays <= freshDropAirWindowDays
 		}
-		ageSecs := now.UTC().Unix() - ts
-		if ageSecs >= -86400 && ageSecs <= 14*86400 {
+		return recentAdded
+	}
+
+	// Movies and untyped items: direct release window (<=21d) or theatrical-to-VOD
+	// delay window (release <=180d AND catalog_added <=14d).
+	if hasAirDate {
+		releaseAgeDays := nowUTC.Sub(airTime).Hours() / 24.0
+		if releaseAgeDays >= -freshDropFutureToleranceDays && releaseAgeDays <= freshDropAirWindowDays {
 			return true
 		}
+		if releaseAgeDays >= -freshDropFutureToleranceDays && releaseAgeDays <= freshDropVODDelayMaxAgeDays && recentAdded {
+			return true
+		}
+		return false
 	}
-	if c.ReleaseYear > 0 && now.UTC().Year()-c.ReleaseYear <= 0 {
-		return true
+	if recentAdded {
+		if c.ReleaseYear <= 0 {
+			return true
+		}
+		return c.ReleaseYear <= nowUTC.Year()+1 && minPossibleAgeDaysForYear(c.ReleaseYear, nowUTC) <= freshDropVODDelayMaxAgeDays
+	}
+	return false
+}
+
+func isRecentRelease(c EvictionCandidate, now time.Time) bool {
+	nowUTC := now.UTC()
+	if airTime, ok := parseAirDate(c.AirDate); ok {
+		ageDays := nowUTC.Sub(airTime).Hours() / 24.0
+		return ageDays >= -freshDropFutureToleranceDays && ageDays <= recentReleaseMaxAgeDays
+	}
+	if c.ReleaseYear > 0 && c.ReleaseYear <= nowUTC.Year()+1 {
+		return minPossibleAgeDaysForYear(c.ReleaseYear, nowUTC) <= recentReleaseMaxAgeDays
 	}
 	return false
 }
@@ -452,11 +545,8 @@ func ExplainCandidateScore(ctx EvictionContext, c EvictionCandidate, weights Sco
 		if freshDrop {
 			releaseScore += weights.FreshDropBonus
 			hasFreshBonus = true
-		} else if c.ReleaseYear > 0 {
-			ageYears := now.UTC().Year() - c.ReleaseYear
-			if ageYears >= 1 && ageYears <= 2 {
-				releaseScore += weights.RecentReleaseBonus
-			}
+		} else if isRecentRelease(c, now) {
+			releaseScore += weights.RecentReleaseBonus
 		}
 	}
 
@@ -624,11 +714,8 @@ func ScoreL1Admission(c EvictionCandidate, l1CapBytes int64, weights ScoringWeig
 
 	if isFreshDrop(c, now) {
 		base += weights.FreshDropBonus
-	} else if c.ReleaseYear > 0 {
-		ageYears := now.UTC().Year() - c.ReleaseYear
-		if ageYears >= 1 && ageYears <= 2 {
-			base += weights.RecentReleaseBonus
-		}
+	} else if isRecentRelease(c, now) {
+		base += weights.RecentReleaseBonus
 	}
 
 	reentries := c.ReentryCount

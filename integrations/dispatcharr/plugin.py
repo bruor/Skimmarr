@@ -1,5 +1,5 @@
 from collections.abc import Mapping
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal
 import importlib
 import sys
@@ -1074,43 +1074,182 @@ def _extract_unix_ts(dt_val) -> int:
         except Exception:
             return 0
     if isinstance(dt_val, (int, float)) and not isinstance(dt_val, bool) and dt_val > 0:
-        return int(dt_val)
+        ts = int(dt_val)
+        return ts // 1000 if ts > 1_000_000_000_000 else ts
     return 0
 
 
-def _extract_air_date_and_year(air_date_val):
-    if air_date_val is None:
-        return "", 0
-    iso = ""
-    yr = 0
-    if isinstance(air_date_val, (datetime, date)):
+def _parse_xc_unix_ts(val) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    if isinstance(val, (int, float)):
+        ts = int(val)
+    elif isinstance(val, str):
+        raw = val.strip()
+        if not raw:
+            return 0
         try:
-            iso = str(air_date_val.isoformat())[:10]
+            ts = int(float(raw)) if "." in raw else int(raw)
+        except ValueError:
+            return 0
+    else:
+        return 0
+    if ts <= 0:
+        return 0
+    return ts // 1000 if ts > 1_000_000_000_000 else ts
+
+
+def _extract_iso_date(val) -> tuple[str, int]:
+    if val is None:
+        return "", 0
+    if isinstance(val, datetime):
+        try:
+            return val.date().isoformat(), int(val.year)
         except Exception:
-            iso = ""
-        yr = int(air_date_val.year)
-    elif isinstance(air_date_val, str):
-        iso = air_date_val.strip()[:10]
-        if len(iso) >= 4 and iso[:4].isdigit():
-            yr = int(iso[:4])
-    return iso, yr
+            return "", 0
+    if isinstance(val, date):
+        try:
+            return val.isoformat()[:10], int(val.year)
+        except Exception:
+            return "", 0
+    if isinstance(val, str):
+        candidate = val.strip()[:10]
+        if len(candidate) != 10:
+            return "", 0
+        try:
+            parsed = datetime.strptime(candidate, "%Y-%m-%d").date()
+            return parsed.isoformat(), int(parsed.year)
+        except ValueError:
+            return "", 0
+    return "", 0
 
 
-def _serialize_movie_metadata(m) -> dict | None:
+def _extract_air_date_and_year(air_date_val):
+    return _extract_iso_date(air_date_val)
+
+
+def _min_possible_age_days_for_year(year: int, now_dt: datetime) -> float:
+    year_end = date(year, 12, 31)
+    age_days = float((now_dt.date() - year_end).days)
+    return age_days if age_days > 0.0 else 0.0
+
+
+def _extract_mapping_attr(obj, attr: str):
+    if obj is None:
+        return None
+    val = getattr(obj, attr, None)
+    return val if isinstance(val, Mapping) else None
+
+
+def _extract_movie_relation_signals(movie, rel_props_list=None) -> tuple[str, int, int]:
+    release_iso = ""
+    release_yr = 0
+    earliest_added = 0
+
+    sources = []
+    if rel_props_list:
+        for props in rel_props_list:
+            if not isinstance(props, Mapping):
+                continue
+            detailed = props.get("detailed_info")
+            basic = props.get("basic_data")
+            if isinstance(detailed, Mapping):
+                sources.append(detailed)
+            if isinstance(basic, Mapping):
+                sources.append(basic)
+            sources.append(props)
+
+            for added_map in (basic, detailed, props):
+                if not isinstance(added_map, Mapping):
+                    continue
+                ts = _parse_xc_unix_ts(added_map.get("added"))
+                if ts > 0 and (earliest_added == 0 or ts < earliest_added):
+                    earliest_added = ts
+                    break
+
+    movie_props = _extract_mapping_attr(movie, "custom_properties")
+    if movie_props is not None:
+        sources.append(movie_props)
+
+    for src in sources:
+        for key in ("releasedate", "release_date", "releaseDate"):
+            iso, yr = _extract_iso_date(src.get(key))
+            if iso:
+                release_iso, release_yr = iso, yr
+                break
+        if release_iso:
+            break
+
+    return release_iso, release_yr, earliest_added
+
+
+def _extract_episode_rel_info(rel_props) -> tuple[str, int, int]:
+    if not isinstance(rel_props, Mapping):
+        return "", 0, 0
+    info = rel_props.get("info")
+    search_maps = [info, rel_props] if isinstance(info, Mapping) else [rel_props]
+
+    air_iso = ""
+    air_yr = 0
+    xc_added = 0
+    for mp in search_maps:
+        if not air_iso:
+            for key in ("air_date", "releasedate", "release_date"):
+                iso, yr = _extract_iso_date(mp.get(key))
+                if iso:
+                    air_iso, air_yr = iso, yr
+                    break
+        if xc_added == 0:
+            ts = _parse_xc_unix_ts(mp.get("added"))
+            if ts > 0:
+                xc_added = ts
+    return air_iso, air_yr, xc_added
+
+
+def _extract_series_premiere_age_days(series, now_dt: datetime):
+    if series is None:
+        return None
+    s_props = _extract_mapping_attr(series, "custom_properties")
+    if s_props is not None:
+        for key in ("releaseDate", "releasedate", "release_date"):
+            iso, _ = _extract_iso_date(s_props.get(key))
+            if iso:
+                parsed = datetime.strptime(iso, "%Y-%m-%d").date()
+                return float((now_dt.date() - parsed).days)
+    s_year = _clean_meta_attr(series, "year")
+    if s_year is not None and not isinstance(s_year, bool):
+        try:
+            yr = int(s_year)
+            if 1880 <= yr <= now_dt.year + 2:
+                return _min_possible_age_days_for_year(yr, now_dt)
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def _serialize_movie_metadata(m, rel_props_list=None) -> dict | None:
     name = str(_clean_meta_attr(m, "name") or "").strip()
     if not name:
         return None
+    release_iso, release_yr, earliest_xc_added = _extract_movie_relation_signals(m, rel_props_list)
     year = _clean_meta_attr(m, "year")
-    title = f"{name} ({year})" if (year and f"({year})" not in name) else name
+    eff_year = 0
+    if year is not None and not isinstance(year, bool):
+        try:
+            eff_year = int(year)
+        except (TypeError, ValueError):
+            eff_year = 0
+    if eff_year <= 0 and release_yr > 0:
+        eff_year = release_yr
+    title = f"{name} ({eff_year})" if (eff_year and f"({eff_year})" not in name) else name
     entry = {
         "title": title,
         "media_type": "movie",
     }
-    if year:
-        try:
-            entry["year"] = int(year)
-        except (TypeError, ValueError):
-            pass
+    if eff_year > 0:
+        entry["year"] = eff_year
+    if release_iso:
+        entry["air_date"] = release_iso
     dur = _clean_meta_attr(m, "duration_secs")
     if dur is not None:
         try:
@@ -1124,13 +1263,23 @@ def _serialize_movie_metadata(m) -> dict | None:
     rating = str(_clean_meta_attr(m, "rating") or "").strip()
     if rating:
         entry["rating"] = rating
-    added_ts = _extract_unix_ts(_clean_meta_attr(m, "created_at"))
+    added_ts = earliest_xc_added
+    if added_ts <= 0:
+        added_ts = _extract_unix_ts(_clean_meta_attr(m, "created_at"))
     if added_ts > 0:
         entry["catalog_added_at"] = added_ts
     return entry
 
 
-def _serialize_episode_metadata(ep) -> dict | None:
+def _serialize_episode_metadata(
+    ep,
+    ep_xc_added: int = 0,
+    series_min_ep_added: int = 0,
+    ep_rel_air_date: str = "",
+    now_dt: datetime | None = None,
+) -> dict | None:
+    if now_dt is None:
+        now_dt = datetime.now(timezone.utc)
     ep_name = str(_clean_meta_attr(ep, "name") or "").strip()
     series = getattr(ep, "series", None)
     series_name = str(_clean_meta_attr(series, "name") or "").strip() if series is not None else ""
@@ -1176,6 +1325,16 @@ def _serialize_episode_metadata(ep) -> dict | None:
             entry["series_id"] = f"dp:{s_pk}"
 
     air_date_iso, ep_year = _extract_air_date_and_year(_clean_meta_attr(ep, "air_date"))
+    if not air_date_iso and ep_rel_air_date:
+        air_date_iso, ep_year = _extract_iso_date(ep_rel_air_date)
+    if not air_date_iso:
+        ep_props = _extract_mapping_attr(ep, "custom_properties")
+        if ep_props is not None:
+            for key in ("air_date", "releasedate", "release_date"):
+                iso, yr = _extract_iso_date(ep_props.get(key))
+                if iso:
+                    air_date_iso, ep_year = iso, yr
+                    break
     if air_date_iso:
         entry["air_date"] = air_date_iso
     if ep_year <= 0 and series is not None:
@@ -1203,11 +1362,16 @@ def _serialize_episode_metadata(ep) -> dict | None:
         rating = str(_clean_meta_attr(series, "rating") or "").strip()
     if rating:
         entry["rating"] = rating
-    added_ts = _extract_unix_ts(_clean_meta_attr(ep, "created_at"))
-    if added_ts <= 0 and series is not None:
-        added_ts = _extract_unix_ts(_clean_meta_attr(series, "created_at"))
-    if added_ts > 0:
-        entry["catalog_added_at"] = added_ts
+
+    if ep_xc_added > 0:
+        if air_date_iso:
+            entry["catalog_added_at"] = ep_xc_added
+        else:
+            is_incremental = series_min_ep_added > 0 and ep_xc_added > series_min_ep_added + 86400
+            premiere_age = _extract_series_premiere_age_days(series, now_dt)
+            is_new_premiere = premiere_age is not None and -7.0 <= premiere_age <= 180.0
+            if is_incremental or is_new_premiere:
+                entry["catalog_added_at"] = ep_xc_added
     return entry
 
 
@@ -1257,6 +1421,10 @@ def get_vod_metadata(items: list) -> dict:
     M3UMovieRelation = getattr(vod_models, "M3UMovieRelation", None)
     M3UEpisodeRelation = getattr(vod_models, "M3UEpisodeRelation", None)
 
+    now_dt = datetime.now(timezone.utc)
+    movie_rows = []
+    episode_rows = []
+
     if Movie is not None and movie_ids:
         movies = []
         try:
@@ -1272,9 +1440,7 @@ def get_vod_metadata(items: list) -> dict:
             m_uuid = str(_clean_meta_attr(m, "uuid") or "").strip().lower()
             if not m_uuid:
                 continue
-            entry = _serialize_movie_metadata(m)
-            if entry is not None:
-                resolved[f"movie:{m_uuid}"] = entry
+            movie_rows.append((f"movie:{m_uuid}", m, None))
 
     if Episode is not None and episode_ids:
         episodes = []
@@ -1291,14 +1457,13 @@ def get_vod_metadata(items: list) -> dict:
             ep_uuid = str(_clean_meta_attr(ep, "uuid") or "").strip().lower()
             if not ep_uuid:
                 continue
-            entry = _serialize_episode_metadata(ep)
-            if entry is not None:
-                resolved[f"episode:{ep_uuid}"] = entry
+            episode_rows.append((f"episode:{ep_uuid}", ep, None))
 
-    def _resolve_xc_vod_relations(
-        xc_ids, prefix, rel_model, rel_select, rel_attr, fallback_model, fallback_select, serializer
+    def _collect_xc_vod_relations(
+        xc_ids, prefix, rel_model, rel_select, rel_attr, fallback_model, fallback_select, dest_rows
     ):
         matched_ids = set()
+        seen_keys = {k for k, _, _ in dest_rows}
         if rel_model is not None:
             rels = []
             try:
@@ -1314,15 +1479,15 @@ def get_vod_metadata(items: list) -> dict:
             for rel in rels:
                 sid = str(_clean_meta_attr(rel, "stream_id") or "").strip().lower()
                 item_key = f"{prefix}:{sid}"
-                if not sid or item_key in resolved:
+                if not sid or item_key in seen_keys:
                     continue
                 target = getattr(rel, rel_attr, None)
                 if target is None:
                     continue
-                entry = serializer(target)
-                if entry is not None:
-                    resolved[item_key] = entry
-                    matched_ids.add(sid)
+                rel_props = _extract_mapping_attr(rel, "custom_properties")
+                dest_rows.append((item_key, target, rel_props))
+                seen_keys.add(item_key)
+                matched_ids.add(sid)
 
         if fallback_model is not None:
             unmatched_pks = [int(sid) for sid in xc_ids if sid not in matched_ids and sid.isdigit()]
@@ -1336,21 +1501,20 @@ def get_vod_metadata(items: list) -> dict:
                         if pk_val is None:
                             continue
                         item_key = f"{prefix}:{str(pk_val).lower()}"
-                        if item_key in resolved:
+                        if item_key in seen_keys:
                             continue
-                        entry = serializer(obj)
-                        if entry is not None:
-                            resolved[item_key] = entry
+                        dest_rows.append((item_key, obj, None))
+                        seen_keys.add(item_key)
                 except Exception:
                     pass
 
     if xc_movie_ids:
-        _resolve_xc_vod_relations(
-            xc_movie_ids, "xc_movie", M3UMovieRelation, ("movie",), "movie", Movie, (), _serialize_movie_metadata
+        _collect_xc_vod_relations(
+            xc_movie_ids, "xc_movie", M3UMovieRelation, ("movie",), "movie", Movie, (), movie_rows
         )
 
     if xc_episode_ids:
-        _resolve_xc_vod_relations(
+        _collect_xc_vod_relations(
             xc_episode_ids,
             "xc_episode",
             M3UEpisodeRelation,
@@ -1358,8 +1522,111 @@ def get_vod_metadata(items: list) -> dict:
             "episode",
             Episode,
             ("series",),
-            _serialize_episode_metadata,
+            episode_rows,
         )
+
+    # Batch-fetch upstream relation properties (1 query per model, zero N+1).
+    movie_rel_props_by_pk = {}
+    movie_pks = []
+    seen_movie_pks = set()
+    for _, m, rel_props in movie_rows:
+        m_pk = _clean_meta_attr(m, "id")
+        if isinstance(m_pk, int) and not isinstance(m_pk, bool):
+            if m_pk not in seen_movie_pks:
+                seen_movie_pks.add(m_pk)
+                movie_pks.append(m_pk)
+            if rel_props is not None:
+                movie_rel_props_by_pk.setdefault(m_pk, []).append(rel_props)
+
+    if M3UMovieRelation is not None and movie_pks:
+        try:
+            qs = M3UMovieRelation.objects.filter(movie_id__in=movie_pks)
+            if hasattr(qs, "values_list"):
+                for row in list(qs.values_list("movie_id", "custom_properties")):
+                    if isinstance(row, (tuple, list)) and len(row) == 2:
+                        row_pk, props = row
+                        if isinstance(row_pk, int) and not isinstance(row_pk, bool) and isinstance(props, Mapping):
+                            movie_rel_props_by_pk.setdefault(row_pk, []).append(props)
+        except Exception:
+            pass
+
+    for item_key, m, direct_rel_props in movie_rows:
+        m_pk = _clean_meta_attr(m, "id")
+        props_list = []
+        if isinstance(m_pk, int) and not isinstance(m_pk, bool):
+            props_list.extend(movie_rel_props_by_pk.get(m_pk, ()))
+        if direct_rel_props is not None and direct_rel_props not in props_list:
+            props_list.append(direct_rel_props)
+        entry = _serialize_movie_metadata(m, rel_props_list=props_list or None)
+        if entry is not None:
+            resolved[item_key] = entry
+
+    ep_min_added_by_id = {}
+    ep_rel_air_by_id = {}
+    series_min_added_by_id = {}
+    series_pks = []
+    seen_series_pks = set()
+    for _, ep, rel_props in episode_rows:
+        ep_pk = _clean_meta_attr(ep, "id")
+        series = getattr(ep, "series", None)
+        s_pk = _clean_meta_attr(series, "id") if series is not None else None
+        if isinstance(s_pk, int) and not isinstance(s_pk, bool) and s_pk not in seen_series_pks:
+            seen_series_pks.add(s_pk)
+            series_pks.append(s_pk)
+        if rel_props is not None:
+            air_iso, _, xc_added = _extract_episode_rel_info(rel_props)
+            if isinstance(ep_pk, int) and not isinstance(ep_pk, bool):
+                if air_iso and ep_pk not in ep_rel_air_by_id:
+                    ep_rel_air_by_id[ep_pk] = air_iso
+                if xc_added > 0 and (ep_pk not in ep_min_added_by_id or xc_added < ep_min_added_by_id[ep_pk]):
+                    ep_min_added_by_id[ep_pk] = xc_added
+            if isinstance(s_pk, int) and not isinstance(s_pk, bool) and xc_added > 0:
+                if s_pk not in series_min_added_by_id or xc_added < series_min_added_by_id[s_pk]:
+                    series_min_added_by_id[s_pk] = xc_added
+
+    if M3UEpisodeRelation is not None and series_pks:
+        try:
+            qs = M3UEpisodeRelation.objects.filter(episode__series_id__in=series_pks)
+            if hasattr(qs, "values_list"):
+                for row in list(qs.values_list("episode_id", "episode__series_id", "custom_properties")):
+                    if isinstance(row, (tuple, list)) and len(row) == 3:
+                        row_ep_pk, row_s_pk, props = row
+                        if not isinstance(props, Mapping):
+                            continue
+                        air_iso, _, xc_added = _extract_episode_rel_info(props)
+                        if isinstance(row_ep_pk, int) and not isinstance(row_ep_pk, bool):
+                            if air_iso and row_ep_pk not in ep_rel_air_by_id:
+                                ep_rel_air_by_id[row_ep_pk] = air_iso
+                            if xc_added > 0 and (row_ep_pk not in ep_min_added_by_id or xc_added < ep_min_added_by_id[row_ep_pk]):
+                                ep_min_added_by_id[row_ep_pk] = xc_added
+                        if isinstance(row_s_pk, int) and not isinstance(row_s_pk, bool) and xc_added > 0:
+                            if row_s_pk not in series_min_added_by_id or xc_added < series_min_added_by_id[row_s_pk]:
+                                series_min_added_by_id[row_s_pk] = xc_added
+        except Exception:
+            pass
+
+    for item_key, ep, direct_rel_props in episode_rows:
+        ep_pk = _clean_meta_attr(ep, "id")
+        series = getattr(ep, "series", None)
+        s_pk = _clean_meta_attr(series, "id") if series is not None else None
+        ep_xc_added = ep_min_added_by_id.get(ep_pk, 0) if isinstance(ep_pk, int) and not isinstance(ep_pk, bool) else 0
+        ep_rel_air = ep_rel_air_by_id.get(ep_pk, "") if isinstance(ep_pk, int) and not isinstance(ep_pk, bool) else ""
+        if direct_rel_props is not None:
+            d_air, _, d_added = _extract_episode_rel_info(direct_rel_props)
+            if not ep_rel_air and d_air:
+                ep_rel_air = d_air
+            if d_added > 0 and (ep_xc_added == 0 or d_added < ep_xc_added):
+                ep_xc_added = d_added
+        series_min_added = series_min_added_by_id.get(s_pk, 0) if isinstance(s_pk, int) and not isinstance(s_pk, bool) else 0
+        entry = _serialize_episode_metadata(
+            ep,
+            ep_xc_added=ep_xc_added,
+            series_min_ep_added=series_min_added,
+            ep_rel_air_date=ep_rel_air,
+            now_dt=now_dt,
+        )
+        if entry is not None:
+            resolved[item_key] = entry
 
     return {"status": "ok", "items": resolved}
 
@@ -2052,7 +2319,7 @@ def _handle_stateless_vod_request(
 
 class Plugin:
     name = "Skimmarr"
-    version = "1.4.3"
+    version = "1.4.4"
     description = "Intercepts Xtream Codes (XC) VOD playback requests and proxies players through Skimmarr using canonical Dispatcharr playback URLs."
     author = "bruor"
     help_url = "https://github.com/bruor/Skimmarr"

@@ -49,7 +49,7 @@ func previewQueueForContextFor(idx *CacheIndex, cfg *Config, tierFilter string, 
 		cands = append(cands, ec)
 	}
 
-	weights := DefaultScoringWeightsForContext(ctx)
+	weights := DefaultScoringWeightsForContextWithCap(ctx, l1CapBytes)
 	EnrichCandidatesWithScoringContext(cands, idx.SnapshotScoringContext(), weights.TrailingAheadWindowHours, now)
 
 	block := &EvictionPreviewBlock{
@@ -185,10 +185,31 @@ func PreviewTieredQueuesFor(idx *CacheIndex, cfg *Config, limit int, now time.Ti
 }
 
 func buildAnalyticsRuntimeInfoFor(cfg *Config, idx *CacheIndex) *AnalyticsRuntimeInfo {
+	var l1CapBytes int64
+	if cfg != nil {
+		if cfgApp := func() *App {
+			if idx != nil {
+				return idx.runtimeApp()
+			}
+			return nil
+		}(); cfgApp != nil {
+			if cfg != cfgApp.Config {
+				tmpApp := &App{Config: cfg, Registry: cfgApp.Registry, CacheIndex: idx}
+				if topo := cfgApp.runtimeStorageTopology(); topo != nil {
+					tmpApp.setStorageTopology(topo)
+				}
+				l1CapBytes = currentEffectiveL1CapBytesFor(tmpApp)
+			} else {
+				l1CapBytes = currentEffectiveL1CapBytesFor(cfgApp)
+			}
+		} else {
+			l1CapBytes = cfg.GetCacheMaxBytes()
+		}
+	}
 	info := &AnalyticsRuntimeInfo{
 		EffectiveBackend: "disk",
 		EvictionPolicy:   activeEvictionPolicy(cfg),
-		L1Weights:        DefaultL1ScoringWeights(),
+		L1Weights:        DefaultL1ScoringWeightsForCapacity(l1CapBytes),
 		S3Weights:        DefaultS3ScoringWeights(),
 	}
 	if cfg != nil {

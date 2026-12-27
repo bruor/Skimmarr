@@ -428,7 +428,7 @@ func runPolicySimulation(events []CacheEvent, tier, policy string, capBytes int6
 		return true
 	}
 
-	effWeights := DefaultScoringWeightsForContext(ctx)
+	effWeights := DefaultScoringWeightsForContextWithCap(ctx, capBytes)
 	if weights != nil {
 		effWeights = *weights
 	}
@@ -460,14 +460,18 @@ func runPolicySimulation(events []CacheEvent, tier, policy string, capBytes int6
 			if k == protectedKey {
 				continue
 			}
-			pool = append(pool, it.cand)
+			ec := it.cand
+			if ctx != EvictCtxS3Evict && capBytes > 0 {
+				ec.L1CapBytes = capBytes
+			}
+			pool = append(pool, ec)
 		}
 		if len(pool) == 0 {
 			return
 		}
 		sc := buildSimScoringContext(seriesState, ghostReentries)
 		EnrichCandidatesWithScoringContext(pool, sc, effWeights.TrailingAheadWindowHours, now)
-		ranked := RankCandidates(ctx, pool, policy, weights, now)
+		ranked := RankCandidates(ctx, pool, policy, &effWeights, now)
 		for _, scCand := range ranked {
 			if usedBytes <= capBytes {
 				break
@@ -701,7 +705,7 @@ func runHybridSimulationFor(cfg *Config, events []CacheEvent, policy string, l1C
 	ghostReentries := make(map[string]int)
 	metaMap := buildStaticMetadataMap(events)
 
-	l1Weights := DefaultL1ScoringWeights()
+	l1Weights := DefaultL1ScoringWeightsForCapacity(l1CapBytes)
 	if l1WeightsOverride != nil {
 		l1Weights = *l1WeightsOverride
 	} else if s3WeightsOverride != nil {
@@ -1133,16 +1137,17 @@ func runHybridSimulationFor(cfg *Config, events []CacheEvent, policy string, l1C
 	return out
 }
 
-// defaultSimulatorWeights returns the base ScoringWeights for a simulator tier,
-// seeding hybrid L1 admission/size-share fields from DefaultL1ScoringWeights.
-func defaultSimulatorWeights(tier string) ScoringWeights {
+// defaultSimulatorWeightsForCap returns the base ScoringWeights for a simulator tier
+// and capacity, applying the adaptive >= 100 GiB L1 horizon and seeding hybrid L1
+// admission/size-share fields from DefaultL1ScoringWeightsForCapacity.
+func defaultSimulatorWeightsForCap(tier string, capBytes int64) ScoringWeights {
 	ctx := EvictCtxL1Evict
 	if tier == "s3" || tier == "hybrid" {
 		ctx = EvictCtxS3Evict
 	}
-	w := DefaultScoringWeightsForContext(ctx)
+	w := DefaultScoringWeightsForContextWithCap(ctx, capBytes)
 	if tier == "hybrid" {
-		l1Def := DefaultL1ScoringWeights()
+		l1Def := DefaultL1ScoringWeightsForCapacity(capBytes)
 		w.L1SizeSharePenaltyWeight = l1Def.L1SizeSharePenaltyWeight
 		w.L1MovieAdmissionPenalty = l1Def.L1MovieAdmissionPenalty
 		w.L1AdmissionMargin = l1Def.L1AdmissionMargin
@@ -1150,18 +1155,30 @@ func defaultSimulatorWeights(tier string) ScoringWeights {
 	return w
 }
 
-// parseSimulatorWeightsJSON parses optional partial JSON scoring weight overrides
-// on top of the tier's defaults.
-func parseSimulatorWeightsJSON(raw json.RawMessage, tier string) (*ScoringWeights, error) {
+// defaultSimulatorWeights returns the base ScoringWeights for a simulator tier,
+// seeding hybrid L1 admission/size-share fields from DefaultL1ScoringWeights.
+func defaultSimulatorWeights(tier string) ScoringWeights {
+	return defaultSimulatorWeightsForCap(tier, 0)
+}
+
+// parseSimulatorWeightsJSONForCap parses optional partial JSON scoring weight overrides
+// on top of the tier and capacity defaults.
+func parseSimulatorWeightsJSONForCap(raw json.RawMessage, tier string, capBytes int64) (*ScoringWeights, error) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {
 		return nil, nil
 	}
-	wCopy := defaultSimulatorWeights(tier)
+	wCopy := defaultSimulatorWeightsForCap(tier, capBytes)
 	if err := json.Unmarshal([]byte(trimmed), &wCopy); err != nil {
 		return nil, err
 	}
 	return &wCopy, nil
+}
+
+// parseSimulatorWeightsJSON parses optional partial JSON scoring weight overrides
+// on top of the tier's defaults.
+func parseSimulatorWeightsJSON(raw json.RawMessage, tier string) (*ScoringWeights, error) {
+	return parseSimulatorWeightsJSONForCap(raw, tier, 0)
 }
 
 // loadSimulatorEvents reads rotated (.1) and current cache_events.jsonl and returns
@@ -1208,17 +1225,16 @@ func SimulateFromEventLogFor(cfg *Config, stateDir string, req SimulateRequest) 
 		policy = "scored"
 	}
 
-	weights := defaultSimulatorWeights(tier)
-	if req.Weights != nil {
-		weights = *req.Weights
-	}
-
 	events, eventLogPath, spanHours, err := loadSimulatorEvents(stateDir)
 	if err != nil {
 		return SimulateResponse{}, err
 	}
 
 	effCap := inferSimulationCapacityFor(cfg, events, tier, req.CapacityBytes)
+	weights := defaultSimulatorWeightsForCap(tier, effCap)
+	if req.Weights != nil {
+		weights = *req.Weights
+	}
 	var effS3Cap int64
 	var maxIdleSecs int64
 	if req.MaxIdleHours > 0 {
@@ -1455,12 +1471,12 @@ func SimulateCapacitySweepFor(cfg *Config, stateDir string, req SimulateSweepReq
 	case "disk":
 		curL1 := inferSimulationCapacityFor(cfg, events, "disk", req.L1BaseBytes)
 		resp.CurrentL1Bytes = curL1
-		weights := DefaultScoringWeightsForContext(EvictCtxL1Evict)
-		if req.Weights != nil {
-			weights = *req.Weights
-		}
 		l1Caps := buildSweepCapacities(curL1, req.L1Capacities, []float64{0.5, 0.75, 1.0, 1.5, 2.0})
 		for _, c := range l1Caps {
+			weights := DefaultL1ScoringWeightsForCapacity(c)
+			if req.Weights != nil {
+				weights = *req.Weights
+			}
 			lruOut := runPolicySimulation(events, "disk", "lru", c, maxIdleSecs, EvictCtxL1Evict, &weights)
 			scOut := runPolicySimulation(events, "disk", "scored", c, maxIdleSecs, EvictCtxL1Evict, &weights)
 			resp.L1Sweep = append(resp.L1Sweep, CapacitySweepPoint{

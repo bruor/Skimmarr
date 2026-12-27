@@ -157,7 +157,7 @@ func (idx *CacheIndex) backfillMetadataWithCache(ctx context.Context, storage St
 	var sampleURLs []string
 	const maxPerPassItems = vodMetadataBatchMaxItems * 10 // 500 items per pass
 	for _, e := range entries {
-		needsLookup := !e.MetadataEnriched || (forceIncomplete && e.ReleaseYear == 0 && e.DurationSecs == 0)
+		needsLookup := !e.MetadataEnriched || forceIncomplete
 		if !needsLookup {
 			continue
 		}

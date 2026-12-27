@@ -230,7 +230,11 @@ func scanL1Candidates(ctx context.Context, storage StorageBackend, cacheDir stri
 	effectiveCap, hasCap := computeEffectiveL1CapBytes(maxBytes, minDiskFree, localTotalBytes, freeSpace, hasFreeSpace)
 
 	now := time.Now().UTC()
-	l1Weights := DefaultL1ScoringWeights()
+	var capForWeights int64
+	if hasCap {
+		capForWeights = effectiveCap
+	}
+	l1Weights := DefaultL1ScoringWeightsForCapacity(capForWeights)
 	var scoringCtx *ScoringContext
 	if idx != nil {
 		scoringCtx = idx.SnapshotScoringContext()
@@ -353,7 +357,11 @@ func reclaimLocalL1(ctx context.Context, opts l1ReclaimOptions, allCands []l1Can
 	}
 
 	now := time.Now().UTC()
-	l1Weights := DefaultL1ScoringWeights()
+	var capForWeights int64
+	if hasCap {
+		capForWeights = effectiveCap
+	}
+	l1Weights := DefaultL1ScoringWeightsForCapacity(capForWeights)
 
 	inactive := make([]l1Candidate, 0, len(allCands))
 	for _, c := range allCands {

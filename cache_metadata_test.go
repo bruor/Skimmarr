@@ -591,3 +591,93 @@ func TestLoadExistingCacheCleansStaleJSONTmpFilesWithoutCountingThem(t *testing.
 		t.Fatalf("expected total cache size 1000 bytes, got %d", got)
 	}
 }
+
+func TestAuthoritativeMetadataRescanClearsStaleCatalogAddedAndUpdatesAirDate(t *testing.T) {
+	app := newBareTestApp(t)
+	idx := NewCacheIndex(filepath.Join(app.Config.GetStateDir(), "cache_index.json"))
+	app.CacheIndex = idx
+
+	now := time.Now().UTC()
+	staleAdded := now.Add(-24 * time.Hour).Unix()
+	epURL := "http://dispatcharr:9191/proxy/vod/episode/aaaa1111-1111-1111-1111-111111111111"
+	mvURL := "http://dispatcharr:9191/proxy/vod/movie/bbbb2222-2222-2222-2222-222222222222"
+
+	idx.RecordCommitWithContext("frasier.mkv", FileMeta{URL: epURL, TotalSize: 1000, Completed: true}, IndexTierS3, "live", VODMetadata{
+		Title:            "Frasier · S01E01",
+		MediaType:        "series",
+		Year:             1993,
+		DurationSecs:     1380,
+		CatalogAddedAt:   staleAdded,
+	}, 0, nil)
+	idx.RecordCommitWithContext("rocky.mkv", FileMeta{URL: mvURL, TotalSize: 5000, Completed: true}, IndexTierS3, "live", VODMetadata{
+		Title:          "I Play Rocky (2026)",
+		MediaType:      "movie",
+		Year:           2026,
+		DurationSecs:   7200,
+		CatalogAddedAt: staleAdded,
+	}, 0, nil)
+	// Confirm non-authoritative ApplyMetadata never clears CatalogAddedAt.
+	idx.ApplyMetadata("frasier.mkv", VODMetadata{Title: "Frasier · S01E01", MediaType: "series"}, true)
+	if ent, ok := idx.Get("frasier.mkv"); !ok || ent.CatalogAddedAt != staleAdded {
+		t.Fatalf("expected non-authoritative ApplyMetadata to preserve CatalogAddedAt, got %+v", ent)
+	}
+
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_ = json.NewEncoder(w).Encode(vodMetadataResponse{
+			Status: "ok",
+			Items: map[string]VODMetadata{
+				"episode:aaaa1111-1111-1111-1111-111111111111": {
+					Title:        "Frasier · S01E01",
+					MediaType:    "series",
+					Year:         1993,
+					DurationSecs: 1380,
+					// CatalogAddedAt intentionally omitted (plugin v1.4.4 back-catalog omission).
+				},
+				"movie:bbbb2222-2222-2222-2222-222222222222": {
+					Title:          "I Play Rocky (2026)",
+					MediaType:      "movie",
+					Year:           2026,
+					AirDate:        "2026-11-06",
+					DurationSecs:   7200,
+					CatalogAddedAt: 1765800000,
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	app.Config.DispatcharrURL = srv.URL
+	mc := NewVODMetadataCache()
+	// Pre-populate stale in-memory entry to verify ?force=true clears mc.entries.
+	mc.mu.Lock()
+	mc.entries["episode:aaaa1111-1111-1111-1111-111111111111"] = VODMetadata{
+		Title:          "Frasier · S01E01",
+		MediaType:      "series",
+		Year:           1993,
+		DurationSecs:   1380,
+		CatalogAddedAt: staleAdded,
+	}
+	mc.mu.Unlock()
+	app.VODMetadata = mc
+	app.BindSubsystems()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/cache/backfill-metadata?force=true", nil)
+	rec := httptest.NewRecorder()
+	app.handleAPICacheBackfillMetadata(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from backfill-metadata?force=true, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected ?force=true to bypass stale in-memory cache and call Dispatcharr once, got %d", calls.Load())
+	}
+	frasier, ok := idx.Get("frasier.mkv")
+	if !ok || frasier.CatalogAddedAt != 0 {
+		t.Fatalf("expected authoritative rescan to clear stale CatalogAddedAt on frasier.mkv, got %+v", frasier)
+	}
+	rocky, ok := idx.Get("rocky.mkv")
+	if !ok || rocky.AirDate != "2026-11-06" || rocky.CatalogAddedAt != 1765800000 {
+		t.Fatalf("expected authoritative rescan to update AirDate and CatalogAddedAt on rocky.mkv, got %+v", rocky)
+	}
+}
