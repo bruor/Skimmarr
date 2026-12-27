@@ -25,10 +25,10 @@ jobs:
         working-directory: integrations/dispatcharr
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -47,7 +47,7 @@ jobs:
         working-directory: integrations/dispatcharr
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Determine and verify plugin version
         id: version
@@ -92,7 +92,7 @@ jobs:
 
       - name: Publish GitHub Release
         if: steps.version.outputs.exists != 'true' || startsWith(github.ref, 'refs/tags/plugin-v') || github.event_name == 'workflow_dispatch'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: Skimmarr Dispatcharr Plugin ${{ steps.version.outputs.tag }}
