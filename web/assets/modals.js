@@ -457,29 +457,60 @@
                     }
                 }
 
-                // 4. Probe Buffers
+                // 4. Probe Buffers (keyed in-place reconciliation so rows never thrash or flicker)
                 const totalProbeRAM = part.probeBuffers.reduce((a, p) => a + (p.ram_bytes || 0), 0);
                 setTextIfChanged(dialogBody.querySelector('[data-pipe-lbl="probes"]'), `In-Memory Probe Buffers (${part.probeBuffers.length})`);
                 setTextIfChanged(dialogBody.querySelector('[data-pipe-lbl="probe-ram"]'), `${formatBytes(totalProbeRAM)} RAM`);
                 const probeList = dialogBody.querySelector('[data-pipe-list="probes"]');
                 if (probeList) {
-                    const probeHtml = part.probeBuffers.length === 0
-                        ? `<div class="sub-box" style="color:var(--dim);font-size:0.74rem;">No in-memory probe buffers held.</div>`
-                        : part.probeBuffers.map(p => {
-                            const ident = formatMediaIdentity(p);
-                            return `
-                                <div class="sub-box" style="margin-bottom:8px;gap:4px;">
+                    if (part.probeBuffers.length === 0) {
+                        const emptyHtml = `<div class="sub-box" style="color:var(--dim);font-size:0.74rem;">No in-memory probe buffers held.</div>`;
+                        if (probeList._lastEmpty !== true) {
+                            probeList._lastEmpty = true;
+                            probeList.innerHTML = emptyHtml;
+                        }
+                    } else {
+                        if (probeList._lastEmpty) {
+                            probeList._lastEmpty = false;
+                            probeList.innerHTML = '';
+                        }
+                        const existingProbes = new Map();
+                        probeList.querySelectorAll('[data-pipe-probe-key]').forEach(el => {
+                            existingProbes.set(el.dataset.pipeProbeKey, el);
+                        });
+                        const desiredProbeKeys = new Set();
+                        part.probeBuffers.forEach((p, idx) => {
+                            desiredProbeKeys.add(p.key);
+                            let card = existingProbes.get(p.key);
+                            if (!card) {
+                                card = document.createElement('div');
+                                card.className = 'sub-box';
+                                card.style.marginBottom = '8px';
+                                card.style.gap = '4px';
+                                card.dataset.pipeProbeKey = p.key;
+                                card.innerHTML = `
                                     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-                                        <span style="display:flex;align-items:center;gap:6px;min-width:0;"><span class="type-chip">PROBE</span><b style="font-size:0.78rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtmlStr(ident.label)}</b></span>
-                                        <span class="pill pill-amber">Idle <span class="num-slot num-dur">${formatDurationCompact(p.idle_seconds)}</span> / 15m</span>
+                                        <span style="display:flex;align-items:center;gap:6px;min-width:0;"><span class="type-chip">PROBE</span><b style="font-size:0.78rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" data-pipe-role="label"></b></span>
+                                        <span class="pill pill-amber">Idle <span class="num-slot num-dur" data-pipe-role="idle"></span> / <span data-pipe-role="max-idle"></span></span>
                                     </div>
-                                    <div style="font-family:var(--mono);font-size:0.66rem;color:var(--muted);">RAM: ${formatBytes(p.ram_bytes || 0)} · Media Size: ${formatBytes(p.total_size || 0)}${p.next_urls && p.next_urls.length ? ` · +${p.next_urls.length} next` : ''}</div>
-                                </div>
-                            `;
-                        }).join('');
-                    if (probeList._lastHtml !== probeHtml) {
-                        probeList._lastHtml = probeHtml;
-                        probeList.innerHTML = probeHtml;
+                                    <div style="font-family:var(--mono);font-size:0.66rem;color:var(--muted);" data-pipe-role="meta"></div>
+                                `;
+                            }
+                            const ident = formatMediaIdentity(p);
+                            const nextNote = p.next_urls && p.next_urls.length ? ` · +${p.next_urls.length} next` : '';
+                            setTextIfChanged(card.querySelector('[data-pipe-role="label"]'), ident.label);
+                            setTextIfChanged(card.querySelector('[data-pipe-role="idle"]'), formatDurationCompact(p.idle_seconds));
+                            setTextIfChanged(card.querySelector('[data-pipe-role="max-idle"]'), formatDurationCompact(p.max_idle_seconds || 300));
+                            setTextIfChanged(card.querySelector('[data-pipe-role="meta"]'), `RAM: ${formatBytes(p.ram_bytes || 0)} · Media Size: ${formatBytes(p.total_size || 0)}${nextNote}`);
+
+                            const refNode = probeList.children[idx];
+                            if (refNode !== card) {
+                                probeList.insertBefore(card, refNode || null);
+                            }
+                        });
+                        existingProbes.forEach((el, k) => {
+                            if (!desiredProbeKeys.has(k)) el.remove();
+                        });
                     }
                 }
             } else if (activeModal.type === 'stream') {

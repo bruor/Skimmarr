@@ -610,15 +610,17 @@ type dashboardFile struct {
 }
 
 type dashboardProbeBuffer struct {
-	Key            string   `json:"key"`
-	URL            string   `json:"url"`
-	Title          string   `json:"title,omitempty"`
-	MediaType      string   `json:"media_type,omitempty"`
-	TotalSize      int64    `json:"total_size"`
-	RAMBytes       int64    `json:"ram_bytes"`
-	UpstreamStatus string   `json:"upstream_status"`
-	IdleSeconds    int      `json:"idle_seconds"`
-	NextURLs       []string `json:"next_urls,omitempty"`
+	Key              string   `json:"key"`
+	URL              string   `json:"url"`
+	Title            string   `json:"title,omitempty"`
+	MediaType        string   `json:"media_type,omitempty"`
+	TotalSize        int64    `json:"total_size"`
+	RAMBytes         int64    `json:"ram_bytes"`
+	UpstreamStatus   string   `json:"upstream_status"`
+	IdleSeconds      int      `json:"idle_seconds"`
+	MaxIdleSeconds   int      `json:"max_idle_seconds,omitempty"`
+	NextURLs         []string `json:"next_urls,omitempty"`
+	lastProgressNano int64
 }
 
 type dashboardQueuedPrehydration struct {
@@ -920,15 +922,17 @@ func (a *App) collectDashboardSnapshot() dashboardSnapshot {
 			probeHint := fileState.MetaHint
 			probeTitle, probeMediaType := resolveMetadataForDashboardWith(metaCache, cacheIdx, fileState.Key, fileState.URL, &probeHint, &missingMetaURLs)
 			probeBuffers = append(probeBuffers, dashboardProbeBuffer{
-				Key:            fileState.Key,
-				URL:            redactUpstreamURL(fileState.URL),
-				Title:          probeTitle,
-				MediaType:      probeMediaType,
-				TotalSize:      fileState.TotalSize,
-				RAMBytes:       ramBytes,
-				UpstreamStatus: fileState.UpstreamStatus,
-				IdleSeconds:    idleSec,
-				NextURLs:       redactUpstreamURLs(fileState.NextURLs),
+				Key:              fileState.Key,
+				URL:              redactUpstreamURL(fileState.URL),
+				Title:            probeTitle,
+				MediaType:        probeMediaType,
+				TotalSize:        fileState.TotalSize,
+				RAMBytes:         ramBytes,
+				UpstreamStatus:   fileState.UpstreamStatus,
+				IdleSeconds:      idleSec,
+				MaxIdleSeconds:   int(probeIdleEvictionTimeout.Seconds()),
+				NextURLs:         redactUpstreamURLs(fileState.NextURLs),
+				lastProgressNano: lastProg,
 			})
 			fileActiveConns := 0
 			for _, conn := range fileState.RecentConnections {
@@ -1009,6 +1013,9 @@ func (a *App) collectDashboardSnapshot() dashboardSnapshot {
 				})
 			}
 		}
+		sort.Slice(clientPositions, func(i, j int) bool {
+			return clientPositions[i].ID < clientPositions[j].ID
+		})
 
 		// Count active connections and those closed within the last 30s without mutating state.
 		activeCount := 0
@@ -1218,6 +1225,19 @@ func (a *App) collectDashboardSnapshot() dashboardSnapshot {
 		return compI > compJ
 	})
 
+	// Sort probe buffers deterministically: oldest/longest-idle first (positive lastProgressNano
+	// before unset), tie-broken by Key so new probes append cleanly without shuffling existing rows.
+	sort.Slice(probeBuffers, func(i, j int) bool {
+		pi, pj := probeBuffers[i].lastProgressNano, probeBuffers[j].lastProgressNano
+		if (pi > 0) != (pj > 0) {
+			return pi > 0
+		}
+		if pi != pj {
+			return pi < pj
+		}
+		return probeBuffers[i].Key < probeBuffers[j].Key
+	})
+
 	liveSessions := make([]ClientSession, 0, len(activeSessions))
 	for _, sess := range activeSessions {
 		if sess.PendingProbe || probeFileKeys[sess.Key] {
@@ -1226,8 +1246,11 @@ func (a *App) collectDashboardSnapshot() dashboardSnapshot {
 		liveSessions = append(liveSessions, sess)
 	}
 
-	// Sort active sessions by start time (oldest first)
+	// Sort active sessions by start time (oldest first), tie-broken by ID.
 	sort.Slice(liveSessions, func(i, j int) bool {
+		if liveSessions[i].StartTime == liveSessions[j].StartTime {
+			return liveSessions[i].ID < liveSessions[j].ID
+		}
 		return liveSessions[i].StartTime < liveSessions[j].StartTime
 	})
 

@@ -763,3 +763,57 @@ func TestPipelineModalStatusKeyTracksProgressPercent(t *testing.T) {
 		t.Fatalf("modals.js pipeline statusKey must include st.pillClass, st.label, and st.pct so progress percentages update")
 	}
 }
+
+func TestCollectDashboardSnapshotSortsProbeBuffersDeterministically(t *testing.T) {
+	app := newBareTestApp(t)
+	now := time.Now()
+	tOld := now.Add(-120 * time.Second).UnixNano()
+	tTie := now.Add(-60 * time.Second).UnixNano()
+	tNew := now.Add(-10 * time.Second).UnixNano()
+
+	makeProbe := func(key string, lastProgNano int64) *FileCacheState {
+		fs := &FileCacheState{
+			Key:            key,
+			URL:            "http://origin.example/" + key,
+			TotalSize:      1024 * 1024,
+			IsProbe:        true,
+			UpstreamStatus: "Probed (Idle)",
+		}
+		atomic.StoreInt64(&fs.LastProgressTimeNano, lastProgNano)
+		return fs
+	}
+
+	app.Registry.Lock.Lock()
+	app.Registry.Files["p_unset_b.mkv"] = makeProbe("p_unset_b.mkv", 0)
+	app.Registry.Files["p_new.mkv"] = makeProbe("p_new.mkv", tNew)
+	app.Registry.Files["p_tie_b.mkv"] = makeProbe("p_tie_b.mkv", tTie)
+	app.Registry.Files["p_tie_a.mkv"] = makeProbe("p_tie_a.mkv", tTie)
+	app.Registry.Files["p_old.mkv"] = makeProbe("p_old.mkv", tOld)
+	app.Registry.Files["p_unset_a.mkv"] = makeProbe("p_unset_a.mkv", 0)
+	app.Registry.Lock.Unlock()
+
+	wantOrder := []string{
+		"p_old.mkv",
+		"p_tie_a.mkv",
+		"p_tie_b.mkv",
+		"p_new.mkv",
+		"p_unset_a.mkv",
+		"p_unset_b.mkv",
+	}
+	wantMaxIdle := int(probeIdleEvictionTimeout.Seconds())
+
+	for iter := 0; iter < 10; iter++ {
+		snap := app.collectDashboardSnapshot()
+		if len(snap.ProbeBuffers) != len(wantOrder) {
+			t.Fatalf("iter %d: expected %d probe buffers, got %d", iter, len(wantOrder), len(snap.ProbeBuffers))
+		}
+		for i, wantKey := range wantOrder {
+			if snap.ProbeBuffers[i].Key != wantKey {
+				t.Fatalf("iter %d index %d: got %q, want %q (full=%+v)", iter, i, snap.ProbeBuffers[i].Key, wantKey, snap.ProbeBuffers)
+			}
+			if snap.ProbeBuffers[i].MaxIdleSeconds != wantMaxIdle {
+				t.Fatalf("iter %d index %d: got MaxIdleSeconds=%d, want %d", iter, i, snap.ProbeBuffers[i].MaxIdleSeconds, wantMaxIdle)
+			}
+		}
+	}
+}
