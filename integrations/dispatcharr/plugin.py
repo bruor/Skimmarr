@@ -1924,7 +1924,7 @@ def _handle_stateless_vod_request(
     hard_excludes = set()
     selected = None
     slot_reserved = False
-    for _ in range(3):
+    for _ in range(8):
         candidate = _select_stateless_vod_candidate(
             vod_views,
             content_type,
@@ -2319,7 +2319,7 @@ def _handle_stateless_vod_request(
 
 class Plugin:
     name = "Skimmarr"
-    version = "1.4.4"
+    version = "1.4.5"
     description = "Intercepts Xtream Codes (XC) VOD playback requests and proxies players through Skimmarr using canonical Dispatcharr playback URLs."
     author = "bruor"
     help_url = "https://github.com/bruor/Skimmarr"

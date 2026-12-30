@@ -128,3 +128,49 @@ func TestGapTrackerInspectRange(t *testing.T) {
 		})
 	}
 }
+
+func TestGapTrackerNextDueGapForReadersPlaybackOrderAndRoundRobin(t *testing.T) {
+	gt := NewGapTracker()
+	t0 := time.Unix(1_700_000_000, 0)
+
+	gt.Record(1000, 2000, GapQuarantined, t0)
+	gt.Record(5000, 6000, GapQuarantined, t0)
+	gt.Record(9000, 10000, GapQuarantined, t0)
+
+	// Mark gap 1 as more recently attempted than gap 2 and gap 3, and make all due.
+	gt.MarkAttemptStarted(1000, t0.Add(5*time.Second))
+	gt.MarkAttemptStarted(5000, t0.Add(1*time.Second))
+	gt.MarkAttemptStarted(9000, t0.Add(3*time.Second))
+	dueNow := t0.Add(time.Minute)
+
+	// 1. No readers (prehydrate/EOF cleanup): rotates by oldest LastAttemptAt -> gap 2 [5000, 6000)
+	s, e, ok := gt.NextDueGapForReaders(dueNow, GapQuarantined, nil, nil)
+	if !ok || s != 5000 || e != 6000 {
+		t.Fatalf("Expected round-robin oldest LastAttemptAt [5000,6000), got [%d,%d) ok=%v", s, e, ok)
+	}
+	// After attempting [5000,6000) at t0+10s, next round-robin should pick [9000,10000) (t0+3s)
+	gt.MarkAttemptStarted(5000, t0.Add(10*time.Second))
+	s, e, ok = gt.NextDueGapForReaders(dueNow, GapQuarantined, nil, nil)
+	if !ok || s != 9000 || e != 10000 {
+		t.Fatalf("Expected next round-robin [9000,10000), got [%d,%d) ok=%v", s, e, ok)
+	}
+
+	// 2. Active live reader at offset 500 (before gap 1): must pick closest ahead [1000,2000)
+	//    even though gap 3 has an older LastAttemptAt.
+	s, e, ok = gt.NextDueGapForReaders(dueNow, GapQuarantined, []int64{500}, nil)
+	if !ok || s != 1000 || e != 2000 {
+		t.Fatalf("Expected closest gap ahead of reader [1000,2000), got [%d,%d) ok=%v", s, e, ok)
+	}
+
+	// 3. Active live reader at offset 2500 (past gap 1, before gap 2): picks [5000,6000)
+	s, e, ok = gt.NextDueGapForReaders(dueNow, GapQuarantined, []int64{2500}, nil)
+	if !ok || s != 5000 || e != 6000 {
+		t.Fatalf("Expected closest gap ahead of reader 2500 -> [5000,6000), got [%d,%d) ok=%v", s, e, ok)
+	}
+
+	// 4. Active live reader past all gaps (offset 20000): falls back to round-robin oldest LastAttemptAt [9000,10000)
+	s, e, ok = gt.NextDueGapForReaders(dueNow, GapQuarantined, []int64{20000}, nil)
+	if !ok || s != 9000 || e != 10000 {
+		t.Fatalf("Expected round-robin fallback when all gaps behind reader -> [9000,10000), got [%d,%d) ok=%v", s, e, ok)
+	}
+}

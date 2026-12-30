@@ -72,6 +72,8 @@ type PrehydrationManager struct {
 	activePrehydrations               map[string]bool      // Set of canonical cacheFileNames actively running prehydration
 	tierContentionUntil               map[string]time.Time // Backoff cooldown per contended tier ("disk", "s3", or "" for all)
 	prehydrationsStartedSinceLastPoll int                  // Tracks prehydrations started/resumed since the last capacity poll
+	activeLocalAtLastPoll             int                  // Local active upstream slots observed when latestCapacity was polled
+	hasPollBaseline                   bool                 // True once pollCapacityOnce recorded a valid activeLocalAtLastPoll baseline
 	stopCh                            chan struct{}
 	notifyCh                          chan struct{}
 	pollCh                            chan struct{}
@@ -96,12 +98,17 @@ func (pm *PrehydrationManager) runtimeApp() *App {
 }
 
 func (pm *PrehydrationManager) snapshotCapacityState() (*ProviderCapacityReport, int) {
+	report, started, _, _ := pm.snapshotCapacityStateWithBaseline()
+	return report, started
+}
+
+func (pm *PrehydrationManager) snapshotCapacityStateWithBaseline() (*ProviderCapacityReport, int, int, bool) {
 	if pm == nil {
-		return nil, 0
+		return nil, 0, 0, false
 	}
 	pm.mu.RLock()
 	defer pm.mu.RUnlock()
-	return pm.latestCapacity, pm.prehydrationsStartedSinceLastPoll
+	return pm.latestCapacity, pm.prehydrationsStartedSinceLastPoll, pm.activeLocalAtLastPoll, pm.hasPollBaseline
 }
 
 func (pm *PrehydrationManager) activePrehydrationCount() int {
@@ -330,9 +337,13 @@ func (pm *PrehydrationManager) pollCapacityOnce() {
 		return
 	}
 
+	activeLocal := countActiveLocalUpstreamSlotsForApp(pm.runtimeApp())
+
 	pm.mu.Lock()
 	pm.latestCapacity = &report
 	pm.prehydrationsStartedSinceLastPoll = 0
+	pm.activeLocalAtLastPoll = activeLocal
+	pm.hasPollBaseline = true
 	pm.mu.Unlock()
 
 	// Check if active prehydrations need to yield due to live streams taking reserved slots

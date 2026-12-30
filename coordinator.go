@@ -44,6 +44,8 @@ var (
 		16 * 1024 * 1024,
 		32 * 1024 * 1024,
 		64 * 1024 * 1024,
+		128 * 1024 * 1024,
+		256 * 1024 * 1024,
 	}
 	prehydrateDeadZoneProbeHops = []int64{
 		1 * 1024 * 1024,
@@ -51,6 +53,8 @@ var (
 		16 * 1024 * 1024,
 		32 * 1024 * 1024,
 		64 * 1024 * 1024,
+		128 * 1024 * 1024,
+		256 * 1024 * 1024,
 	}
 )
 
@@ -253,6 +257,7 @@ type Worker struct {
 	lastPayloadByteNano int64 // Unix nano timestamp of last net-new payload byte written, guarded atomically
 	hadPayloadOnConn        int32 // 1 once current connection wrote >= 1 payload byte, guarded atomically
 	isHealingGap            int32 // 1 when worker is specifically attempting to heal a tracked gap, guarded atomically
+	gracefulStop            int32 // 1 when coordinator asked this worker to wrap up cleanly after current chunk, guarded atomically
 	state                   int32 // workerState* guarded atomically
 	upstreamProfileID        int64   // Dispatcharr M3U profile ID serving this worker (0=unknown), guarded atomically
 	initialExcludeProfileID  int64   // Profile ID to exclude on initial connect after a stall rotation
@@ -306,6 +311,23 @@ func (w *Worker) signalDone() {
 			close(w.done)
 		}
 	})
+}
+
+// RequestGracefulStop asks a worker to exit cleanly at the next chunk boundary (if actively
+// downloading), or cancels it immediately if it is connecting, retrying, paused, or stalled.
+// Returns true on the first transition from active to graceful-stop requested.
+func (w *Worker) RequestGracefulStop() bool {
+	if w == nil {
+		return false
+	}
+	first := atomic.CompareAndSwapInt32(&w.gracefulStop, 0, 1)
+	st := atomic.LoadInt32(&w.state)
+	if st != workerStateDownloading || w.stallDuration() >= time.Second {
+		if w.cancel != nil {
+			w.cancel()
+		}
+	}
+	return first
 }
 
 func (w *Worker) stallDuration() time.Duration {
@@ -567,7 +589,11 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 		}
 		state.Lock.Unlock()
 
-		if !opts.allowPrehydrateMulti && isPrehydrating && !hasStarving && len(state.ActiveWorkers) >= 1 {
+		preMaxWorkers := 1
+		if cfg != nil {
+			preMaxWorkers = cfg.GetPrehydrateMaxWorkers()
+		}
+		if !opts.allowPrehydrateMulti && isPrehydrating && !hasStarving && len(state.ActiveWorkers) >= preMaxWorkers {
 			return
 		}
 
@@ -869,6 +895,15 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			isYielding := state.IsYielding
 			state.Lock.Unlock()
 			if !active || isYielding || parentCtx.Err() != nil {
+				return
+			}
+			// Background prehydrations run clean-first: always stream unclamped G -> EOF
+			// so a single worker finishes healthy segments in one pass and heals gaps at EOF.
+			if state.IsBackgroundPrehydrating() {
+				spawnWorkerWithOpts(workerSpawnOpts{
+					startOffset:      goodOffset,
+					excludeProfileID: excludeProfileID,
+				})
 				return
 			}
 			maxWorkers := cfg.GetMaxUpstreamWorkers()
@@ -1321,6 +1356,19 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			}
 			stalledPID := atomic.LoadInt64(&act.worker.upstreamProfileID)
 
+			// If a live reader is approaching an earlier quarantined gap (< 32MB) while this worker
+			// stalled further downstream, abandon retrying/probing S and let the proactive healing
+			// pass below recall this slot to heal the approaching gap immediately.
+			if !state.IsBackgroundPrehydrating() && state.Gaps != nil && state.Gaps.HasAny() {
+				if _, _, rOffs, hasR := state.GetReaderOffsetBounds(); hasR {
+					if gS, gE, approaching := state.Gaps.NextApproachingQuarantinedGap(rOffs, gapProximityHealBytes, time.Now(), gapApproachingMinSpacing); approaching && gE < S {
+						log.Printf("[Coord] Downstream worker %d stalled at %d while reader approaches earlier gap [%d, %d); recalling slot to heal approaching gap",
+							act.worker.id, S, gS, gE)
+						continue
+					}
+				}
+			}
+
 			if _, alreadyTried := stallReconnectTried[S]; !alreadyTried {
 				stallReconnectTried[S] = time.Now()
 				log.Printf("[Coord] Proactive stall detected on worker %d at offset %d (%s >= %s). Quick reconnect...",
@@ -1419,7 +1467,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			}
 		}
 
-		// Proactive gap healing & single-worker return clamping when no starving seek is pending.
+		// Proactive gap healing & single-worker graceful recall when no starving seek is pending.
 		if len(starvingOffsets) == 0 && state.Gaps != nil && state.Gaps.HasAny() && !state.RangeSet.IsComplete(state.TotalSize) {
 			nowHeal := time.Now()
 			bgPrehydrate := state.IsBackgroundPrehydrating()
@@ -1431,6 +1479,8 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 				var inFlightSpans []wfSpan
 				activeCnt := len(state.ActiveWorkers)
 				var soleWorker *Worker
+				allBudgetWaiting := activeCnt > 0
+				var pausedWorkers []*Worker
 				if activeCnt == 1 {
 					soleWorker = state.ActiveWorkers[0]
 				}
@@ -1442,6 +1492,11 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 					}
 					if c < e {
 						inFlightSpans = append(inFlightSpans, wfSpan{s: c, e: e})
+					}
+					if atomic.LoadInt32(&aw.state) != workerStateBudgetWait {
+						allBudgetWaiting = false
+					} else {
+						pausedWorkers = append(pausedWorkers, aw)
 					}
 				}
 				state.WorkersLock.Unlock()
@@ -1455,19 +1510,33 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 					return false
 				}
 
-				gStart, gEnd, foundHeal := state.Gaps.NextApproachingQuarantinedGap(readerOffsets, gapProximityHealBytes, nowHeal, gapApproachingMinSpacing)
-				isQuarantinedTarget := foundHeal
+				// Sequential NAS safety valve: if all active workers are paused in scratch budget wait
+				// behind an earlier quarantined gap, release a paused worker to heal that blocking chunk.
+				seqBudgetBlocked := false
+				if allBudgetWaiting {
+					if cm := state.GetChunkManager(); cm != nil && cm.target != nil && cm.target.IsSequential() {
+						seqBudgetBlocked = true
+					}
+				}
+
+				gStart, gEnd, isApproaching := state.Gaps.NextApproachingQuarantinedGap(readerOffsets, gapProximityHealBytes, nowHeal, gapApproachingMinSpacing)
+				foundHeal := isApproaching
+				isQuarantinedTarget := isApproaching
 				if foundHeal && isSpanClaimed(gStart, gEnd) {
 					foundHeal = false
+					isApproaching = false
 					isQuarantinedTarget = false
 				}
 				if !foundHeal {
-					gStart, gEnd, foundHeal = state.Gaps.NextDueGap(nowHeal, GapQuarantined, isSpanClaimed)
+					gStart, gEnd, foundHeal = state.Gaps.NextDueGapForReaders(nowHeal, GapQuarantined, readerOffsets, isSpanClaimed)
 					isQuarantinedTarget = foundHeal
 				}
 				maxWorkers := cfg.GetMaxUpstreamWorkers()
+				if bgPrehydrate {
+					maxWorkers = cfg.GetPrehydrateMaxWorkers()
+				}
 				if !foundHeal && activeCnt < maxWorkers {
-					gStart, gEnd, foundHeal = state.Gaps.NextDueGap(nowHeal, GapDeadZeroFill, isSpanClaimed)
+					gStart, gEnd, foundHeal = state.Gaps.NextDueGapForReaders(nowHeal, GapDeadZeroFill, readerOffsets, isSpanClaimed)
 				}
 
 				if foundHeal {
@@ -1478,32 +1547,55 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 					if gEnd > gStart {
 						gapS, gapE, ok := state.RangeSet.FindNextGap(gStart, gEnd)
 						if ok && !isSpanClaimed(gapS, gapE) {
-							canSpawnHeal := activeCnt < maxWorkers && ((!bgPrehydrate && (activeCnt == 0 || CanAcquireUpstreamSlotForApp(app, SlotPriorityBoost, state.URL))) || (bgPrehydrate && activeCnt == 0 && CanContinuePrehydrationSlotForApp(app, state.URL)))
-							if canSpawnHeal {
-								if activeCnt == 0 && !isPrehydrating {
-									PrepareForLiveUpstreamRequestForApp(app, parentCtx, state.URL, state.Key)
+							if seqBudgetBlocked && len(pausedWorkers) > 0 {
+								for _, pw := range pausedWorkers {
+									if atomic.LoadInt64(&pw.currentOffset) > gapE {
+										if pw.RequestGracefulStop() {
+											log.Printf("[Coord] Releasing budget-paused worker %d to heal blocking sequential-NAS gap [%d, %d)",
+												pw.id, gapS, gapE)
+										}
+										break
+									}
 								}
-								log.Printf("[Coord] Spawning gap-healing worker for [%d, %d) (Active: %d/%d)", gapS, gapE, activeCnt+1, maxWorkers)
-								spawnWorkerWithOpts(workerSpawnOpts{
-									startOffset:       gapS,
-									targetEndOverride: gapE,
-									isHealingGap:      true,
-								})
-							} else if isQuarantinedTarget && soleWorker != nil && atomic.LoadInt32(&soleWorker.isHealingGap) == 0 &&
-								(!hasClients || !hasUnfinishedReader || minReadAhead >= readerSafetyRunwayBytes || state.RangeSet.AvailableFrom(gapE) >= readerSafetyRunwayBytes) {
-								wCur := atomic.LoadInt64(&soleWorker.currentOffset)
-								wTarget := atomic.LoadInt64(&soleWorker.targetEndOffset)
-								if wTarget <= 0 || wTarget > state.TotalSize {
-									wTarget = state.TotalSize
+							} else if bgPrehydrate {
+								// Clean-first prehydration: only spawn a single rotating cleanup worker once
+								// no forward worker is running and no untouched clean forward range remains.
+								if activeCnt == 0 && CanContinuePrehydrationSlotForApp(app, state.URL) {
+									if nextS, nextE, nextIsHeal, nextFound := state.findNextUnclaimedGap(0, state.GetRingFloorOffset()); nextFound && nextIsHeal {
+										log.Printf("[Coord] Spawning prehydrate cleanup worker for [%d, %d)", nextS, nextE)
+										spawnWorkerWithOpts(workerSpawnOpts{
+											startOffset:       nextS,
+											targetEndOverride: nextE,
+											isHealingGap:      true,
+										})
+									}
 								}
-								clampAt := wCur + 4*1024*1024
-								if clampAt > state.TotalSize {
-									clampAt = state.TotalSize
-								}
-								if wCur > gapE && wTarget > clampAt {
-									if atomic.CompareAndSwapInt64(&soleWorker.targetEndOffset, wTarget, clampAt) {
-										log.Printf("[Coord] Clamping forward worker %d at %d to circle back for due gap [%d, %d)",
-											soleWorker.id, clampAt, gapS, gapE)
+							} else {
+								canSpawnHeal := activeCnt < maxWorkers && (activeCnt == 0 || CanAcquireUpstreamSlotForApp(app, SlotPriorityBoost, state.URL))
+								if canSpawnHeal {
+									if activeCnt == 0 && !isPrehydrating {
+										PrepareForLiveUpstreamRequestForApp(app, parentCtx, state.URL, state.Key)
+									}
+									log.Printf("[Coord] Spawning gap-healing worker for [%d, %d) (Active: %d/%d)", gapS, gapE, activeCnt+1, maxWorkers)
+									spawnWorkerWithOpts(workerSpawnOpts{
+										startOffset:       gapS,
+										targetEndOverride: gapE,
+										isHealingGap:      true,
+									})
+								} else if isQuarantinedTarget && soleWorker != nil && atomic.LoadInt32(&soleWorker.isHealingGap) == 0 {
+									wCur := atomic.LoadInt64(&soleWorker.currentOffset)
+									wState := atomic.LoadInt32(&soleWorker.state)
+									soleUnhealthy := wState == workerStateRetrying || wState == workerStateBudgetWait ||
+										(baseStallTimeout > 0 && soleWorker.stallDuration() >= baseStallTimeout)
+									hasSafeRunway := !hasClients || !hasUnfinishedReader ||
+										minReadAhead >= readerSafetyRunwayBytes ||
+										state.RangeSet.AvailableFrom(gapE) >= readerSafetyRunwayBytes ||
+										(isApproaching && (soleUnhealthy || state.RangeSet.AvailableFrom(gapE) >= 16*1024*1024))
+									if wCur > gapE && hasSafeRunway {
+										if soleWorker.RequestGracefulStop() {
+											log.Printf("[Coord] Requesting graceful stop on forward worker %d at %d to circle back for gap [%d, %d) (approaching=%v, unhealthy=%v)",
+												soleWorker.id, wCur, gapS, gapE, isApproaching, soleUnhealthy)
+										}
 									}
 								}
 							}

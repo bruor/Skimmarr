@@ -37,9 +37,9 @@ func TestDeadZoneTelemetry_MetricsPercentilesAndPerHost(t *testing.T) {
 	dt.RecordProbe(deadZoneProbeRecord{
 		TargetURL:     "http://edge2.example.net/movie/3.mkv",
 		Found:         false,
-		CoarseHopSize: 64*1024*1024 + 1,
-		ProbeRequests: 8,
-		ProbeTimeouts: 8,
+		CoarseHopSize: 256*1024*1024 + 1,
+		ProbeRequests: 10,
+		ProbeTimeouts: 10,
 		Duration:      16 * time.Second,
 	})
 	dt.RecordProbe(deadZoneProbeRecord{
@@ -55,9 +55,9 @@ func TestDeadZoneTelemetry_MetricsPercentilesAndPerHost(t *testing.T) {
 	dt.RecordProbe(deadZoneProbeRecord{
 		TargetURL:     "http://edge1.example.net:8080/movie/5.mkv",
 		Found:         true,
-		CoarseHopSize: 64 * 1024 * 1024,
-		RefinedSize:   48 * 1024 * 1024,
-		BytesSaved:    16 * 1024 * 1024,
+		CoarseHopSize: 128 * 1024 * 1024,
+		RefinedSize:   96 * 1024 * 1024,
+		BytesSaved:    32 * 1024 * 1024,
 		ProbeRequests: 10,
 		ProbeTimeouts: 7,
 		Duration:      15 * time.Second,
@@ -85,19 +85,19 @@ func TestDeadZoneTelemetry_MetricsPercentilesAndPerHost(t *testing.T) {
 	if snap.Overall.ProbesTotal != 5 || snap.Overall.ProbesFound != 4 || snap.Overall.ProbesNotFound != 1 {
 		t.Fatalf("Unexpected probe totals: %+v", snap.Overall)
 	}
-	if snap.Overall.ProbeRequestsTotal != 36 || snap.Overall.ProbeTimeoutsTotal != 22 {
+	if snap.Overall.ProbeRequestsTotal != 38 || snap.Overall.ProbeTimeoutsTotal != 24 {
 		t.Fatalf("Unexpected probe request/timeout counts: %+v", snap.Overall)
 	}
 	if snap.Overall.CoarseHopHits["1-2MB"] != 1 || snap.Overall.CoarseHopHits["256KB-1MB"] != 1 ||
-		snap.Overall.CoarseHopHits["16-32MB"] != 1 || snap.Overall.CoarseHopHits["32-64MB"] != 1 ||
-		snap.Overall.CoarseHopHits[">64MB_not_found"] != 1 {
+		snap.Overall.CoarseHopHits["16-32MB"] != 1 || snap.Overall.CoarseHopHits["64-128MB"] != 1 ||
+		snap.Overall.CoarseHopHits[">256MB_not_found"] != 1 {
 		t.Fatalf("Unexpected coarse hop hits: %+v", snap.Overall.CoarseHopHits)
 	}
-	if snap.Overall.BytesSavedByRefinement != (768+512)*1024+24*1024*1024 {
-		t.Fatalf("Expected BytesSavedByRefinement=%d, got %d", (768+512)*1024+24*1024*1024, snap.Overall.BytesSavedByRefinement)
+	if snap.Overall.BytesSavedByRefinement != (768+512)*1024+40*1024*1024 {
+		t.Fatalf("Expected BytesSavedByRefinement=%d, got %d", (768+512)*1024+40*1024*1024, snap.Overall.BytesSavedByRefinement)
 	}
-	if snap.Overall.RefinedGapSizeKB.Count != 4 || snap.Overall.RefinedGapSizeKB.MaxKB != 49152 ||
-		snap.Overall.RefinedGapSizeKB.Buckets["16-32MB"] != 1 || snap.Overall.RefinedGapSizeKB.Buckets["32-64MB"] != 1 {
+	if snap.Overall.RefinedGapSizeKB.Count != 4 || snap.Overall.RefinedGapSizeKB.MaxKB != 98304 ||
+		snap.Overall.RefinedGapSizeKB.Buckets["16-32MB"] != 1 || snap.Overall.RefinedGapSizeKB.Buckets["64-128MB"] != 1 {
 		t.Fatalf("Unexpected refined gap size stats: %+v", snap.Overall.RefinedGapSizeKB)
 	}
 	if snap.Overall.GapsQuarantined != 1 || snap.Overall.GapsPromotedDead != 1 ||
@@ -148,11 +148,43 @@ func TestDeadZoneTelemetry_MigratesV1ToV2PreservingNotFoundHistory(t *testing.T)
 	defer dt.Stop()
 
 	snap := dt.Snapshot()
-	if snap.Overall.CoarseHopHits["16-32MB"] != 0 || snap.Overall.CoarseHopHits["32-64MB"] != 0 || snap.Overall.CoarseHopHits[">64MB_not_found"] != 138 {
-		t.Fatalf("expected v1 index 6 (138) migrated to >64MB_not_found, got %+v", snap.Overall.CoarseHopHits)
+	if snap.Overall.CoarseHopHits["16-32MB"] != 0 || snap.Overall.CoarseHopHits["32-64MB"] != 0 || snap.Overall.CoarseHopHits[">256MB_not_found"] != 138 {
+		t.Fatalf("expected v1 index 6 (138) migrated to >256MB_not_found, got %+v", snap.Overall.CoarseHopHits)
 	}
-	if snap.Overall.CoarseHopHits["8-16MB"] != 57 || snap.ByHost["dispatcharr"].CoarseHopHits[">64MB_not_found"] != 138 {
+	if snap.Overall.CoarseHopHits["8-16MB"] != 57 || snap.ByHost["dispatcharr"].CoarseHopHits[">256MB_not_found"] != 138 {
 		t.Fatalf("expected v1 buckets preserved across overall and by_host, got overall=%+v host=%+v", snap.Overall.CoarseHopHits, snap.ByHost["dispatcharr"].CoarseHopHits)
+	}
+
+	// Verify v2 -> v3 migration preserves >64MB_not_found (index 8 -> index 10)
+	pathV2 := filepath.Join(t.TempDir(), "dead_zone_telemetry_v2.json")
+	v2 := `{
+		"schema_version": 2,
+		"tracking_since": "2026-12-20T00:00:00Z",
+		"overall": {
+			"probes_total": 50,
+			"probes_found": 35,
+			"probes_not_found": 15,
+			"coarse_hop_hits": [1, 2, 3, 4, 5, 6, 7, 7, 15]
+		},
+		"by_host": {
+			"dispatcharr": {
+				"probes_total": 50,
+				"probes_not_found": 15,
+				"coarse_hop_hits": [1, 2, 3, 4, 5, 6, 7, 7, 15]
+			}
+		}
+	}`
+	if err := os.WriteFile(pathV2, []byte(v2), 0644); err != nil {
+		t.Fatalf("write v2 fixture: %v", err)
+	}
+	dtV2 := NewDeadZoneTelemetry(pathV2)
+	defer dtV2.Stop()
+	snapV2 := dtV2.Snapshot()
+	if snapV2.Overall.CoarseHopHits["32-64MB"] != 7 || snapV2.Overall.CoarseHopHits["64-128MB"] != 0 || snapV2.Overall.CoarseHopHits[">256MB_not_found"] != 15 {
+		t.Fatalf("expected v2 index 8 (15) migrated to >256MB_not_found, got %+v", snapV2.Overall.CoarseHopHits)
+	}
+	if snapV2.ByHost["dispatcharr"].CoarseHopHits[">256MB_not_found"] != 15 {
+		t.Fatalf("expected v2 host not_found migrated, got %+v", snapV2.ByHost["dispatcharr"].CoarseHopHits)
 	}
 }
 

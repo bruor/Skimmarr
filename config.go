@@ -27,6 +27,7 @@ type Config struct {
 	SchedulerMinTime              time.Duration
 	UpstreamReadTimeout           time.Duration
 	MaxUpstreamWorkers            int
+	PrehydrateMaxWorkers          int
 	EnableTailPrefetch            bool
 	ClientHydrationWait           time.Duration
 	ProbeFailureCooldown          time.Duration
@@ -185,6 +186,38 @@ func (c *Config) GetMaxUpstreamWorkers() int {
 		return 2
 	}
 	return c.MaxUpstreamWorkers
+}
+
+func (c *Config) GetPrehydrateMaxWorkers() int {
+	if c == nil {
+		return 1
+	}
+	c.mu.RLock()
+	preMax := c.PrehydrateMaxWorkers
+	maxW := c.MaxUpstreamWorkers
+	c.mu.RUnlock()
+	if maxW <= 0 {
+		maxW = 2
+	}
+	if preMax <= 0 {
+		return 1
+	}
+	if preMax > maxW {
+		return maxW
+	}
+	return preMax
+}
+
+func (c *Config) SetPrehydrateMaxWorkers(val int) {
+	if c == nil {
+		return
+	}
+	if val < 1 {
+		val = 1
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.PrehydrateMaxWorkers = val
 }
 
 func (c *Config) GetEnableTailPrefetch() bool {
@@ -934,6 +967,7 @@ func parseConfigFromEnv() *Config {
 		SchedulerMinTime:        getEnvDuration("SCHEDULER_MIN_TIME", 2*time.Second),
 		UpstreamReadTimeout:     getEnvDuration("UPSTREAM_READ_TIMEOUT", 0),
 		MaxUpstreamWorkers:      getEnvInt("MAX_UPSTREAM_WORKERS", 2),
+		PrehydrateMaxWorkers:    getEnvInt("PREHYDRATE_MAX_WORKERS", 1),
 		EnableTailPrefetch:      getEnvBool("ENABLE_TAIL_PREFETCH", false),
 		ClientHydrationWait:     getEnvDuration("CLIENT_HYDRATION_WAIT", 2*time.Second),
 		ProbeFailureCooldown:    getEnvDuration("PROBE_FAILURE_COOLDOWN", 5*time.Second),
@@ -1132,7 +1166,7 @@ func LoadConfigFromEnv() *Config {
 func logLoadedConfig(cfg *Config) {
 	s3Cfg := cfg.GetS3Config()
 	_, s3Ahead, s3Lookback, s3BufMax := effectiveS3ReadBufferConfig(s3Cfg)
-	log.Printf("[Config] Loaded configuration: Port=%s, CacheDir=%s, TmpDir=%s, StateDir=%s, StorageBackend=%s (Effective=%s), NASSequentialStage=%s, HybridMode=lifecycle-prestage, DispatcharrURL=%s, MaxCache=%dGB, CacheMaxItemPct=%d%%, CacheMinDiskFree=%dGB, TmpFileMax=%dMB, TmpMinDiskFree=%dMB, CacheMaxIdleAge=%s, CacheEvictInterval=%s, S3MaxBytes=%s, S3ReadBuffer=%dMB (Ahead=%dMB, Lookback=%dMB, GlobalCap=%s), S3UploadConcurrency=%d, S3RecomposeConcurrency=%d, UpstreamReadTimeout=%s, MaxUpstreamRetries=%d, UpstreamStallTimeout=%s, StallTeardownCooldown=%s, StallAbandonTimeout=%s, MaxUpstreamWorkers=%d, MaxUpstreamConns=%d, PrehydrateReservation=%d (explicit=%v), EnableTailPrefetch=%v, ClientHydrationWait=%s, ProbeFailureCooldown=%s, SchedulerMinTime=%s, UpstreamUserAgent=%q, UpstreamUserAgentMode=%s, MinReadThreshold=%dMB, MaxProbeBuffers=%d, LiveSessionGrace=%s, EvictionPolicy=%s, LogMaxBytes=%s, CacheEventLogMaxBytes=%s",
+	log.Printf("[Config] Loaded configuration: Port=%s, CacheDir=%s, TmpDir=%s, StateDir=%s, StorageBackend=%s (Effective=%s), NASSequentialStage=%s, HybridMode=lifecycle-prestage, DispatcharrURL=%s, MaxCache=%dGB, CacheMaxItemPct=%d%%, CacheMinDiskFree=%dGB, TmpFileMax=%dMB, TmpMinDiskFree=%dMB, CacheMaxIdleAge=%s, CacheEvictInterval=%s, S3MaxBytes=%s, S3ReadBuffer=%dMB (Ahead=%dMB, Lookback=%dMB, GlobalCap=%s), S3UploadConcurrency=%d, S3RecomposeConcurrency=%d, UpstreamReadTimeout=%s, MaxUpstreamRetries=%d, UpstreamStallTimeout=%s, StallTeardownCooldown=%s, StallAbandonTimeout=%s, MaxUpstreamWorkers=%d, PrehydrateMaxWorkers=%d, MaxUpstreamConns=%d, PrehydrateReservation=%d (explicit=%v), EnableTailPrefetch=%v, ClientHydrationWait=%s, ProbeFailureCooldown=%s, SchedulerMinTime=%s, UpstreamUserAgent=%q, UpstreamUserAgentMode=%s, MinReadThreshold=%dMB, MaxProbeBuffers=%d, LiveSessionGrace=%s, EvictionPolicy=%s, LogMaxBytes=%s, CacheEventLogMaxBytes=%s",
 		cfg.Port,
 		cfg.CacheDir,
 		cfg.TmpDir,
@@ -1161,6 +1195,7 @@ func logLoadedConfig(cfg *Config) {
 		cfg.GetStallTeardownCooldown(),
 		cfg.GetStallAbandonTimeout(),
 		cfg.MaxUpstreamWorkers,
+		cfg.GetPrehydrateMaxWorkers(),
 		cfg.GetMaxUpstreamConnections(),
 		cfg.GetPrehydrateCapacityReservation(),
 		cfg.PrehydrateCapacityReservationSet,

@@ -626,7 +626,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
         """Verify status_check action returns diagnostic info for proxy-only mode."""
         result = self.plugin.run("status_check", {}, {})
         self.assertEqual(result["status"], "ok")
-        self.assertEqual(result["version"], "1.4.4")
+        self.assertEqual(result["version"], "1.4.5")
         self.assertTrue(result["is_hooked"])
         self.assertTrue(result["is_enabled"])
         self.assertEqual(result["mode"], "proxy")
@@ -1135,7 +1135,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
         self.assertEqual(manifest.get("manifest_version"), 2)
         self.assertEqual(manifest.get("name"), "Skimmarr")
         self.assertEqual(manifest.get("name"), self.plugin.name)
-        self.assertEqual(manifest.get("version"), "1.4.4")
+        self.assertEqual(manifest.get("version"), "1.4.5")
         self.assertEqual(manifest.get("version"), self.plugin.version)
         self.assertEqual(manifest.get("help_url"), self.plugin.help_url)
         caps = set(manifest.get("capabilities", []))
@@ -2827,7 +2827,7 @@ class TestSkimmarrPlugin(unittest.TestCase):
             res = self.plugin.run("status_check")
             self.assertTrue(res["vod_proxy_urls_hooked"])
             self.assertTrue(res["routes_installed"])
-            self.assertEqual(res["version"], "1.4.4")
+            self.assertEqual(res["version"], "1.4.5")
 
             # stop() restores vod_proxy.urls callbacks and removes injected routes
             self.plugin.stop()
@@ -2868,6 +2868,52 @@ class TestSkimmarrPlugin(unittest.TestCase):
         sent_headers = fake_session.get.call_args.kwargs["headers"]
         self.assertEqual(sent_headers["Accept"], "video/*, audio/*, application/octet-stream, */*;q=0.1")
         self.assertEqual(sent_headers["User-Agent"], "Dispatcharr/0.35.0")
+
+    def test_stateless_vod_soft_exclude_fallback_beyond_three_profile_races(self):
+        """With 4+ profiles where 3 non-excluded profiles race to full, reservation retries must still reach the soft-excluded profile."""
+        profiles = [
+            MagicMock(id=101, name="p1", max_streams=1, is_active=True),
+            MagicMock(id=102, name="p2", max_streams=1, is_active=True),
+            MagicMock(id=103, name="p3", max_streams=1, is_active=True),
+            MagicMock(id=104, name="p4", max_streams=1, is_active=True),
+        ]
+        vod_views, mock_pool, mock_core_utils, _mock_redis, _store = self._make_stateless_env(profiles)
+
+        def reserve_side_effect(profile, _redis):
+            if profile.id in (101, 102, 103):
+                return (False, 1, "limit_reached")
+            return (True, 1, None)
+
+        mock_pool.reserve_profile_slot.side_effect = reserve_side_effect
+
+        upstream_resp = MagicMock()
+        upstream_resp.status_code = 206
+        upstream_resp.headers = {"Content-Length": "4"}
+        upstream_resp.iter_content.return_value = [b"test"]
+        fake_session = MagicMock()
+        fake_session.get.return_value = upstream_resp
+
+        req = MagicMock()
+        req.path = "/proxy/vod/movie/11111111-1111-1111-1111-111111111111"
+        req.method = "GET"
+        req.headers = {
+            "X-Skimmarr-Upstream-Mode": "probe",
+            "X-Skimmarr-Exclude-Profiles": "104",
+            "Range": "bytes=0-3",
+        }
+        req.META = {}
+        req.GET = {}
+        req.user = None
+
+        with patch.dict(sys.modules, {
+            "apps.m3u.connection_pool": mock_pool,
+            "core.utils": mock_core_utils,
+        }), patch.object(self.plugin_mod, "_get_http_session", return_value=fake_session):
+            resp = vod_views.stream_vod(req, "movie", "11111111-1111-1111-1111-111111111111")
+
+        self.assertEqual(resp.status_code, 206)
+        self.assertEqual(resp["X-Skimmarr-Profile-Id"], "104")
+        mock_pool.release_profile_slot.assert_called_once()
 
     def test_sibling_worker_gc_unload_restores_hooks_and_routes(self):
         import gc

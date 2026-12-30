@@ -793,3 +793,188 @@ func TestCanContinuePrehydrationSlot(t *testing.T) {
 		t.Fatalf("Expected CanContinuePrehydrationSlot false when Reservation=0, LiveClients=1, Available=1")
 	}
 }
+
+func TestSlotArbiterWithinPollLocalDeltaAndProbeAccounting(t *testing.T) {
+	t.Cleanup(resetArbiterWarningStateForTest)
+	resetArbiterWarningStateForTest()
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.DispatcharrURL = "http://dispatcharr:9191"
+		cfg.MaxUpstreamWorkers = 3
+		cfg.StorageBackend = "disk"
+	})
+	app.Config.SetPrehydrateCapacityReservation(1)
+
+	pm := &PrehydrationManager{
+		activePrehydrations: make(map[string]bool),
+	}
+	pm.BindApp(app)
+	app.Prehydration = pm
+
+	// Simulate a completed Dispatcharr capacity poll showing 1 available slot with 1 local worker active.
+	fs := app.NewFileCacheState("live_delta.mkv", "http://dispatcharr:9191/proxy/vod/movie/m1", "", "", "", "video/x-matroska", "", "", 1024*1024)
+	w1 := &Worker{id: 1, done: make(chan struct{})}
+	fs.ActiveWorkers = []*Worker{w1}
+	app.Registry.Lock.Lock()
+	app.Registry.Files[fs.Key] = fs
+	app.Registry.Lock.Unlock()
+
+	pm.mu.Lock()
+	pm.latestCapacity = &ProviderCapacityReport{
+		Status:                 "ok",
+		TotalMaxStreams:        2,
+		TotalActiveStreams:     1,
+		TotalAvailableStreams:  1,
+		TargetAvailableStreams: 1,
+	}
+	pm.activeLocalAtLastPoll = 1
+	pm.hasPollBaseline = true
+	pm.mu.Unlock()
+
+	// Before spawning a 2nd worker or probe: Available=1 -> boost allowed.
+	view := snapshotUpstreamCapacityForAppWithPM(app, fs.URL, pm)
+	if view.Available != 1 {
+		t.Fatalf("Expected Available=1 before within-poll growth, got %+v", view)
+	}
+
+	// Simulate spawning a 2nd worker within the 5s poll window: Available drops immediately to 0.
+	w2 := &Worker{id: 2, done: make(chan struct{})}
+	fs.WorkersLock.Lock()
+	fs.ActiveWorkers = append(fs.ActiveWorkers, w2)
+	fs.WorkersLock.Unlock()
+
+	view = snapshotUpstreamCapacityForAppWithPM(app, fs.URL, pm)
+	if view.Available != 0 {
+		t.Fatalf("Expected Available=0 after within-poll 2nd worker spawn, got %+v", view)
+	}
+	if canAcquireUpstreamSlotForAppWithPM(app, SlotPriorityBoost, fs.URL, pm) {
+		t.Fatalf("Expected boost denied once within-poll growth consumed the sole free slot")
+	}
+
+	// Verify active dead-zone probe increments inFlightProbes and also reduces within-poll Available.
+	fs.WorkersLock.Lock()
+	fs.ActiveWorkers = []*Worker{w1}
+	fs.WorkersLock.Unlock()
+	app.addInFlightProbe(1)
+	defer app.addInFlightProbe(-1)
+
+	view = snapshotUpstreamCapacityForAppWithPM(app, fs.URL, pm)
+	if view.Available != 0 {
+		t.Fatalf("Expected Available=0 while an in-flight probe occupies the free slot, got %+v", view)
+	}
+
+	// Verify max(startedSincePoll, localGrowth) does NOT double-subtract when a new prehydration
+	// both increments startedSincePoll AND spawns its worker.
+	app.addInFlightProbe(-1)
+	defer app.addInFlightProbe(1)
+	pm.mu.Lock()
+	pm.latestCapacity.TotalAvailableStreams = 2
+	pm.latestCapacity.TargetAvailableStreams = 2
+	pm.prehydrationsStartedSinceLastPoll = 1
+	pm.mu.Unlock()
+	fs.WorkersLock.Lock()
+	fs.ActiveWorkers = []*Worker{w1, w2}
+	fs.WorkersLock.Unlock()
+
+	view = snapshotUpstreamCapacityForAppWithPM(app, fs.URL, pm)
+	if view.Available != 1 {
+		t.Fatalf("Expected Available=1 (2 - max(started=1, growth=1)), got %+v", view)
+	}
+}
+
+func TestSlotArbiterPreemptionTrimsStalledP2AndExtraP4WorkersFirst(t *testing.T) {
+	t.Cleanup(resetArbiterWarningStateForTest)
+	resetArbiterWarningStateForTest()
+	app := newBareTestApp(t, func(cfg *Config) {
+		cfg.MaxUpstreamWorkers = 3
+		cfg.StarvationStallTimeout = 100 * time.Millisecond
+		cfg.StorageBackend = "disk"
+	})
+
+	// 1. Tier 3: Live file with client at 10MB, stalled W1 at 12MB, healthy Scout W2 at 90MB.
+	//    Preemption must trim stalled W1 even though healthy W2 is much further from the client!
+	liveFS := app.NewFileCacheState("live_trim.mkv", "http://origin/live.mkv", "", "", "", "video/x-matroska", "", "", 200*1024*1024)
+	liveFS.WriterActive = true
+	liveFS.Clients["c1"] = make(chan struct{}, 1)
+	liveFS.ClientOffsets["c1"] = 10 * 1024 * 1024
+
+	w1Canceled := false
+	w1Done := make(chan struct{})
+	w1 := &Worker{
+		id:                  1,
+		currentOffset:       12 * 1024 * 1024,
+		state:               workerStateRetrying,
+		lastPayloadByteNano: time.Now().Add(-5 * time.Second).UnixNano(),
+		done:                w1Done,
+		cancel: func() {
+			w1Canceled = true
+			close(w1Done)
+		},
+	}
+	w2Canceled := false
+	w2Done := make(chan struct{})
+	w2 := &Worker{
+		id:                  2,
+		currentOffset:       90 * 1024 * 1024,
+		state:               workerStateDownloading,
+		lastPayloadByteNano: time.Now().UnixNano(),
+		done:                w2Done,
+		cancel: func() {
+			w2Canceled = true
+			close(w2Done)
+		},
+	}
+	liveFS.ActiveWorkers = []*Worker{w1, w2}
+
+	app.Registry.Lock.Lock()
+	app.Registry.Files[liveFS.Key] = liveFS
+	app.Registry.Lock.Unlock()
+
+	if !PreemptLowerPrioritySlotForApp(app, context.Background(), SlotPriorityLivePrimary, "other.mkv", "test tier 3") {
+		t.Fatalf("Expected Tier 3 preemption to succeed")
+	}
+	if !w1Canceled || w2Canceled {
+		t.Fatalf("Expected stalled/retrying W1 to be trimmed instead of healthy Scout W2 (w1Canceled=%v, w2Canceled=%v)", w1Canceled, w2Canceled)
+	}
+
+	// 2. Tier 1: P4 prehydration with 2 active workers trims extra worker down to 1 before yielding the file.
+	preFS := app.NewFileCacheState("pre_trim.mkv", "http://origin/pre.mkv", "", "", "", "video/x-matroska", "", "", 200*1024*1024)
+	preFS.WriterActive = true
+	preFS.IsPrehydrating = true
+	p1Canceled := false
+	p1Done := make(chan struct{})
+	p1 := &Worker{
+		id:                  10,
+		currentOffset:       5 * 1024 * 1024,
+		state:               workerStateDownloading,
+		lastPayloadByteNano: time.Now().UnixNano(),
+		done:                p1Done,
+		cancel: func() {
+			p1Canceled = true
+			close(p1Done)
+		},
+	}
+	p2Canceled := false
+	p2Done := make(chan struct{})
+	p2 := &Worker{
+		id:                  11,
+		currentOffset:       50 * 1024 * 1024,
+		state:               workerStateDownloading,
+		lastPayloadByteNano: time.Now().UnixNano(),
+		done:                p2Done,
+		cancel: func() {
+			p2Canceled = true
+			close(p2Done)
+		},
+	}
+	preFS.ActiveWorkers = []*Worker{p1, p2}
+	app.Registry.Lock.Lock()
+	app.Registry.Files[preFS.Key] = preFS
+	app.Registry.Lock.Unlock()
+
+	if !PreemptLowerPrioritySlotForApp(app, context.Background(), SlotPriorityLivePrimary, "other.mkv", "test tier 1 trim") {
+		t.Fatalf("Expected Tier 1 extra-worker trim to succeed")
+	}
+	if !p2Canceled || p1Canceled || preFS.IsYielding {
+		t.Fatalf("Expected Tier 1 to trim extra P4 worker p2 while leaving p1 running (p1Canceled=%v, p2Canceled=%v, yielding=%v)", p1Canceled, p2Canceled, preFS.IsYielding)
+	}
+}

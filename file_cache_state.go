@@ -920,20 +920,54 @@ func (s *FileCacheState) RecordStalledGap(start, end int64) {
 }
 
 // RecordQuarantinedGap records a stalled sector [start, end) as quarantined (skipped by workers,
-// retried on cooldown/proximity, NOT zero-filled for readers yet).
+// retried on cooldown/proximity, NOT zero-filled for readers yet). Spans larger than
+// MaxQuarantineGapSpan (64MB) are segmented into adjacent <=64MB intervals (aligned to chunk
+// boundaries when a chunk manager is active) so GapTracker invariants and chunk-level healing stay intact.
 func (s *FileCacheState) RecordQuarantinedGap(start, end int64) (created bool) {
-	if s == nil {
+	if s == nil || start < 0 || start >= end {
 		return false
 	}
 	gt := s.getGapTracker()
 	if gt == nil {
 		return false
 	}
-	if s.IsBackgroundPrehydrating() {
-		created, _ = gt.RecordWithBackoff(start, end, GapQuarantined, time.Now(), gaptracker.PrehydrateRetryBaseInterval, gaptracker.PrehydrateRetryMaxInterval)
-		return created
+	now := time.Now()
+	bgPrehydrate := s.IsBackgroundPrehydrating()
+	recordSeg := func(segStart, segEnd int64) bool {
+		if bgPrehydrate {
+			c, _ := gt.RecordWithBackoff(segStart, segEnd, GapQuarantined, now, gaptracker.PrehydrateRetryBaseInterval, gaptracker.PrehydrateRetryMaxInterval)
+			return c
+		}
+		c, _ := gt.Record(segStart, segEnd, GapQuarantined, now)
+		return c
 	}
-	created, _ = gt.Record(start, end, GapQuarantined, time.Now())
+
+	if (end - start) <= MaxQuarantineGapSpan {
+		return recordSeg(start, end)
+	}
+
+	var alignSize int64
+	if cm := s.GetChunkManager(); cm != nil && cm.ChunkSize() > 0 && cm.ChunkSize() <= MaxQuarantineGapSpan {
+		alignSize = cm.ChunkSize()
+	}
+
+	cur := start
+	for cur < end {
+		next := cur + MaxQuarantineGapSpan
+		if alignSize > 0 {
+			alignedNext := ((cur / alignSize) + 1) * alignSize
+			if alignedNext > cur && alignedNext < next {
+				next = alignedNext
+			}
+		}
+		if next > end {
+			next = end
+		}
+		if recordSeg(cur, next) {
+			created = true
+		}
+		cur = next
+	}
 	return created
 }
 

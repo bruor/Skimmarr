@@ -520,9 +520,19 @@ func (gt *GapTracker) ClampRetryAfter(deadline time.Time) {
 	}
 }
 
-// NextDueGap returns the earliest tracked gap matching statusFilter (or any status if empty)
-// whose RetryAfter <= now and that is not excluded by the optional callback.
+// NextDueGap returns the next tracked gap matching statusFilter (or any status if empty)
+// whose RetryAfter <= now and that is not excluded by the optional callback, rotating
+// round-robin by oldest LastAttemptAt (breaking ties by Start).
 func (gt *GapTracker) NextDueGap(now time.Time, statusFilter GapStatus, exclude func(start, end int64) bool) (start, end int64, found bool) {
+	return gt.NextDueGapForReaders(now, statusFilter, nil, exclude)
+}
+
+// NextDueGapForReaders selects the highest-priority due gap matching statusFilter:
+//   - When active readerOffsets are present and any due gap lies ahead of (or contains)
+//     the earliest reader offset, picks the closest such gap ahead of playback.
+//   - Otherwise (background prehydration, EOF cleanup, or all due gaps behind readers),
+//     rotates round-robin by oldest LastAttemptAt (tie-breaking by smallest Start).
+func (gt *GapTracker) NextDueGapForReaders(now time.Time, statusFilter GapStatus, readerOffsets []int64, exclude func(start, end int64) bool) (start, end int64, found bool) {
 	if gt == nil || !gt.hasAny.Load() {
 		return 0, 0, false
 	}
@@ -531,6 +541,8 @@ func (gt *GapTracker) NextDueGap(now time.Time, statusFilter GapStatus, exclude 
 	}
 	gt.mu.Lock()
 	defer gt.mu.Unlock()
+
+	var due []*TrackedGap
 	for _, g := range gt.gaps {
 		if statusFilter != "" && g.Status != statusFilter {
 			continue
@@ -541,9 +553,36 @@ func (gt *GapTracker) NextDueGap(now time.Time, statusFilter GapStatus, exclude 
 		if exclude != nil && exclude(g.Start, g.End) {
 			continue
 		}
-		return g.Start, g.End, true
+		due = append(due, g)
 	}
-	return 0, 0, false
+	if len(due) == 0 {
+		return 0, 0, false
+	}
+
+	if len(readerOffsets) > 0 {
+		minReader := readerOffsets[0]
+		for _, off := range readerOffsets[1:] {
+			if off < minReader {
+				minReader = off
+			}
+		}
+		// gt.gaps is sorted ascending by Start, so the first due gap with End > minReader
+		// is the closest unhealed gap ahead of (or containing) the earliest active reader.
+		for _, g := range due {
+			if g.End > minReader {
+				return g.Start, g.End, true
+			}
+		}
+	}
+
+	best := due[0]
+	for _, g := range due[1:] {
+		if g.LastAttemptAt.Before(best.LastAttemptAt) ||
+			(g.LastAttemptAt.Equal(best.LastAttemptAt) && g.Start < best.Start) {
+			best = g
+		}
+	}
+	return best.Start, best.End, true
 }
 
 // NextApproachingQuarantinedGap returns the earliest GapQuarantined gap that an active reader

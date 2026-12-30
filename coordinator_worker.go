@@ -202,10 +202,12 @@ func runDownloadWorker(
 				if gs, ge, ok := state.RangeSet.FindNextGap(goodOffset, state.TotalSize); ok && gs == goodOffset && ge > goodOffset {
 					newTarget = ge
 				}
-				if cfg := app.runtimeConfig(); cfg != nil && cfg.GetMaxUpstreamWorkers() <= 1 {
-					runway := calcPostGapRunwayEnd(state, goodOffset)
-					if runway > goodOffset && runway < newTarget {
-						newTarget = runway
+				if !state.IsBackgroundPrehydrating() {
+					if cfg := app.runtimeConfig(); cfg != nil && cfg.GetMaxUpstreamWorkers() <= 1 {
+						runway := calcPostGapRunwayEnd(state, goodOffset)
+						if runway > goodOffset && runway < newTarget {
+							newTarget = runway
+						}
 					}
 				}
 				assignGap(goodOffset, newTarget, false)
@@ -292,6 +294,11 @@ func runDownloadWorker(
 		case <-ctx.Done():
 			return
 		default:
+		}
+		if atomic.LoadInt32(&w.gracefulStop) == 1 {
+			log.Printf("[Worker-%d] Graceful stop requested at offset %d. Closing cleanly.", w.id, currentOffset)
+			closeConnection()
+			return
 		}
 
 		// Check if current offset is already covered or past target end
@@ -689,6 +696,13 @@ func runDownloadWorker(
 					atomic.StoreInt64(&w.speed, instantSpeed)
 				}
 
+				// Graceful stop check: finish current 128KB chunk cleanly, then yield to coordinator.
+				if atomic.LoadInt32(&w.gracefulStop) == 1 {
+					log.Printf("[Worker-%d] Graceful stop honored cleanly at offset %d. Exiting.", w.id, currentOffset)
+					closeConnection()
+					return
+				}
+
 				// In-flight collision & boundary check: check if worker reached target end or cached range
 				targetEnd := atomic.LoadInt64(&w.targetEndOffset)
 				if currentOffset >= targetEnd || state.RangeSet.Contains(currentOffset) {
@@ -797,7 +811,8 @@ func (s *FileCacheState) findNextUnclaimedGap(workerID int, fromOffset int64) (s
 	floor := s.GetRingFloorOffset()
 	gt := s.Gaps
 	now := time.Now()
-	bgPrehydrateHealBlocked := s.IsBackgroundPrehydrating() && s.IsPrehydrateHealCoolingDown(now)
+	bgPrehydrate := s.IsBackgroundPrehydrating()
+	bgPrehydrateHealBlocked := bgPrehydrate && s.IsPrehydrateHealCoolingDown(now)
 
 	scanUncooled := func(scanStart, scanEnd int64) (int64, int64, bool) {
 		curr := scanStart
@@ -969,49 +984,73 @@ func (s *FileCacheState) findNextUnclaimedGap(workerID int, fromOffset int64) (s
 		}
 	}
 
-	// Level 3: Due or reader-approaching GapQuarantined gap.
-	if !bgPrehydrateHealBlocked && gt != nil && gt.HasAny() {
+	findDueQuarantinedGap := func() (int64, int64, bool) {
+		if bgPrehydrateHealBlocked || gt == nil || !gt.HasAny() {
+			return 0, 0, false
+		}
 		if gStart, gEnd, ok := gt.NextApproachingQuarantinedGap(readerOffsets, gapProximityHealBytes, now, gapApproachingMinSpacing); ok {
 			if gStart < floor {
 				gStart = floor
 			}
 			if gStart < gEnd {
 				if gapS, gapE, gapOK := s.RangeSet.FindNextGap(gStart, gEnd); gapOK && !isAnyClaimed(gapS, gapE) {
-					return gapS, gapE, true, true
+					return gapS, gapE, true
 				}
 			}
 		}
-		if gStart, gEnd, ok := gt.NextDueGap(now, GapQuarantined, isAnyClaimed); ok {
+		if gStart, gEnd, ok := gt.NextDueGapForReaders(now, GapQuarantined, readerOffsets, isAnyClaimed); ok {
 			if gStart < floor {
 				gStart = floor
 			}
 			if gStart < gEnd {
 				if gapS, gapE, gapOK := s.RangeSet.FindNextGap(gStart, gEnd); gapOK && !isAnyClaimed(gapS, gapE) {
-					return gapS, gapE, true, true
+					return gapS, gapE, true
 				}
 			}
 		}
+		return 0, 0, false
 	}
 
-	// Level 4: Normal forward uncached gaps from max(fromOffset, floor) to TotalSize, then wrap [floor, fromOffset).
-	startFrom := fromOffset
-	if startFrom < floor {
-		startFrom = floor
+	findNormalForwardGap := func() (int64, int64, bool) {
+		startFrom := fromOffset
+		if startFrom < floor {
+			startFrom = floor
+		}
+		if startFrom < s.TotalSize {
+			if gs, ge, ok := scanUncooled(startFrom, s.TotalSize); ok {
+				return gs, ge, true
+			}
+		}
+		if fromOffset > floor {
+			if gs, ge, ok := scanUncooled(floor, fromOffset); ok {
+				return gs, ge, true
+			}
+		}
+		return 0, 0, false
 	}
-	if startFrom < s.TotalSize {
-		if gs, ge, ok := scanUncooled(startFrom, s.TotalSize); ok {
+
+	if bgPrehydrate {
+		// Clean-first prehydration: finish untouched clean forward spans before retrying quarantined gaps.
+		if gs, ge, ok := findNormalForwardGap(); ok {
 			return gs, ge, false, true
 		}
-	}
-	if fromOffset > floor {
-		if gs, ge, ok := scanUncooled(floor, fromOffset); ok {
+		if gapS, gapE, ok := findDueQuarantinedGap(); ok {
+			return gapS, gapE, true, true
+		}
+	} else {
+		// Level 3: Due or reader-approaching GapQuarantined gap (closest ahead of playback first).
+		if gapS, gapE, ok := findDueQuarantinedGap(); ok {
+			return gapS, gapE, true, true
+		}
+		// Level 4: Normal forward uncached gaps from max(fromOffset, floor) to TotalSize, then wrap [floor, fromOffset).
+		if gs, ge, ok := findNormalForwardGap(); ok {
 			return gs, ge, false, true
 		}
 	}
 
 	// Level 5: Due GapDeadZeroFill gap (EOF backfill until healed or abandoned).
 	if !bgPrehydrateHealBlocked && gt != nil && gt.HasAny() {
-		if gStart, gEnd, ok := gt.NextDueGap(now, GapDeadZeroFill, isAnyClaimed); ok {
+		if gStart, gEnd, ok := gt.NextDueGapForReaders(now, GapDeadZeroFill, readerOffsets, isAnyClaimed); ok {
 			if gStart < floor {
 				gStart = floor
 			}

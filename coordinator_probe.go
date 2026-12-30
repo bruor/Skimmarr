@@ -107,6 +107,10 @@ func probeNextReadableOffsetWithOptions(ctx context.Context, targetURL string, s
 	if opts.State != nil {
 		probeApp = opts.State.runtimeApp()
 	}
+	if probeApp != nil {
+		probeApp.addInFlightProbe(1)
+		defer probeApp.addInFlightProbe(-1)
+	}
 	probeCfg := probeApp.runtimeConfig()
 	probeClient := &http.Client{Timeout: 0}
 	var baseCheckRedirect func(*http.Request, []*http.Request) error

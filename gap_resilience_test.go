@@ -1451,3 +1451,252 @@ func TestCoordinatorSkipsStaleStarvingOffsetBeforePreemption(t *testing.T) {
 		t.Fatalf("expected only 1 upstream request (no preemption), got %d", got)
 	}
 }
+
+func TestPhase1PrehydrateMaxWorkersConfigAndCleanFirstOrdering(t *testing.T) {
+	t.Setenv("MAX_UPSTREAM_WORKERS", "3")
+	t.Setenv("PREHYDRATE_MAX_WORKERS", "")
+	cfgDefault := LoadConfigFromEnv()
+	if got := cfgDefault.GetPrehydrateMaxWorkers(); got != 1 {
+		t.Fatalf("Expected default PREHYDRATE_MAX_WORKERS=1, got %d", got)
+	}
+
+	t.Setenv("PREHYDRATE_MAX_WORKERS", "5")
+	cfgClamped := LoadConfigFromEnv()
+	if got := cfgClamped.GetPrehydrateMaxWorkers(); got != 3 {
+		t.Fatalf("Expected PREHYDRATE_MAX_WORKERS clamped to MAX_UPSTREAM_WORKERS=3, got %d", got)
+	}
+
+	// Clean-first findNextUnclaimedGap: background prehydration prioritizes untouched forward clean bytes
+	// over due quarantined gaps, while live playback prioritizes due quarantined gaps first.
+	tmpDir := t.TempDir()
+	app := newBareTestApp(t, func(c *Config) {
+		c.CacheDir = tmpDir
+		c.TmpDir = tmpDir
+		c.StorageBackend = "disk"
+	})
+	const totalSize = int64(10 * 1024 * 1024)
+	state := app.NewFileCacheState("clean_first.mkv", "http://origin/ep.mkv", filepath.Join(tmpDir, "cf.mkv"), filepath.Join(tmpDir, "cf.mkv.part"), filepath.Join(tmpDir, "cf.mkv.json"), "video/x-matroska", "", "", totalSize)
+	state.IsPrehydrating = true
+	state.RangeSet.Add(0, 1*1024*1024)
+	state.RangeSet.Add(2*1024*1024, 3*1024*1024)
+	state.RecordQuarantinedGap(1*1024*1024, 2*1024*1024)
+	state.Gaps.ClampRetryAfter(time.Now().Add(-time.Second))
+
+	// Background prehydrate: must pick clean forward [3MB, 10MB) instead of due gap [1MB, 2MB)
+	gs, ge, isHeal, ok := state.findNextUnclaimedGap(0, 0)
+	if !ok || isHeal || gs != 3*1024*1024 || ge != totalSize {
+		t.Fatalf("Expected clean-first prehydrate to pick [3MB, 10MB) isHeal=false, got [%d, %d) isHeal=%v ok=%v", gs, ge, isHeal, ok)
+	}
+
+	// Once all clean bytes are downloaded, background prehydrate picks due quarantined gap [1MB, 2MB)
+	state.RangeSet.Add(3*1024*1024, totalSize)
+	gs, ge, isHeal, ok = state.findNextUnclaimedGap(0, 0)
+	if !ok || !isHeal || gs != 1*1024*1024 || ge != 2*1024*1024 {
+		t.Fatalf("Expected prehydrate EOF cleanup to pick due gap [1MB, 2MB) isHeal=true, got [%d, %d) isHeal=%v ok=%v", gs, ge, isHeal, ok)
+	}
+
+	// Live playback with client attached and remaining clean bytes: prioritizes due quarantined gap ahead of reader
+	state2 := app.NewFileCacheState("live_order.mkv", "http://origin/live.mkv", filepath.Join(tmpDir, "lo.mkv"), filepath.Join(tmpDir, "lo.mkv.part"), filepath.Join(tmpDir, "lo.mkv.json"), "video/x-matroska", "", "", totalSize)
+	state2.Clients["c1"] = make(chan struct{}, 1)
+	state2.ClientOffsets["c1"] = 0
+	state2.RangeSet.Add(0, 1*1024*1024)
+	state2.RangeSet.Add(2*1024*1024, 3*1024*1024)
+	state2.RecordQuarantinedGap(1*1024*1024, 2*1024*1024)
+	state2.Gaps.ClampRetryAfter(time.Now().Add(-time.Second))
+	// Give reader >= 64MB? Here totalSize=10MB; set client at 0 with 1MB ahead, Level 2 safety runway triggers for [2MB..],
+	// so place reader right behind gap [1MB, 2MB) with cached [0, 1MB) and [2MB, 3MB):
+	// Level 2 checks scanUncooled(1MB, 10MB) which skips [1MB,2MB) and returns [3MB,10MB) unless reader is >= 64MB away or gap is approaching.
+	// With client at 0 and 64MB+ cached before gap, Level 3 triggers directly:
+	const bigSize = int64(80 * 1024 * 1024)
+	state3 := app.NewFileCacheState("live_order_big.mkv", "http://origin/livebig.mkv", filepath.Join(tmpDir, "lob.mkv"), filepath.Join(tmpDir, "lob.mkv.part"), filepath.Join(tmpDir, "lob.mkv.json"), "video/x-matroska", "", "", bigSize)
+	state3.Clients["c1"] = make(chan struct{}, 1)
+	state3.ClientOffsets["c1"] = 0
+	state3.RangeSet.Add(0, 65*1024*1024)
+	state3.RangeSet.Add(66*1024*1024, 70*1024*1024)
+	state3.RecordQuarantinedGap(65*1024*1024, 66*1024*1024)
+	state3.Gaps.ClampRetryAfter(time.Now().Add(-time.Second))
+
+	gs, ge, isHeal, ok = state3.findNextUnclaimedGap(0, 0)
+	if !ok || !isHeal || gs != 65*1024*1024 || ge != 66*1024*1024 {
+		t.Fatalf("Expected live playback with buffered runway to heal due gap [65MB, 66MB) before clean tail, got [%d, %d) isHeal=%v ok=%v", gs, ge, isHeal, ok)
+	}
+}
+
+func TestPhase1LargeDeadZone256MBProbeAndSegmentedQuarantine(t *testing.T) {
+	tmpDir := t.TempDir()
+	app := newBareTestApp(t, func(c *Config) {
+		c.CacheDir = tmpDir
+		c.TmpDir = tmpDir
+		c.StorageBackend = "disk"
+	})
+
+	oldPreTimeout := prehydrateDeadZoneProbeHopTimeout
+	prehydrateDeadZoneProbeHopTimeout = 150 * time.Millisecond
+	defer func() { prehydrateDeadZoneProbeHopTimeout = oldPreTimeout }()
+
+	const totalSize = int64(300 * 1024 * 1024)
+	var mu sync.Mutex
+	var requestedStarts []int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var start, end int64
+		_, _ = fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end)
+		mu.Lock()
+		requestedStarts = append(requestedStarts, start)
+		mu.Unlock()
+		// Readable only at >= 150MB (beyond old 64MB ceiling, caught by 256MB hop)
+		if start >= 150*1024*1024 {
+			n := int(end - start + 1)
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, start+int64(n)-1, totalSize))
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", n))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(bytes.Repeat([]byte{0x55}, n))
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	state := app.NewFileCacheState("large_dz.mkv", srv.URL+"/big.mkv", filepath.Join(tmpDir, "b.mkv"), filepath.Join(tmpDir, "b.mkv.part"), filepath.Join(tmpDir, "b.mkv.json"), "video/x-matroska", "", "", totalSize)
+	state.IsPrehydrating = true
+
+	goodOff, err := defaultProbeNextReadableOffsetWithState(context.Background(), state, 0)
+	if err != nil {
+		t.Fatalf("Expected 256MB probe hop to succeed, got err: %v", err)
+	}
+	if goodOff != 256*1024*1024 {
+		t.Fatalf("Expected prehydrate coarse hit at 256MB, got %d", goodOff)
+	}
+	mu.Lock()
+	gotStarts := append([]int64{}, requestedStarts...)
+	mu.Unlock()
+	wantStarts := []int64{1 << 20, 4 << 20, 16 << 20, 32 << 20, 64 << 20, 128 << 20, 256 << 20}
+	if len(gotStarts) != len(wantStarts) {
+		t.Fatalf("Expected 7 hops up to 256MB, got %v", gotStarts)
+	}
+	for i := range wantStarts {
+		if gotStarts[i] != wantStarts[i] {
+			t.Fatalf("Hop %d mismatch: got %d want %d (all=%v)", i, gotStarts[i], wantStarts[i], gotStarts)
+		}
+	}
+
+	// Recording a 160MB dead zone segments it into adjacent <= 64MB quarantined intervals
+	// (aligned to active ChunkManager chunk size when present) while GapDeadZeroFill stays blocked.
+	if !state.RecordQuarantinedGap(0, 160*1024*1024) {
+		t.Fatalf("Expected segmented RecordQuarantinedGap to succeed")
+	}
+	snap := state.Gaps.Snapshot(time.Now())
+	if len(snap) < 3 {
+		t.Fatalf("Expected 160MB span to segment into >= 3 intervals (<=64MB each), got %+v", snap)
+	}
+	var coveredCursor int64
+	for _, g := range snap {
+		if g.Start != coveredCursor {
+			t.Fatalf("Expected contiguous segmented quarantine starting at %d, got %+v", coveredCursor, snap)
+		}
+		if (g.End - g.Start) > MaxQuarantineGapSpan {
+			t.Fatalf("Expected each segment <= MaxQuarantineGapSpan (%d), got %d in %+v", MaxQuarantineGapSpan, g.End-g.Start, snap)
+		}
+		coveredCursor = g.End
+	}
+	if coveredCursor != 160*1024*1024 {
+		t.Fatalf("Expected segmented quarantine to cover full 160MB span, ended at %d (%+v)", coveredCursor, snap)
+	}
+	if end, ok := state.Gaps.CheckZeroFill(1024); ok || end != 0 {
+		t.Fatalf("Expected quarantined segments never to allow zero-fill")
+	}
+	if end, ok := state.Gaps.PromoteToDead(1024); ok || end != 0 {
+		t.Fatalf("Expected 64MB quarantined segment to refuse PromoteToDead (>16MB)")
+	}
+}
+
+func TestPhase1SingleWorkerGracefulRecallOnApproachingGapWhenStalledDownstream(t *testing.T) {
+	tmpDir := t.TempDir()
+	app := newBareTestApp(t, func(c *Config) {
+		c.CacheDir = tmpDir
+		c.TmpDir = tmpDir
+		c.MaxUpstreamWorkers = 1
+		c.StarvationStallTimeout = 80 * time.Millisecond
+		c.StallTeardownCooldown = 10 * time.Millisecond
+		c.StorageBackend = "disk"
+	})
+
+	const totalSize = int64(80 * 1024 * 1024)
+	const gapStart = int64(20 * 1024 * 1024)
+	const gapEnd = int64(21 * 1024 * 1024)
+
+	var healHit atomic.Bool
+	var downstreamStallEntered atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var start, end int64
+		end = totalSize - 1
+		_, _ = fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end)
+		if end >= totalSize {
+			end = totalSize - 1
+		}
+		if start == gapStart {
+			healHit.Store(true)
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, totalSize))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(bytes.Repeat([]byte{0x77}, int(end-start+1)))
+			return
+		}
+		// Downstream request stalls (headers only, 0 payload bytes)
+		downstreamStallEntered.Store(true)
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, totalSize))
+		w.WriteHeader(http.StatusPartialContent)
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	}))
+	defer srv.Close()
+
+	key := "graceful_recall_stalled.mkv"
+	partPath := filepath.Join(tmpDir, key+".part")
+	finalPath := filepath.Join(tmpDir, key)
+	state := app.NewFileCacheState(key, srv.URL+"/movie.mkv", finalPath, partPath, filepath.Join(tmpDir, key+".json"), "video/x-matroska", "", "", totalSize)
+	f, _ := os.Create(partPath)
+	_ = f.Truncate(totalSize)
+	_ = f.Close()
+	state.DiskMaterialized = true
+	// Cached prefix up to gapStart, plus 10MB post-gap (under 64MB!), then uncached downstream at 31MB
+	state.RangeSet.Add(0, gapStart)
+	state.DiskRangeSet.Add(0, gapStart)
+	state.RangeSet.Add(gapEnd, 31*1024*1024)
+	state.DiskRangeSet.Add(gapEnd, 31*1024*1024)
+	// Quarantine [20MB, 21MB) with RetryAfter far in the future so ONLY proximity triggers recall,
+	// and LastAttemptAt old enough to pass gapApproachingMinSpacing.
+	state.Gaps.Record(gapStart, gapEnd, GapQuarantined, time.Now().Add(-30*time.Second))
+	state.Gaps.MarkAttemptFailedWithBackoff(gapStart, time.Now().Add(-30*time.Second), 10*time.Minute, 10*time.Minute)
+
+	// Active live reader at 10MB (within 32MB proximity of 20MB gap!)
+	state.Clients["live-c1"] = make(chan struct{}, 1)
+	state.ClientOffsets["live-c1"] = 10 * 1024 * 1024
+
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
+
+	StartCoordinator(state, nil)
+	defer stopTestCoordinator(t, state)
+
+	// Coordinator starts Worker 1 at 31MB (stalls), then proximity recall sees soleWorker unhealthy
+	// and immediately recalls it via RequestGracefulStop to heal [20MB, 21MB)!
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if healHit.Load() && !state.Gaps.HasAny() {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !downstreamStallEntered.Load() {
+		t.Fatalf("Expected Worker 1 to first enter downstream stall at 31MB")
+	}
+	if !healHit.Load() || state.Gaps.HasAny() {
+		t.Fatalf("Expected proximity recall to preempt stalled downstream worker and heal [20MB, 21MB) (healHit=%v, gaps=%+v)",
+			healHit.Load(), state.Gaps.Snapshot(time.Now()))
+	}
+}

@@ -103,8 +103,10 @@ func snapshotUpstreamCapacityForAppWithPM(app *App, targetURL string, pm *Prehyd
 
 	var report *ProviderCapacityReport
 	var startedSincePoll int
+	var localAtLastPoll int
+	var hasPollBaseline bool
 	if pm != nil {
-		report, startedSincePoll = pm.snapshotCapacityState()
+		report, startedSincePoll, localAtLastPoll, hasPollBaseline = pm.snapshotCapacityStateWithBaseline()
 	}
 
 	if report != nil && report.Status == "ok" {
@@ -132,7 +134,13 @@ func snapshotUpstreamCapacityForAppWithPM(app *App, targetURL string, pm *Prehyd
 		if report.TargetAvailableStreams > 0 && report.TargetAvailableStreams < avail {
 			avail = report.TargetAvailableStreams
 		}
-		avail -= startedSincePoll
+		pendingDelta := startedSincePoll
+		if hasPollBaseline {
+			if localGrowth := activeLocal - localAtLastPoll; localGrowth > pendingDelta {
+				pendingDelta = localGrowth
+			}
+		}
+		avail -= pendingDelta
 		if avail < 0 {
 			avail = 0
 		}
@@ -442,9 +450,76 @@ func PreemptLowerPrioritySlotForApp(app *App, ctx context.Context, requester Slo
 		}
 	}
 
-	// Tier 1: Yield P4 background prehydration (oldest progress, then lowest completion %)
+	baseStallTimeout := 10 * time.Second
+	if cfg := app.runtimeConfig(); cfg != nil {
+		baseStallTimeout = cfg.GetUpstreamStallTimeout()
+	}
+
+	selectSecondaryWorkerToTrimLocked := func(workers []*Worker, clientOffsets []int64) (*Worker, int) {
+		var victimWorker *Worker
+		victimIdx := -1
+		victimUnhealthy := false
+		var maxDist int64 = -1
+		for idx, w := range workers {
+			if w == nil {
+				continue
+			}
+			st := atomic.LoadInt32(&w.state)
+			unhealthy := st == workerStateRetrying || st == workerStateBudgetWait ||
+				(baseStallTimeout > 0 && w.stallDuration() >= baseStallTimeout)
+
+			wCur := atomic.LoadInt64(&w.currentOffset)
+			var minDist int64 = 1<<62 - 1
+			if len(clientOffsets) == 0 {
+				minDist = wCur
+			} else {
+				for _, co := range clientOffsets {
+					d := co - wCur
+					if d < 0 {
+						d = -d
+					}
+					if d < minDist {
+						minDist = d
+					}
+				}
+			}
+
+			if victimWorker == nil ||
+				(unhealthy && !victimUnhealthy) ||
+				(unhealthy == victimUnhealthy && minDist >= maxDist) {
+				victimUnhealthy = unhealthy
+				maxDist = minDist
+				victimWorker = w
+				victimIdx = idx
+			}
+		}
+		return victimWorker, victimIdx
+	}
+
+	// Tier 1: Preempt P4 background prehydration — first trim any extra P4 workers (>1)
+	// down to 1 before yielding an entire prehydration (oldest progress, then lowest completion %).
 	if len(p4Candidates) > 0 && requester < SlotPriorityPrehydration {
 		sortPreemptionP4Candidates(p4Candidates)
+		for _, cand := range p4Candidates {
+			cand.WorkersLock.Lock()
+			if len(cand.ActiveWorkers) < 2 {
+				cand.WorkersLock.Unlock()
+				continue
+			}
+			victimWorker, victimIdx := selectSecondaryWorkerToTrimLocked(cand.ActiveWorkers, nil)
+			if victimWorker != nil && victimIdx >= 0 {
+				cand.ActiveWorkers = append(cand.ActiveWorkers[:victimIdx], cand.ActiveWorkers[victimIdx+1:]...)
+				cand.WorkersLock.Unlock()
+				log.Printf("[Arbiter] Preempting extra P4 worker %d on %s (%s)", victimWorker.id, cand.Key, reason)
+				if victimWorker.cancel != nil {
+					victimWorker.cancel()
+				}
+				WaitForWorkerDone(victimWorker, ctx, arbiterPreemptWaitTime)
+				return true
+			}
+			cand.WorkersLock.Unlock()
+		}
+
 		victim := p4Candidates[0]
 		doneChs := snapshotWorkerDoneChs(victim)
 		log.Printf("[Arbiter] Preempting P4 prehydration %s (%s)", victim.Key, reason)
@@ -465,6 +540,7 @@ func PreemptLowerPrioritySlotForApp(app *App, ctx context.Context, requester Slo
 	}
 
 	// Tier 3: Trim a secondary P2 boost worker on another active file, leaving its primary P1 worker running
+	// (preferring stalled/retrying/paused workers over healthy downloading scouts).
 	if requester == SlotPriorityLivePrimary && len(p2Candidates) > 0 {
 		for _, cand := range p2Candidates {
 			cand.fs.WorkersLock.Lock()
@@ -472,34 +548,7 @@ func PreemptLowerPrioritySlotForApp(app *App, ctx context.Context, requester Slo
 				cand.fs.WorkersLock.Unlock()
 				continue
 			}
-			var victimWorker *Worker
-			victimIdx := -1
-			var maxDist int64 = -1
-			for idx, w := range cand.fs.ActiveWorkers {
-				if w == nil {
-					continue
-				}
-				wCur := atomic.LoadInt64(&w.currentOffset)
-				var minDist int64 = 1<<62 - 1
-				if len(cand.clientOffsets) == 0 {
-					minDist = wCur
-				} else {
-					for _, co := range cand.clientOffsets {
-						d := co - wCur
-						if d < 0 {
-							d = -d
-						}
-						if d < minDist {
-							minDist = d
-						}
-					}
-				}
-				if minDist >= maxDist {
-					maxDist = minDist
-					victimWorker = w
-					victimIdx = idx
-				}
-			}
+			victimWorker, victimIdx := selectSecondaryWorkerToTrimLocked(cand.fs.ActiveWorkers, cand.clientOffsets)
 			if victimWorker != nil && victimIdx >= 0 {
 				cand.fs.ActiveWorkers = append(cand.fs.ActiveWorkers[:victimIdx], cand.fs.ActiveWorkers[victimIdx+1:]...)
 				cand.fs.WorkersLock.Unlock()

@@ -14,11 +14,11 @@ import (
 )
 
 const (
-	deadZoneTelemetrySchemaVersion = 2
+	deadZoneTelemetrySchemaVersion = 3
 	maxDeadZoneTelemetryHosts      = 32
 )
 
-var coarseHopBucketLabels = [9]string{
+var coarseHopBucketLabels = [11]string{
 	"<=256KB",
 	"256KB-1MB",
 	"1-2MB",
@@ -27,12 +27,14 @@ var coarseHopBucketLabels = [9]string{
 	"8-16MB",
 	"16-32MB",
 	"32-64MB",
-	">64MB_not_found",
+	"64-128MB",
+	"128-256MB",
+	">256MB_not_found",
 }
 
 func coarseHopBucketIndex(hopBytes int64, found bool) int {
-	if !found || hopBytes > 64*1024*1024 {
-		return 8
+	if !found || hopBytes > 256*1024*1024 {
+		return 10
 	}
 	switch {
 	case hopBytes <= 256*1024:
@@ -49,12 +51,16 @@ func coarseHopBucketIndex(hopBytes int64, found bool) int {
 		return 5
 	case hopBytes <= 32*1024*1024:
 		return 6
-	default:
+	case hopBytes <= 64*1024*1024:
 		return 7
+	case hopBytes <= 128*1024*1024:
+		return 8
+	default:
+		return 9
 	}
 }
 
-var refinedSizeKBBucketLabels = [9]string{
+var refinedSizeKBBucketLabels = [11]string{
 	"<=256KB",
 	"256-512KB",
 	"512KB-1MB",
@@ -64,6 +70,8 @@ var refinedSizeKBBucketLabels = [9]string{
 	"8-16MB",
 	"16-32MB",
 	"32-64MB",
+	"64-128MB",
+	"128-256MB",
 }
 
 func refinedSizeKBBucketIndex(kb float64) int {
@@ -84,8 +92,12 @@ func refinedSizeKBBucketIndex(kb float64) int {
 		return 6
 	case kb <= 32768.0:
 		return 7
-	default:
+	case kb <= 65536.0:
 		return 8
+	case kb <= 131072.0:
+		return 9
+	default:
+		return 10
 	}
 }
 
@@ -93,7 +105,7 @@ type sizeKBHistogram struct {
 	Count     int64     `json:"count"`
 	SumKB     float64   `json:"sum_kb"`
 	MaxKB     float64   `json:"max_kb"`
-	Buckets   [9]int64  `json:"buckets"`
+	Buckets   [11]int64 `json:"buckets"`
 	Recent    []float64 `json:"recent,omitempty"`
 	RecentIdx int       `json:"recent_idx,omitempty"`
 }
@@ -199,7 +211,7 @@ type deadZoneStats struct {
 	ProbeRequestsTotal         int64           `json:"probe_requests_total"`
 	ProbeTimeoutsTotal         int64           `json:"probe_timeouts_total"`
 	BytesSavedByRefinement     int64           `json:"bytes_saved_by_refinement_total"`
-	CoarseHopHits              [9]int64        `json:"coarse_hop_hits"`
+	CoarseHopHits              [11]int64       `json:"coarse_hop_hits"`
 	RefinedGapSizeKB           sizeKBHistogram `json:"refined_gap_size_kb"`
 	ProbeDurationSec           gapHistogram    `json:"probe_duration_sec"`
 	GapsQuarantined            int64           `json:"gaps_quarantined"`
@@ -363,18 +375,31 @@ func (dt *DeadZoneTelemetry) loadFromDisk() {
 		return
 	}
 	if disk.SchemaVersion == 1 {
-		migrateStatsV1ToV2 := func(s *deadZoneStats) {
-			s.CoarseHopHits[8] = s.CoarseHopHits[6]
+		migrateStatsV1ToV3 := func(s *deadZoneStats) {
+			s.CoarseHopHits[10] = s.CoarseHopHits[6]
 			s.CoarseHopHits[6] = 0
 		}
-		migrateStatsV1ToV2(&disk.Overall)
+		migrateStatsV1ToV3(&disk.Overall)
 		for _, v := range disk.ByHost {
 			if v != nil {
-				migrateStatsV1ToV2(v)
+				migrateStatsV1ToV3(v)
 			}
 		}
 		dt.dirty = true
-		log.Printf("[DeadZoneTelemetry] Migrated %s from schema v1 to v2 (preserving >16MB_not_found history)", dt.persistPath)
+		log.Printf("[DeadZoneTelemetry] Migrated %s from schema v1 to v3 (preserving not_found history)", dt.persistPath)
+	} else if disk.SchemaVersion == 2 {
+		migrateStatsV2ToV3 := func(s *deadZoneStats) {
+			s.CoarseHopHits[10] = s.CoarseHopHits[8]
+			s.CoarseHopHits[8] = 0
+		}
+		migrateStatsV2ToV3(&disk.Overall)
+		for _, v := range disk.ByHost {
+			if v != nil {
+				migrateStatsV2ToV3(v)
+			}
+		}
+		dt.dirty = true
+		log.Printf("[DeadZoneTelemetry] Migrated %s from schema v2 to v3 (preserving >64MB_not_found history)", dt.persistPath)
 	} else if disk.SchemaVersion != deadZoneTelemetrySchemaVersion {
 		log.Printf("[DeadZoneTelemetry] Warning: unsupported schema version %d in %s; starting fresh", disk.SchemaVersion, dt.persistPath)
 		return
