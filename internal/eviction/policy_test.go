@@ -227,8 +227,8 @@ func TestDefaultL1ScoringWeightsForCapacity(t *testing.T) {
 
 	for _, capB := range []int64{0, 30 * gib, 99 * gib} {
 		w := DefaultL1ScoringWeightsForCapacity(capB)
-		if w.RecencyHalfLifeHours != 3.0 || w.UnwatchedPrehydrateGraceHours != 6.0 || w.AbandonIdleHours != 3.0 {
-			t.Fatalf("cap=%d expected constrained 3h L1 horizon, got %+v", capB, w)
+		if w.RecencyHalfLifeHours != 3.0 || w.DemandHalfLifeHours != 24.0 || w.UnwatchedPrehydrateGraceHours != 6.0 || w.AbandonIdleHours != 3.0 {
+			t.Fatalf("cap=%d expected constrained 3h L1 horizon (demand_hl=24h), got %+v", capB, w)
 		}
 		if w.L1SizeSharePenaltyWeight != 4.0 || w.L1MovieAdmissionPenalty != 6.0 || w.L1AdmissionMargin != 5.0 {
 			t.Fatalf("cap=%d expected softened L1 admission penalties, got %+v", capB, w)
@@ -237,8 +237,8 @@ func TestDefaultL1ScoringWeightsForCapacity(t *testing.T) {
 
 	for _, capB := range []int64{100 * gib, 500 * gib} {
 		w := DefaultL1ScoringWeightsForCapacity(capB)
-		if w.RecencyHalfLifeHours != 24.0 || w.UnwatchedPrehydrateGraceHours != 72.0 || w.AbandonIdleHours != 48.0 || w.AbandonPenalty != 8.0 || w.BehindFrontierPenalty != 12.0 || w.FinishedEpisodePenalty != 6.0 {
-			t.Fatalf("cap=%d expected 24h long-tail horizon, got %+v", capB, w)
+		if w.RecencyHalfLifeHours != 24.0 || w.DemandHalfLifeHours != 144.0 || w.UnwatchedPrehydrateGraceHours != 72.0 || w.AbandonIdleHours != 48.0 || w.AbandonPenalty != 8.0 || w.BehindFrontierPenalty != 12.0 || w.FinishedEpisodePenalty != 6.0 {
+			t.Fatalf("cap=%d expected 24h long-tail horizon (demand_hl=144h), got %+v", capB, w)
 		}
 		if w.L1SizeSharePenaltyWeight != 4.0 || w.L1MovieAdmissionPenalty != 6.0 || w.L1AdmissionMargin != 5.0 {
 			t.Fatalf("cap=%d expected L1 admission penalties retained on large L1, got %+v", capB, w)
@@ -326,5 +326,66 @@ func TestRollingFreshDropAndRecentRelease(t *testing.T) {
 	}
 	if isRecentRelease(staleExact, janNow) {
 		t.Fatal("expected movie 775d old not to qualify as recent release")
+	}
+}
+
+func TestDemandScoreIdleDecay(t *testing.T) {
+	t.Parallel()
+	const gib = int64(1024 * 1024 * 1024)
+	now := time.Date(2026, 12, 30, 15, 0, 0, 0, time.UTC)
+	w := DefaultS3ScoringWeights()
+
+	multiWatchAt := func(idle time.Duration) EvictionCandidate {
+		ts := now.Add(-idle).Unix()
+		return EvictionCandidate{
+			Key:              "multi_movie.mkv",
+			MediaType:        "movie",
+			ReleaseYear:      2026,
+			Size:             20 * gib,
+			CreatedAt:        ts,
+			LastAccessed:     ts,
+			LastServedAt:     ts,
+			AccessCount:      3,
+			DistinctViewers:  2,
+			SpacedHits:       2,
+			BytesServed:      60 * gib, // 3.0x play equivalents
+			MaxCompletionPct: 100,
+		}
+	}
+
+	recentSingle := EvictionCandidate{
+		Key:              "recent_single_movie.mkv",
+		MediaType:        "movie",
+		ReleaseYear:      2026,
+		Size:             24 * gib,
+		CreatedAt:        now.Add(-24 * time.Hour).Unix(),
+		LastAccessed:     now.Add(-22 * time.Hour).Unix(),
+		LastServedAt:     now.Add(-22 * time.Hour).Unix(),
+		AccessCount:      1,
+		DistinctViewers:  1,
+		SpacedHits:       1,
+		BytesServed:      24 * gib,
+		MaxCompletionPct: 100,
+	}
+
+	// 1. At 14d (336h) idle with DemandHalfLifeHours=144h, dormant multi-watch sinks below 22h-idle movie.
+	mw14d := ScoreCandidate(EvictCtxS3Evict, multiWatchAt(14*24*time.Hour), w, now)
+	rs22h := ScoreCandidate(EvictCtxS3Evict, recentSingle, w, now)
+	if mw14d >= rs22h {
+		t.Fatalf("expected 14d-idle multi-watch (%.1f) to score below 22h-idle movie (%.1f) under 144h demand decay", mw14d, rs22h)
+	}
+
+	// 2. At 48h idle, multi-watch retains ~79% of demand and still decisively outscores 22h-idle movie.
+	mw48h := ScoreCandidate(EvictCtxS3Evict, multiWatchAt(48*time.Hour), w, now)
+	if mw48h <= rs22h {
+		t.Fatalf("expected 48h-idle multi-watch (%.1f) to outscore 22h-idle movie (%.1f)", mw48h, rs22h)
+	}
+
+	// 3. DemandHalfLifeHours=0 disables demand decay (legacy permanent demand score).
+	wNoDecay := w
+	wNoDecay.DemandHalfLifeHours = 0
+	mw14dNoDecay := ScoreCandidate(EvictCtxS3Evict, multiWatchAt(14*24*time.Hour), wNoDecay, now)
+	if mw14dNoDecay <= rs22h {
+		t.Fatalf("expected DemandHalfLifeHours=0 to keep 14d-idle multi-watch (%.1f) above 22h-idle movie (%.1f)", mw14dNoDecay, rs22h)
 	}
 }

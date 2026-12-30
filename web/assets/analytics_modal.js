@@ -2,6 +2,7 @@
         const SIM_WEIGHT_FIELDS = [
             { key: 'hot_window_hours', label: 'Hot Window (h)', step: '0.25' },
             { key: 'recency_half_life_hours', label: 'Half-Life (h)', step: '0.5' },
+            { key: 'demand_half_life_hours', label: 'Demand Half-Life (h)', step: '6' },
             { key: 'unwatched_prehydrate_grace_hours', label: 'Prehydrate Grace (h)', step: '1' },
             { key: 'trailing_ahead_bonus', label: 'Trailing Ahead +', step: '1' },
             { key: 'behind_frontier_penalty', label: 'Behind Frontier −', step: '1' },
@@ -100,13 +101,13 @@
                 return out;
             }
             return useS3 ? {
-                hot_window_hours: 2, recency_half_life_hours: 24, unwatched_prehydrate_grace_hours: 72,
+                hot_window_hours: 2, recency_half_life_hours: 24, demand_half_life_hours: 144, unwatched_prehydrate_grace_hours: 72,
                 trailing_ahead_bonus: 26, behind_frontier_penalty: 12, finished_episode_penalty: 6,
                 abandon_idle_hours: 48, abandon_penalty: 8,
                 play_equivalents_weight: 26, spaced_hits_weight: 24, reentry_weight: 20, size_penalty_weight: 2,
                 l1_size_share_penalty_weight: 4, l1_movie_admission_penalty: 6, l1_admission_margin: 5,
             } : {
-                hot_window_hours: 1.5, recency_half_life_hours: 3, unwatched_prehydrate_grace_hours: 6,
+                hot_window_hours: 1.5, recency_half_life_hours: 3, demand_half_life_hours: 24, unwatched_prehydrate_grace_hours: 6,
                 trailing_ahead_bonus: 26, behind_frontier_penalty: 18, finished_episode_penalty: 10,
                 abandon_idle_hours: 3, abandon_penalty: 18,
                 play_equivalents_weight: 26, spaced_hits_weight: 24, reentry_weight: 20, size_penalty_weight: 2.5,
@@ -1453,6 +1454,7 @@
                         } else if (pName === 'short') {
                             baseW.hot_window_hours = 1.0;
                             baseW.recency_half_life_hours = isS3 ? 12.0 : 2.0;
+                            baseW.demand_half_life_hours = isS3 ? 72.0 : 12.0;
                             baseW.unwatched_prehydrate_grace_hours = isS3 ? 24 : 4;
                         }
                         ratioModalState.sim.preset = pName;

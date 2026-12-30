@@ -96,6 +96,7 @@ type ScoringWeights struct {
 	HotWindowHours                float64 `json:"hot_window_hours"`
 	FinishedHotHours              float64 `json:"finished_hot_hours"`
 	RecencyHalfLifeHours          float64 `json:"recency_half_life_hours"`
+	DemandHalfLifeHours           float64 `json:"demand_half_life_hours,omitempty"`
 	RecencyWeight                 float64 `json:"recency_weight"`
 	PlayEquivalentsWeight         float64 `json:"play_equivalents_weight"`
 	SpacedHitsWeight              float64 `json:"spaced_hits_weight"`
@@ -125,6 +126,7 @@ func DefaultL1ScoringWeights() ScoringWeights {
 		HotWindowHours:                1.5,
 		FinishedHotHours:              0.20,
 		RecencyHalfLifeHours:          3.0,
+		DemandHalfLifeHours:           24.0,
 		RecencyWeight:                 40.0,
 		PlayEquivalentsWeight:         26.0,
 		SpacedHitsWeight:              24.0,
@@ -155,6 +157,7 @@ func DefaultS3ScoringWeights() ScoringWeights {
 		HotWindowHours:                2.0,
 		FinishedHotHours:              0.5,
 		RecencyHalfLifeHours:          24.0,
+		DemandHalfLifeHours:           144.0,
 		RecencyWeight:                 40.0,
 		PlayEquivalentsWeight:         26.0,
 		SpacedHitsWeight:              24.0,
@@ -499,6 +502,9 @@ func ExplainCandidateScore(ctx EvictionContext, c EvictionCandidate, weights Sco
 	demandScore := weights.PlayEquivalentsWeight*math.Log1p(extraPlays) +
 		weights.SpacedHitsWeight*math.Log1p(float64(extraSpaced)) +
 		weights.ReentryWeight*float64(reentries)
+	if weights.DemandHalfLifeHours > 0 && idleHours > 0 {
+		demandScore *= math.Exp(-math.Ln2 * idleHours / weights.DemandHalfLifeHours)
+	}
 
 	seriesScore := 0.0
 	inPrehydrateGrace := false
