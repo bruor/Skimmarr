@@ -93,6 +93,7 @@ func runDownloadWorker(
 		atomic.StoreInt64(&w.lastByteTimeNano, nowNano)
 		atomic.StoreInt64(&w.lastPayloadByteNano, nowNano)
 		consecutiveFailures = 0
+		atomic.StoreInt32(&w.consecutiveFailures, 0)
 		backoff = 2 * time.Second
 	}
 
@@ -152,6 +153,7 @@ func runDownloadWorker(
 			addExcludeProfile(lastPID)
 		}
 		consecutiveFailures++
+		atomic.StoreInt32(&w.consecutiveFailures, int32(consecutiveFailures))
 
 		// Dead-Zone Skip: After 3 consecutive failures at the exact same offset without payload bytes,
 		// probe forward to bypass the dead sector and establish post-gap runway!
@@ -470,6 +472,7 @@ func runDownloadWorker(
 					constrainedProfile := view.Known && view.MaxSlots > 0 && view.MaxSlots <= 2
 					if (preempted || (!isMaterialized && constrainedProfile)) && consecutiveFailures < 2 {
 						consecutiveFailures++
+						atomic.StoreInt32(&w.consecutiveFailures, int32(consecutiveFailures))
 						log.Printf("[Worker-%d] Upstream returned HTTP 403 (preempted=%v, constrained=%v, attempt=%d/2); retrying shortly",
 							w.id, preempted, constrainedProfile, consecutiveFailures)
 						select {
@@ -641,6 +644,7 @@ func runDownloadWorker(
 
 				if atomic.CompareAndSwapInt32(&w.hadPayloadOnConn, 0, 1) {
 					consecutiveFailures = 0
+					atomic.StoreInt32(&w.consecutiveFailures, 0)
 					backoff = 2 * time.Second
 					excludeProfileID = 0
 					excludeProfileIDs = nil

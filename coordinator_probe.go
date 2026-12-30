@@ -12,8 +12,135 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 )
+
+type asyncProbeKind int
+
+const (
+	probeKindHedge asyncProbeKind = iota
+	probeKindBreakout
+	probeKindStarving
+)
+
+type asyncProbeResult struct {
+	stallOffset      int64
+	goodOffset       int64
+	err              error
+	excludeProfileID int64
+	kind             asyncProbeKind
+	isPrehydrating   bool
+}
+
+// asyncProbeRunner executes at most one non-blocking dead-zone probe goroutine per
+// FileCacheState coordinator and delivers results back over ResultCh so all state
+// mutations stay single-threaded inside runCoordinator.
+type asyncProbeRunner struct {
+	parentCtx context.Context
+	state     *FileCacheState
+	resultCh  chan asyncProbeResult
+	wg        sync.WaitGroup
+
+	active       bool
+	activeOffset int64
+	activeKind   asyncProbeKind
+	activeCancel context.CancelFunc
+}
+
+func newAsyncProbeRunner(parentCtx context.Context, state *FileCacheState) *asyncProbeRunner {
+	return &asyncProbeRunner{
+		parentCtx: parentCtx,
+		state:     state,
+		resultCh:  make(chan asyncProbeResult, 4),
+	}
+}
+
+func (r *asyncProbeRunner) ResultCh() <-chan asyncProbeResult {
+	if r == nil {
+		return nil
+	}
+	return r.resultCh
+}
+
+func (r *asyncProbeRunner) HasActive() bool {
+	return r != nil && r.active
+}
+
+func (r *asyncProbeRunner) IsProbingOffset(offset int64) bool {
+	return r != nil && r.active && r.activeOffset == offset
+}
+
+func (r *asyncProbeRunner) UpgradeKind(offset int64, kind asyncProbeKind) bool {
+	if r == nil || !r.active || r.activeOffset != offset {
+		return false
+	}
+	if kind > r.activeKind {
+		r.activeKind = kind
+	}
+	return true
+}
+
+func (r *asyncProbeRunner) Start(stallOffset int64, excludeProfileID int64, kind asyncProbeKind, isPrehydrating bool) bool {
+	if r == nil || r.active || r.parentCtx.Err() != nil {
+		return false
+	}
+	probeCtx, probeCancel := context.WithCancel(withExcludeProfileID(r.parentCtx, excludeProfileID))
+	r.active = true
+	r.activeOffset = stallOffset
+	r.activeKind = kind
+	r.activeCancel = probeCancel
+
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		defer probeCancel()
+		goodOffset, err := probeNextReadableOffsetWithStateFn(probeCtx, r.state, stallOffset)
+		res := asyncProbeResult{
+			stallOffset:      stallOffset,
+			goodOffset:       goodOffset,
+			err:              err,
+			excludeProfileID: excludeProfileID,
+			kind:             kind,
+			isPrehydrating:   isPrehydrating,
+		}
+		select {
+		case r.resultCh <- res:
+		case <-r.parentCtx.Done():
+		}
+	}()
+	return true
+}
+
+func (r *asyncProbeRunner) Consume(res asyncProbeResult) asyncProbeResult {
+	if r == nil {
+		return res
+	}
+	// Preserve any in-flight kind upgrade (e.g. hedge -> starving) applied while the probe ran.
+	if r.active && r.activeOffset == res.stallOffset && r.activeKind > res.kind {
+		res.kind = r.activeKind
+	}
+	if r.activeCancel != nil {
+		r.activeCancel()
+		r.activeCancel = nil
+	}
+	r.active = false
+	r.activeOffset = 0
+	r.activeKind = probeKindHedge
+	return res
+}
+
+func (r *asyncProbeRunner) Wait() {
+	if r == nil {
+		return
+	}
+	if r.activeCancel != nil {
+		r.activeCancel()
+		r.activeCancel = nil
+	}
+	r.wg.Wait()
+	r.active = false
+}
 
 const statelessProbeTransportHeadroom = 1500 * time.Millisecond
 

@@ -1700,3 +1700,366 @@ func TestPhase1SingleWorkerGracefulRecallOnApproachingGapWhenStalledDownstream(t
 			healHit.Load(), state.Gaps.Snapshot(time.Now()))
 	}
 }
+
+func TestPhase2MultiWorkerEarlyHedgeLaunchesScoutAndReusesProbe(t *testing.T) {
+	tmpDir := t.TempDir()
+	app := newBareTestApp(t, func(c *Config) {
+		c.CacheDir = tmpDir
+		c.TmpDir = tmpDir
+		c.MaxUpstreamWorkers = 2
+		c.MaxUpstreamRetries = 8
+		// 1x = 300ms (hit on first 500ms tick -> early hedge!), 2x proactive = 600ms
+		c.StarvationStallTimeout = 300 * time.Millisecond
+		c.StallTeardownCooldown = 10 * time.Millisecond
+		c.StorageBackend = "disk"
+	})
+
+	oldBase := gaptracker.RetryBaseInterval
+	gaptracker.RetryBaseInterval = 10 * time.Minute // keep quarantined so we can observe clean release
+	defer func() { gaptracker.RetryBaseInterval = oldBase }()
+
+	coordinatorSleepMu.Lock()
+	oldSleep := coordinatorSleepFn
+	coordinatorSleepFn = func(d time.Duration) { time.Sleep(2 * time.Millisecond) }
+	coordinatorSleepMu.Unlock()
+	defer func() {
+		coordinatorSleepMu.Lock()
+		coordinatorSleepFn = oldSleep
+		coordinatorSleepMu.Unlock()
+	}()
+
+	const totalSize = int64(80 * 1024 * 1024)
+	const gapStart = int64(40 * 1024 * 1024)
+	const gapEnd = gapStart + 512*1024
+
+	var probeCalls atomic.Int32
+	var scoutStarted atomic.Bool
+	var gapHits atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var start, end int64
+		end = totalSize - 1
+		if n, _ := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); n == 1 {
+			end = totalSize - 1
+		}
+		if end >= totalSize {
+			end = totalSize - 1
+		}
+		if start == gapStart {
+			gapHits.Add(1)
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, totalSize))
+			w.WriteHeader(http.StatusPartialContent)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+			return
+		}
+		if start == gapEnd {
+			scoutStarted.Store(true)
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, totalSize))
+		w.WriteHeader(http.StatusPartialContent)
+		rem := end - start + 1
+		block := bytes.Repeat([]byte{0x66}, 256*1024)
+		for rem > 0 {
+			toWrite := rem
+			if toWrite > int64(len(block)) {
+				toWrite = int64(len(block))
+			}
+			if _, werr := w.Write(block[:toWrite]); werr != nil {
+				return
+			}
+			rem -= toWrite
+		}
+	}))
+	defer srv.Close()
+
+	oldProbeFn := probeNextReadableOffsetFn
+	probeNextReadableOffsetFn = func(ctx context.Context, targetURL string, stallOffset, tsSize int64, ua string) (int64, error) {
+		probeCalls.Add(1)
+		return gapEnd, nil
+	}
+	defer func() { probeNextReadableOffsetFn = oldProbeFn }()
+
+	key := "phase2_early_hedge.mkv"
+	partPath := filepath.Join(tmpDir, key+".part")
+	state := app.NewFileCacheState(key, srv.URL+"/live.mkv", filepath.Join(tmpDir, key), partPath, filepath.Join(tmpDir, key+".json"), "video/x-matroska", "", "", totalSize)
+	f, _ := os.Create(partPath)
+	_ = f.Truncate(totalSize)
+	_ = f.Close()
+	state.DiskMaterialized = true
+	state.RangeSet.Add(0, gapStart)
+	state.DiskRangeSet.Add(0, gapStart)
+	// Live reader at 0 (40MB buffered >= 32MB -> proactiveStallTimeout=2x=600ms, early hedge at 1x=300ms)
+	state.Clients["live-c1"] = make(chan struct{}, 1)
+	state.ClientOffsets["live-c1"] = 0
+
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
+
+	StartCoordinator(state, nil)
+	defer stopTestCoordinator(t, state)
+
+	// 1. Early hedge must launch Scout at gapEnd and download healthy tail even before W1 confirms 2nd stall.
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if scoutStarted.Load() && state.RangeSet.AvailableFrom(gapEnd) >= (totalSize-gapEnd) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !scoutStarted.Load() || state.RangeSet.AvailableFrom(gapEnd) < (totalSize-gapEnd) {
+		t.Fatalf("Expected early hedged Scout to download full healthy tail [gapEnd, EOF) (scoutStarted=%v, tailAvail=%d)",
+			scoutStarted.Load(), state.RangeSet.AvailableFrom(gapEnd))
+	}
+
+	// 2. Once W1 confirms stall, [gapStart, gapEnd) must be quarantined without a 2nd probe, and W1 released (0 active workers).
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		_, quarantined := state.Gaps.Contains(gapStart)
+		state.WorkersLock.Lock()
+		activeCnt := len(state.ActiveWorkers)
+		state.WorkersLock.Unlock()
+		if quarantined && activeCnt == 0 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if _, quarantined := state.Gaps.Contains(gapStart); !quarantined {
+		t.Fatalf("Expected [gapStart, gapEnd) to be quarantined after W1 confirmed stall")
+	}
+	state.WorkersLock.Lock()
+	finalActive := len(state.ActiveWorkers)
+	state.WorkersLock.Unlock()
+	if finalActive != 0 {
+		t.Fatalf("Expected stalled W1 to be released once quarantined and Scout finished tail, got %d active workers", finalActive)
+	}
+	if calls := probeCalls.Load(); calls != 1 {
+		t.Fatalf("Expected exactly 1 dead-zone probe (hedged result reused on confirmed stall), got %d", calls)
+	}
+}
+
+func TestPhase2OutageGuardrailAndLegacyP3NoHedge(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// Part A: Outage guardrail — with MaxUpstreamWorkers=3, if Scout also stalls with 0 payload bytes,
+	// no 3rd speculative worker may be spawned (concurrent workers capped at <= 2).
+	t.Run("outage_guardrail_blocks_third_worker", func(t *testing.T) {
+		app := newBareTestApp(t, func(c *Config) {
+			c.CacheDir = tmpDir
+			c.TmpDir = tmpDir
+			c.MaxUpstreamWorkers = 3
+			c.StarvationStallTimeout = 250 * time.Millisecond
+			c.StallTeardownCooldown = 10 * time.Millisecond
+			c.StorageBackend = "disk"
+		})
+		const totalSize = int64(80 * 1024 * 1024)
+		const gapStart = int64(40 * 1024 * 1024)
+		const gapEnd = int64(42 * 1024 * 1024)
+
+		var curConns atomic.Int32
+		var maxConns atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c := curConns.Add(1)
+			defer curConns.Add(-1)
+			for {
+				prev := maxConns.Load()
+				if c <= prev || maxConns.CompareAndSwap(prev, c) {
+					break
+				}
+			}
+			// Every offset hangs with 0 payload bytes (origin-wide outage)
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", 0, totalSize-1, totalSize))
+			w.WriteHeader(http.StatusPartialContent)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+		}))
+		defer srv.Close()
+
+		oldProbeFn := probeNextReadableOffsetFn
+		probeNextReadableOffsetFn = func(ctx context.Context, targetURL string, stallOffset, tsSize int64, ua string) (int64, error) {
+			if stallOffset == gapStart {
+				return gapEnd, nil
+			}
+			return 0, fmt.Errorf("origin outage")
+		}
+		defer func() { probeNextReadableOffsetFn = oldProbeFn }()
+
+		key := "phase2_outage_guard.mkv"
+		partPath := filepath.Join(tmpDir, key+".part")
+		state := app.NewFileCacheState(key, srv.URL+"/outage.mkv", filepath.Join(tmpDir, key), partPath, filepath.Join(tmpDir, key+".json"), "video/x-matroska", "", "", totalSize)
+		state.DiskMaterialized = true
+		state.RangeSet.Add(0, gapStart)
+		state.Clients["live-c1"] = make(chan struct{}, 1)
+		state.ClientOffsets["live-c1"] = 0
+		app.Registry.Lock.Lock()
+		app.Registry.Files[key] = state
+		app.Registry.Lock.Unlock()
+
+		StartCoordinator(state, nil)
+		defer stopTestCoordinator(t, state)
+
+		time.Sleep(1200 * time.Millisecond)
+		if got := maxConns.Load(); got > 2 {
+			t.Fatalf("Expected outage guardrail to prevent spawning a 3rd worker while Scout delivered 0 bytes, observed maxConns=%d", got)
+		}
+	})
+
+	// Part B: Non-stateless Dispatcharr URL and P3 0-client grace hold must NOT trigger early hedging.
+	t.Run("non_stateless_dispatcharr_and_p3_grace_skip_hedge", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			urlSuffix   string
+			withClient  bool
+			withHold    bool
+			isStateless bool
+		}{
+			{"legacy_dispatcharr_live", "/proxy/vod/movie/11111111-1111-1111-1111-111111111111", true, false, false},
+			{"p3_grace_hold_direct", "/direct.mkv", false, true, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				app := newBareTestApp(t, func(c *Config) {
+					c.CacheDir = tmpDir
+					c.TmpDir = tmpDir
+					c.MaxUpstreamWorkers = 2
+					c.StarvationStallTimeout = 300 * time.Millisecond
+					c.StallTeardownCooldown = 10 * time.Millisecond
+					c.StorageBackend = "disk"
+				})
+				const totalSize = int64(80 * 1024 * 1024)
+				const gapStart = int64(40 * 1024 * 1024)
+
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", gapStart, totalSize-1, totalSize))
+					w.WriteHeader(http.StatusPartialContent)
+					if fl, ok := w.(http.Flusher); ok {
+						fl.Flush()
+					}
+					select {
+					case <-r.Context().Done():
+					case <-time.After(5 * time.Second):
+					}
+				}))
+				defer srv.Close()
+
+				var probeCalls atomic.Int32
+				oldProbeFn := probeNextReadableOffsetFn
+				probeNextReadableOffsetFn = func(ctx context.Context, targetURL string, stallOffset, tsSize int64, ua string) (int64, error) {
+					probeCalls.Add(1)
+					return gapStart + 512*1024, nil
+				}
+				defer func() { probeNextReadableOffsetFn = oldProbeFn }()
+
+				key := "phase2_nohedge_" + tc.name + ".mkv"
+				partPath := filepath.Join(tmpDir, key+".part")
+				state := app.NewFileCacheState(key, srv.URL+tc.urlSuffix, filepath.Join(tmpDir, key), partPath, filepath.Join(tmpDir, key+".json"), "video/x-matroska", "", "", totalSize)
+				state.DiskMaterialized = true
+				state.RangeSet.Add(0, gapStart)
+				if tc.withClient {
+					state.Clients["live-c1"] = make(chan struct{}, 1)
+					state.ClientOffsets["live-c1"] = 0
+				}
+				if tc.withHold {
+					state.LiveHoldUntil = time.Now().Add(time.Minute)
+				}
+				if tc.isStateless {
+					state.MarkStatelessDispatcharrProxy()
+				}
+				app.Registry.Lock.Lock()
+				app.Registry.Files[key] = state
+				app.Registry.Lock.Unlock()
+
+				StartCoordinator(state, nil)
+				defer stopTestCoordinator(t, state)
+
+				// Wait past 1x (300ms) + first 500ms tick, before 2x*2 reconnect cycle completes.
+				time.Sleep(550 * time.Millisecond)
+				if got := probeCalls.Load(); got != 0 {
+					t.Fatalf("Expected %s NOT to launch early hedged probe on first stall, got %d probe call(s)", tc.name, got)
+				}
+			})
+		}
+	})
+}
+
+func TestPhase2AsyncProbeCancelsCleanlyOnCoordinatorCancel(t *testing.T) {
+	tmpDir := t.TempDir()
+	app := newBareTestApp(t, func(c *Config) {
+		c.CacheDir = tmpDir
+		c.TmpDir = tmpDir
+		c.MaxUpstreamWorkers = 2
+		c.StarvationStallTimeout = 200 * time.Millisecond
+		c.StallTeardownCooldown = 10 * time.Millisecond
+		c.StorageBackend = "disk"
+	})
+
+	const totalSize = int64(80 * 1024 * 1024)
+	const gapStart = int64(40 * 1024 * 1024)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", gapStart, totalSize-1, totalSize))
+		w.WriteHeader(http.StatusPartialContent)
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	}))
+	defer srv.Close()
+
+	probeStarted := make(chan struct{}, 1)
+	probeExited := make(chan struct{}, 1)
+	oldProbeFn := probeNextReadableOffsetFn
+	probeNextReadableOffsetFn = func(ctx context.Context, targetURL string, stallOffset, tsSize int64, ua string) (int64, error) {
+		select {
+		case probeStarted <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		select {
+		case probeExited <- struct{}{}:
+		default:
+		}
+		return 0, ctx.Err()
+	}
+	defer func() { probeNextReadableOffsetFn = oldProbeFn }()
+
+	key := "phase2_async_cancel.mkv"
+	partPath := filepath.Join(tmpDir, key+".part")
+	state := app.NewFileCacheState(key, srv.URL+"/cancel.mkv", filepath.Join(tmpDir, key), partPath, filepath.Join(tmpDir, key+".json"), "video/x-matroska", "", "", totalSize)
+	state.DiskMaterialized = true
+	state.RangeSet.Add(0, gapStart)
+	state.Clients["live-c1"] = make(chan struct{}, 1)
+	state.ClientOffsets["live-c1"] = 0
+	app.Registry.Lock.Lock()
+	app.Registry.Files[key] = state
+	app.Registry.Lock.Unlock()
+
+	StartCoordinator(state, nil)
+
+	select {
+	case <-probeStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for async probe goroutine to start")
+	}
+
+	CancelCoordinator(state)
+
+	select {
+	case <-probeExited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for async probe goroutine to unwind on CancelCoordinator")
+	}
+}

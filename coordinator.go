@@ -24,6 +24,7 @@ const (
 	readerSafetyRunwayBytes   int64 = 64 * 1024 * 1024
 	gapProximityHealBytes     int64 = 32 * 1024 * 1024
 	gapApproachingMinSpacing        = 10 * time.Second
+	hedgeOriginFailCooldown         = 15 * time.Second
 )
 
 var (
@@ -255,10 +256,12 @@ type Worker struct {
 	connBytesWritten    int64 // bytes read on this connection, guarded atomically
 	lastByteTimeNano    int64 // Unix nano timestamp of last byte received from upstream, guarded atomically
 	lastPayloadByteNano int64 // Unix nano timestamp of last net-new payload byte written, guarded atomically
-	hadPayloadOnConn        int32 // 1 once current connection wrote >= 1 payload byte, guarded atomically
-	isHealingGap            int32 // 1 when worker is specifically attempting to heal a tracked gap, guarded atomically
-	gracefulStop            int32 // 1 when coordinator asked this worker to wrap up cleanly after current chunk, guarded atomically
-	state                   int32 // workerState* guarded atomically
+	hadPayloadOnConn         int32 // 1 once current connection wrote >= 1 payload byte, guarded atomically
+	isHealingGap             int32 // 1 when worker is specifically attempting to heal a tracked gap, guarded atomically
+	isHedgeScout             int32 // 1 when worker was spawned as a speculative hedge scout ahead of a stalled worker
+	consecutiveFailures      int32 // mirrored atomic count of consecutive upstream failures without payload bytes
+	gracefulStop             int32 // 1 when coordinator asked this worker to wrap up cleanly after current chunk, guarded atomically
+	state                    int32 // workerState* guarded atomically
 	upstreamProfileID        int64   // Dispatcharr M3U profile ID serving this worker (0=unknown), guarded atomically
 	initialExcludeProfileID  int64   // Profile ID to exclude on initial connect after a stall rotation
 	initialExcludeProfileIDs []int64 // Profile IDs that failed during initial probe to avoid on initial connect
@@ -269,6 +272,7 @@ type workerSpawnOpts struct {
 	targetEndOverride    int64
 	allowPrehydrateMulti bool
 	isHealingGap         bool
+	isHedgeScout         bool
 	excludeProfileID     int64
 	excludeProfileIDs    []int64
 }
@@ -446,9 +450,12 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 
 	workerIdGen := 0
 	var workersWg sync.WaitGroup
+	probeRunner := newAsyncProbeRunner(parentCtx, state)
+	var lastHedgeOriginFailNano atomic.Int64
 
 	defer func() {
 		parentCancel()
+		probeRunner.Wait()
 		workersWg.Wait()
 		state.Lock.Lock()
 		isCurrentGen := state.coordGen == myGen
@@ -559,6 +566,9 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 	}()
 
 	removeWorker := func(w *Worker) {
+		if atomic.LoadInt32(&w.isHedgeScout) == 1 && atomic.LoadInt32(&w.hadPayloadOnConn) == 0 {
+			lastHedgeOriginFailNano.Store(time.Now().UnixNano())
+		}
 		state.WorkersLock.Lock()
 		for i, aw := range state.ActiveWorkers {
 			if aw.id == w.id {
@@ -620,6 +630,9 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			if state.Gaps != nil {
 				state.Gaps.MarkAttemptStarted(startOffset, time.Now())
 			}
+		}
+		if opts.isHedgeScout {
+			atomic.StoreInt32(&w.isHedgeScout, 1)
 		}
 
 		// Find next downstream boundary (next cached chunk, tracked gap, or downstream worker)
@@ -721,6 +734,79 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 	lastTotalBytesDownloaded := atomic.LoadInt64(&state.TotalBytesDownloaded)
 	prehydrateTailChecked := false
 	stallReconnectTried := make(map[int64]time.Time)
+	hedgedOffsets := make(map[int64]time.Time)
+	hedgedGoodOffset := make(map[int64]int64)
+
+	isGoodOffsetAlreadyTargeted := func(stallOffset, goodOffset int64) bool {
+		if state.RangeSet.Contains(goodOffset) {
+			return true
+		}
+		state.WorkersLock.Lock()
+		defer state.WorkersLock.Unlock()
+		for _, aw := range state.ActiveWorkers {
+			if aw == nil {
+				continue
+			}
+			if aw.startOffset == goodOffset {
+				return true
+			}
+			wCur := atomic.LoadInt64(&aw.currentOffset)
+			wTarget := atomic.LoadInt64(&aw.targetEndOffset)
+			if wTarget <= 0 || wTarget > state.TotalSize {
+				wTarget = state.TotalSize
+			}
+			if wCur > stallOffset && wCur <= goodOffset && goodOffset < wTarget {
+				return true
+			}
+		}
+		return false
+	}
+
+	hasUnconfirmedHedgeScout := func() bool {
+		state.WorkersLock.Lock()
+		defer state.WorkersLock.Unlock()
+		for _, aw := range state.ActiveWorkers {
+			if aw != nil && atomic.LoadInt32(&aw.isHedgeScout) == 1 && atomic.LoadInt32(&aw.hadPayloadOnConn) == 0 {
+				return true
+			}
+		}
+		return false
+	}
+
+	canHedgeDeadZone := func(hasClients, isPrehydrating bool) bool {
+		if probeRunner.HasActive() || hasUnconfirmedHedgeScout() {
+			return false
+		}
+		// Gate parallel hedging strictly on stateless Dispatcharr proxy or direct HTTP origins.
+		if isDispatcharrVODURL(state.URL) && !state.IsStatelessDispatcharrProxy() {
+			return false
+		}
+		if lastFail := lastHedgeOriginFailNano.Load(); lastFail > 0 && time.Since(time.Unix(0, lastFail)) < hedgeOriginFailCooldown {
+			return false
+		}
+		bgPrehydrate := isPrehydrating && !hasClients
+		// Never hedge on 0-client P3 live grace holds.
+		if !hasClients && !bgPrehydrate {
+			return false
+		}
+		effMax := cfg.GetMaxUpstreamWorkers()
+		if bgPrehydrate {
+			effMax = cfg.GetPrehydrateMaxWorkers()
+		}
+		if effMax < 2 {
+			return false
+		}
+		state.WorkersLock.Lock()
+		curActive := len(state.ActiveWorkers)
+		state.WorkersLock.Unlock()
+		if curActive >= effMax {
+			return false
+		}
+		if bgPrehydrate {
+			return CanContinuePrehydrationSlotForApp(app, state.URL)
+		}
+		return CanAcquireUpstreamSlotForApp(app, SlotPriorityBoost, state.URL)
+	}
 
 	// Main Coordinator Orchestration Loop
 	for {
@@ -728,8 +814,9 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 		if currentTotalBytes > lastTotalBytesDownloaded {
 			consecutiveStallBreakouts = 0
 			lastTotalBytesDownloaded = currentTotalBytes
+			lastHedgeOriginFailNano.Store(0)
 		}
-		if len(stallReconnectTried) > 0 {
+		if len(stallReconnectTried) > 0 || len(hedgedOffsets) > 0 {
 			maxTriedAge := 2 * cfg.GetPrehydrateStallTimeout()
 			if maxTriedAge < time.Minute {
 				maxTriedAge = time.Minute
@@ -738,6 +825,12 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			for off, triedAt := range stallReconnectTried {
 				if state.RangeSet.Contains(off) || nowClean.Sub(triedAt) > maxTriedAge {
 					delete(stallReconnectTried, off)
+				}
+			}
+			for off, hedgedAt := range hedgedOffsets {
+				if state.RangeSet.Contains(off) || nowClean.Sub(hedgedAt) > maxTriedAge {
+					delete(hedgedOffsets, off)
+					delete(hedgedGoodOffset, off)
 				}
 			}
 		}
@@ -781,7 +874,7 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 		activeCount := len(state.ActiveWorkers)
 		state.WorkersLock.Unlock()
 
-		if activeCount == 0 {
+		if activeCount == 0 && !probeRunner.HasActive() {
 			if state.IsBackgroundPrehydrating() && !CanContinuePrehydrationSlotForApp(app, state.URL) {
 				state.SetUpstreamStatus("Retrying")
 			} else {
@@ -809,7 +902,11 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			}
 		}
 
+		var pendingProbeRes *asyncProbeResult
 		select {
+		case res := <-probeRunner.ResultCh():
+			consumed := probeRunner.Consume(res)
+			pendingProbeRes = &consumed
 		case <-state.NotifyChan:
 		case <-state.ManualAddWorkerChan:
 			select {
@@ -926,9 +1023,180 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			}
 		}
 
+		cancelWorkersAtOffset := func(offset int64) {
+			state.WorkersLock.Lock()
+			var toCancel []*Worker
+			for _, aw := range state.ActiveWorkers {
+				if aw != nil && atomic.LoadInt64(&aw.currentOffset) == offset && atomic.LoadInt32(&aw.hadPayloadOnConn) == 0 {
+					toCancel = append(toCancel, aw)
+				}
+			}
+			for _, sw := range toCancel {
+				sw.cancel()
+				removeWorkerLocked(sw.id)
+			}
+			state.WorkersLock.Unlock()
+		}
+
+		applyConfirmedDeadZone := func(stallOff, goodOff, excludePID int64, isStarving bool) {
+			delete(stallReconnectTried, stallOff)
+			delete(hedgedOffsets, stallOff)
+			delete(hedgedGoodOffset, stallOff)
+			consecutiveStallBreakouts = 0
+
+			promoteDead := false
+			if isStarving {
+				promoteDead = (goodOff - stallOff) <= MaxDeadZoneSkip
+			} else if (goodOff - stallOff) <= MaxDeadZoneSkip {
+				state.Lock.Lock()
+				for _, sbOff := range state.Starving {
+					if sbOff >= stallOff && sbOff < goodOff {
+						promoteDead = true
+						break
+					}
+				}
+				state.Lock.Unlock()
+			}
+
+			if promoteDead {
+				log.Printf("[Coord] Live dead zone detected [%d, %d). Authorizing zero-fill and advancing past dead zone to %d.",
+					stallOff, goodOff, goodOff)
+				state.RecordStalledGap(stallOff, goodOff)
+				if dt := app.runtimeDeadZoneTelemetry(); dt != nil {
+					dt.RecordGapPromotedDead(state.URL)
+				}
+			} else {
+				if created := state.RecordQuarantinedGap(stallOff, goodOff); created {
+					if dt := app.runtimeDeadZoneTelemetry(); dt != nil {
+						dt.RecordGapQuarantined(state.URL)
+					}
+				}
+				log.Printf("[Coord] Quarantined gap [%d, %d); advancing past dead zone to %d.", stallOff, goodOff, goodOff)
+			}
+
+			state.Lock.Lock()
+			if isStarving {
+				for clientID, starveOff := range state.Starving {
+					if starveOff == stallOff {
+						state.StarvingSince[clientID] = time.Now()
+					}
+				}
+			}
+			if promoteDead || isStarving {
+				for _, ch := range state.Clients {
+					safeSignal(ch)
+				}
+			}
+			state.Lock.Unlock()
+
+			// Release any stalled worker still parked at stallOff (e.g. after hedge->starving upgrade).
+			cancelWorkersAtOffset(stallOff)
+
+			// Only spawn a post-gap worker if no Scout is already streaming past goodOff.
+			if !isGoodOffsetAlreadyTargeted(stallOff, goodOff) {
+				spawnPostGapWorker(goodOff, excludePID)
+			}
+		}
+
+		// Process any completed non-blocking dead-zone probe result before running tick decisions.
+		if pendingProbeRes != nil {
+			res := *pendingProbeRes
+			state.Lock.Lock()
+			active := state.WriterActive
+			isYielding := state.IsYielding
+			state.Lock.Unlock()
+
+			if active && !isYielding && parentCtx.Err() == nil {
+				if state.RangeSet.Contains(res.stallOffset) {
+					delete(hedgedOffsets, res.stallOffset)
+					delete(hedgedGoodOffset, res.stallOffset)
+					delete(stallReconnectTried, res.stallOffset)
+				} else {
+					switch res.kind {
+					case probeKindHedge:
+						if res.err != nil || res.goodOffset <= res.stallOffset {
+							lastHedgeOriginFailNano.Store(time.Now().UnixNano())
+							log.Printf("[Coord] Hedged dead-zone probe at %d found no readable offset (%v); suppressing re-hedge for %s",
+								res.stallOffset, res.err, hedgeOriginFailCooldown)
+						} else {
+							hedgedGoodOffset[res.stallOffset] = res.goodOffset
+							if !isGoodOffsetAlreadyTargeted(res.stallOffset, res.goodOffset) {
+								bgPre := state.IsBackgroundPrehydrating()
+								effMax := cfg.GetMaxUpstreamWorkers()
+								if bgPre {
+									effMax = cfg.GetPrehydrateMaxWorkers()
+								}
+								state.WorkersLock.Lock()
+								curActive := len(state.ActiveWorkers)
+								state.WorkersLock.Unlock()
+								slotOK := curActive < effMax && !hasUnconfirmedHedgeScout()
+								if slotOK {
+									if bgPre {
+										slotOK = CanContinuePrehydrationSlotForApp(app, state.URL)
+									} else {
+										slotOK = CanAcquireUpstreamSlotForApp(app, SlotPriorityBoost, state.URL)
+									}
+								}
+								if slotOK {
+									log.Printf("[Coord] Hedged rapid probe bypassed stall at %d -> spawning Scout at %d (Active: %d/%d)",
+										res.stallOffset, res.goodOffset, curActive+1, effMax)
+									spawnWorkerWithOpts(workerSpawnOpts{
+										startOffset:          res.goodOffset,
+										allowPrehydrateMulti: bgPre && effMax >= 2,
+										isHedgeScout:         true,
+										excludeProfileID:     res.excludeProfileID,
+									})
+								}
+							}
+						}
+
+					case probeKindStarving, probeKindBreakout:
+						isStarvingKind := res.kind == probeKindStarving
+						if res.err == nil && res.goodOffset > res.stallOffset {
+							applyConfirmedDeadZone(res.stallOffset, res.goodOffset, res.excludeProfileID, isStarvingKind)
+						} else {
+							if isStarvingKind {
+								state.Lock.Lock()
+								for clientID, starveOff := range state.Starving {
+									if starveOff == res.stallOffset {
+										state.StarvingSince[clientID] = time.Now()
+									}
+								}
+								for _, ch := range state.Clients {
+									safeSignal(ch)
+								}
+								state.Lock.Unlock()
+							}
+							consecutiveStallBreakouts++
+							actualCooldown := calcStallBreakoutCooldown(state, consecutiveStallBreakouts)
+							log.Printf("[Coord] Async stall probe failed at %d (%s cooldown, consecutive #%d) for %s",
+								res.stallOffset, actualCooldown, consecutiveStallBreakouts, state.Key)
+							if !sleepCoordinator(parentCtx, actualCooldown) {
+								return
+							}
+							state.Lock.Lock()
+							stillActive := state.WriterActive
+							stillYielding := state.IsYielding
+							state.Lock.Unlock()
+							if stillActive && !stillYielding && parentCtx.Err() == nil && !state.RangeSet.Contains(res.stallOffset) {
+								spawnWorkerWithOpts(workerSpawnOpts{
+									startOffset:      res.stallOffset,
+									excludeProfileID: res.excludeProfileID,
+								})
+							}
+						}
+					}
+				}
+			}
+		}
+
 		if len(starvingOffsets) > 0 {
 			for _, sb := range starvingOffsets {
 				if state.RangeSet.Contains(sb) {
+					continue
+				}
+				if probeRunner.IsProbingOffset(sb) {
+					probeRunner.UpgradeKind(sb, probeKindStarving)
 					continue
 				}
 				if state.Gaps != nil {
@@ -1092,73 +1360,54 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 							startOffset:      sb,
 							excludeProfileID: stalledPID,
 						})
+						if hedgedOffsets[sb].IsZero() && canHedgeDeadZone(hasClients, isPrehydrating) {
+							hedgedOffsets[sb] = now
+							if probeRunner.Start(sb, stalledPID, probeKindHedge, false) {
+								log.Printf("[Coord] Launching parallel hedged probe for starving stall at %d alongside quick reconnect", sb)
+							}
+						}
 						continue
 					}
 
-					// Step 2: Quick reconnect at sb also stalled -> probe forward and authorize dead-zone zero-fill!
-					log.Printf("[Coord] Worker %d stalled again at starving offset %d for %s (>= %s threshold). Probing forward for dead-zone bypass...",
+					// Step 2: Quick reconnect at sb also stalled -> reuse hedged goodOffset if already known,
+					// upgrade an in-flight probe, or launch an async dead-zone probe.
+					if goodOff, hasHedged := hedgedGoodOffset[sb]; hasHedged && goodOff > sb {
+						log.Printf("[Coord] Worker %d stalled again at starving offset %d; reusing hedged good offset %d without re-probing",
+							primaryStalled.id, sb, goodOff)
+						applyConfirmedDeadZone(sb, goodOff, stalledPID, true)
+						continue
+					}
+					if probeRunner.UpgradeKind(sb, probeKindStarving) {
+						log.Printf("[Coord] Worker %d stalled again at starving offset %d; upgraded in-flight probe to starving breakout",
+							primaryStalled.id, sb)
+						continue
+					}
+					log.Printf("[Coord] Worker %d stalled again at starving offset %d for %s (>= %s threshold). Launching async probe for dead-zone bypass...",
 						primaryStalled.id, sb, stallDuration.Round(time.Millisecond), baseStallTimeout)
-
-					probeCtx := withExcludeProfileID(parentCtx, stalledPID)
-					goodOffset, perr := probeNextReadableOffsetWithStateFn(probeCtx, state, sb)
-					spawnTarget := sb
-					if perr == nil && goodOffset > sb {
-						if (goodOffset - sb) <= MaxDeadZoneSkip {
-							log.Printf("[Coord] Live dead zone detected [%d, %d). Authorizing zero-fill and advancing worker to %d.",
-								sb, goodOffset, goodOffset)
-							state.RecordStalledGap(sb, goodOffset)
-							if dt := app.runtimeDeadZoneTelemetry(); dt != nil {
-								dt.RecordGapPromotedDead(state.URL)
-							}
+					if !probeRunner.Start(sb, stalledPID, probeKindStarving, false) {
+						// Another offset is currently being probed; fall back to synchronous probe for urgent starvation.
+						probeCtx := withExcludeProfileID(parentCtx, stalledPID)
+						goodOff, perr := probeNextReadableOffsetWithStateFn(probeCtx, state, sb)
+						if perr == nil && goodOff > sb {
+							applyConfirmedDeadZone(sb, goodOff, stalledPID, true)
 						} else {
-							if created := state.RecordQuarantinedGap(sb, goodOffset); created {
-								if dt := app.runtimeDeadZoneTelemetry(); dt != nil {
-									dt.RecordGapQuarantined(state.URL)
-								}
+							consecutiveStallBreakouts++
+							actualCooldown := calcStallBreakoutCooldown(state, consecutiveStallBreakouts)
+							if !sleepCoordinator(parentCtx, actualCooldown) {
+								return
 							}
-							log.Printf("[Coord] Large dead zone [%d, %d) (>16MB zero-fill cap) quarantined without zero-fill; advancing worker to %d.",
-								sb, goodOffset, goodOffset)
+							state.Lock.Lock()
+							active := state.WriterActive
+							isYielding := state.IsYielding
+							state.Lock.Unlock()
+							if active && !isYielding && parentCtx.Err() == nil && !state.RangeSet.Contains(sb) {
+								spawnWorkerWithOpts(workerSpawnOpts{
+									startOffset:      sb,
+									excludeProfileID: stalledPID,
+								})
+							}
 						}
-						spawnTarget = goodOffset
-						delete(stallReconnectTried, sb)
 					}
-
-					state.Lock.Lock()
-					for clientID, starveOff := range state.Starving {
-						if starveOff == sb {
-							state.StarvingSince[clientID] = time.Now()
-						}
-					}
-					for _, ch := range state.Clients {
-						safeSignal(ch)
-					}
-					state.Lock.Unlock()
-
-					if spawnTarget == sb {
-						consecutiveStallBreakouts++
-						actualCooldown := calcStallBreakoutCooldown(state, consecutiveStallBreakouts)
-						log.Printf("[Coord] Starvation breakout teardown cooldown (%s, consecutive #%d) for %s before fresh upstream reconnect",
-							actualCooldown, consecutiveStallBreakouts, state.Key)
-
-						if !sleepCoordinator(parentCtx, actualCooldown) {
-							return
-						}
-						state.Lock.Lock()
-						active := state.WriterActive
-						isYielding := state.IsYielding
-						state.Lock.Unlock()
-						if !active || isYielding || parentCtx.Err() != nil {
-							continue
-						}
-						spawnWorkerWithOpts(workerSpawnOpts{
-							startOffset:      sb,
-							excludeProfileID: stalledPID,
-						})
-						continue
-					}
-
-					consecutiveStallBreakouts = 0
-					spawnPostGapWorker(spawnTarget, stalledPID)
 					continue
 				}
 
@@ -1290,7 +1539,14 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			threshold time.Duration
 			isHealing bool
 		}
+		type hedgeCandidateInfo struct {
+			offset           int64
+			excludeProfileID int64
+			workerID         int
+			reason           string
+		}
 		var proactiveStalled []stalledWorkerAction
+		var earlyHedge *hedgeCandidateInfo
 
 		state.WorkersLock.Lock()
 		for _, w := range state.ActiveWorkers {
@@ -1310,14 +1566,35 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 				continue
 			}
 			dur := w.stallDuration()
+			wOff := atomic.LoadInt64(&w.currentOffset)
 			if dur >= threshold {
 				proactiveStalled = append(proactiveStalled, stalledWorkerAction{
 					worker:    w,
-					offset:    atomic.LoadInt64(&w.currentOffset),
+					offset:    wOff,
 					duration:  dur,
 					threshold: threshold,
 					isHealing: isHealing,
 				})
+				continue
+			}
+			// Early hedge trigger (multi-worker stateless/direct HTTP): detect 1x stall or >=2 fast retries
+			// before waiting for the full 2x/3x proactive teardown threshold.
+			if !isHealing && earlyHedge == nil && !state.RangeSet.Contains(wOff) && hedgedOffsets[wOff].IsZero() {
+				if baseStallTimeout > 0 && dur >= baseStallTimeout {
+					earlyHedge = &hedgeCandidateInfo{
+						offset:           wOff,
+						excludeProfileID: atomic.LoadInt64(&w.upstreamProfileID),
+						workerID:         w.id,
+						reason:           fmt.Sprintf("stall %s >= %s", dur.Round(time.Millisecond), baseStallTimeout),
+					}
+				} else if atomic.LoadInt32(&w.state) == workerStateRetrying && atomic.LoadInt32(&w.consecutiveFailures) >= 2 {
+					earlyHedge = &hedgeCandidateInfo{
+						offset:           wOff,
+						excludeProfileID: atomic.LoadInt64(&w.upstreamProfileID),
+						workerID:         w.id,
+						reason:           fmt.Sprintf("retrying (%d consecutive failures)", atomic.LoadInt32(&w.consecutiveFailures)),
+					}
+				}
 			}
 		}
 		for _, act := range proactiveStalled {
@@ -1325,6 +1602,15 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 			removeWorkerLocked(act.worker.id)
 		}
 		state.WorkersLock.Unlock()
+
+		if earlyHedge != nil && canHedgeDeadZone(hasClients, isPrehydrating) {
+			hedgedOffsets[earlyHedge.offset] = time.Now()
+			bgPre := isPrehydrating && !hasClients
+			if probeRunner.Start(earlyHedge.offset, earlyHedge.excludeProfileID, probeKindHedge, bgPre) {
+				log.Printf("[Coord] Early hedge triggered on worker %d at offset %d (%s); launching non-blocking forward probe",
+					earlyHedge.workerID, earlyHedge.offset, earlyHedge.reason)
+			}
+		}
 
 		for _, act := range proactiveStalled {
 			if parentCtx.Err() != nil {
@@ -1395,11 +1681,32 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 						startOffset:      S,
 						excludeProfileID: stalledPID,
 					})
+					if hedgedOffsets[S].IsZero() && canHedgeDeadZone(hasClients, isPrehydrating) {
+						hedgedOffsets[S] = time.Now()
+						bgPre := isPrehydrating && !hasClients
+						if probeRunner.Start(S, stalledPID, probeKindHedge, bgPre) {
+							log.Printf("[Coord] Launching parallel hedged probe for stall at %d alongside quick reconnect", S)
+						}
+					}
 				}
 				continue
 			}
 
-			log.Printf("[Coord] Worker %d stalled again at offset %d (%s >= %s). Probing forward for quarantine bypass...",
+			// Confirmed repeated stall at S: reuse already-hedged goodOffset if available (releasing stalled worker),
+			// upgrade an in-flight hedge probe, or launch a non-blocking breakout probe.
+			if goodOff, hasHedged := hedgedGoodOffset[S]; hasHedged && goodOff > S {
+				log.Printf("[Coord] Worker %d stalled again at offset %d; quarantining [%d, %d) using hedged probe result and releasing worker",
+					act.worker.id, S, S, goodOff)
+				applyConfirmedDeadZone(S, goodOff, stalledPID, false)
+				continue
+			}
+			if probeRunner.UpgradeKind(S, probeKindBreakout) {
+				log.Printf("[Coord] Worker %d stalled again at offset %d; upgraded in-flight probe to breakout",
+					act.worker.id, S)
+				continue
+			}
+
+			log.Printf("[Coord] Worker %d stalled again at offset %d (%s >= %s). Launching async probe for quarantine bypass...",
 				act.worker.id, S, act.duration.Round(time.Millisecond), act.threshold)
 
 			if state.IsBackgroundPrehydrating() && !CanContinuePrehydrationSlotForApp(app, state.URL) {
@@ -1408,62 +1715,9 @@ func runCoordinator(state *FileCacheState, initialHeader http.Header, myGen uint
 				}
 				return
 			}
-			probeCtx := withExcludeProfileID(parentCtx, stalledPID)
-			goodOffset, perr := probeNextReadableOffsetWithStateFn(probeCtx, state, S)
-			if perr == nil && goodOffset > S {
-				delete(stallReconnectTried, S)
-				consecutiveStallBreakouts = 0
-
-				starvingHere := false
-				state.Lock.Lock()
-				for _, sbOff := range state.Starving {
-					if sbOff >= S && sbOff < goodOffset {
-						starvingHere = true
-						break
-					}
-				}
-				state.Lock.Unlock()
-
-				if starvingHere && (goodOffset-S) <= MaxDeadZoneSkip {
-					state.RecordStalledGap(S, goodOffset)
-					if dt := app.runtimeDeadZoneTelemetry(); dt != nil {
-						dt.RecordGapPromotedDead(state.URL)
-					}
-					state.Lock.Lock()
-					for _, ch := range state.Clients {
-						safeSignal(ch)
-					}
-					state.Lock.Unlock()
-				} else {
-					if created := state.RecordQuarantinedGap(S, goodOffset); created {
-						if dt := app.runtimeDeadZoneTelemetry(); dt != nil {
-							dt.RecordGapQuarantined(state.URL)
-						}
-					}
-					log.Printf("[Coord] Quarantined gap [%d, %d); jumping worker ahead to %d for post-gap runway.", S, goodOffset, goodOffset)
-				}
-
-				spawnPostGapWorker(goodOffset, stalledPID)
-				continue
-			}
-
-			// Probe failed (full outage or >64MB unreadable): backoff teardown before retrying S
-			consecutiveStallBreakouts++
-			actualCooldown := calcStallBreakoutCooldown(state, consecutiveStallBreakouts)
-			log.Printf("[Coord] Proactive stall probe failed at %d (%s cooldown, consecutive #%d) for %s",
-				S, actualCooldown, consecutiveStallBreakouts, state.Key)
-			if !sleepCoordinator(parentCtx, actualCooldown) {
-				return
-			}
-			state.Lock.Lock()
-			active := state.WriterActive
-			isYielding := state.IsYielding
-			state.Lock.Unlock()
-			if active && !isYielding && parentCtx.Err() == nil {
-				spawnWorkerWithOpts(workerSpawnOpts{
-					startOffset:      S,
-					excludeProfileID: stalledPID,
-				})
+			if !probeRunner.Start(S, stalledPID, probeKindBreakout, state.IsBackgroundPrehydrating()) {
+				// Another offset probe is already running; respawn once the current probe completes.
+				log.Printf("[Coord] Deferring breakout probe at %d while another probe is already active", S)
 			}
 		}
 
